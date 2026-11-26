@@ -20,6 +20,8 @@ fn spec(mode: Mode, api: &str) -> Spec {
         passthrough: vec![],
         refresh: vec!["hanzo".into(), "auth".into(), "token".into()],
         root: crate::root::scratch(),
+        sandbox: None,
+        skip_git_repo_check: false,
     }
 }
 
@@ -576,4 +578,78 @@ fn expanded_reasoning_effort_levels_reach_dev_and_codex() {
         "{args:?}"
     );
     assert!(args.iter().any(|a| a == r#"model_reasoning_effort="low""#));
+}
+
+#[test]
+fn non_git_folder_passes_skip_git_repo_check_and_git_repo_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plain_dir = tmp.path().join("notes");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+
+    let mut s = spec(Mode::Headless, "https://api.hanzo.ai");
+    s.cwd = plain_dir;
+    let args = argv(&Agent::DEV.build(&s).unwrap());
+    assert!(
+        args.iter().any(|a| a == "--skip-git-repo-check"),
+        "non-git folder must pass --skip-git-repo-check: {args:?}"
+    );
+
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    let nested = repo_dir.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let mut in_repo = spec(Mode::Headless, "https://api.hanzo.ai");
+    in_repo.cwd = nested;
+    let repo_args = argv(&Agent::DEV.build(&in_repo).unwrap());
+    assert!(
+        !repo_args.iter().any(|a| a == "--skip-git-repo-check"),
+        "git repo should not pass --skip-git-repo-check unless explicitly requested: {repo_args:?}"
+    );
+
+    in_repo.skip_git_repo_check = true;
+    let explicit_args = argv(&Agent::DEV.build(&in_repo).unwrap());
+    assert!(
+        explicit_args.iter().any(|a| a == "--skip-git-repo-check"),
+        "explicit skip_git_repo_check must pass --skip-git-repo-check: {explicit_args:?}"
+    );
+}
+
+#[test]
+fn per_run_sandbox_uses_flag_on_exec_and_config_override_on_exec_resume() {
+    // `dev exec` accepts `--sandbox read-only` directly.
+    let mut s = spec(Mode::Headless, "https://api.hanzo.ai");
+    s.sandbox = Some("read-only".into());
+    let args = argv(&Agent::DEV.build(&s).unwrap());
+    let pos = args.iter().position(|a| a == "--sandbox").expect("--sandbox present on dev exec");
+    assert_eq!(args.get(pos + 1).map(String::as_str), Some("read-only"));
+    assert!(
+        !args.iter().any(|a| a.starts_with("sandbox_mode=")),
+        "must not emit conflicting sandbox_mode override alongside --sandbox: {args:?}"
+    );
+    assert!(
+        args.iter().any(|a| a.contains("developer_instructions=") && a.contains("read-only")),
+        "read-only sandbox must inject READ_ONLY_INSTRUCTIONS: {args:?}"
+    );
+
+    // `dev exec resume` rejects `--sandbox`, so it must use `-c sandbox_mode="read-only"`.
+    let mut resumed = spec(Mode::Headless, "https://api.hanzo.ai");
+    resumed.resume = Some("thread-42".into());
+    resumed.sandbox = Some("read-only".into());
+    let rargs = argv(&Agent::DEV.build(&resumed).unwrap());
+    assert!(
+        !rargs.iter().any(|a| a == "--sandbox"),
+        "dev exec resume rejects --sandbox: {rargs:?}"
+    );
+    assert!(
+        rargs.iter().any(|a| a == r#"sandbox_mode="read-only""#),
+        "dev exec resume must pass -c sandbox_mode=\"read-only\": {rargs:?}"
+    );
+
+    // Non-read-only explicit sandbox values pass through cleanly too.
+    let mut ww = spec(Mode::Headless, "https://api.hanzo.ai");
+    ww.sandbox = Some("danger-full-access".into());
+    let wargs = argv(&Agent::DEV.build(&ww).unwrap());
+    let wpos = wargs.iter().position(|a| a == "--sandbox").expect("--sandbox present");
+    assert_eq!(wargs.get(wpos + 1).map(String::as_str), Some("danger-full-access"));
 }

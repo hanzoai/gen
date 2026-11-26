@@ -20,6 +20,8 @@ fn spec(mode: Mode) -> Spec {
         passthrough: vec![],
         refresh: Vec::new(),
         root: crate::root::scratch(),
+        sandbox: None,
+        skip_git_repo_check: false,
     }
 }
 

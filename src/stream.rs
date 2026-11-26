@@ -98,15 +98,34 @@ pub(crate) fn reason_of(run: &Result<(Outcome, Status)>, label: &str) -> String 
 /// Maximum raw stderr bytes retained in the rolling tail per headless turn.
 const STDERR_CAPTURE_MAX: usize = 4096;
 
+/// Handle for a background stderr tee task that retains the bounded tail even
+/// if a grandchild keeps the pipe open past the post-exit drain timeout.
+pub(crate) struct StderrTee {
+    handle: tokio::task::JoinHandle<()>,
+    raw: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl StderrTee {
+    pub(crate) async fn finish(self, timeout: Duration) -> Option<String> {
+        let abort = self.handle.abort_handle();
+        if tokio::time::timeout(timeout, self.handle).await.is_err() {
+            abort.abort();
+        }
+        let raw = self.raw.lock().ok()?;
+        format_stderr_tail(&raw)
+    }
+}
+
 /// Drain a child's stderr pipe, forwarding raw bytes to this process's stderr
-/// when `forward` is true, and return a clean, bounded tail for error reporting.
+/// when `forward` is true, and retain a clean, bounded tail for error reporting.
 pub(crate) fn spawn_stderr_tee(
     mut stderr: tokio::process::ChildStderr,
     forward: bool,
-) -> tokio::task::JoinHandle<Option<String>> {
-    tokio::spawn(async move {
+) -> StderrTee {
+    let raw = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let buf = raw.clone();
+    let handle = tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
-        let mut raw = Vec::new();
         let mut chunk = [0u8; 4096];
         let mut out = forward.then(tokio::io::stderr);
         loop {
@@ -117,16 +136,18 @@ pub(crate) fn spawn_stderr_tee(
                     if let Some(sink) = out.as_mut() {
                         let _ = sink.write_all(slice).await;
                     }
-                    raw.extend_from_slice(slice);
-                    if raw.len() > STDERR_CAPTURE_MAX {
-                        let drop_n = raw.len() - STDERR_CAPTURE_MAX;
-                        raw.drain(..drop_n);
+                    if let Ok(mut guard) = buf.lock() {
+                        guard.extend_from_slice(slice);
+                        if guard.len() > STDERR_CAPTURE_MAX {
+                            let drop_n = guard.len() - STDERR_CAPTURE_MAX;
+                            guard.drain(..drop_n);
+                        }
                     }
                 }
             }
         }
-        format_stderr_tail(&raw)
-    })
+    });
+    StderrTee { handle, raw }
 }
 
 /// Strip ANSI escapes/control chars, redact inline credentials, and return the

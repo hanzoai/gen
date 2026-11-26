@@ -371,6 +371,11 @@ pub struct Spec {
     pub refresh: Vec<String>,
     /// Where this run keeps what it writes ([`Root`]).
     pub root: Root,
+    /// Optional per-run sandbox override (`"read-only"`, `"workspace-write"`, or
+    /// `"danger-full-access"`). Overrides default / user-config `sandbox_mode`.
+    pub sandbox: Option<String>,
+    /// Explicitly pass `--skip-git-repo-check` on backends that require a git repo by default.
+    pub skip_git_repo_check: bool,
 }
 
 impl Spec {

@@ -33,6 +33,8 @@ pub(crate) async fn run_routed_agent(
     effort: Option<&str>,
     instructions: Option<&str>,
     read_only: bool,
+    sandbox: Option<&str>,
+    skip_git_repo_check: bool,
 ) -> Result<Option<contract::AgentRun>> {
     let started = std::time::Instant::now();
     let kind = match configured_agent(root) {
@@ -142,6 +144,8 @@ pub(crate) async fn run_routed_agent(
         passthrough: Vec::new(),
         refresh: host.refresh(brand),
         root: root.clone(),
+        sandbox: sandbox.map(str::to_string),
+        skip_git_repo_check,
     };
     let mut launch = match backend.build(&spec) {
         Ok(launch) => launch,

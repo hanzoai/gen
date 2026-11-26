@@ -471,6 +471,23 @@ fn respond(cfg: &Config, method: &str, path: &str, bearer: bool, claim_key: Opti
         }
         return ("200 OK".into(), r#"{"delivered":true}"#.to_string());
     }
+    // target folder grants -> 200 {"folders":[{"folder":...,"grantedBy":...,"grantedAt":...}]}
+    if method == "GET" && path.starts_with("/v1/agent/targets/") && path.ends_with("/folders") {
+        let items: Vec<Value> = cfg
+            .folders
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "folder": f,
+                    "grantedBy": "mock",
+                    "grantedAt": "2026-11-25T00:00:00Z"
+                })
+            })
+            .collect();
+        return ("200 OK".into(), serde_json::json!({ "folders": items }).to_string());
+    }
     // run-target detail / heartbeat -> 404 when the target is "gone", else echo id.
     if (method == "PATCH" || method == "GET") && path.starts_with("/v1/agent/targets/") {
         if cfg.targets_missing {

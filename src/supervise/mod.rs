@@ -326,14 +326,10 @@ async fn run_turn_opts(
     }
 
     let status = child.wait().await.context("waiting for backend")?;
-    if let Some(handle) = stderr_task {
-        let abort = handle.abort_handle();
-        if let Ok(Ok(tail)) = tokio::time::timeout(Duration::from_millis(250), handle).await {
-            if !status.success() {
-                outcome.stderr_tail = tail;
-            }
-        } else {
-            abort.abort();
+    if let Some(tee) = stderr_task {
+        let tail = tee.finish(Duration::from_millis(250)).await;
+        if !status.success() || outcome.saw_error {
+            outcome.stderr_tail = tail;
         }
     }
     drop(relay);
@@ -391,10 +387,11 @@ pub(crate) async fn supervise_opts(
     let mut continuations = 0u8;
     let mut was_nudged = false;
     let mut last_nudged_error: Option<String> = None;
-    let mut readonly_gate = spec
-        .task
-        .as_deref()
-        .is_some_and(crate::readonly::requests_readonly_or_confirmation);
+    let mut readonly_gate = spec.sandbox.as_deref() == Some("read-only")
+        || spec
+            .task
+            .as_deref()
+            .is_some_and(crate::readonly::requests_readonly_or_confirmation);
 
     let recipe = launch.readonly.clone();
     let end = loop {
