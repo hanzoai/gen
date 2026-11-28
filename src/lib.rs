@@ -23,6 +23,7 @@
 //! `--resume <sessionId>` restores cwd/repo/ref and relaunches the backend with
 //! its native resume against the same cloud session.
 
+pub mod a2ui;
 pub mod agents;
 pub mod args;
 pub mod backend;

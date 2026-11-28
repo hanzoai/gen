@@ -146,7 +146,17 @@ impl Command {
             "pause" => Some(Command::Pause),
             "resume" => Some(Command::Resume),
             "stop" => Some(Command::Stop),
-            "message" => Some(Command::Message(steer_text(message, payload))),
+            "message" => {
+                if let Some(res) = crate::a2ui::UserAction::from_wire(payload, false) {
+                    return res
+                        .ok()
+                        .map(|action| Command::Message(action.to_turn_prompt(Some(message))));
+                }
+                Some(Command::Message(steer_text(message, payload)))
+            }
+            "a2ui.action" => crate::a2ui::UserAction::from_wire(payload, true)
+                .and_then(std::result::Result::ok)
+                .map(|action| Command::Message(action.to_turn_prompt(Some(message)))),
             _ => None,
         }
     }
@@ -523,5 +533,33 @@ mod tests {
         assert_eq!(p.cursor, 7);
         assert_eq!(p.commands[0].seq, 7);
         assert_eq!(p.commands[0].command, "stop");
+    }
+
+    #[test]
+    fn a2ui_action_commands_steer_cleanly_and_fail_closed_when_malformed() {
+        let action_payload = json!({
+            "type": "a2ui.action",
+            "surfaceId": "booking-card",
+            "name": "booking.confirm",
+            "context": { "date": "2026-12-05" }
+        });
+        let cmd = Command::from_wire("a2ui.action", "", &action_payload).expect("valid a2ui.action");
+        let Command::Message(prompt) = cmd else { panic!("expected steer message") };
+        assert!(prompt.contains("booking.confirm") && prompt.contains("booking-card"));
+
+        let via_message = Command::from_wire("message", "Confirming now", &action_payload)
+            .expect("message carrying a2ui.action");
+        let Command::Message(prompt2) = via_message else { panic!("expected steer message") };
+        assert!(prompt2.contains("Confirming now") && prompt2.contains("booking.confirm"));
+
+        // Malformed / prototype-polluted a2ui.action fails closed.
+        let evil = json!({
+            "type": "a2ui.action",
+            "surfaceId": "booking-card",
+            "name": "booking.confirm",
+            "context": { "__proto__": { "admin": true } }
+        });
+        assert!(Command::from_wire("a2ui.action", "", &evil).is_none());
+        assert!(Command::from_wire("message", "", &evil).is_none());
     }
 }

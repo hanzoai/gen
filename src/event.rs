@@ -173,6 +173,23 @@ impl Mapped {
             payload: cap(json!({ "agent": agent, "input": input })),
         }
     }
+
+    /// A validated A2UI 1.0 surface emission carried on cloud's `log` plane with
+    /// `type = "a2ui"`, compatible with both streaming UI clients and markdown
+    /// chat renderers (`@hanzo/ui/a2ui`).
+    pub fn a2ui(envelope: &crate::a2ui::Envelope) -> Mapped {
+        Mapped::Event {
+            kind: Kind::Log,
+            payload: cap(json!({
+                "type": "a2ui",
+                "version": envelope.version,
+                "surfaceId": envelope.surface_id,
+                "catalogId": envelope.catalog_id,
+                "messages": envelope.messages,
+                "markdown": envelope.to_markdown(),
+            })),
+        }
+    }
 }
 
 /// Cloud rejects an event payload over 64 KiB (`maxEventPayload`). Keep a safe
