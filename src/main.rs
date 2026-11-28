@@ -33,6 +33,9 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("__mcp") {
         return hanzo_gen::mcp::main(hanzo_gen::Root::user(), &argv[2..]).await;
     }
+    if argv.get(1).map(String::as_str) == Some("__a2ui") {
+        return hanzo_gen::a2ui::tool::main().await;
+    }
     let argv = hanzo_gen::args::expand(&Cli::command(), argv);
     let cli = Cli::from_arg_matches(&Cli::command().get_matches_from(argv))?;
     let opts = cli.args.dev("gen")?.into_options(hanzo_gen::Root::need()?)?;
