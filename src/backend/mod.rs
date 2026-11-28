@@ -177,7 +177,7 @@ pub enum Mode {
 /// One value, three destinations — so "which provider am I logged in with?"
 /// has exactly one place it is answered for routing:
 /// - `Gateway` — the Hanzo gateway (api.hanzo.ai). Metered into cloud_usage/o11y
-///   regardless of account/machine; the credential is the hanzo.id bearer (or a
+///   regardless of account/machine; the credential is the hanzo.ai bearer (or a
 ///   stored `sk-` gateway key). The recommended path.
 /// - `Anthropic` / `OpenAI` — the vendor's own API, reached directly with the
 ///   user's own key. Not metered by Hanzo; billed by the vendor.
@@ -187,7 +187,7 @@ pub enum Mode {
 /// bearer — only the non-secret `api` survives.
 #[derive(Clone)]
 pub enum Routing {
-    /// Route through the Hanzo gateway; `token` is the hanzo.id bearer / `sk-` key.
+    /// Route through the Hanzo gateway; `token` is the hanzo.ai bearer / `sk-` key.
     Gateway {
         /// The active network's api origin (e.g. https://api.hanzo.ai).
         api: String,

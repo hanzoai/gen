@@ -1,7 +1,7 @@
 //! The cloud session control-plane client: `/v1/agents/sessions`.
 //!
 //! One concern — talk to cloud's live agent-session registry over HTTPS with the
-//! CLI's hanzo.id bearer. The session is org-scoped SERVER-SIDE: the gateway
+//! CLI's hanzo.ai bearer. The session is org-scoped SERVER-SIDE: the gateway
 //! validates the token and decides the org. This client adds only the `--org`
 //! selection as `X-Org-Id`, which the gateway honors only within the token's
 //! signed membership — cross-tenant attribution is refused at the gateway, not

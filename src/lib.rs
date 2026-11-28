@@ -14,7 +14,7 @@
 //!   2. Hanzo MCP — attached in-session (Claude `--mcp-config`, `dev` `-c`),
 //!      with the org's kit beside it: its skills written where the backend reads
 //!      them, and the caller's cloud tools as one MCP server (see [`kit`]).
-//!   3. hanzo.id auth + universal usage — model calls route through
+//!   3. hanzo.ai auth + universal usage — model calls route through
 //!      api.hanzo.ai so tokens/cost meter into cloud_usage/o11y regardless of
 //!      which account/machine the dev is on.
 //!
@@ -278,7 +278,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     // The one network whose api may be plain http (the kit's bearer check).
     let local = profile.local;
 
-    // Auth: the ACTIVE identity's hanzo.id bearer, from the host (never
+    // Auth: the ACTIVE identity's hanzo.ai bearer, from the host (never
     // argv/logged). The identity rides along because the cloud session this run
     // registers is org-scoped to its `owner` — the two must not drift.
     let identity = host.account(&opts.brand).await?;

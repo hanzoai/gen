@@ -9,7 +9,7 @@ use crate::settings::Settings;
 /// A credential source to try for a routed run, in preference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cred {
-    /// The active identity's hanzo.id bearer — already in hand, no Vault read.
+    /// The active identity's hanzo.ai bearer — already in hand, no Vault read.
     Bearer,
     /// A stored `sk-` Hanzo gateway key.
     HanzoKey,
