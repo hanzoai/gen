@@ -26,6 +26,8 @@ pub(crate) struct Outcome {
     pub messages: Vec<String>,
     /// Structured tool, spawn, and log actions captured from the stream.
     pub actions: Vec<crate::embedded::EmbeddedAction>,
+    /// Validated A2UI 1.0 surfaces emitted via `render_ui` or fenced ```` ```a2ui ```` blocks.
+    pub surfaces: Vec<crate::a2ui::Envelope>,
     /// How the newest turn's process ended when not cleanly ("exited with status
     /// 101"); the reason a failed run reports.
     pub exit: Option<String>,
@@ -233,11 +235,40 @@ struct Sink<'a> {
 }
 
 impl Sink<'_> {
+    async fn emit_surface(&mut self, envelope: crate::a2ui::Envelope) {
+        let Mapped::Event { kind, payload } = Mapped::a2ui(&envelope) else {
+            return;
+        };
+        self.out.surfaces.push(envelope);
+        if let Some(action) = crate::embedded::action_from_event(kind, &payload) {
+            self.out.actions.push(action);
+        }
+        if self.render {
+            render_event(kind, &payload);
+        }
+        if let (Some(c), Some(id)) = (&self.client, &self.session_id) {
+            if let Err(e) = c.event(id, kind, payload).await {
+                crate::warn(&format!("stream event dropped: {e}"));
+            }
+        }
+    }
+
     async fn handle(&mut self, m: Mapped) {
         match m {
             Mapped::Event { kind, payload } => {
+                let mut extracted_surfaces = Vec::new();
                 if kind == Kind::ToolCall {
                     self.out.tool_calls = self.out.tool_calls.saturating_add(1);
+                    if let Some(name) = payload.get("name").and_then(serde_json::Value::as_str) {
+                        if crate::a2ui::tool::is_a2ui_tool_name(name) {
+                            if let Some(input) = payload.get("input") {
+                                let res = crate::a2ui::tool::execute(input);
+                                if let Some(env) = res.envelope {
+                                    extracted_surfaces.push(env);
+                                }
+                            }
+                        }
+                    }
                 }
                 if kind == Kind::Message && payload.get("role").and_then(serde_json::Value::as_str) == Some("assistant") {
                     if let Some(t) = payload
@@ -245,6 +276,7 @@ impl Sink<'_> {
                         .and_then(serde_json::Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                     {
+                        extracted_surfaces.extend(crate::a2ui::extract_validated_envelopes(t));
                         self.out.messages.push(t.to_string());
                         self.out.final_summary = Some(t.to_string());
                     }
@@ -259,6 +291,9 @@ impl Sink<'_> {
                     if let Err(e) = c.event(id, kind, payload).await {
                         crate::warn(&format!("stream event dropped: {e}"));
                     }
+                }
+                for env in extracted_surfaces {
+                    self.emit_surface(env).await;
                 }
             }
             Mapped::BackendSession(id) => {
@@ -742,5 +777,43 @@ mod tests {
             .requests()
             .iter()
             .any(|r| r.path == "/v1/agents/sessions/sess_t/events" && r.json()["kind"] == "message"));
+    }
+
+    #[tokio::test]
+    async fn stream_captures_and_forwards_a2ui_from_render_ui_tool_and_fenced_markdown() {
+        let mock = MockCloud::start().await;
+        let client = SessionClient::new(&mock.base_url(), "T").unwrap();
+        let fixture = concat!(
+            r#"{"type":"system","subtype":"init","session_id":"sid-a2ui","model":"m"}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"hanzo/render_ui","input":{"version":"v1.0","createSurface":{"surfaceId":"card-1","root":"c","components":[{"id":"c","component":"Card","title":"Deploy"}]}}}]}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Updated view:\n```a2ui\n{\"version\":\"v1.0\",\"updateDataModel\":{\"surfaceId\":\"card-1\",\"path\":\"/status\",\"value\":\"ready\"}}\n```"}]}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu2","name":"render_ui","input":{"version":"v1.0","createSurface":{"surfaceId":"bad","root":"x","components":[{"id":"x","component":"UnknownWidget"}]}}}]}}"#, "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#, "\n"
+        );
+        let reader = reader_of(fixture).await;
+        let out = run_stream(&Claude, reader, Some(client), Some("sess_a2ui".into()), false)
+            .await
+            .unwrap();
+
+        assert_eq!(out.surfaces.len(), 2, "valid tool call + fenced block captured; invalid rejected");
+        assert_eq!(out.surfaces[0].surface_id, "card-1");
+        assert_eq!(out.surfaces[1].messages[0].operation_name(), "updateDataModel");
+
+        let a2ui_events: Vec<_> = mock
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.path == "/v1/agents/sessions/sess_a2ui/events"
+                    && r.json()["kind"] == "log"
+                    && r.json()["payload"]["type"] == "a2ui"
+            })
+            .collect();
+        assert_eq!(a2ui_events.len(), 2);
+        assert_eq!(a2ui_events[0].json()["payload"]["version"], "v1.0");
+        assert_eq!(a2ui_events[0].json()["payload"]["surfaceId"], "card-1");
+        assert!(a2ui_events[0].json()["payload"]["markdown"]
+            .as_str()
+            .unwrap()
+            .starts_with("```a2ui\n"));
     }
 }

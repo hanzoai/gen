@@ -197,6 +197,9 @@ pub struct EmbeddedTurnRequest {
     /// Optional cancellation watch receiver allowing `/interrupt` or `/steer` to
     /// cleanly stop the running turn while preserving its `backend_session_id`.
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Optional structured incoming A2UI 1.0 user action (`a2ui.action`) from a
+    /// rendered interactive surface in `/chat` or `/dev`.
+    pub a2ui_action: Option<crate::a2ui::UserAction>,
 }
 
 impl EmbeddedTurnRequest {
@@ -214,6 +217,7 @@ impl EmbeddedTurnRequest {
             link_session_id: None,
             mcp: true,
             cancel: None,
+            a2ui_action: None,
         }
     }
 }
@@ -242,6 +246,8 @@ pub struct EmbeddedTurnResult {
     pub text: Option<String>,
     pub messages: Vec<String>,
     pub actions: Vec<EmbeddedAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<crate::a2ui::Envelope>,
     pub tool_calls: u64,
     pub usage: Usage,
     pub error: Option<String>,
@@ -314,6 +320,23 @@ pub(crate) fn action_from_event(kind: Kind, payload: &Value) -> Option<EmbeddedA
         }
         Kind::Log => {
             let tag = payload.get("type").and_then(Value::as_str).unwrap_or("");
+            if tag == "a2ui" {
+                let surface_id = payload
+                    .get("surfaceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("surface")
+                    .to_string();
+                let ops = payload
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                return Some(EmbeddedAction {
+                    kind: "a2ui".to_string(),
+                    name: surface_id,
+                    summary: format!("v1.0 ({ops} message(s))"),
+                    failed: false,
+                });
+            }
             let is_err = tag == "error" || payload.get("isError").and_then(Value::as_bool) == Some(true);
             if !is_err && tag != "todo" {
                 return None;
@@ -454,9 +477,17 @@ pub async fn run_embedded_turn(
         None => None,
     };
 
-    let task = match req.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(extra) => format!("{extra}\n\n---\n\n{}", req.prompt),
+    let prompt = match req.a2ui_action {
+        Some(action) => {
+            action.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+            action.to_turn_prompt(Some(&req.prompt))
+        }
         None => req.prompt,
+    };
+
+    let task = match req.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => format!("{extra}\n\n---\n\n{prompt}"),
+        None => prompt,
     };
 
     let mut passthrough = Vec::new();
@@ -566,6 +597,7 @@ pub async fn run_embedded_turn(
         text,
         messages: outcome.messages,
         actions: outcome.actions,
+        surfaces: outcome.surfaces,
         tool_calls: outcome.tool_calls,
         usage: outcome.usage,
         error,

@@ -119,6 +119,14 @@ pub(crate) fn render_event(kind: Kind, payload: &Value) {
                         println!("{}", format!("· {}", first_line(t)).dimmed());
                     }
                 }
+                Some("a2ui") => {
+                    let sid = payload.get("surfaceId").and_then(Value::as_str).unwrap_or("surface");
+                    let count = payload
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    println!("{}", format!("◆ a2ui surface {sid} ({count} op(s))").dimmed());
+                }
                 _ => {
                     if let Some(t) = payload.get("text").and_then(Value::as_str) {
                         println!("{}", t.dimmed());

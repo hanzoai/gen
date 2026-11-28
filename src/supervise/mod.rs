@@ -420,6 +420,7 @@ pub(crate) async fn supervise_opts(
         acc.stderr_tail = out.stderr_tail;
         acc.messages.extend(out.messages);
         acc.actions.extend(out.actions);
+        acc.surfaces.extend(out.surfaces);
         if out.final_summary.is_some() {
             acc.final_summary = out.final_summary;
         }

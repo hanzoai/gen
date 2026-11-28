@@ -284,3 +284,43 @@ async fn embedded_turn_stderr_crash_records_closing_error_status_event_and_reaso
     assert!(ev_err.contains("dev exited with status 2"), "got: {ev_err}");
     assert!(ev_err.contains("MCP server 'hanzo' failed handshake"), "got: {ev_err}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn embedded_turn_delivers_incoming_a2ui_action_and_captures_emitted_surfaces() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let root = Root::at(root_dir.path());
+    let prompt_log = ws_dir.path().join("prompt.log");
+
+    let script = format!(
+        r#"printf '%s\n' "$*" > "{log}"
+echo '{{"type":"thread.started","thread_id":"th_a2ui_1"}}'
+echo '{{"type":"item.completed","item":{{"id":"t1","type":"mcp_tool_call","server":"hanzo","tool":"render_ui","arguments":{{"surfaceId":"confirm-card","root":"c","components":[{{"id":"c","component":"Card","title":"Booked"}},{{"id":"b","component":"Badge","label":"Confirmed"}}]}},"status":"completed"}}}}'
+echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"Reservation confirmed."}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":20}}}}'
+"#,
+        log = prompt_log.display()
+    );
+    install_mock_tools(&root, &script);
+
+    let host = Arc::new(StaticHost::local("http://127.0.0.1:36900"));
+    let mut ctx = serde_json::Map::new();
+    ctx.insert("date".into(), json!("2026-12-05T19:30:00Z"));
+    let mut req = EmbeddedTurnRequest::new(root, ws_dir.path(), "");
+    req.a2ui_action = Some(crate::a2ui::UserAction {
+        surface_id: "dinner-booking".into(),
+        name: "booking.confirm".into(),
+        context: ctx,
+    });
+
+    let res = run_embedded_turn(host, req).await.unwrap();
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.surfaces.len(), 1);
+    assert_eq!(res.surfaces[0].surface_id, "confirm-card");
+    assert_eq!(res.surfaces[0].version, crate::a2ui::VERSION);
+    assert!(res.actions.iter().any(|a| a.kind == "a2ui" && a.name == "confirm-card"));
+
+    let logged = std::fs::read_to_string(&prompt_log).unwrap();
+    assert!(logged.contains("booking.confirm") && logged.contains("dinner-booking"), "{logged}");
+}
