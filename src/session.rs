@@ -11,8 +11,6 @@ use anyhow::{Context, Result};
 use hanzo_client::{Http, Method, Request, Transport};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use super::event::{Kind, Status};
@@ -24,9 +22,6 @@ pub struct SessionClient {
     token: String,
     /// The org selected with `--org`, sent as `X-Org-Id` (`Config::org`).
     org: Option<String>,
-    /// Set while the last event append was lost: see [`Self::event`]. Shared by
-    /// every clone, since they all forward to the one cloud.
-    lost: Arc<AtomicBool>,
 }
 
 /// The result of registering a session — cloud mints the id.
@@ -63,7 +58,6 @@ impl SessionClient {
             api: api.trim_end_matches('/').to_string(),
             token: token.to_string(),
             org: None,
-            lost: Arc::default(),
         })
     }
 
@@ -111,19 +105,15 @@ impl SessionClient {
     /// refused for a moment (503, its audit trail busy) was lost from the transcript.
     ///
     /// The stream forwards each turn in line with reading the agent, so those tries
-    /// hold the agent's output while they wait. A cloud that stays down is therefore
-    /// waited on once: after a turn is lost the next go unnamed (one try) until one
-    /// lands.
+    /// hold the agent's output while they wait. Every append remains named so a
+    /// later turn is idempotent even after an earlier retry burst.
     pub async fn event(&self, id: &str, kind: Kind, payload: Value) -> Result<()> {
         let mut body = json!({ "kind": kind.as_str(), "payload": payload });
-        if !self.lost.load(Ordering::Relaxed) {
-            body["requestId"] = json!(format!("{:032x}", rand::random::<u128>()));
-        }
-        let sent = self
+        body["requestId"] = json!(format!("{:032x}", rand::random::<u128>()));
+        self
             .send(Method::POST, &format!("/v1/agents/sessions/{id}/events"), Some(&body))
-            .await;
-        self.lost.store(sent.is_err(), Ordering::Relaxed);
-        sent.map(drop)
+            .await
+            .map(drop)
     }
 
     /// Set the session's status (running/paused/done/error). Cloud refuses to
@@ -363,14 +353,8 @@ mod tests {
         assert_eq!(reqs[1].path, "/v1/agents/sessions/sess_1/events");
     }
 
-    /// A cloud that stays down costs the run ONE turn's retries, not every turn's.
-    /// The stream forwards each turn in line with reading the agent, so a named
-    /// append that waits out the wire's backoff holds the agent's output for that
-    /// long. Once a turn has used every try, the next ones go unnamed (one try, as
-    /// before) until one lands; then turns are named again.
-    ///
-    /// MUTATION: always name the append, and the down cloud is asked 4 times for the
-    /// second turn too (the count below reads 8, and the run waits on each turn).
+    /// Consecutive 503 bursts must not make a later turn non-idempotent: every
+    /// append gets the named-POST retry policy independently.
     #[tokio::test]
     async fn a_cloud_that_stays_down_is_waited_on_once() {
         // Refuses 5: all 4 tries of the first turn, and the single try of the second.
@@ -383,13 +367,13 @@ mod tests {
 
         assert!(turn().await.is_err());
         let reqs = mock.requests();
-        assert_eq!(reqs.len(), 5, "a turn after a lost one is tried once");
-        assert!(reqs[4].json().get("requestId").is_none(), "unnamed, so the wire does not repeat it");
+        assert_eq!(reqs.len(), 8, "the second turn is retried independently");
+        assert!(reqs[4].json()["requestId"].is_string(), "the second turn remains idempotent");
 
         turn().await.expect("cloud is back");
         turn().await.unwrap();
         let reqs = mock.requests();
-        assert_eq!(reqs.len(), 7);
+        assert_eq!(reqs.len(), 10);
         assert!(reqs[6].json()["requestId"].is_string(), "a turn landed, so turns are named again");
     }
 
