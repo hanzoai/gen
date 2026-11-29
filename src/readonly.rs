@@ -281,4 +281,10 @@ mod tests {
             "yes, do a read-only check on auth.rs first"
         ));
     }
+    #[test]
+    fn detects_variants_of_readonly_request() {
+        assert!(requests_readonly_or_confirmation("do a read only repo scan first and wait for confirmation before writing code"));
+        assert!(requests_readonly_or_confirmation("Do a read-only repo scan first, wait for my confirmation before writing code"));
+        assert!(requests_readonly_or_confirmation("do a read-only scan of the repo and ask for approval before editing"));
+    }
 }
