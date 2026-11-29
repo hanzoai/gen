@@ -452,6 +452,8 @@ pub(crate) mod test {
             passthrough: vec![],
             refresh: vec!["hanzo".into(), "auth".into(), "token".into()],
             root: crate::root::scratch(),
+            sandbox: None,
+            skip_git_repo_check: false,
         }
     }
 

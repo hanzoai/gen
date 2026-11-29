@@ -93,17 +93,44 @@ pub struct RoutedRun {
     /// Empty is a run in its own checkout.
     #[serde(default)]
     pub dir: String,
+    /// Optional per-run sandbox mode (`"read-only"` | `"workspace-write"` | `"danger-full-access"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
     /// Contain this ONE run in a read-only workspace: no writes to the granted
     /// folder or checkout, no commit, no push, no PR. The harness is refused if it
     /// cannot build the OS guard. NOT the same as `deploy_key` being read-only.
-    #[serde(default)]
+    /// On the wire (`readOnly`) it also clamps the agent sandbox to `"read-only"`.
+    #[serde(default, alias = "read_only")]
     pub read_only: bool,
+    /// Optional per-run HTTPS bearer token for forge clone/push (origin-scoped via `GIT_CONFIG_*` env).
+    #[serde(default, skip_serializing_if = "Secret::is_empty", alias = "gitToken", alias = "bearerToken")]
+    pub clone_token: Secret,
+}
+
+impl RoutedRun {
+    /// Effective sandbox mode requested on this claimed run, if any.
+    /// `read_only: true` always forces `"read-only"`.
+    pub fn effective_sandbox(&self) -> Option<&str> {
+        if self.read_only {
+            return Some("read-only");
+        }
+        match self.sandbox.as_deref().map(str::trim) {
+            Some(s @ ("read-only" | "workspace-write" | "danger-full-access")) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 /// A secret that a debug line leaves out.
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct Secret(String);
+
+impl Secret {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -167,6 +194,7 @@ pub fn serve(
         let root = exec_root.clone();
         let brand = exec_brand.clone();
         Box::pin(async move {
+            let skip_git_repo_check = run.clone_url.trim().is_empty();
             crate::run_routed_agent(
                 host,
                 &root,
@@ -178,6 +206,8 @@ pub fn serve(
                 Some(run.effort.as_str()),
                 Some(run.instructions.as_str()),
                 run.read_only,
+                run.effective_sandbox(),
+                skip_git_repo_check,
             )
             .await
         })
@@ -293,6 +323,41 @@ impl RunnerClient {
             .await
             .context("reporting routed run")?;
         Ok(resp.status().as_u16())
+    }
+
+    /// Fetch active folder grants for `target_id` (`GET /v1/agent/targets/{id}/folders`).
+    pub async fn fetch_folders(&self, token: &str, target_id: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Entry {
+            Object { folder: String },
+            Path(String),
+        }
+        #[derive(Deserialize)]
+        struct FoldersOut {
+            #[serde(default)]
+            folders: Vec<Entry>,
+        }
+        let url = format!("{}/v1/agent/targets/{target_id}/folders", self.api);
+        let resp = self
+            .auth(self.http.get(&url), token, None)
+            .send()
+            .await
+            .context("fetching target folders")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("fetch folders returned {status}: {body}");
+        }
+        let out: FoldersOut = resp.json().await.context("decoding target folders")?;
+        Ok(out
+            .folders
+            .into_iter()
+            .map(|e| match e {
+                Entry::Object { folder } => folder,
+                Entry::Path(folder) => folder,
+            })
+            .collect())
     }
 }
 
@@ -519,8 +584,8 @@ async fn handle_claimed_run(
     api: &str,
     org: Option<&str>,
     client: &RunnerClient,
-    machine_id: &str,
-    host_name: &str,
+    _machine_id: &str,
+    _host_name: &str,
     target_id: &str,
     initial_claim_key: &str,
     run: RoutedRun,
@@ -539,7 +604,8 @@ async fn handle_claimed_run(
             if run_slug.is_empty() { "run" } else { &run_slug },
             rand::random::<u32>()
         ));
-        let report = execute_workspace_run(&work_dir, &run, executor).await;
+        let bearer = host.account(brand).await.ok().flatten().map(|a| a.token);
+        let report = execute_workspace_run_with_auth(&work_dir, &run, bearer.as_deref(), api, executor).await;
         let _ = std::fs::remove_dir_all(&work_dir);
         report
     } else {
@@ -547,7 +613,14 @@ async fn handle_claimed_run(
         // a folder the runner cannot place is asked about once before it is refused.
         if inside(Path::new(&run.dir), grants.borrow().as_deref().unwrap_or_default()).is_err() {
             if let Some(token) = host.account(brand).await.ok().flatten().map(|a| a.token) {
-                sync(root, api, &token, org, machine_id, host_name, &mut Sampler::new(), grants).await;
+                match client.fetch_folders(&token, target_id).await {
+                    Ok(fresh) => {
+                        grants.send_replace(Some(fresh));
+                    }
+                    Err(e) => {
+                        tracing::debug!("refreshing granted folders before refusal failed ({e})");
+                    }
+                }
             }
         }
         execute_folder_run(&run, grants, executor).await
@@ -580,9 +653,19 @@ async fn handle_claimed_run(
 }
 
 pub async fn execute_workspace_run(work_dir: &Path, run: &RoutedRun, executor: Executor) -> RunReport {
+    execute_workspace_run_with_auth(work_dir, run, None, "", executor).await
+}
+
+pub async fn execute_workspace_run_with_auth(
+    work_dir: &Path,
+    run: &RoutedRun,
+    bearer: Option<&str>,
+    api_url: &str,
+    executor: Executor,
+) -> RunReport {
     if let Some(parent) = work_dir.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            return failure_report(&run.branch, format!("creating runs dir: {e}"));
+            return failure_report(&run.branch, format!("creating runs dir: {e:#}"));
         }
     }
     let _ = std::fs::remove_dir_all(work_dir);
@@ -599,9 +682,16 @@ pub async fn execute_workspace_run(work_dir: &Path, run: &RoutedRun, executor: E
         None
     };
 
+    let git_env = GitEnv::for_run(
+        &run.clone_url,
+        api_url,
+        &run.clone_token.0,
+        bearer,
+        access.as_ref().map(|a| a.ssh.as_str()),
+    );
+
     if has_repo {
-        let ssh = access.as_ref().map(|a| a.ssh.as_str());
-        if let Err(e) = prepare_git_workspace(work_dir, &run.clone_url, &run.base, &run.branch, ssh).await {
+        if let Err(e) = prepare_git_workspace(work_dir, &run.clone_url, &run.base, &run.branch, &git_env).await {
             return failure_report(&run.branch, format!("workspace setup failed: {e:#}"));
         }
         base_sha = git_stdout(work_dir, &["rev-parse", "HEAD"]).await.unwrap_or_default();
@@ -609,7 +699,7 @@ pub async fn execute_workspace_run(work_dir: &Path, run: &RoutedRun, executor: E
         // Nothing to clone, so the workspace is an empty repository: the agent will not
         // start in a directory that is not one.
         if let Err(e) = std::fs::create_dir_all(work_dir) {
-            return failure_report(&run.branch, format!("creating workspace dir: {e}"));
+            return failure_report(&run.branch, format!("creating workspace dir: {e:#}"));
         }
         if let Err(e) = run_git(Some(work_dir), &["init", "--quiet"]).await {
             return failure_report(&run.branch, format!("workspace setup failed: {e:#}"));
@@ -623,7 +713,7 @@ pub async fn execute_workspace_run(work_dir: &Path, run: &RoutedRun, executor: E
         Ok(t) => telemetry = t,
         Err(e) => {
             ok = false;
-            err_msg = e.to_string();
+            err_msg = format!("{e:#}");
         }
     }
 
@@ -645,8 +735,8 @@ pub async fn execute_workspace_run(work_dir: &Path, run: &RoutedRun, executor: E
                 };
             }
         }
-    } else if has_repo && !run.branch.trim().is_empty() {
-        match finalize_git_changes(work_dir, &base_sha, &run.branch).await {
+    } else if has_repo && !run.branch.trim().is_empty() && run.effective_sandbox() != Some("read-only") {
+        match finalize_git_changes(work_dir, &base_sha, &run.branch, &git_env).await {
             Ok(Some((sha, stat))) => {
                 changed = true;
                 commit_sha = clamp_chars(&sha, MAX_SHA_CHARS);
@@ -662,6 +752,10 @@ pub async fn execute_workspace_run(work_dir: &Path, run: &RoutedRun, executor: E
                 }
             }
         }
+    }
+
+    if access.is_some() {
+        cleanup_git_ssh(work_dir).await;
     }
 
     RunReport {
@@ -718,7 +812,7 @@ pub async fn execute_folder_run(run: &RoutedRun, grants: &Grants, executor: Exec
             error: String::new(),
             telemetry,
         },
-        Err(e) => failure_report(&run.branch, e.to_string()),
+        Err(e) => failure_report(&run.branch, format!("{e:#}")),
     }
 }
 

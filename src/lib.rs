@@ -43,6 +43,7 @@ pub mod harbor;
 pub mod harness;
 mod home;
 pub mod host;
+pub mod instructions;
 mod kit;
 pub mod ledger;
 pub mod mcp;
@@ -582,6 +583,8 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         passthrough: opts.passthrough.clone(),
         refresh: host.refresh(&opts.brand),
         root: root.clone(),
+        sandbox: None,
+        skip_git_repo_check: false,
     };
     // The route also decides which config home the backend wrote its transcript in,
     // so keep it for the pointer recorded after the child exits — the supervisor

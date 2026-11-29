@@ -56,6 +56,8 @@ pub struct Register {
     /// from `hanzo dev` or `hanzo shell`, which publish no shell, never wipes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+    #[serde(rename = "instructionsHash", skip_serializing_if = "Option::is_none")]
+    pub instructions_hash: Option<String>,
 }
 
 impl Register {
@@ -73,7 +75,14 @@ impl Register {
             spec: m.spec.clone(),
             metrics: m.metrics.clone(),
             terminal: None,
+            instructions_hash: None,
         }
+    }
+
+    /// Attach the local `AGENTS.md` SHA-256 digest when present.
+    pub fn with_instructions_hash(mut self, hash: Option<String>) -> Register {
+        self.instructions_hash = hash.filter(|h| !h.is_empty());
+        self
     }
 }
 
@@ -174,6 +183,10 @@ pub async fn sync(root: &Root, api: &str, token: &str, org: Option<&str>, machin
             return None;
         }
     };
+    // Every register and heartbeat states this machine's local AGENTS.md digest,
+    // so operators see drift across linked machines. The caller supplies the
+    // register body; the digest is local and authoritative, so attach it here.
+    let body = body.with_instructions_hash(crate::instructions::hash(root));
 
     // Reuse the stored id ONLY for the same machine + host + api, so a copied data
     // dir or a renamed host re-registers instead of clobbering another target.
@@ -822,5 +835,41 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await; // 50 periods' worth
         assert_eq!(mock.requests().len(), after_drop, "a dropped beat writes nothing more");
         let _ = std::fs::remove_file(crate::context::target_path_for_test(&root, &machine));
+    }
+
+    #[tokio::test]
+    async fn sync_includes_instructions_hash_on_register_and_heartbeat_when_agents_md_exists() {
+        let mock = MockCloud::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::root::Root::at(tmp.path());
+        let machine = format!("syncinstr_{}", std::process::id());
+
+        // Absent AGENTS.md -> instructionsHash omitted.
+        sync(&root, &mock.base_url(), "T", None, &machine, "evo", Register::from_machine("evo", &gpu_machine())).await;
+        let post = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "POST" && r.path == "/v1/agent/targets")
+            .unwrap();
+        assert!(
+            post.json().get("instructionsHash").is_none(),
+            "instructionsHash must be omitted when AGENTS.md is absent: {}",
+            post.json()
+        );
+
+        // Create AGENTS.md -> next heartbeat (PATCH) carries its exact SHA-256.
+        let dev_dir = root.hanzo().join("dev");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let body = b"# Team Rules\nUse cargo test.\n";
+        std::fs::write(dev_dir.join("AGENTS.md"), body).unwrap();
+        let want = crate::instructions::hash_bytes(body);
+
+        sync(&root, &mock.base_url(), "T", None, &machine, "evo", Register::from_machine("evo", &gpu_machine())).await;
+        let patch = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PATCH" && r.path == "/v1/agent/targets/tgt_mock")
+            .unwrap();
+        assert_eq!(patch.json()["instructionsHash"].as_str(), Some(want.as_str()));
     }
 }

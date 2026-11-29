@@ -59,6 +59,8 @@ fn dummy_spec() -> Spec {
         passthrough: vec![],
         refresh: Vec::new(),
         root: crate::root::scratch(),
+        sandbox: None,
+        skip_git_repo_check: false,
     }
 }
 
@@ -186,6 +188,8 @@ fn spec_for(task: &str) -> Spec {
         passthrough: Vec::new(),
         refresh: Vec::new(),
         root: crate::root::scratch(),
+        sandbox: None,
+        skip_git_repo_check: false,
     }
 }
 
@@ -715,4 +719,44 @@ async fn readonly_confirmation_task_never_nudges_turn_1_confirmation_question_in
             .unwrap()
             .contains("Would you like me to proceed")
     );
+}
+
+#[tokio::test]
+async fn failed_backend_turn_captures_and_surfaces_stderr_tail() {
+    const FAILS_WITH_STDERR: &str = "echo 'fatal: Not inside a trusted directory' >&2; exit 1";
+    let mock = MockCloud::start().await;
+    let (out, status, _built, _) =
+        supervise_with(&mock, "sess_stderr", vec![FAILS_WITH_STDERR]).await;
+    assert_eq!(status, Status::Error);
+    let why = reason_of(&Ok((out, status)), "dev");
+    assert!(
+        why.contains("Not inside a trusted directory"),
+        "expected stderr tail in reason, got: {why}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_readonly_sandbox_suppresses_auto_nudge() {
+    const NARRATE: &str = concat!(
+        r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"bsid-ro2","model":"m"}'; "#,
+        r#"printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"bsid-ro2","result":"Findings ready. Would you like me to apply edits?"}'"#,
+    );
+    let mock = MockCloud::start().await;
+    let client = SessionClient::new(&mock.base_url(), "T").unwrap();
+    let (backend, built) = ScriptBackend::new(vec![NARRATE]);
+    let mut spec = spec_for("Check auth.rs");
+    spec.sandbox = Some("read-only".into());
+    let launch = backend.build(&spec).unwrap();
+    let (_out, status) = supervise(
+        &backend,
+        spec,
+        launch,
+        true,
+        Some(client),
+        Some("sess_ro2".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, Status::Done);
+    assert_eq!(built.lock().unwrap().len(), 1, "explicit read-only sandbox must not auto-nudge");
 }

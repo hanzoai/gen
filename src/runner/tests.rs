@@ -74,8 +74,10 @@ async fn runner_mints_key_claims_clones_commits_pushes_and_reports() {
         deploy_key: Secret::default(),
         known_hosts: String::new(),
         dir: String::new(),
-       read_only: false,
- };
+        sandbox: None,
+        read_only: false,
+        clone_token: Secret::default(),
+    };
 
     let mock = MockCloud::start_with_routed_runs(vec![queued], true).await;
     let root = crate::root::Root::at(tmp.path().join("hanzo-root"));
@@ -158,8 +160,10 @@ async fn a_runs_deploy_key_is_held_for_the_run_and_removed_after() {
         deploy_key: serde_json::from_str("\"PRIVATE-KEY\"").unwrap(),
         known_hosts: "git.test ssh-ed25519 AAAA".into(),
         dir: String::new(),
-       read_only: false,
- };
+        sandbox: None,
+        read_only: false,
+        clone_token: Secret::default(),
+    };
     let seen = keys.clone();
     let exec: Executor = Arc::new(move |_run, cwd| {
         let keys = seen.clone();
@@ -314,8 +318,10 @@ async fn a_run_without_a_repository_works_inside_a_git_work_tree() {
         deploy_key: Secret::default(),
         known_hosts: String::new(),
         dir: String::new(),
-       read_only: false,
- };
+        sandbox: None,
+        read_only: false,
+        clone_token: Secret::default(),
+    };
     let exec: Executor = Arc::new(|_run, cwd| {
         Box::pin(async move {
             let inside = git_stdout(&cwd, &["rev-parse", "--is-inside-work-tree"]).await?;
@@ -349,7 +355,9 @@ async fn a_read_only_workspace_run_never_pushes_and_answers_changed_false() {
         deploy_key: Secret::default(),
         known_hosts: String::new(),
         dir: String::new(),
+        sandbox: None,
         read_only: true,
+        clone_token: Secret::default(),
     };
     let exec: Executor = Arc::new(|_run, cwd| Box::pin(async move {
         std::fs::write(cwd.join("notes.txt"), "answer only\n")?;
@@ -392,8 +400,10 @@ async fn execute_workspace_run_propagates_valid_agent_run_telemetry() {
         deploy_key: Secret::default(),
         known_hosts: String::new(),
         dir: String::new(),
-       read_only: false,
- };
+        sandbox: None,
+        read_only: false,
+        clone_token: Secret::default(),
+    };
     let exec: Executor = Arc::new(|r, _cwd| {
         Box::pin(async move {
             let mut telemetry = AgentRun::new(
@@ -443,8 +453,10 @@ fn folder_run(dir: &Path) -> RoutedRun {
         deploy_key: Secret::default(),
         known_hosts: String::new(),
         dir: dir.to_string_lossy().into_owned(),
-       read_only: false,
- }
+        sandbox: None,
+        read_only: false,
+        clone_token: Secret::default(),
+    }
 }
 
 fn granted(folders: &[&Path]) -> Grants {
@@ -741,5 +753,222 @@ async fn a_held_long_poll_claim_does_not_add_retry_wait() {
     assert!(
         (Duration::from_millis(1050)..Duration::from_millis(2200)).contains(&gap),
         "held long poll should re-poll immediately after 1.1s hold, saw {gap:?}"
+    );
+}
+
+#[test]
+fn routed_run_deserializes_sandbox_and_read_only_fields() {
+    let ro_flag: RoutedRun = serde_json::from_str(
+        r#"{"sessionId":"s1","prompt":"scan","readOnly":true}"#,
+    )
+    .unwrap();
+    assert!(ro_flag.read_only);
+    assert_eq!(ro_flag.sandbox, None);
+    assert_eq!(ro_flag.effective_sandbox(), Some("read-only"));
+
+    let ro_sandbox: RoutedRun = serde_json::from_str(
+        r#"{"sessionId":"s2","prompt":"scan","sandbox":"read-only"}"#,
+    )
+    .unwrap();
+    assert!(!ro_sandbox.read_only);
+    assert_eq!(ro_sandbox.sandbox.as_deref(), Some("read-only"));
+    assert_eq!(ro_sandbox.effective_sandbox(), Some("read-only"));
+
+    // readOnly: true overrides a wider sandbox fail-safely.
+    let clamped: RoutedRun = serde_json::from_str(
+        r#"{"sessionId":"s3","prompt":"scan","sandbox":"danger-full-access","readOnly":true}"#,
+    )
+    .unwrap();
+    assert_eq!(clamped.effective_sandbox(), Some("read-only"));
+
+    let ww: RoutedRun = serde_json::from_str(
+        r#"{"sessionId":"s4","prompt":"edit","sandbox":"workspace-write"}"#,
+    )
+    .unwrap();
+    assert_eq!(ww.effective_sandbox(), Some("workspace-write"));
+
+    // Wire serialization preserves camelCase `readOnly` and `sandbox`.
+    let wire = serde_json::to_value(&ro_flag).unwrap();
+    assert_eq!(wire["readOnly"], true);
+    assert!(wire.get("sandbox").is_none());
+}
+
+// §3.8: a folder granted right before a run arrives (not yet in the cached beat list)
+// triggers a single re-fetch of GET /v1/agent/targets/{id}/folders before refusing.
+#[tokio::test]
+async fn newly_granted_folder_refetches_once_before_refusal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fresh = tmp.path().join("fresh");
+    let denied_dir = tmp.path().join("denied");
+    std::fs::create_dir_all(&fresh).unwrap();
+    std::fs::create_dir_all(&denied_dir).unwrap();
+
+    let mut run_ok = folder_run(&fresh);
+    run_ok.session_id = "sess_fresh_1".into();
+    let mut run_denied = folder_run(&denied_dir);
+    run_denied.session_id = "sess_denied_1".into();
+
+    let mock = MockCloud::start_with_routed_runs(vec![run_ok, run_denied], false).await;
+    // Pre-seed cached grants as EMPTY so the runner skips initial beat sync and has a stale cache!
+    let stale_grants = target::grants();
+    stale_grants.send_replace(Some(Vec::new()));
+    // Cloud already holds `fresh` granted (as if `hanzo link grant` ran after the last beat).
+    mock.grant(&[&fresh.to_string_lossy()]);
+
+    let root = crate::root::Root::at(tmp.path().join("hanzo-root"));
+    // Seed TargetRecord so resolve_target_id reuses the stale cache without running target::sync.
+    TargetRecord {
+        id: "tgt_mock".into(),
+        host: "evo".into(),
+        machine_id: "mach_1".into(),
+        api: mock.base_url(),
+        updated_at: 1,
+    }
+    .save(&root)
+    .unwrap();
+
+    let host = Arc::new(StubHost { api: mock.base_url(), org: None });
+    let exec: Executor = Arc::new(|run, _cwd| {
+        Box::pin(async move {
+            anyhow::ensure!(run.session_id == "sess_fresh_1", "unexpected run {}", run.session_id);
+            Ok(None)
+        })
+    });
+
+    let held = serve_with(host, &root, "hanzo", &mock.base_url(), "mach_1", "evo", stale_grants.clone(), exec);
+    let report = |id: &str| {
+        let path = format!("/v1/agent/targets/tgt_mock/runs/{id}/report");
+        mock.requests().into_iter().find(|r| r.path == path).map(|r| r.json())
+    };
+    until("both reports", || report("sess_fresh_1").is_some() && report("sess_denied_1").is_some()).await;
+    drop(held);
+
+    assert_eq!(report("sess_fresh_1").unwrap()["ok"], true, "freshly granted folder must succeed after re-fetch");
+    let denied = report("sess_denied_1").unwrap();
+    assert_eq!(denied["ok"], false);
+    assert!(denied["error"].as_str().unwrap().starts_with(FOLDER_NOT_GRANTED), "{denied}");
+
+    // Exactly 1 folder refresh per cache-miss run (2 runs missed cache -> 2 GETs total, 1 each).
+    let fetches = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "GET" && r.path == "/v1/agent/targets/tgt_mock/folders")
+        .count();
+    assert_eq!(fetches, 2, "expected one folder re-fetch per cache-miss run, got {fetches}");
+}
+
+// §3.7 + §3.4: HTTPS forge clone sends origin-scoped Authorization: Bearer via GIT_CONFIG_* env vars
+// (never argv, never `.git/config`), never leaks bearer to third-party hosts, and clone failure
+// surfaces git's stderr tail in RunReport.error.
+#[tokio::test]
+async fn https_forge_clone_passes_bearer_via_git_config_env_and_surfaces_git_stderr() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_auth = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let record = seen_auth.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let record = record.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let auth = text.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                });
+                record.lock().unwrap().push(auth);
+                let body = "forge auth denied for test";
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Verify forge origin scoping rules directly.
+    assert!(is_forge_url("https://git.hanzo.ai/acme/api.git", "https://api.hanzo.ai"));
+    assert!(is_forge_url("https://forge.hanzo.ai/acme/api.git", "https://api.hanzo.ai"));
+    assert!(!is_forge_url("https://github.com/acme/api.git", "https://api.hanzo.ai"));
+    assert!(!is_forge_url("https://git.hanzo.ai.evil.com/acme/api.git", "https://api.hanzo.ai"));
+    assert!(!is_forge_url("http://git.hanzo.ai/acme/api.git", "https://api.hanzo.ai"));
+
+    let git_env = GitEnv::for_run(
+        "https://git.hanzo.ai/acme/api.git",
+        "https://api.hanzo.ai",
+        "",
+        Some("tok-secret"),
+        None,
+    );
+    assert_eq!(
+        git_env.http_bearer,
+        Some(("https://git.hanzo.ai".into(), "tok-secret".into()))
+    );
+    let github_env = GitEnv::for_run(
+        "https://github.com/acme/api.git",
+        "https://api.hanzo.ai",
+        "",
+        Some("tok-secret"),
+        None,
+    );
+    assert_eq!(github_env.http_bearer, None, "must never attach Hanzo IAM bearer to github.com");
+
+    // End-to-end real `git clone` against local HTTP listener proves GIT_CONFIG_* sends Bearer
+    // and clone failure reports git's stderr (not bare "workspace setup failed: git clone failed").
+    let tmp = tempfile::tempdir().unwrap();
+    let work_dir = tmp.path().join("workspace");
+    let run = RoutedRun {
+        session_id: "sess_forge_1".into(),
+        repo: "acme/api".into(),
+        project: String::new(),
+        base: "main".into(),
+        branch: "hanzo/test".into(),
+        prompt: "hi".into(),
+        clone_url: format!("http://127.0.0.1:{port}/acme/api.git"),
+        timeout_seconds: 30,
+        model: String::new(),
+        effort: String::new(),
+        instructions: String::new(),
+        deploy_key: Secret::default(),
+        known_hosts: String::new(),
+        dir: String::new(),
+        sandbox: None,
+        read_only: false,
+        clone_token: Secret::default(),
+    };
+    let exec: Executor = Arc::new(|_, _| Box::pin(async { Ok(None) }));
+    let report = execute_workspace_run_with_auth(
+        &work_dir,
+        &run,
+        Some("hk-forge-bearer-123456"),
+        &format!("http://127.0.0.1:{port}"),
+        exec,
+    )
+    .await;
+
+    assert!(!report.ok);
+    assert!(
+        report.error.contains("workspace setup failed:")
+            && report.error.contains("git clone")
+            && (report.error.contains("403") || report.error.contains("unable to access")),
+        "expected git stderr tail in report.error, got: {}",
+        report.error
+    );
+    assert!(
+        !report.error.contains("hk-forge-bearer-123456"),
+        "bearer token must never leak in error report: {}",
+        report.error
+    );
+    let auths = seen_auth.lock().unwrap().clone();
+    assert!(!auths.is_empty(), "git clone did not reach local HTTP server");
+    assert!(
+        auths.iter().all(|a| a.as_deref() == Some("Bearer hk-forge-bearer-123456")),
+        "expected origin-scoped Bearer header on git clone requests, got: {auths:?}"
     );
 }

@@ -520,6 +520,8 @@ pub async fn run_embedded_turn(
         passthrough,
         refresh: host.refresh(host::BRAND),
         root: req.root,
+        sandbox: None,
+        skip_git_repo_check: false,
     };
 
     let mirror_sid = client.as_ref().and(link_id);

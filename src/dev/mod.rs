@@ -94,24 +94,49 @@ impl Backend for Agent {
         if headless && spec.structured {
             args.push("--json".into());
         }
+        if headless && (spec.skip_git_repo_check || !is_git_repo(&spec.cwd)) {
+            args.push("--skip-git-repo-check".into());
+        }
 
-        let readonly_task = headless
-            && spec
-                .task
-                .as_deref()
-                .is_some_and(crate::readonly::requests_readonly_or_confirmation);
+        let explicit_sandbox = spec
+            .sandbox
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "read-only" | "workspace-write" | "danger-full-access"));
+        let readonly_task = explicit_sandbox == Some("read-only")
+            || (headless
+                && spec
+                    .task
+                    .as_deref()
+                    .is_some_and(crate::readonly::requests_readonly_or_confirmation));
 
         // Auto-approve. `Auto` (the default) stops asking but KEEPS the workspace
         // sandbox (or clamps to `read-only` when the prompt explicitly requests a
         // read-only scan / confirmation before editing); `Bypass` (`--no-sandbox`)
-        // drops it entirely; `Ask` leaves the user's own mode.
+        // drops it entirely (unless an explicit read-only sandbox was requested);
+        // `Ask` leaves the user's own mode.
+        let user_cfg = user_config(&spec.root, self.program);
         match spec.approval {
-            Approval::Auto => args.extend(auto_overrides_for(
-                user_config(&spec.root, self.program).as_ref(),
-                readonly_task,
-            )),
-            Approval::Bypass => args.push("--dangerously-bypass-approvals-and-sandbox".into()),
-            Approval::Ask => {}
+            Approval::Auto => {
+                if explicit_sandbox.is_some() {
+                    args.extend(auto_approval_override(user_cfg.as_ref()));
+                } else {
+                    args.extend(auto_overrides_for(user_cfg.as_ref(), readonly_task));
+                }
+            }
+            Approval::Bypass if explicit_sandbox != Some("read-only") => {
+                args.push("--dangerously-bypass-approvals-and-sandbox".into());
+            }
+            Approval::Bypass | Approval::Ask => {}
+        }
+        if let Some(sandbox) = explicit_sandbox {
+            if headless && spec.resume.is_none() {
+                args.push("--sandbox".into());
+                args.push(sandbox.into());
+            } else {
+                args.push("-c".into());
+                args.push(cfg_string("sandbox_mode", sandbox));
+            }
         }
 
         // MCP: additive `-c` overrides (never touches the user's config/login).
@@ -460,6 +485,28 @@ fn is_session_token(value: &str) -> bool {
     value.starts_with("eyJ") && value.split('.').count() == 3
 }
 
+/// Whether `dir` lies inside a git repository (walking ancestors for `.git`).
+fn is_git_repo(dir: &Path) -> bool {
+    dir.ancestors().any(|p| p.join(".git").exists())
+}
+
+fn config_sets_key(user: Option<&toml::Table>, key: &str) -> bool {
+    let Some(user) = user else { return false };
+    let profile = user
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .and_then(|name| user.get("profiles")?.get(name));
+    user.contains_key(key) || profile.is_some_and(|profile| profile.get(key).is_some())
+}
+
+fn auto_approval_override(user: Option<&toml::Table>) -> Vec<String> {
+    if config_sets_key(user, "approval_policy") {
+        Vec::new()
+    } else {
+        vec!["-c".into(), cfg_string("approval_policy", "never")]
+    }
+}
+
 /// The auto-approve overrides, less any the user's own config already sets: the
 /// `approval_policy` and `sandbox_mode` they chose there stand. A key counts as
 /// set at the top level or in the profile the config selects.
@@ -469,18 +516,10 @@ fn auto_overrides(user: Option<&toml::Table>) -> Vec<String> {
 }
 
 fn auto_overrides_for(user: Option<&toml::Table>, readonly: bool) -> Vec<String> {
-    let sets = |key: &str| {
-        let Some(user) = user else { return false };
-        let profile = user
-            .get("profile")
-            .and_then(toml::Value::as_str)
-            .and_then(|name| user.get("profiles")?.get(name));
-        user.contains_key(key) || profile.is_some_and(|profile| profile.get(key).is_some())
-    };
     let sandbox_mode = if readonly { "read-only" } else { "workspace-write" };
     let mut args = Vec::new();
     for (key, value) in [("approval_policy", "never"), ("sandbox_mode", sandbox_mode)] {
-        if !sets(key) {
+        if !config_sets_key(user, key) {
             args.push("-c".into());
             args.push(cfg_string(key, value));
         }
