@@ -816,6 +816,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 policy: &params.policy,
                 spill_path: &spill_file,
                 history_file: Some(&store.working_context_path),
+                session_tmp: Some(&store.tmp_dir),
             })
             .await?;
             if store.sync_model_history_edit(&mut ctx, &hist_snapshot) {

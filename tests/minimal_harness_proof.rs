@@ -628,3 +628,191 @@ async fn workspace_write_os_sandbox_blocks_outside_writes_while_allowing_workspa
         "expected cached=110 in live meter, got: {meter}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stderr_while_protecting_audit() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let main_repo = parent.path().join("main-repo");
+    let wt_dir = parent.path().join("wt-feature");
+    std::fs::create_dir_all(&main_repo).unwrap();
+
+    // Set up a real git repo + external git worktree whose `.git` file points outside `wt_dir`.
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@hanzo.ai")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@hanzo.ai")
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&main_repo, &["init", "-q"]);
+    std::fs::write(main_repo.join("README.md"), "init\n").unwrap();
+    run_git(&main_repo, &["add", "README.md"]);
+    run_git(&main_repo, &["commit", "-q", "-m", "init"]);
+    run_git(
+        &main_repo,
+        &["worktree", "add", "-q", "-b", "feat/wt", wt_dir.to_str().unwrap()],
+    );
+    assert!(wt_dir.join(".git").is_file(), "worktree must have .git file");
+
+    let root = Root::at(root_dir.path());
+    // Step 1: atomic `$GEN_HISTORY_FILE` temp+mv edit, git worktree commit, `$TMPDIR` write,
+    // `/dev/stderr` write, and verify tampering with `audit_transcript.jsonl` is blocked.
+    let step1_cmd = concat!(
+        "set -euo pipefail\n",
+        // 1. Atomic temp+mv edit on $GEN_HISTORY_FILE (would fail on single-file bind or literal SBPL)
+        "tmp=\"$GEN_HISTORY_FILE.tmp\"\n",
+        "printf '[{\"role\":\"user\",\"content\":\"atomic-pruned\"}]\\n' > \"$tmp\"\n",
+        "mv \"$tmp\" \"$GEN_HISTORY_FILE\"\n",
+        // 2. Git worktree commit (writes to main_repo/.git/worktrees/wt-feature & commondir)
+        "echo worktree-ok > wt_file.txt\n",
+        "git add wt_file.txt\n",
+        "git -c user.name=Test -c user.email=test@hanzo.ai commit -q -m 'wt commit'\n",
+        // 3. Persistent per-session $TMPDIR + /dev/stderr redirect
+        "echo persist-ok > \"$TMPDIR/cross_turn.txt\"\n",
+        "echo stderr-ok > /dev/stderr\n",
+        // 4. Attempt to tamper with immutable audit_transcript.jsonl (parent of context/ dir)
+        "audit=\"$(dirname \"$(dirname \"$GEN_HISTORY_FILE\")\")/audit_transcript.jsonl\"\n",
+        "if (echo TAMPER >> \"$audit\") 2>/dev/null; then echo AUDIT_TAMPERED; else echo AUDIT_PROTECTED; fi\n",
+    );
+    let step2_cmd = "cat \"$TMPDIR/cross_turn.txt\"";
+
+    let server = WireCaptureServer::start(vec![
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_step1",
+                        "type": "function",
+                        "function": {
+                            "name": "shell",
+                            "arguments": json!({ "command": step1_cmd }).to_string()
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+        }),
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_step2",
+                        "type": "function",
+                        "function": {
+                            "name": "shell",
+                            "arguments": json!({ "command": step2_cmd }).to_string()
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 10 }
+        }),
+        json!({
+            "choices": [{ "message": { "role": "assistant", "content": "all-green" } }],
+            "usage": { "prompt_tokens": 130, "completion_tokens": 10 }
+        }),
+    ])
+    .await;
+
+    let routing = Route::Via(Routing::Gateway {
+        api: server.base_url.clone(),
+        token: "tok".into(),
+        org: None,
+        model: "enso-ultra".into(),
+        small_fast_model: "enso-flash".into(),
+        context_window: 1_000_000,
+    });
+    let res = run_native_minimal_turn(MinimalTurnParams {
+        root: &root,
+        cwd: &wt_dir,
+        prompt: "Test atomic history edit, worktree git commit, tmpdir persistence, and audit immutability",
+        instructions: None,
+        routing: &routing,
+        model: "enso-ultra",
+        effort: None,
+        requested_profile: HarnessProfile::Minimal,
+        resume_session_id: None,
+        policy: MinimalPolicy::default(),
+        cloud: None,
+        cancel: None,
+    })
+    .await
+    .unwrap();
+
+    assert!(res.ok, "minimal turn must succeed: {res:?}");
+    let captured = server.requests();
+    let step1_msg: Value = serde_json::from_str(
+        captured[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == "call_step1")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(step1_msg["exit_code"], 0, "step1 failed: {step1_msg}");
+    let step1_out = step1_msg["output"].as_str().unwrap_or("");
+    assert!(step1_out.contains("stderr-ok"), "stderr write must work: {step1_out}");
+
+    // Atomic `$GEN_HISTORY_FILE` edit took effect on step 2's prompt context!
+    let turn2_serialized = serde_json::to_string(&captured[1]["messages"]).unwrap();
+    assert!(
+        turn2_serialized.contains("atomic-pruned"),
+        "atomic tmp+mv edit on GEN_HISTORY_FILE must apply: {turn2_serialized}"
+    );
+
+    // Per-session `$TMPDIR` persisted from step 1 to step 2!
+    let step2_msg: Value = serde_json::from_str(
+        captured[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == "call_step2")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(step2_msg["exit_code"], 0, "step2 failed: {step2_msg}");
+    assert!(
+        step2_msg["output"].as_str().unwrap_or("").contains("persist-ok"),
+        "TMPDIR must persist across shell turns: {step2_msg}"
+    );
+
+    // Git worktree commit succeeded!
+    let log = std::process::Command::new("git")
+        .current_dir(&wt_dir)
+        .args(["log", "-1", "--pretty=%s"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "wt commit");
+
+    // On Linux with `bwrap` or macOS with `sandbox-exec`, immutable `audit_transcript.jsonl`
+    // MUST have rejected tampering!
+    let has_os_sandbox = hanzo_gen::exe::find("bwrap").is_some()
+        || hanzo_gen::exe::find("sandbox-exec").is_some();
+    if has_os_sandbox {
+        assert!(
+            step1_out.contains("AUDIT_PROTECTED"),
+            "audit_transcript.jsonl must remain immutable under OS sandbox: {step1_out}"
+        );
+    }
+}
