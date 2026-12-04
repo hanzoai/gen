@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::backend::{self, effective_sandbox_mode, resolve, resolve_or_install_mcp, Approval, BackendKind, Mode, Routing, Spec};
 use crate::context::{ResumeRecord, Snapshot};
 use crate::contract::HarnessProfile;
-use crate::event::{harness_profile_payload, Kind, ProfilePhase, Status};
+use crate::event::{Kind, ProfilePhase, Status};
 use crate::host::{Account, Host};
 use crate::root::Root;
 use crate::routing::resolve_routing;
@@ -92,11 +92,7 @@ pub(crate) async fn run_routed_agent(
     if let Some(c) = &client {
         let _ = c.event(session_id, Kind::Status, snapshot.context_payload(None)).await;
         let _ = c
-            .event(
-                session_id,
-                Kind::Status,
-                harness_profile_payload(ProfilePhase::Start, &profile_status),
-            )
+            .harness_profile_event(session_id, ProfilePhase::Start, &profile_status)
             .await;
     }
 

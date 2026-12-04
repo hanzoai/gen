@@ -15,12 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::event::{Kind, Status};
+use super::contract::HarnessProfileStatus;
+use super::event::{harness_profile_payload, Kind, ProfilePhase, Status};
+use super::zap::{self, ZapAddr, ZapClient};
 
 #[derive(Clone)]
 pub struct SessionClient {
     wire: Http,
-    api: String, // base origin, no trailing slash (e.g. https://api.hanzo.ai)
+    zap: Option<ZapClient>,
+    api: String, // base origin, no trailing slash (e.g. https://api.hanzo.ai or zap://127.0.0.1:3690)
     token: String,
     /// The org selected with `--org`, sent as `X-Org-Id` (`Config::org`).
     org: Option<String>,
@@ -54,17 +57,56 @@ const DEFAULT_ERROR_REASON: &str = "session ended in error without a reported re
 
 impl SessionClient {
     pub fn new(api: &str, token: &str) -> Result<Self> {
+        let zap = ZapAddr::parse_if_zap(api)?.map(|addr| ZapClient::new(addr).with_timeout(Duration::from_secs(30)));
         let wire = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .context("building session http client")?;
         Ok(Self {
             wire: Http::new(wire),
+            zap,
             api: api.trim_end_matches('/').to_string(),
             token: token.to_string(),
             org: None,
             lost: Arc::default(),
         })
+    }
+
+    /// Attach an explicit native ZAP transport client for `hanzod` / Enso RPCs.
+    pub fn with_zap(mut self, client: ZapClient) -> Self {
+        self.zap = Some(client);
+        self
+    }
+
+    /// Whether this session client speaks native ZAP binary frames.
+    pub fn uses_zap(&self) -> bool {
+        self.zap.is_some()
+    }
+
+    /// Emit a [`HarnessProfileStatus`] event. Uses a native binary
+    /// `FRAME_HARNESS_PROFILE` ZAP frame when speaking ZAP, falling back to
+    /// JSON `Kind::Status` only for HTTP-only peers.
+    pub async fn harness_profile_event(
+        &self,
+        id: &str,
+        phase: ProfilePhase,
+        status: &HarnessProfileStatus,
+    ) -> Result<()> {
+        if let Some(zap) = &self.zap {
+            let resp = zap
+                .send_harness_profile_event(id, &self.token, self.org.as_deref(), phase, status)
+                .await?;
+            if !(200..300).contains(&resp.status) {
+                anyhow::bail!(
+                    "ZAP harness-profile event returned status {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+            return Ok(());
+        }
+        self.event(id, Kind::Status, harness_profile_payload(phase, status))
+            .await
     }
 
     /// Act in `org` when one was selected (`--org`); `None` is the bearer's own.
@@ -255,6 +297,38 @@ impl SessionClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
+        if let Some(zap) = &self.zap {
+            let mut headers = vec![
+                ("Authorization".to_string(), format!("Bearer {}", self.token)),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ];
+            if let Some(org) = &self.org {
+                headers.push(("X-Org-Id".to_string(), org.clone()));
+            }
+            let raw_body = body
+                .map(|b| serde_json::to_vec(b).unwrap_or_default())
+                .unwrap_or_default();
+            let req = zap::Request {
+                method: method.as_str().to_string(),
+                target: path.to_string(),
+                headers,
+                body: raw_body,
+            };
+            let resp = zap.request(&req).await?;
+            if !(200..300).contains(&resp.status) {
+                anyhow::bail!(
+                    "ZAP {}: {} returned {}",
+                    req.method,
+                    req.target,
+                    resp.status
+                );
+            }
+            if resp.body.is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_slice(&resp.body)
+                .context("decoding JSON body from ZAP response");
+        }
         let mut request =
             Request::new(method, format!("{}{}", self.api, path)).token(&self.token);
         if let Some(org) = &self.org {

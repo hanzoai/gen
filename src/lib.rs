@@ -60,6 +60,7 @@ mod summary;
 pub mod target;
 mod theme;
 pub mod tier;
+pub mod zap;
 mod lifecycle;
 mod readonly;
 mod render;
@@ -91,7 +92,7 @@ use backend::{
     BackendKind, Mode, Route, Routing, Spec,
 };
 use context::{ResumeRecord, Snapshot};
-use event::{harness_profile_payload, Kind, ProfilePhase, Status, Usage};
+use event::{Kind, ProfilePhase, Status, Usage};
 use render::{banner, report_link, session_title};
 use routing::{resolve_approval, resolve_routing};
 use session::SessionClient;
@@ -696,9 +697,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         } else {
             ProfilePhase::Start
         };
-        let _ = c
-            .event(&id, Kind::Status, harness_profile_payload(phase, &profile_status))
-            .await;
+        let _ = c.harness_profile_event(&id, phase, &profile_status).await;
         Ok::<_, anyhow::Error>(Some(id))
     };
     let (equipped, session_id) = tokio::join!(equip, link);

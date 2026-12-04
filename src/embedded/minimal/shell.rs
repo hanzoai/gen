@@ -54,6 +54,9 @@ pub struct MinimalPolicy {
     pub command_guard: Option<CommandGuardFn>,
     /// Optional OpenAI base URL override (used for testing direct OpenAI routes).
     pub openai_base_url: Option<String>,
+    /// Optional explicit native ZAP endpoint (`zap://` TCP or `zap+unix://` socket)
+    /// for `gen ↔ hanzod` / `gen ↔ Enso` binary transport.
+    pub zap_addr: Option<crate::zap::ZapAddr>,
 }
 
 impl std::fmt::Debug for MinimalPolicy {
@@ -91,6 +94,7 @@ impl Default for MinimalPolicy {
             approval_hook: None,
             command_guard: None,
             openai_base_url: None,
+            zap_addr: None,
         }
     }
 }

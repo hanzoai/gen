@@ -389,6 +389,10 @@ fn is_loopback_http(api: &str) -> bool {
     trimmed.starts_with("http://127.0.0.1")
         || trimmed.starts_with("http://localhost")
         || trimmed.starts_with("http://[::1]")
+        || crate::zap::ZapAddr::parse_if_zap(trimmed)
+            .ok()
+            .flatten()
+            .is_some_and(|addr| addr.is_local())
 }
 
 /// Execute one supervised `hanzo-gen` turn in-process using the full canonical
@@ -561,7 +565,7 @@ pub async fn run_embedded_turn(
     if let (Some(c), Some(sid)) = (&client, link_id.as_deref()) {
         let snapshot = Snapshot::capture(&req.root, &req.cwd, backend.label(), backend.version(&req.root));
         let _ = c.event(sid, Kind::Status, snapshot.context_payload(None)).await;
-        let _ = c.event(sid, Kind::Status, initial_profile_event).await;
+        let _ = c.harness_profile_event(sid, initial_phase, &profile_status).await;
     }
 
     let equipped = match kit::root(&req.root, kind, &routing) {
