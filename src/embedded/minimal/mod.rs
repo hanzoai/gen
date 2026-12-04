@@ -30,6 +30,7 @@ use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::session::SessionClient;
 use crate::supervise::context_overflow;
+use crate::zap::{self, ZapAddr, ZapClient};
 
 use super::{EmbeddedAction, EmbeddedTurnResult};
 
@@ -130,21 +131,62 @@ pub struct MinimalTurnParams<'a> {
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
+enum InferenceTransport {
+    Zap { client: ZapClient, target: String },
+    Http { url: String },
+}
+
 struct ResolvedEndpoint {
-    url: String,
+    transport: InferenceTransport,
     token: String,
     org: Option<String>,
     provider: String,
 }
 
-fn resolve_endpoint(routing: &Route, policy: &MinimalPolicy) -> Result<ResolvedEndpoint> {
+impl ResolvedEndpoint {
+    fn zap_client(&self) -> Option<&ZapClient> {
+        match &self.transport {
+            InferenceTransport::Zap { client, .. } => Some(client),
+            InferenceTransport::Http { .. } => None,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match &self.transport {
+            InferenceTransport::Zap { client, target } => format!("zap://{:?}{target}", client.addr()),
+            InferenceTransport::Http { url } => url.clone(),
+        }
+    }
+}
+
+fn resolve_endpoint(
+    root: &Root,
+    routing: &Route,
+    policy: &MinimalPolicy,
+) -> Result<ResolvedEndpoint> {
     match routing {
         Route::Via(Routing::Gateway {
             api, token, org, ..
         }) => {
             let trimmed = api.trim().trim_end_matches('/');
-            if trimmed.is_empty() {
+            if trimmed.is_empty() && policy.zap_addr.is_none() {
                 bail!("native minimal harness failed closed: empty gateway API URL");
+            }
+            if let Some(zap_addr) = ZapAddr::discover(
+                root,
+                trimmed,
+                policy.zap_addr.as_ref(),
+                zap::env_zap_addr().as_deref(),
+            )? {
+                return Ok(ResolvedEndpoint {
+                    transport: InferenceTransport::Zap {
+                        client: ZapClient::new(zap_addr),
+                        target: "/v1/chat/completions".to_string(),
+                    },
+                    token: token.clone(),
+                    org: org.clone(),
+                    provider: "hanzo-zap-minimal".to_string(),
+                });
             }
             let url = if trimmed.ends_with("/v1") || trimmed.contains("/v1/") {
                 format!("{trimmed}/chat/completions")
@@ -152,12 +194,13 @@ fn resolve_endpoint(routing: &Route, policy: &MinimalPolicy) -> Result<ResolvedE
                 format!("{trimmed}/v1/chat/completions")
             };
             Ok(ResolvedEndpoint {
-                url,
+                transport: InferenceTransport::Http { url },
                 token: token.clone(),
                 org: org.clone(),
                 provider: "hanzo-native-minimal".to_string(),
             })
         }
+        // External third-party LLM provider APIs that do not speak ZAP stay strictly on HTTPS+JSON.
         Route::Via(Routing::OpenAI { key }) => {
             let base = policy
                 .openai_base_url
@@ -165,7 +208,9 @@ fn resolve_endpoint(routing: &Route, policy: &MinimalPolicy) -> Result<ResolvedE
                 .unwrap_or("https://api.openai.com/v1")
                 .trim_end_matches('/');
             Ok(ResolvedEndpoint {
-                url: format!("{base}/chat/completions"),
+                transport: InferenceTransport::Http {
+                    url: format!("{base}/chat/completions"),
+                },
                 token: key.clone(),
                 org: None,
                 provider: "openai-native-minimal".to_string(),
@@ -205,9 +250,12 @@ fn new_session_id() -> String {
     format!("min_{hex}")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_profile_event(
     phase: ProfilePhase,
     status: &HarnessProfileStatus,
+    session_id: &str,
+    endpoint: &ResolvedEndpoint,
     store: &SessionStore,
     cloud: Option<(&SessionClient, &str)>,
     profile_events: &mut Vec<Value>,
@@ -217,10 +265,21 @@ async fn emit_profile_event(
     let _ = store.append_audit(&json!({
         "kind": "harness-profile",
         "phase": phase.as_str(),
+        "transport": if endpoint.zap_client().is_some() { "zap" } else { "http" },
         "status": status,
     }));
     if let Some((client, sid)) = cloud {
-        let _ = client.event(sid, Kind::Status, payload).await;
+        let _ = client.harness_profile_event(sid, phase, status).await;
+    } else if let Some(zap_client) = endpoint.zap_client() {
+        let _ = zap_client
+            .send_harness_profile_event(
+                session_id,
+                &endpoint.token,
+                endpoint.org.as_deref(),
+                phase,
+                status,
+            )
+            .await;
     }
 }
 
@@ -260,7 +319,7 @@ fn record_policy_denial(
 
 /// Execute one turn in the verified Native Minimal Execution Engine.
 pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<EmbeddedTurnResult> {
-    let endpoint = resolve_endpoint(params.routing, &params.policy)?;
+    let endpoint = resolve_endpoint(params.root, params.routing, &params.policy)?;
     let is_resume = params
         .resume_session_id
         .map(str::trim)
@@ -304,6 +363,8 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
     emit_profile_event(
         if is_resume { ProfilePhase::Resume } else { ProfilePhase::Start },
         &latest_status,
+        &session_id,
+        &endpoint,
         &store,
         params.cloud,
         &mut profile_events,
@@ -322,6 +383,8 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         emit_profile_event(
             ProfilePhase::Compaction,
             &latest_status,
+            &session_id,
+            &endpoint,
             &store,
             params.cloud,
             &mut profile_events,
@@ -429,26 +492,69 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         )?;
         latest_status = verified_status;
 
-        let mut req_builder = http
-            .post(&endpoint.url)
-            .bearer_auth(&endpoint.token)
-            .header("content-type", "application/json")
-            .body(body_json);
-        if let Some(org) = &endpoint.org {
-            req_builder = req_builder.header("X-Org-Id", org);
-        }
+        let (status_code, resp_text) = match &endpoint.transport {
+            InferenceTransport::Zap { client, target } => {
+                let mut headers = vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("X-Hanzo-Transport".to_string(), "zap".to_string()),
+                    (
+                        "X-Hanzo-Harness-Profile".to_string(),
+                        latest_status.effective_profile.as_str().to_string(),
+                    ),
+                    (
+                        "X-Hanzo-Tool-Count".to_string(),
+                        latest_status.model_facing_tool_count.to_string(),
+                    ),
+                ];
+                if !endpoint.token.trim().is_empty() {
+                    headers.push((
+                        "Authorization".to_string(),
+                        format!("Bearer {}", endpoint.token),
+                    ));
+                }
+                if let Some(org) = &endpoint.org {
+                    headers.push(("X-Org-Id".to_string(), org.clone()));
+                }
+                let zap_req = zap::Request {
+                    method: "POST".to_string(),
+                    target: target.clone(),
+                    headers,
+                    body: body_json.into_bytes(),
+                };
+                let zap_resp = client.request(&zap_req).await.with_context(|| {
+                    format!(
+                        "native minimal ZAP request failed (offline fail-closed) to {}",
+                        endpoint.describe()
+                    )
+                })?;
+                (
+                    zap_resp.status,
+                    String::from_utf8_lossy(&zap_resp.body).into_owned(),
+                )
+            }
+            InferenceTransport::Http { url } => {
+                let mut req_builder = http
+                    .post(url)
+                    .bearer_auth(&endpoint.token)
+                    .header("content-type", "application/json")
+                    .body(body_json);
+                if let Some(org) = &endpoint.org {
+                    req_builder = req_builder.header("X-Org-Id", org);
+                }
+                let resp = req_builder.send().await.with_context(|| {
+                    format!(
+                        "native minimal request failed (offline fail-closed) to {}",
+                        url
+                    )
+                })?;
+                let code = resp.status().as_u16();
+                let text = resp.text().await.context("reading model response body")?;
+                (code, text)
+            }
+        };
 
-        let resp = req_builder.send().await.with_context(|| {
-            format!(
-                "native minimal request failed (offline fail-closed) to {}",
-                endpoint.url
-            )
-        })?;
-        let http_status = resp.status();
-        let resp_text = resp.text().await.context("reading model response body")?;
-
-        if !http_status.is_success() {
-            if http_status.as_u16() == 400
+        if !(200..300).contains(&status_code) {
+            if status_code == 400
                 && context_overflow(&resp_text)
                 && overflow_compactions < MAX_OVERFLOW_COMPACTIONS
                 && ctx.compact()
@@ -463,6 +569,8 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 emit_profile_event(
                     ProfilePhase::Compaction,
                     &latest_status,
+                    &session_id,
+                    &endpoint,
                     &store,
                     params.cloud,
                     &mut profile_events,
@@ -471,7 +579,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 continue;
             }
             bail!(
-                "native minimal model request failed with HTTP {http_status}: {}",
+                "native minimal model request failed with status {status_code}: {}",
                 crate::stream::cut(resp_text.trim(), 400)
             );
         }
@@ -750,6 +858,8 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             emit_profile_event(
                 ProfilePhase::Compaction,
                 &latest_status,
+                &session_id,
+                &endpoint,
                 &store,
                 params.cloud,
                 &mut profile_events,

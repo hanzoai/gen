@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::backend::{Backend, Launch, Spec};
 use crate::control::{self, Act, Command};
-use crate::event::{harness_profile_payload, Kind, ProfilePhase, Status};
+use crate::event::{ProfilePhase, Status};
 use crate::session::SessionClient;
 use crate::stream::{cut, how, run_stream_into, spawn, Outcome};
 
@@ -458,11 +458,7 @@ pub(crate) async fn supervise_opts(
                                 &spec.effective_sandbox_mode(),
                             );
                             let _ = c
-                                .event(
-                                    id,
-                                    Kind::Status,
-                                    harness_profile_payload(ProfilePhase::Compaction, &status),
-                                )
+                                .harness_profile_event(id, ProfilePhase::Compaction, &status)
                                 .await;
                         }
                         spec.resume = acc.backend_session.clone();
