@@ -144,8 +144,7 @@ pub struct Options {
     /// Reasoning effort level (`--effort` / `--reasoning-effort`): `auto`,
     /// `off` (`none`), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
     pub effort: Option<ReasoningEffort>,
-    /// Harness execution profile (`--profile` / `HANZO_GEN_PROFILE`):
-    /// `structured` (default), `minimal`, or `adaptive`.
+    /// Harness execution profile (`--profile`): `adaptive` (default), `minimal`, or `structured`.
     pub profile: Option<HarnessProfile>,
     pub task: Option<String>,
     pub passthrough: Vec<String>,
@@ -360,15 +359,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         settings.effort.as_deref(),
     );
     opts.effort = effort;
-    let env_profile = std::env::var("HANZO_HARNESS_PROFILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HANZO_GEN_PROFILE").ok());
-    let harness_profile = routing::resolve_profile(
-        opts.profile,
-        env_profile.as_deref(),
-        settings.profile.as_deref(),
-    )?;
+    let harness_profile = routing::resolve_profile(opts.profile, settings.profile.as_deref())?;
     opts.profile = Some(harness_profile);
 
     // Fail closed BEFORE launching anything when `--profile minimal` is requested

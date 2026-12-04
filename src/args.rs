@@ -111,10 +111,9 @@ pub struct Args {
     )]
     pub effort: Option<crate::reasoning::ReasoningEffort>,
 
-    /// Harness execution profile: structured (default) | minimal | adaptive
+    /// Harness execution profile: adaptive (default) | minimal | structured
     #[arg(
         long,
-        env = "HANZO_GEN_PROFILE",
         value_name = "PROFILE",
         value_parser = crate::contract::parse_cli_profile
     )]
@@ -345,8 +344,8 @@ mod tests {
         assert_eq!(default_opts.profile, None);
 
         for (raw, want) in [
-            ("minimal", HarnessProfile::Minimal),
             ("adaptive", HarnessProfile::Adaptive),
+            ("minimal", HarnessProfile::Minimal),
             ("structured", HarnessProfile::Structured),
         ] {
             let o = parse(&["gen", "--profile", raw])

@@ -352,7 +352,7 @@ fn evidence_record_rejects_non_finite_metrics() {
 
 #[test]
 fn harness_profile_status_wire_contract_and_invariants() {
-    assert_eq!(HarnessProfile::default(), HarnessProfile::Structured);
+    assert_eq!(HarnessProfile::default(), HarnessProfile::Adaptive);
     assert_eq!(serde_json::to_string(&HarnessProfile::Minimal).unwrap(), r#""minimal""#);
     assert_eq!(serde_json::to_string(&HarnessProfile::Adaptive).unwrap(), r#""adaptive""#);
     assert_eq!(serde_json::to_string(&HarnessProfile::Structured).unwrap(), r#""structured""#);

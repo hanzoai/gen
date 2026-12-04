@@ -413,7 +413,7 @@ async fn bounded_timeout_ceiling_clamping_and_output_truncation_spill() {
     assert!(bounded.contains(&big.len().to_string()));
     assert_eq!(std::fs::read(&spill).unwrap(), big.as_bytes());
 
-    // Live end-to-end proof: (1) command requesting timeout_seconds=999 gets clamped to 1s and killed,
+    // Live end-to-end proof: (1) command requesting timeout_secs=999 gets clamped to 1s and killed,
     // (2) command printing > 2048 bytes spills to deterministic scratch file under session dir!
     let root_dir = tempfile::tempdir().unwrap();
     let ws_dir = tempfile::tempdir().unwrap();
@@ -433,7 +433,7 @@ async fn bounded_timeout_ceiling_clamping_and_output_truncation_spill() {
                                 "type": "function",
                                 "function": {
                                     "name": "shell",
-                                    "arguments": r#"{"command":"sleep 10","timeout_seconds":999}"#
+                                    "arguments": r#"{"command":"sleep 10","timeout_secs":999}"#
                                 }
                             },
                             {
@@ -441,7 +441,7 @@ async fn bounded_timeout_ceiling_clamping_and_output_truncation_spill() {
                                 "type": "function",
                                 "function": {
                                     "name": "shell",
-                                    "arguments": r#"{"command":"python3 -c \"print('X'*3000)\" 2>/dev/null || awk 'BEGIN{for(i=0;i<3000;i++)printf \"X\"; print \"\"}'","timeout_seconds":5}"#
+                                    "arguments": r#"{"command":"python3 -c \"print('X'*3000)\" 2>/dev/null || awk 'BEGIN{for(i=0;i<3000;i++)printf \"X\"; print \"\"}'","timeout_secs":5}"#
                                 }
                             }
                         ]
@@ -491,7 +491,7 @@ async fn bounded_timeout_ceiling_clamping_and_output_truncation_spill() {
     )
     .unwrap();
     assert_eq!(timeout_tool_msg["timed_out"], true);
-    assert_eq!(timeout_tool_msg["timeout_seconds"], 1);
+    assert_eq!(timeout_tool_msg["timeout_secs"], 1);
     assert_eq!(timeout_tool_msg["exit_code"], 124);
 
     let spill_tool_msg: Value = serde_json::from_str(

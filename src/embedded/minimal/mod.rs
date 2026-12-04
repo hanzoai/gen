@@ -733,15 +733,8 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let req_timeout = parsed_args
-                .get("timeout_secs")
-                .or_else(|| parsed_args.get("timeout_seconds"))
-                .or_else(|| parsed_args.get("timeout"))
-                .and_then(Value::as_u64);
-            let req_workdir = parsed_args
-                .get("workdir")
-                .or_else(|| parsed_args.get("working_dir"))
-                .and_then(Value::as_str);
+            let req_timeout = parsed_args.get("timeout_secs").and_then(Value::as_u64);
+            let req_workdir = parsed_args.get("workdir").and_then(Value::as_str);
             tool_calls_total += 1;
 
             if command.is_empty() {
@@ -856,7 +849,6 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 "exit_code": exec.exit_code,
                 "timed_out": exec.timed_out,
                 "timeout_secs": effective_timeout.as_secs(),
-                "timeout_seconds": effective_timeout.as_secs(),
                 "raw_bytes": exec.raw_bytes,
                 "spill_path": exec.spill_path.as_ref().map(|p| p.display().to_string()),
                 "output": exec.output,
@@ -868,8 +860,8 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 "step": step,
                 "call_id": call_id,
                 "command": command,
-                "requested_timeout_seconds": req_timeout,
-                "effective_timeout_seconds": effective_timeout.as_secs(),
+                "requested_timeout_secs": req_timeout,
+                "effective_timeout_secs": effective_timeout.as_secs(),
                 "exit_code": exec.exit_code,
                 "timed_out": exec.timed_out,
                 "raw_bytes": exec.raw_bytes,
@@ -884,7 +876,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                         json!({
                             "name": PLATFORM_SHELL_TOOL_NAME,
                             "id": call_id,
-                            "input": { "command": command, "timeout_seconds": effective_timeout.as_secs() },
+                            "input": { "command": command, "timeout_secs": effective_timeout.as_secs() },
                             "exitCode": exec.exit_code,
                             "isError": failed,
                         }),

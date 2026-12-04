@@ -5,8 +5,9 @@
 //! and `hanzod`.
 //!
 //! Security & honesty invariants:
-//! - Default profile remains [`HarnessProfile::Structured`] until paired
-//!   benchmark results and security regressions pass.
+//! - Zero-config default is [`HarnessProfile::Adaptive`]: frontier
+//!   models automatically run verified native minimal (single-shell Freehand),
+//!   while smaller/fast-tier models and external backends use structured mode.
 //! - `verified_minimal` is `true` **only** when a native engine inspects the
 //!   actual serialized model request `tools` array and proves
 //!   `model_facing_tool_count == 1` with the platform shell tool exclusively.
@@ -26,18 +27,18 @@ use super::ConformanceCheck;
 /// Canonical name of the single platform shell tool exposed in native minimal mode.
 pub const PLATFORM_SHELL_TOOL_NAME: &str = "shell";
 
-/// Harness execution profile requested via `--profile`, `HANZO_GEN_PROFILE`,
-/// or `~/.hanzo/settings.json`.
+/// Harness execution profile configured via `--profile` or `~/.hanzo/settings.json`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HarnessProfile {
     /// Native minimal harness: exactly one model-facing execution tool (platform shell).
     Minimal,
-    /// Adaptive harness: prefers verified native minimal when supported, falling back
-    /// explicitly (with recorded `fallback_reason`) to structured when required.
-    Adaptive,
-    /// Structured harness (current default): full toolset / external backend wiring.
+    /// Zero-config default: frontier models run verified
+    /// native minimal (Freehand single-shell); smaller/fast models and external
+    /// backends fall back explicitly (with recorded `fallback_reason`) to structured.
     #[default]
+    Adaptive,
+    /// Structured harness: explicit full multi-tool / external backend wiring.
     Structured,
 }
 
@@ -51,19 +52,19 @@ impl HarnessProfile {
         }
     }
 
-    /// Parse a profile name (`minimal` | `adaptive`/`auto` | `structured`/`standard`/`default`), case-insensitive.
+    /// Parse a profile name (`minimal` | `adaptive` | `structured`), case-insensitive.
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "minimal" | "freehand" | "shell-only" | "single-shell" => Ok(HarnessProfile::Minimal),
-            "adaptive" | "auto" => Ok(HarnessProfile::Adaptive),
-            "structured" | "standard" | "default" => Ok(HarnessProfile::Structured),
+            "minimal" => Ok(HarnessProfile::Minimal),
+            "adaptive" => Ok(HarnessProfile::Adaptive),
+            "structured" => Ok(HarnessProfile::Structured),
             other => bail!(
-                "invalid harness profile '{other}' (expected: minimal | adaptive | auto | structured | standard)"
+                "invalid harness profile '{other}' (expected: minimal | adaptive | structured)"
             ),
         }
     }
 
-    /// Adaptive model-tier routing (`--profile auto` / `--profile adaptive`):
+    /// Adaptive model-tier routing (`--profile adaptive`, the default):
     /// frontier models run unrestricted Freehand (`Minimal`), while smaller or
     /// fast-tier models keep structured scaffolding (`Structured`) where
     /// Freehand empirically drops 5–7 points (arXiv:2612.02442).
@@ -98,7 +99,7 @@ impl FromStr for HarnessProfile {
     }
 }
 
-/// Clap value parser for `--profile` / `HANZO_GEN_PROFILE`.
+/// Clap value parser for `--profile`.
 pub fn parse_cli_profile(raw: &str) -> std::result::Result<HarnessProfile, String> {
     HarnessProfile::parse(raw).map_err(|e| e.to_string())
 }
