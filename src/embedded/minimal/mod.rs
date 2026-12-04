@@ -164,6 +164,25 @@ impl ResolvedEndpoint {
             InferenceTransport::Http { url } => url.clone(),
         }
     }
+
+    fn is_loopback_http(&self) -> bool {
+        let InferenceTransport::Http { url } = &self.transport else {
+            return false;
+        };
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        host.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+    }
 }
 
 fn resolve_endpoint(
@@ -399,10 +418,14 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         .await;
     }
 
-    let http = reqwest::Client::builder()
+    let mut http_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(180))
-        .user_agent(concat!("hanzo-gen/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("hanzo-gen/", env!("CARGO_PKG_VERSION")));
+    if endpoint.is_loopback_http() {
+        http_builder = http_builder.no_proxy();
+    }
+    let http = http_builder
         .build()
         .context("building HTTP client for native minimal engine")?;
 
