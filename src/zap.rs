@@ -678,11 +678,10 @@ impl ZapAddr {
         }
         #[cfg(unix)]
         {
-            let trimmed = api.trim();
-            let is_loopback = trimmed.starts_with("http://127.0.0.1")
-                || trimmed.starts_with("http://localhost")
-                || trimmed.starts_with("http://[::1]");
-            if is_loopback {
+            // Only auto-upgrade to `hanzod.zap.sock` for the default local
+            // `hanzod` HTTP endpoints (`:3690` / `:36900`). Never hijack an
+            // explicit custom HTTP URL (e.g. `http://127.0.0.1:19191`).
+            if is_default_hanzod_http(api) {
                 for candidate in [
                     root.data().join("hanzod.zap.sock"),
                     root.data().join("hanzo").join("hanzod.zap.sock"),
@@ -697,6 +696,24 @@ impl ZapAddr {
         let _ = root;
         Ok(None)
     }
+}
+
+#[cfg(unix)]
+fn is_default_hanzod_http(api: &str) -> bool {
+    let trimmed = api.trim().trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    matches!(
+        host_port,
+        "127.0.0.1:3690"
+            | "localhost:3690"
+            | "[::1]:3690"
+            | "127.0.0.1:36900"
+            | "localhost:36900"
+            | "[::1]:36900"
+    )
 }
 
 #[cfg(unix)]

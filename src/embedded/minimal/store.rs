@@ -199,12 +199,98 @@ impl SessionStore {
     }
 }
 
+/// Exponential backoff schedule for transient HTTP retries (500ms, 1s, 2s, 4s).
+pub const HTTP_RETRY_BACKOFFS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
+
+/// Whether an HTTP status code represents a transient upstream fault that
+/// should be retried with bounded exponential backoff (never 400/401/403/404).
+pub fn is_retryable_http_status(code: u16) -> bool {
+    matches!(code, 429 | 502 | 503 | 504)
+}
+
+/// Whether a `reqwest` transport error is transient (connection reset, timeout,
+/// broken body, or transient connect/request failure).
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
+}
+
+/// Send an HTTP POST JSON request with up to 4 bounded exponential-backoff
+/// retries (`500ms, 1s, 2s, 4s`) on transient HTTP `429`/`502`/`503`/`504` and
+/// transport errors. Non-retryable client errors (`400`/`401`/`403`/`404`)
+/// return immediately on the first attempt.
+pub(super) async fn send_http_with_retry(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    org: Option<&str>,
+    body_json: &str,
+) -> Result<(u16, String)> {
+    send_http_with_backoff(http, url, token, org, body_json, &HTTP_RETRY_BACKOFFS_MS).await
+}
+
+pub(super) async fn send_http_with_backoff(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    org: Option<&str>,
+    body_json: &str,
+    backoffs_ms: &[u64],
+) -> Result<(u16, String)> {
+    let mut attempt = 0usize;
+    loop {
+        let mut req_builder = http
+            .post(url)
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(body_json.to_string());
+        if let Some(org) = org {
+            req_builder = req_builder.header("X-Org-Id", org);
+        }
+        match req_builder.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                match resp.text().await {
+                    Ok(text) => {
+                        if is_retryable_http_status(code) && attempt < backoffs_ms.len() {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                backoffs_ms[attempt],
+                            ))
+                            .await;
+                            attempt += 1;
+                            continue;
+                        }
+                        return Ok((code, text));
+                    }
+                    Err(err) if is_retryable_transport_error(&err) && attempt < backoffs_ms.len() => {
+                        tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]))
+                            .await;
+                        attempt += 1;
+                    }
+                    Err(err) => {
+                        return Err(err).context("reading model response body");
+                    }
+                }
+            }
+            Err(err) if is_retryable_transport_error(&err) && attempt < backoffs_ms.len() => {
+                tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt])).await;
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("native minimal request failed (offline fail-closed) to {url}")
+                });
+            }
+        }
+    }
+}
+
 /// Format the concise Freehand 1-line execution meter appended after tool output:
-/// `[meter] turn=N in=X out=Y ctx=P% elapsed=Zs`.
+/// `[meter] turn=N in=X out=Y [cached=C] ctx=P% elapsed=Zs`.
 pub fn format_live_meter(
     turn: u64,
     input_tokens: u64,
     output_tokens: u64,
+    cached_tokens: u64,
     context_bytes: usize,
     context_budget_bytes: usize,
     elapsed_secs: u64,
@@ -214,7 +300,13 @@ pub fn format_live_meter(
         .checked_div(context_budget_bytes)
         .unwrap_or(0)
         .min(100);
-    format!(
-        "[meter] turn={turn} in={input_tokens} out={output_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
-    )
+    if cached_tokens > 0 {
+        format!(
+            "[meter] turn={turn} in={input_tokens} out={output_tokens} cached={cached_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
+        )
+    } else {
+        format!(
+            "[meter] turn={turn} in={input_tokens} out={output_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
+        )
+    }
 }

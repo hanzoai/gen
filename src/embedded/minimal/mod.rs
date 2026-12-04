@@ -564,23 +564,14 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 )
             }
             InferenceTransport::Http { url } => {
-                let mut req_builder = http
-                    .post(url)
-                    .bearer_auth(&endpoint.token)
-                    .header("content-type", "application/json")
-                    .body(body_json);
-                if let Some(org) = &endpoint.org {
-                    req_builder = req_builder.header("X-Org-Id", org);
-                }
-                let resp = req_builder.send().await.with_context(|| {
-                    format!(
-                        "native minimal request failed (offline fail-closed) to {}",
-                        url
-                    )
-                })?;
-                let code = resp.status().as_u16();
-                let text = resp.text().await.context("reading model response body")?;
-                (code, text)
+                store::send_http_with_retry(
+                    &http,
+                    url,
+                    &endpoint.token,
+                    endpoint.org.as_deref(),
+                    &body_json,
+                )
+                .await?
             }
         };
 
@@ -841,6 +832,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 ctx.turn,
                 acc_usage.input_tokens.unwrap_or(0),
                 acc_usage.output_tokens.unwrap_or(0),
+                acc_usage.cache_read_tokens.unwrap_or(0),
                 ctx.estimated_bytes(),
                 params.policy.compaction_trigger_bytes,
                 run_started.elapsed().as_secs(),
