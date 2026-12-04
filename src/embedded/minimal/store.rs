@@ -96,9 +96,11 @@ impl WorkingContext {
 /// On-disk layout separating mutable working context from immutable audit trail.
 pub struct SessionStore {
     pub dir: PathBuf,
+    pub context_dir: PathBuf,
     pub working_context_path: PathBuf,
     pub audit_transcript_path: PathBuf,
     pub scratch_dir: PathBuf,
+    pub tmp_dir: PathBuf,
 }
 
 impl SessionStore {
@@ -111,19 +113,38 @@ impl SessionStore {
             bail!("invalid minimal session id '{session_id}'");
         }
         let dir = root.data().join("minimal-sessions").join(safe);
+        let context_dir = dir.join("context");
         let scratch_dir = dir.join("scratch");
-        std::fs::create_dir_all(&scratch_dir)
-            .with_context(|| format!("creating minimal session dir {}", dir.display()))?;
+        let tmp_dir = scratch_dir.join("tmp");
+        std::fs::create_dir_all(&context_dir)
+            .with_context(|| format!("creating minimal context dir {}", context_dir.display()))?;
+        std::fs::create_dir_all(&tmp_dir)
+            .with_context(|| format!("creating minimal session tmp dir {}", tmp_dir.display()))?;
         Ok(Self {
-            working_context_path: dir.join("working_context.json"),
+            working_context_path: context_dir.join("working_context.json"),
             audit_transcript_path: dir.join("audit_transcript.jsonl"),
+            context_dir,
             scratch_dir,
+            tmp_dir,
             dir,
         })
     }
 
     pub fn load_context(&self) -> Result<Option<WorkingContext>> {
-        match std::fs::read_to_string(&self.working_context_path) {
+        let path = if self.working_context_path.exists() {
+            &self.working_context_path
+        } else {
+            let legacy = self.dir.join("working_context.json");
+            if legacy.exists() {
+                let raw = std::fs::read_to_string(&legacy)
+                    .context("reading legacy minimal working_context.json")?;
+                return Ok(Some(
+                    serde_json::from_str(&raw).context("parsing minimal working_context.json")?,
+                ));
+            }
+            &self.working_context_path
+        };
+        match std::fs::read_to_string(path) {
             Ok(raw) => Ok(Some(
                 serde_json::from_str(&raw).context("parsing minimal working_context.json")?,
             )),

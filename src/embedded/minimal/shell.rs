@@ -422,6 +422,7 @@ pub(super) struct ShellExecRequest<'a> {
     pub policy: &'a MinimalPolicy,
     pub spill_path: &'a Path,
     pub history_file: Option<&'a Path>,
+    pub session_tmp: Option<&'a Path>,
 }
 
 pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<ShellExecOutcome> {
@@ -434,6 +435,7 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         policy,
         spill_path,
         history_file,
+        session_tmp,
     } = req;
     let mut cmd = if cfg!(windows) {
         let mut c = tokio::process::Command::from(crate::exe::command("powershell"));
@@ -471,7 +473,7 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         };
         recipe.guard(&mut launch)?;
     } else if !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access") {
-        guard_workspace_write(&mut launch, workspace, history_file);
+        guard_workspace_write(&mut launch, root, workspace, history_file, session_tmp);
     }
 
     #[cfg(unix)]
@@ -533,10 +535,18 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
 }
 
 /// Apply kernel-enforced workspace-write confinement (`bwrap` on Linux,
-/// `sandbox-exec` on macOS) so writes outside `workspace` (and optional
-/// `history_file` for `$GEN_HISTORY_FILE`) are denied by the OS kernel.
-/// Gracefully falls back only when no working OS sandbox binary is available.
-fn guard_workspace_write(launch: &mut Launch, workspace: &Path, history_file: Option<&Path>) {
+/// `sandbox-exec` on macOS) so writes outside `workspace`, its resolved git
+/// worktree metadata, the dedicated `$GEN_HISTORY_FILE` context directory,
+/// per-session scratch tmp, and existing user toolchain caches are denied by
+/// the OS kernel. Gracefully falls back only when no working OS sandbox binary
+/// is available.
+fn guard_workspace_write(
+    launch: &mut Launch,
+    root: &Root,
+    workspace: &Path,
+    history_file: Option<&Path>,
+    session_tmp: Option<&Path>,
+) {
     #[cfg(target_os = "linux")]
     {
         if !bwrap_workspace_supported() {
@@ -554,20 +564,36 @@ fn guard_workspace_write(launch: &mut Launch, workspace: &Path, history_file: Op
             "/dev".into(),
             "--proc".into(),
             "/proc".into(),
-            "--tmpfs".into(),
-            "/tmp".into(),
-            "--bind".into(),
-            ws.clone().into(),
-            ws.into(),
         ];
-        if let Some(hist) = history_file {
-            if hist.exists() {
-                let h = std::fs::canonicalize(hist).unwrap_or_else(|_| hist.to_path_buf());
-                prefix.extend(["--bind".into(), h.clone().into(), h.into()]);
+        if let Some(tmp) = session_tmp.filter(|p| p.is_dir()) {
+            let t = std::fs::canonicalize(tmp).unwrap_or_else(|_| tmp.to_path_buf());
+            prefix.extend(["--bind".into(), t.clone().into(), "/tmp".into()]);
+            if Path::new("/var/tmp").is_dir() {
+                prefix.extend(["--bind".into(), t.into(), "/var/tmp".into()]);
+            }
+        } else {
+            prefix.extend(["--tmpfs".into(), "/tmp".into()]);
+            if Path::new("/var/tmp").is_dir() {
+                prefix.extend(["--tmpfs".into(), "/var/tmp".into()]);
             }
         }
+        let mut rw_dirs: Vec<PathBuf> = vec![ws.clone()];
+        rw_dirs.extend(resolve_git_worktree_dirs(&ws));
+        rw_dirs.extend(toolchain_cache_dirs(root));
+        if let Some(hist) = history_file {
+            if let Some(ctx_dir) = editable_history_dir(hist) {
+                rw_dirs.push(ctx_dir);
+            } else if hist.exists() {
+                let h = std::fs::canonicalize(hist).unwrap_or_else(|_| hist.to_path_buf());
+                rw_dirs.push(h);
+            }
+        }
+        dedup_paths(&mut rw_dirs);
+        for dir in rw_dirs {
+            prefix.extend(["--bind".into(), dir.clone().into(), dir.into()]);
+        }
         prefix.extend(["--die-with-parent".into(), "--".into()]);
-        wrap_launch_command(launch, &bwrap, &prefix, Some("/tmp"));
+        wrap_launch_command(launch, &bwrap, &prefix, Some(Path::new("/tmp")));
     }
 
     #[cfg(target_os = "macos")]
@@ -575,36 +601,73 @@ fn guard_workspace_write(launch: &mut Launch, workspace: &Path, history_file: Op
         let Some(sb) = crate::exe::find("sandbox-exec") else {
             return;
         };
-        let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        let mut extra = String::new();
+        let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut rw_dirs: Vec<PathBuf> = vec![ws_canon.clone()];
+        if workspace != ws_canon {
+            rw_dirs.push(workspace.to_path_buf());
+        }
+        rw_dirs.extend(resolve_git_worktree_dirs(&ws_canon));
+        rw_dirs.extend(toolchain_cache_dirs(root));
+
+        let mut tmp_override: Option<PathBuf> = None;
+        if let Some(tmp) = session_tmp.filter(|p| p.is_dir()) {
+            let t = std::fs::canonicalize(tmp).unwrap_or_else(|_| tmp.to_path_buf());
+            rw_dirs.push(t.clone());
+            if tmp != t {
+                rw_dirs.push(tmp.to_path_buf());
+            }
+            tmp_override = Some(t);
+        } else {
+            rw_dirs.push(PathBuf::from("/tmp"));
+            rw_dirs.push(PathBuf::from("/private/tmp"));
+        }
+
+        let mut rw_files: Vec<PathBuf> = Vec::new();
         if let Some(hist) = history_file {
-            let h = std::fs::canonicalize(hist).unwrap_or_else(|_| hist.to_path_buf());
-            extra.push_str(&format!(
+            if let Some(ctx_dir) = editable_history_dir(hist) {
+                rw_dirs.push(ctx_dir);
+            } else {
+                let h = std::fs::canonicalize(hist).unwrap_or_else(|_| hist.to_path_buf());
+                rw_files.push(h);
+            }
+        }
+        dedup_paths(&mut rw_dirs);
+        dedup_paths(&mut rw_files);
+
+        let mut allow = String::new();
+        for dir in &rw_dirs {
+            allow.push_str(&format!(
+                "  (subpath \"{}\")\n",
+                sbpl_escape(&dir.to_string_lossy())
+            ));
+        }
+        for file in &rw_files {
+            allow.push_str(&format!(
                 "  (literal \"{}\")\n",
-                sbpl_escape(&h.to_string_lossy())
+                sbpl_escape(&file.to_string_lossy())
             ));
         }
         let profile = format!(
             concat!(
                 "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n",
-                "  (subpath \"{}\")\n",
-                "  (subpath \"/tmp\")\n",
-                "  (subpath \"/private/tmp\")\n",
-                "  (subpath \"/var/folders\")\n",
-                "  (subpath \"/private/var/folders\")\n",
                 "  (literal \"/dev/null\")\n",
+                "  (literal \"/dev/zero\")\n",
                 "  (literal \"/dev/tty\")\n",
+                "  (literal \"/dev/stdout\")\n",
+                "  (literal \"/dev/stderr\")\n",
+                "  (literal \"/dev/ptmx\")\n",
+                "  (subpath \"/dev/fd\")\n",
+                "  (regex #\"^/dev/ttys[0-9]+$\")\n",
                 "{})\n"
             ),
-            sbpl_escape(&ws.to_string_lossy()),
-            extra
+            allow
         );
         if let Ok(tmp) = tempfile::NamedTempFile::new() {
             let path = tmp.path().to_path_buf();
             if crate::private::write(&path, profile.as_bytes()).is_ok() {
                 let prefix: Vec<std::ffi::OsString> =
                     vec!["-f".into(), path.into_os_string(), "--".into()];
-                wrap_launch_command(launch, &sb, &prefix, None);
+                wrap_launch_command(launch, &sb, &prefix, tmp_override.as_deref());
                 launch.cleanup.files.push(tmp.into_temp_path());
             }
         }
@@ -612,8 +675,96 @@ fn guard_workspace_write(launch: &mut Launch, workspace: &Path, history_file: Op
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (launch, workspace, history_file);
+        let _ = (launch, root, workspace, history_file, session_tmp);
     }
+}
+
+/// Return the dedicated parent directory for `$GEN_HISTORY_FILE` when it is
+/// isolated from the immutable `audit_transcript.jsonl` log, so atomic editors
+/// (`sed -i`, temp-file + `mv`, `os.replace`) succeed without touching the audit log.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn editable_history_dir(hist: &Path) -> Option<PathBuf> {
+    let parent = hist.parent()?;
+    if !parent.is_dir() {
+        return None;
+    }
+    if parent.join("audit_transcript.jsonl").exists() {
+        return None;
+    }
+    Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+}
+
+/// If `workspace/.git` is a git-worktree pointer file (`gitdir: ...`), return the
+/// canonicalized worktree gitdir and its `commondir` (if any) so `git add`,
+/// `git commit`, and index updates work inside git worktrees.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_git_worktree_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let dot_git = workspace.join(".git");
+    if !dot_git.is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(&dot_git) else {
+        return Vec::new();
+    };
+    let Some(rest) = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+    else {
+        return Vec::new();
+    };
+    let gitdir_raw = PathBuf::from(rest.trim());
+    let gitdir = if gitdir_raw.is_absolute() {
+        gitdir_raw
+    } else {
+        workspace.join(gitdir_raw)
+    };
+    let Ok(gitdir_canon) = std::fs::canonicalize(&gitdir) else {
+        return Vec::new();
+    };
+    let mut out = vec![gitdir_canon.clone()];
+    let common_file = gitdir_canon.join("commondir");
+    if let Ok(common_raw) = std::fs::read_to_string(&common_file) {
+        let common_rel = common_raw.trim();
+        if !common_rel.is_empty() {
+            let common_path = if Path::new(common_rel).is_absolute() {
+                PathBuf::from(common_rel)
+            } else {
+                gitdir_canon.join(common_rel)
+            };
+            if let Ok(common_canon) = std::fs::canonicalize(&common_path) {
+                out.push(common_canon);
+            }
+        }
+    }
+    out
+}
+
+/// Return existing standard developer toolchain & package cache directories so
+/// `cargo`, `go`, `npm`/`pnpm`, `uv`/`pip`, and `clang` work inside the
+/// workspace-write sandbox without exposing `$HOME`, credentials, or sibling repos.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn toolchain_cache_dirs(root: &Root) -> Vec<PathBuf> {
+    let home = root.home();
+    [
+        ".cache",
+        ".cargo",
+        "go/pkg",
+        ".npm",
+        ".pnpm-store",
+        ".local/share/uv",
+        "Library/Caches",
+    ]
+    .into_iter()
+    .map(|rel| home.join(rel))
+    .filter(|p| p.is_dir())
+    .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+    .collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dedup_paths(paths: &mut Vec<PathBuf>) {
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| seen.insert(p.clone()));
 }
 
 #[cfg(target_os = "linux")]
@@ -657,7 +808,7 @@ fn wrap_launch_command(
     launch: &mut Launch,
     wrapper: &Path,
     prefix: &[std::ffi::OsString],
-    tmpdir_override: Option<&str>,
+    tmpdir_override: Option<&Path>,
 ) {
     let (program, args, cwd, envs) = {
         let s = launch.command.as_std();
