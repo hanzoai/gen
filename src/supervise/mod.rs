@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::backend::{Backend, Launch, Spec};
 use crate::control::{self, Act, Command};
-use crate::event::Status;
+use crate::event::{harness_profile_payload, Kind, ProfilePhase, Status};
 use crate::session::SessionClient;
 use crate::stream::{cut, how, run_stream_into, spawn, Outcome};
 
@@ -447,10 +447,24 @@ pub(crate) async fn supervise_opts(
                 if said.as_deref().is_some_and(context_overflow) {
                     if continuations < MAX_CONTINUATIONS && acc.backend_session.is_some() {
                         continuations += 1;
+                        acc.compactions += 1;
                         crate::warn(&format!(
                             "{} hit context/token limit; auto-continuing ({continuations}/{MAX_CONTINUATIONS})",
                             backend.label()
                         ));
+                        if let (Some(c), Some(id)) = (&client, &session_id) {
+                            let status = backend.profile_status(
+                                spec.profile,
+                                &spec.effective_sandbox_mode(),
+                            );
+                            let _ = c
+                                .event(
+                                    id,
+                                    Kind::Status,
+                                    harness_profile_payload(ProfilePhase::Compaction, &status),
+                                )
+                                .await;
+                        }
                         spec.resume = acc.backend_session.clone();
                         spec.task = Some(CONTINUE_COMPACT.to_string());
                         spec.preset_session = None;

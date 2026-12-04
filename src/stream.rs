@@ -34,6 +34,8 @@ pub(crate) struct Outcome {
     /// Cleaned tail of stderr from a failed headless turn, used when the backend
     /// exited non-zero without emitting a structured error event.
     pub stderr_tail: Option<String>,
+    /// Number of context-overflow compaction continuations triggered during the run.
+    pub compactions: u32,
 }
 
 /// How a finished process ended, when not cleanly.

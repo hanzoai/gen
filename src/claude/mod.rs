@@ -50,6 +50,7 @@ impl Backend for Claude {
     }
 
     fn build(&self, spec: &Spec) -> Result<Launch> {
+        super::backend::reject_minimal_for_external(self.label(), spec.profile)?;
         let mut cmd = tokio::process::Command::from(crate::exe::command(
             crate::exe::find_for_root(&spec.root, "claude").unwrap_or_else(|| "claude".into()),
         ));

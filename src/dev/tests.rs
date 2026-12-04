@@ -22,6 +22,7 @@ fn spec(mode: Mode, api: &str) -> Spec {
         root: crate::root::scratch(),
         sandbox: None,
         skip_git_repo_check: false,
+        profile: crate::contract::HarnessProfile::Structured,
     }
 }
 
@@ -652,4 +653,31 @@ fn per_run_sandbox_uses_flag_on_exec_and_config_override_on_exec_resume() {
     let wargs = argv(&Agent::DEV.build(&ww).unwrap());
     let wpos = wargs.iter().position(|a| a == "--sandbox").expect("--sandbox present");
     assert_eq!(wargs.get(wpos + 1).map(String::as_str), Some("danger-full-access"));
+}
+
+#[test]
+fn external_codex_and_dev_subprocesses_reject_minimal_and_report_external_unverified() {
+    use crate::contract::{HarnessProfile, HarnessVerificationStatus};
+    for agent in [Agent::DEV, Agent::CODEX, Agent::INTERPRETER] {
+        let mut s = spec(Mode::Headless, "https://api.hanzo.ai");
+        s.mcp = None; // Even without MCP, external subprocesses cannot verify minimal.
+        s.profile = HarnessProfile::Minimal;
+        let err = agent
+            .build(&s)
+            .err()
+            .expect("external subprocess must reject --profile minimal");
+        assert!(err.to_string().contains("--profile minimal"), "{}: {err}", agent.label());
+
+        let status = agent.profile_status(HarnessProfile::Structured, "workspace-write");
+        assert_eq!(status.verification_status, HarnessVerificationStatus::ExternalUnverified);
+        assert!(!status.verified_minimal);
+        assert!(status.validate().passed);
+
+        let adaptive = agent.profile_status(HarnessProfile::Adaptive, "workspace-write");
+        assert_eq!(adaptive.verification_status, HarnessVerificationStatus::ExternalUnverified);
+        assert!(!adaptive.verified_minimal);
+        assert_eq!(adaptive.effective_profile, HarnessProfile::Structured);
+        assert!(adaptive.fallback_reason.as_deref().is_some_and(|r| !r.is_empty()));
+        assert!(adaptive.validate().passed);
+    }
 }

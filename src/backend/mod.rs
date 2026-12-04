@@ -376,6 +376,8 @@ pub struct Spec {
     pub sandbox: Option<String>,
     /// Explicitly pass `--skip-git-repo-check` on backends that require a git repo by default.
     pub skip_git_repo_check: bool,
+    /// Requested harness execution profile (`structured` by default).
+    pub profile: crate::contract::HarnessProfile,
 }
 
 impl Spec {
@@ -387,6 +389,65 @@ impl Spec {
     pub fn cloud(&self) -> Option<&Remote> {
         self.remote.as_ref().filter(|_| self.routing.hanzo())
     }
+
+    /// Human-readable effective sandbox mode string for profile status reporting.
+    pub fn effective_sandbox_mode(&self) -> String {
+        effective_sandbox_mode(self.approval, self.sandbox.as_deref())
+    }
+}
+
+/// Resolve the effective sandbox mode string from approval and explicit sandbox override.
+pub fn effective_sandbox_mode(approval: Approval, sandbox: Option<&str>) -> String {
+    if let Some(s) = sandbox.map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    match approval {
+        Approval::Ask => "ask".to_string(),
+        Approval::Auto => "workspace-write".to_string(),
+        Approval::Bypass => "danger-full-access".to_string(),
+    }
+}
+
+/// Fail-closed guard for external subprocess / ACP / Codex / Claude backends:
+/// reject an explicit `--profile minimal` request rather than silently falling back
+/// or falsely labeling an external binary as minimal.
+pub fn reject_minimal_for_external(
+    backend_label: &str,
+    profile: crate::contract::HarnessProfile,
+) -> Result<()> {
+    if profile == crate::contract::HarnessProfile::Minimal {
+        anyhow::bail!(
+            "backend '{backend_label}' cannot satisfy --profile minimal: external harness \
+             built-in tools are unverified and cannot guarantee model_facing_tool_count == 1 \
+             (use the native minimal harness or pass --profile adaptive|structured)"
+        );
+    }
+    Ok(())
+}
+
+/// Build an explicit `external-unverified` [`crate::contract::HarnessProfileStatus`] for
+/// any external subprocess backend. Never infers minimal from MCP configuration.
+pub fn external_profile_status(
+    backend_label: &str,
+    requested: crate::contract::HarnessProfile,
+    sandbox_mode: &str,
+) -> crate::contract::HarnessProfileStatus {
+    let fallback_reason = match requested {
+        crate::contract::HarnessProfile::Adaptive => Some(format!(
+            "external harness '{backend_label}' does not expose a verifiable native minimal \
+             tool manifest; explicitly falling back to structured (external-unverified)"
+        )),
+        crate::contract::HarnessProfile::Minimal => Some(format!(
+            "external harness '{backend_label}' cannot guarantee model_facing_tool_count == 1"
+        )),
+        crate::contract::HarnessProfile::Structured => None,
+    };
+    crate::contract::HarnessProfileStatus::external_unverified(
+        requested,
+        backend_label,
+        sandbox_mode,
+        fallback_reason,
+    )
 }
 
 /// A ready-to-spawn command plus temp files that must outlive the child (e.g. a
@@ -420,6 +481,18 @@ pub trait Backend: Send + Sync {
     /// Build the invocation for `spec`. Sets program, args, env and cwd; the
     /// caller decides stdio (piped for headless, inherited for interactive).
     fn build(&self, spec: &Spec) -> Result<Launch>;
+
+    /// Report the verifiable harness profile status for this backend under the
+    /// requested profile and sandbox mode. External subprocess backends MUST
+    /// report `external-unverified` and `verified_minimal: false` — never
+    /// inferring minimal from MCP configuration.
+    fn profile_status(
+        &self,
+        requested: crate::contract::HarnessProfile,
+        sandbox_mode: &str,
+    ) -> crate::contract::HarnessProfileStatus {
+        external_profile_status(self.label(), requested, sandbox_mode)
+    }
 
     /// Map one line of the backend's structured stream (stdout in headless mode,
     /// or a transcript line in interactive mode) into zero or more events.

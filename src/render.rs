@@ -183,6 +183,7 @@ mod tests {
             theme: None,
             model: None,
             effort: None,
+            profile: None,
             passthrough: vec![],
             root: crate::root::scratch(),
         };
@@ -237,6 +238,7 @@ mod tests {
             theme: None,
             model: None,
             effort: Some(crate::reasoning::ReasoningEffort::XHigh),
+            profile: None,
             passthrough: vec![],
             root: crate::root::scratch(),
         };

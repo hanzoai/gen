@@ -111,6 +111,15 @@ pub struct Args {
     )]
     pub effort: Option<crate::reasoning::ReasoningEffort>,
 
+    /// Harness execution profile: structured (default) | minimal | adaptive
+    #[arg(
+        long,
+        env = "HANZO_GEN_PROFILE",
+        value_name = "PROFILE",
+        value_parser = crate::contract::parse_cli_profile
+    )]
+    pub profile: Option<crate::contract::HarnessProfile>,
+
     /// The task to run headless. Omit it for an interactive session.
     #[arg(value_name = "TASK")]
     pub positional: Option<String>,
@@ -211,6 +220,7 @@ impl Args {
             theme: self.theme,
             model: self.model,
             effort: self.effort,
+            profile: self.profile,
             task,
             passthrough: self.passthrough,
             root,
@@ -323,5 +333,28 @@ mod tests {
             .unwrap();
         assert_eq!(alias.effort, Some(ReasoningEffort::XHigh));
         assert!(parse(&["gen", "--effort", "extreme"]).is_err());
+    }
+
+    #[test]
+    fn profile_flag_parses_all_modes_and_keeps_default_unset() {
+        use crate::contract::HarnessProfile;
+        let default_opts = parse(&["gen"])
+            .unwrap()
+            .into_options(crate::root::scratch())
+            .unwrap();
+        assert_eq!(default_opts.profile, None);
+
+        for (raw, want) in [
+            ("minimal", HarnessProfile::Minimal),
+            ("adaptive", HarnessProfile::Adaptive),
+            ("structured", HarnessProfile::Structured),
+        ] {
+            let o = parse(&["gen", "--profile", raw])
+                .unwrap()
+                .into_options(crate::root::scratch())
+                .unwrap();
+            assert_eq!(o.profile, Some(want), "--profile {raw}");
+        }
+        assert!(parse(&["gen", "--profile", "turbo"]).is_err());
     }
 }

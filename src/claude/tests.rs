@@ -22,6 +22,7 @@ fn spec(mode: Mode) -> Spec {
         root: crate::root::scratch(),
         sandbox: None,
         skip_git_repo_check: false,
+        profile: crate::contract::HarnessProfile::Structured,
     }
 }
 
@@ -784,4 +785,28 @@ fn expanded_reasoning_effort_levels_reach_claude() {
         assert!(argv(&l).windows(2).any(|w| w == ["--effort", wire]), "{effort:?}");
         assert_eq!(env_of(&l).get("CLAUDE_CODE_EFFORT_LEVEL").map(String::as_str), Some(wire));
     }
+}
+
+#[test]
+fn claude_rejects_explicit_minimal_and_reports_external_unverified() {
+    use crate::contract::{HarnessProfile, HarnessVerificationStatus};
+    let mut s = spec(Mode::Headless);
+    s.mcp = None; // MCP off still leaves Claude's built-in tools present.
+    s.profile = HarnessProfile::Minimal;
+    let err = Claude
+        .build(&s)
+        .err()
+        .expect("Claude backend must reject --profile minimal");
+    assert!(err.to_string().contains("--profile minimal"), "{err}");
+
+    let status = Claude.profile_status(HarnessProfile::Structured, "workspace-write");
+    assert_eq!(status.verification_status, HarnessVerificationStatus::ExternalUnverified);
+    assert!(!status.verified_minimal);
+    assert!(status.validate().passed);
+
+    let adaptive = Claude.profile_status(HarnessProfile::Adaptive, "workspace-write");
+    assert_eq!(adaptive.verification_status, HarnessVerificationStatus::ExternalUnverified);
+    assert!(!adaptive.verified_minimal);
+    assert!(adaptive.fallback_reason.as_deref().is_some_and(|r| !r.is_empty()));
+    assert!(adaptive.validate().passed);
 }

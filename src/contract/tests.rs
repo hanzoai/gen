@@ -349,3 +349,100 @@ fn evidence_record_rejects_non_finite_metrics() {
     );
     assert!(err_inf.is_err());
 }
+
+#[test]
+fn harness_profile_status_wire_contract_and_invariants() {
+    assert_eq!(HarnessProfile::default(), HarnessProfile::Structured);
+    assert_eq!(serde_json::to_string(&HarnessProfile::Minimal).unwrap(), r#""minimal""#);
+    assert_eq!(serde_json::to_string(&HarnessProfile::Adaptive).unwrap(), r#""adaptive""#);
+    assert_eq!(serde_json::to_string(&HarnessProfile::Structured).unwrap(), r#""structured""#);
+    assert_eq!(
+        serde_json::to_string(&HarnessVerificationStatus::VerifiedMinimal).unwrap(),
+        r#""verified-minimal""#
+    );
+    assert_eq!(
+        serde_json::to_string(&HarnessVerificationStatus::Structured).unwrap(),
+        r#""structured""#
+    );
+    assert_eq!(
+        serde_json::to_string(&HarnessVerificationStatus::ExternalUnverified).unwrap(),
+        r#""external-unverified""#
+    );
+
+    let single_shell = json!([{
+        "type": "function",
+        "function": { "name": "shell", "parameters": { "type": "object" } }
+    }]);
+    let status = HarnessProfileStatus::from_serialized_native_tools(
+        HarnessProfile::Minimal,
+        &single_shell,
+        "hanzo-native-minimal",
+        "workspace-write",
+        None,
+    );
+    assert!(status.verified_minimal);
+    assert_eq!(status.verification_status, HarnessVerificationStatus::VerifiedMinimal);
+    assert_eq!(status.effective_profile, HarnessProfile::Minimal);
+    assert_eq!(status.model_facing_tool_count, 1);
+    assert_eq!(status.tool_names, vec!["shell"]);
+    assert!(status.tool_schema_bytes > 0);
+    assert!(status.validate().passed);
+
+    // Exact shared JSON field names for hanzoai/gen, hanzoai/dev, and hanzod.
+    let wire = serde_json::to_value(&status).unwrap();
+    for key in [
+        "requested_profile",
+        "effective_profile",
+        "model_facing_tool_count",
+        "tool_names",
+        "tool_schema_bytes",
+        "verified_minimal",
+        "verification_status",
+        "provider",
+        "sandbox_mode",
+        "fallback_reason",
+    ] {
+        assert!(wire.get(key).is_some(), "missing shared wire key '{key}': {wire}");
+    }
+    let decoded: HarnessProfileStatus = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded, status);
+
+    // Multiple tools MUST NOT verify as minimal.
+    let multi = json!([
+        { "type": "function", "function": { "name": "shell" } },
+        { "type": "function", "function": { "name": "file_edit" } }
+    ]);
+    let multi_status = HarnessProfileStatus::from_serialized_native_tools(
+        HarnessProfile::Structured,
+        &multi,
+        "hanzo-native",
+        "workspace-write",
+        None,
+    );
+    assert!(!multi_status.verified_minimal);
+    assert_eq!(multi_status.verification_status, HarnessVerificationStatus::Structured);
+    assert_eq!(multi_status.model_facing_tool_count, 2);
+    assert!(multi_status.validate().passed);
+
+    // External unverified status NEVER claims verified_minimal.
+    let ext = HarnessProfileStatus::external_unverified(
+        HarnessProfile::Adaptive,
+        "claude",
+        "workspace-write",
+        Some("external harness does not expose verifiable native minimal mode".to_string()),
+    );
+    assert!(!ext.verified_minimal);
+    assert_eq!(ext.verification_status, HarnessVerificationStatus::ExternalUnverified);
+    assert_eq!(ext.effective_profile, HarnessProfile::Structured);
+    assert!(ext.validate().passed);
+
+    // Silent fallback (no fallback_reason) fails invariant validation.
+    let mut silent = ext.clone();
+    silent.fallback_reason = None;
+    assert!(!silent.validate().passed);
+
+    // Forged verified_minimal on external harness fails invariant validation.
+    let mut forged = ext;
+    forged.verified_minimal = true;
+    assert!(!forged.validate().passed);
+}
