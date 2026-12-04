@@ -470,6 +470,8 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
             root: root.clone(),
         };
         recipe.guard(&mut launch)?;
+    } else if !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access") {
+        guard_workspace_write(&mut launch, workspace, history_file);
     }
 
     #[cfg(unix)]
@@ -528,4 +530,172 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
             raw_bytes: 0,
         }),
     }
+}
+
+/// Apply kernel-enforced workspace-write confinement (`bwrap` on Linux,
+/// `sandbox-exec` on macOS) so writes outside `workspace` (and optional
+/// `history_file` for `$GEN_HISTORY_FILE`) are denied by the OS kernel.
+/// Gracefully falls back only when no working OS sandbox binary is available.
+fn guard_workspace_write(launch: &mut Launch, workspace: &Path, history_file: Option<&Path>) {
+    #[cfg(target_os = "linux")]
+    {
+        if !bwrap_workspace_supported() {
+            return;
+        }
+        let Some(bwrap) = crate::exe::find("bwrap") else {
+            return;
+        };
+        let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut prefix: Vec<std::ffi::OsString> = vec![
+            "--ro-bind".into(),
+            "/".into(),
+            "/".into(),
+            "--dev".into(),
+            "/dev".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--tmpfs".into(),
+            "/tmp".into(),
+            "--bind".into(),
+            ws.clone().into(),
+            ws.into(),
+        ];
+        if let Some(hist) = history_file {
+            if hist.exists() {
+                let h = std::fs::canonicalize(hist).unwrap_or_else(|_| hist.to_path_buf());
+                prefix.extend(["--bind".into(), h.clone().into(), h.into()]);
+            }
+        }
+        prefix.extend(["--die-with-parent".into(), "--".into()]);
+        wrap_launch_command(launch, &bwrap, &prefix, Some("/tmp"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Some(sb) = crate::exe::find("sandbox-exec") else {
+            return;
+        };
+        let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut extra = String::new();
+        if let Some(hist) = history_file {
+            let h = std::fs::canonicalize(hist).unwrap_or_else(|_| hist.to_path_buf());
+            extra.push_str(&format!(
+                "  (literal \"{}\")\n",
+                sbpl_escape(&h.to_string_lossy())
+            ));
+        }
+        let profile = format!(
+            concat!(
+                "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n",
+                "  (subpath \"{}\")\n",
+                "  (subpath \"/tmp\")\n",
+                "  (subpath \"/private/tmp\")\n",
+                "  (subpath \"/var/folders\")\n",
+                "  (subpath \"/private/var/folders\")\n",
+                "  (literal \"/dev/null\")\n",
+                "  (literal \"/dev/tty\")\n",
+                "{})\n"
+            ),
+            sbpl_escape(&ws.to_string_lossy()),
+            extra
+        );
+        if let Ok(tmp) = tempfile::NamedTempFile::new() {
+            let path = tmp.path().to_path_buf();
+            if crate::private::write(&path, profile.as_bytes()).is_ok() {
+                let prefix: Vec<std::ffi::OsString> =
+                    vec!["-f".into(), path.into_os_string(), "--".into()];
+                wrap_launch_command(launch, &sb, &prefix, None);
+                launch.cleanup.files.push(tmp.into_temp_path());
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (launch, workspace, history_file);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bwrap_workspace_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let Some(bwrap) = crate::exe::find("bwrap") else {
+            return false;
+        };
+        let probe = crate::exe::find("true").unwrap_or_else(|| PathBuf::from("/bin/true"));
+        crate::exe::command(&bwrap)
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--die-with-parent",
+                "--",
+            ])
+            .arg(probe)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn sbpl_escape(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wrap_launch_command(
+    launch: &mut Launch,
+    wrapper: &Path,
+    prefix: &[std::ffi::OsString],
+    tmpdir_override: Option<&str>,
+) {
+    let (program, args, cwd, envs) = {
+        let s = launch.command.as_std();
+        (
+            s.get_program().to_os_string(),
+            s.get_args().map(|a| a.to_os_string()).collect::<Vec<_>>(),
+            s.get_current_dir().map(Path::to_path_buf),
+            s.get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut next: tokio::process::Command = crate::exe::command(wrapper).into();
+    {
+        let s = next.as_std_mut();
+        s.args(prefix);
+        s.arg(program);
+        s.args(args);
+        if let Some(dir) = cwd {
+            s.current_dir(dir);
+        }
+        for (k, v) in envs {
+            match v {
+                Some(val) => {
+                    s.env(k, val);
+                }
+                None => {
+                    s.env_remove(k);
+                }
+            }
+        }
+        if let Some(tmp) = tmpdir_override {
+            s.env("TMPDIR", tmp);
+        }
+    }
+    next.stdin(std::process::Stdio::null());
+    next.stdout(std::process::Stdio::piped());
+    next.stderr(std::process::Stdio::piped());
+    next.kill_on_drop(true);
+    launch.command = next;
 }

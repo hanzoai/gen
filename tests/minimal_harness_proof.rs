@@ -355,3 +355,276 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     // Verify HOME stayed 100% untouched.
     assert_eq!(std::fs::read_dir(empty_home.path()).unwrap().count(), 0);
 }
+
+
+struct StatusCaptureServer {
+    base_url: String,
+    hits: Arc<Mutex<usize>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl StatusCaptureServer {
+    async fn start(responses: Vec<(u16, Value)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(0usize));
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let hits_c = Arc::clone(&hits);
+        let q_c = Arc::clone(&queue);
+
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits_c = Arc::clone(&hits_c);
+                let q_c = Arc::clone(&q_c);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut head_end = None;
+                    let mut clen = 0usize;
+                    while let Ok(n) = stream.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if head_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                head_end = Some(pos + 4);
+                                for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            clen = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(s) = head_end {
+                            if buf.len() >= s + clen {
+                                break;
+                            }
+                        }
+                    }
+                    *hits_c.lock().unwrap() += 1;
+                    let (code, body) = q_c.lock().unwrap().pop_front().unwrap_or_else(|| {
+                        (
+                            200,
+                            json!({ "choices": [{ "message": { "role": "assistant", "content": "ok" } }] }),
+                        )
+                    });
+                    let s = body.to_string();
+                    let reason = match code {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        502 => "Bad Gateway",
+                        503 => "Service Unavailable",
+                        _ => "Error",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                        s.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                });
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            hits,
+            _task: task,
+        }
+    }
+
+    fn hits(&self) -> usize {
+        *self.hits.lock().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn minimal_retries_transient_502_503_and_does_not_retry_401() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let root = Root::at(root_dir.path());
+
+    // 1. Transient 502 then 503 recover cleanly on attempt 3.
+    let retry_srv = StatusCaptureServer::start(vec![
+        (502, json!({ "error": "bad gateway" })),
+        (503, json!({ "error": "upstream overloaded" })),
+        (
+            200,
+            json!({
+                "choices": [{ "message": { "role": "assistant", "content": "recovered-after-502-503" } }],
+                "usage": { "prompt_tokens": 200, "completion_tokens": 12, "prompt_tokens_details": { "cached_tokens": 96 } }
+            }),
+        ),
+    ])
+    .await;
+    let routing_ok = Route::Via(Routing::Gateway {
+        api: retry_srv.base_url.clone(),
+        token: "tok".into(),
+        org: None,
+        model: "enso-ultra".into(),
+        small_fast_model: "enso-flash".into(),
+        context_window: 1_000_000,
+    });
+    let res = run_native_minimal_turn(MinimalTurnParams {
+        root: &root,
+        cwd: ws.path(),
+        prompt: "ping",
+        instructions: None,
+        routing: &routing_ok,
+        model: "enso-ultra",
+        effort: None,
+        requested_profile: HarnessProfile::Minimal,
+        resume_session_id: None,
+        policy: MinimalPolicy::default(),
+        cloud: None,
+        cancel: None,
+    })
+    .await
+    .unwrap();
+    assert!(res.ok);
+    assert_eq!(res.text.as_deref(), Some("recovered-after-502-503"));
+    assert_eq!(retry_srv.hits(), 3, "expected 2 transient retries + 1 success");
+
+    // 2. Non-retryable 401 fails immediately on attempt 1 (zero retries).
+    let auth_srv = StatusCaptureServer::start(vec![(401, json!({ "error": "unauthorized" }))]).await;
+    let routing_401 = Route::Via(Routing::Gateway {
+        api: auth_srv.base_url.clone(),
+        token: "bad-tok".into(),
+        org: None,
+        model: "enso-ultra".into(),
+        small_fast_model: "enso-flash".into(),
+        context_window: 1_000_000,
+    });
+    let err = run_native_minimal_turn(MinimalTurnParams {
+        root: &root,
+        cwd: ws.path(),
+        prompt: "ping",
+        instructions: None,
+        routing: &routing_401,
+        model: "enso-ultra",
+        effort: None,
+        requested_profile: HarnessProfile::Minimal,
+        resume_session_id: None,
+        policy: MinimalPolicy::default(),
+        cloud: None,
+        cancel: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("401"), "{err}");
+    assert_eq!(auth_srv.hits(), 1, "401 must never be retried");
+
+    // 3. `[meter]` includes `cached=<N>` when cached prompt tokens > 0, omits when 0.
+    let with_cache = hanzo_gen::embedded::minimal::format_live_meter(1, 200, 12, 96, 1000, 10000, 3);
+    assert_eq!(with_cache, "[meter] turn=1 in=200 out=12 cached=96 ctx=10% elapsed=3s");
+    let no_cache = hanzo_gen::embedded::minimal::format_live_meter(1, 200, 12, 0, 1000, 10000, 3);
+    assert_eq!(no_cache, "[meter] turn=1 in=200 out=12 ctx=10% elapsed=3s");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_write_os_sandbox_blocks_outside_writes_while_allowing_workspace_writes() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let ws = parent.path().join("ws");
+    let outside = parent.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let escaped = outside.join("escaped.txt");
+    let root = Root::at(root_dir.path());
+
+    let escape_cmd = format!("echo ESCAPED > '{}'", escaped.display());
+    let server = WireCaptureServer::start(vec![
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_inside",
+                            "type": "function",
+                            "function": {
+                                "name": "shell",
+                                "arguments": r#"{"command":"echo INSIDE_OK > inside.txt"}"#
+                            }
+                        },
+                        {
+                            "id": "call_outside",
+                            "type": "function",
+                            "function": {
+                                "name": "shell",
+                                "arguments": json!({ "command": escape_cmd }).to_string()
+                            }
+                        }
+                    ]
+                }
+            }],
+            "usage": { "prompt_tokens": 180, "completion_tokens": 30, "prompt_tokens_details": { "cached_tokens": 110 } }
+        }),
+        json!({
+            "choices": [{ "message": { "role": "assistant", "content": "sandbox-checked" } }],
+            "usage": { "prompt_tokens": 210, "completion_tokens": 10 }
+        }),
+    ])
+    .await;
+
+    let routing = Route::Via(Routing::Gateway {
+        api: server.base_url.clone(),
+        token: "tok".into(),
+        org: None,
+        model: "enso-ultra".into(),
+        small_fast_model: "enso-flash".into(),
+        context_window: 1_000_000,
+    });
+    let res = run_native_minimal_turn(MinimalTurnParams {
+        root: &root,
+        cwd: &ws,
+        prompt: "Test workspace write boundary",
+        instructions: None,
+        routing: &routing,
+        model: "enso-ultra",
+        effort: None,
+        requested_profile: HarnessProfile::Minimal,
+        resume_session_id: None,
+        policy: MinimalPolicy::default(),
+        cloud: None,
+        cancel: None,
+    })
+    .await
+    .unwrap();
+
+    assert!(res.ok);
+    assert_eq!(std::fs::read_to_string(ws.join("inside.txt")).unwrap().trim(), "INSIDE_OK");
+    // On Linux with `bwrap` or macOS with `sandbox-exec`, the out-of-workspace
+    // file MUST NOT exist on the host filesystem.
+    let has_os_sandbox = hanzo_gen::exe::find("bwrap").is_some()
+        || hanzo_gen::exe::find("sandbox-exec").is_some();
+    if has_os_sandbox {
+        assert!(
+            !escaped.exists(),
+            "OS workspace-write sandbox must prevent writes outside workspace: {}",
+            escaped.display()
+        );
+    }
+
+    // Verify `cached=110` appeared in the live `[meter]` on Turn 2.
+    let captured = server.requests();
+    let turn2_msgs = captured[1]["messages"].as_array().unwrap();
+    let tool_msg: Value = serde_json::from_str(
+        turn2_msgs
+            .iter()
+            .find(|m| m["tool_call_id"] == "call_inside")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let meter = tool_msg["meter"].as_str().unwrap();
+    assert!(
+        meter.contains("cached=110"),
+        "expected cached=110 in live meter, got: {meter}"
+    );
+}

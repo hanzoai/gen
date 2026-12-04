@@ -378,9 +378,20 @@ async fn local_hanzod_unix_socket_is_auto_discovered_and_session_client_speaks_z
     )
     .await;
 
-    // 1. Auto-discovery from loopback HTTP API finds `<root.data()>/hanzod.zap.sock`!
+    // 1. Auto-discovery from default hanzod loopback HTTP API finds `<root.data()>/hanzod.zap.sock`,
+    //    while explicit custom HTTP URLs (e.g. `http://127.0.0.1:19191`) are NEVER hijacked.
     let discovered = ZapAddr::discover(&root, "http://127.0.0.1:3690", None, None).unwrap();
     assert_eq!(discovered, Some(ZapAddr::Unix(sock_path.clone())));
+    assert_eq!(
+        ZapAddr::discover(&root, "http://127.0.0.1:19191", None, None).unwrap(),
+        None,
+        "explicit custom HTTP URL must not be hijacked to hanzod.zap.sock"
+    );
+    assert_eq!(
+        ZapAddr::discover(&root, "http://localhost:8080/v1", None, None).unwrap(),
+        None,
+        "explicit custom localhost port must not be hijacked to hanzod.zap.sock"
+    );
 
     let host = Arc::new(StaticHost::local("http://127.0.0.1:3690"));
     let mut req = EmbeddedTurnRequest::new(root.clone(), short_dir.path(), "Ping hanzod via ZAP");
