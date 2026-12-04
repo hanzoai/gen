@@ -360,9 +360,13 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         settings.effort.as_deref(),
     );
     opts.effort = effort;
+    let env_profile = std::env::var("HANZO_HARNESS_PROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HANZO_GEN_PROFILE").ok());
     let harness_profile = routing::resolve_profile(
         opts.profile,
-        std::env::var("HANZO_GEN_PROFILE").ok().as_deref(),
+        env_profile.as_deref(),
         settings.profile.as_deref(),
     )?;
     opts.profile = Some(harness_profile);
@@ -486,7 +490,14 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
                     "adaptive harness failed closed: selected provider has no usable credential"
                 );
             }
-            kind == BackendKind::Dev && mode == Mode::Headless && native_minimal_route_ok
+            let adaptive_model = match routing.via() {
+                Some(Routing::Gateway { model, .. }) => model.as_str(),
+                _ => opts.model.as_deref().unwrap_or(DEFAULT_MODEL),
+            };
+            kind == BackendKind::Dev
+                && mode == Mode::Headless
+                && native_minimal_route_ok
+                && HarnessProfile::select_for_model(adaptive_model) == HarnessProfile::Minimal
         }
         HarnessProfile::Structured => false,
     };

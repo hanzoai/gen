@@ -497,7 +497,9 @@ pub async fn run_embedded_turn(
                     "adaptive harness failed closed: offline or missing credential for selected provider"
                 );
             }
-            kind == BackendKind::Dev && native_minimal_route_ok
+            kind == BackendKind::Dev
+                && native_minimal_route_ok
+                && HarnessProfile::select_for_model(&model_id) == HarnessProfile::Minimal
         }
         HarnessProfile::Structured => false,
     };
