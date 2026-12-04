@@ -473,7 +473,7 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         };
         recipe.guard(&mut launch)?;
     } else if !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access") {
-        guard_workspace_write(&mut launch, workspace, history_file, session_tmp);
+        guard_workspace_write(&mut launch, root, workspace, history_file, session_tmp);
     }
 
     #[cfg(unix)]
@@ -542,6 +542,7 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
 /// is available.
 fn guard_workspace_write(
     launch: &mut Launch,
+    root: &Root,
     workspace: &Path,
     history_file: Option<&Path>,
     session_tmp: Option<&Path>,
@@ -578,7 +579,7 @@ fn guard_workspace_write(
         }
         let mut rw_dirs: Vec<PathBuf> = vec![ws.clone()];
         rw_dirs.extend(resolve_git_worktree_dirs(&ws));
-        rw_dirs.extend(toolchain_cache_dirs());
+        rw_dirs.extend(toolchain_cache_dirs(root));
         if let Some(hist) = history_file {
             if let Some(ctx_dir) = editable_history_dir(hist) {
                 rw_dirs.push(ctx_dir);
@@ -606,7 +607,7 @@ fn guard_workspace_write(
             rw_dirs.push(workspace.to_path_buf());
         }
         rw_dirs.extend(resolve_git_worktree_dirs(&ws_canon));
-        rw_dirs.extend(toolchain_cache_dirs());
+        rw_dirs.extend(toolchain_cache_dirs(root));
 
         let mut tmp_override: Option<PathBuf> = None;
         if let Some(tmp) = session_tmp.filter(|p| p.is_dir()) {
@@ -674,7 +675,7 @@ fn guard_workspace_write(
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (launch, workspace, history_file, session_tmp);
+        let _ = (launch, root, workspace, history_file, session_tmp);
     }
 }
 
@@ -742,40 +743,22 @@ fn resolve_git_worktree_dirs(workspace: &Path) -> Vec<PathBuf> {
 /// `cargo`, `go`, `npm`/`pnpm`, `uv`/`pip`, and `clang` work inside the
 /// workspace-write sandbox without exposing `$HOME`, credentials, or sibling repos.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn toolchain_cache_dirs() -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for env_key in [
-        "XDG_CACHE_HOME",
-        "CARGO_HOME",
-        "GOCACHE",
-        "GOMODCACHE",
-        "npm_config_cache",
-        "UV_CACHE_DIR",
-        "PIP_CACHE_DIR",
-    ] {
-        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-            candidates.push(PathBuf::from(val));
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home = PathBuf::from(home);
-        for rel in [
-            ".cache",
-            ".cargo",
-            "go/pkg",
-            ".npm",
-            ".pnpm-store",
-            ".local/share/uv",
-            "Library/Caches",
-        ] {
-            candidates.push(home.join(rel));
-        }
-    }
-    candidates
-        .into_iter()
-        .filter(|p| p.is_dir())
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-        .collect()
+fn toolchain_cache_dirs(root: &Root) -> Vec<PathBuf> {
+    let home = root.home();
+    [
+        ".cache",
+        ".cargo",
+        "go/pkg",
+        ".npm",
+        ".pnpm-store",
+        ".local/share/uv",
+        "Library/Caches",
+    ]
+    .into_iter()
+    .map(|rel| home.join(rel))
+    .filter(|p| p.is_dir())
+    .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+    .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
