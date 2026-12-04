@@ -46,7 +46,7 @@ fn print_help() {
 gen harness — inspect effective harness profile, tools, and boundaries
 
 USAGE:
-  gen harness inspect [--json] [--profile <minimal|adaptive|auto|structured|standard>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
+  gen harness inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   gen harness bench [--json]"
     );
 }
@@ -148,15 +148,7 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
     }
 
     let settings = root.as_ref().map(Settings::load_readonly).unwrap_or_default();
-    let env_profile = std::env::var("HANZO_HARNESS_PROFILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HANZO_GEN_PROFILE").ok());
-    let requested = crate::routing::resolve_profile(
-        profile_flag,
-        env_profile.as_deref(),
-        settings.profile.as_deref(),
-    )?;
+    let requested = crate::routing::resolve_profile(profile_flag, settings.profile.as_deref())?;
 
     let approval = crate::routing::resolve_approval(ask, no_sandbox, settings.auto_approve);
     let sandbox_mode = effective_sandbox_mode(approval, None);

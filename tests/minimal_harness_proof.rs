@@ -131,12 +131,14 @@ fn freehand_prompt_timeout_schema_and_adaptive_model_routing_hold() {
         "expected >75% schema byte reduction: minimal={min_bytes} vs structured={std_bytes}"
     );
 
-    // 4. Adaptive profile aliases (`minimal` | `standard` | `auto`) & tier routing.
+    // 4. Exact 3 canonical profile names ONLY (no alias zoo) + model-tier routing.
+    assert_eq!(HarnessProfile::default(), HarnessProfile::Adaptive);
     assert_eq!(HarnessProfile::parse("minimal").unwrap(), HarnessProfile::Minimal);
-    assert_eq!(HarnessProfile::parse("freehand").unwrap(), HarnessProfile::Minimal);
-    assert_eq!(HarnessProfile::parse("standard").unwrap(), HarnessProfile::Structured);
-    assert_eq!(HarnessProfile::parse("default").unwrap(), HarnessProfile::Structured);
-    assert_eq!(HarnessProfile::parse("auto").unwrap(), HarnessProfile::Adaptive);
+    assert_eq!(HarnessProfile::parse("adaptive").unwrap(), HarnessProfile::Adaptive);
+    assert_eq!(HarnessProfile::parse("structured").unwrap(), HarnessProfile::Structured);
+    for rejected in ["freehand", "shell-only", "single-shell", "auto", "standard", "default"] {
+        assert!(HarnessProfile::parse(rejected).is_err(), "alias `{rejected}` must be rejected");
+    }
     for frontier in ["enso-ultra", "enso-max", "enso-pro", "enso-auto", "claude-opus-4-6", "gpt-5"] {
         assert_eq!(HarnessProfile::select_for_model(frontier), HarnessProfile::Minimal);
     }
@@ -274,56 +276,58 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     let empty_home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    // 1. `gen harness inspect --profile minimal --json`
-    let min_out = Command::new(gen_bin())
-        .args(["harness", "inspect", "--profile", "minimal", "--json", "--cwd"])
-        .arg(ws.path())
-        .env("HOME", empty_home.path())
-        .env_remove("HANZO_HARNESS_PROFILE")
-        .env_remove("HANZO_GEN_PROFILE")
-        .output()
-        .unwrap();
-    assert!(min_out.status.success(), "stderr: {}", String::from_utf8_lossy(&min_out.stderr));
-    let min_json: Value = serde_json::from_slice(&min_out.stdout).unwrap();
-    assert_eq!(min_json["profile"], "minimal");
-    assert_eq!(min_json["verified"], true);
-    assert_eq!(min_json["effectiveToolCount"], 1);
-    assert_eq!(min_json["tools"], json!(["shell"]));
-    assert!(min_json["systemPromptWords"].as_u64().unwrap() <= 250);
-    assert_eq!(min_json["boundaries"]["modelEditableHistoryEnv"], "GEN_HISTORY_FILE");
-
-    // 2. `HANZO_HARNESS_PROFILE=auto` routes frontier vs small models adaptively.
+    // 1. Zero-config default (NO `--profile` flag, NO env vars): frontier models
+    // automatically get verified minimal (1 shell tool), smaller models get structured.
     let auto_frontier = Command::new(gen_bin())
         .args(["harness", "inspect", "--model", "enso-ultra", "--json", "--cwd"])
         .arg(ws.path())
         .env("HOME", empty_home.path())
-        .env("HANZO_HARNESS_PROFILE", "auto")
         .output()
         .unwrap();
-    assert!(auto_frontier.status.success());
+    assert!(
+        auto_frontier.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&auto_frontier.stderr)
+    );
     let af_json: Value = serde_json::from_slice(&auto_frontier.stdout).unwrap();
+    assert_eq!(af_json["requestedProfile"], "adaptive");
     assert_eq!(af_json["adaptiveSelectedProfile"], "minimal");
+    assert_eq!(af_json["verified"], true);
     assert_eq!(af_json["effectiveToolCount"], 1);
+    assert_eq!(af_json["tools"], json!(["shell"]));
+    assert!(af_json["systemPromptWords"].as_u64().unwrap() <= 250);
+    assert_eq!(af_json["boundaries"]["modelEditableHistoryEnv"], "GEN_HISTORY_FILE");
 
     let auto_small = Command::new(gen_bin())
         .args(["harness", "inspect", "--model", "enso-flash", "--json", "--cwd"])
         .arg(ws.path())
         .env("HOME", empty_home.path())
-        .env("HANZO_HARNESS_PROFILE", "auto")
         .output()
         .unwrap();
     assert!(auto_small.status.success());
     let as_json: Value = serde_json::from_slice(&auto_small.stdout).unwrap();
+    assert_eq!(as_json["requestedProfile"], "adaptive");
     assert_eq!(as_json["adaptiveSelectedProfile"], "structured");
     assert!(as_json["effectiveToolCount"].as_u64().unwrap() > 1);
+
+    // 2. Explicit `--profile minimal` override (the one canonical CLI knob).
+    let min_out = Command::new(gen_bin())
+        .args(["harness", "inspect", "--profile", "minimal", "--json", "--cwd"])
+        .arg(ws.path())
+        .env("HOME", empty_home.path())
+        .output()
+        .unwrap();
+    assert!(min_out.status.success());
+    let min_json: Value = serde_json::from_slice(&min_out.stdout).unwrap();
+    assert_eq!(min_json["profile"], "minimal");
+    assert_eq!(min_json["verified"], true);
+    assert_eq!(min_json["effectiveToolCount"], 1);
 
     // 3. External harness (`--backend claude --profile minimal`) is NEVER labeled minimal.
     let ext_out = Command::new(gen_bin())
         .args(["harness", "inspect", "--profile", "minimal", "--backend", "claude", "--json", "--cwd"])
         .arg(ws.path())
         .env("HOME", empty_home.path())
-        .env_remove("HANZO_HARNESS_PROFILE")
-        .env_remove("HANZO_GEN_PROFILE")
         .output()
         .unwrap();
     assert!(ext_out.status.success());
@@ -335,8 +339,6 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     let bench_out = Command::new(gen_bin())
         .args(["harness", "bench", "--json"])
         .env("HOME", empty_home.path())
-        .env_remove("HANZO_HARNESS_PROFILE")
-        .env_remove("HANZO_GEN_PROFILE")
         .output()
         .unwrap();
     assert!(bench_out.status.success(), "stderr: {}", String::from_utf8_lossy(&bench_out.stderr));

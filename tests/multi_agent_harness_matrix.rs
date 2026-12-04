@@ -469,7 +469,7 @@ fn headless_matrix_attaches_mcp_streams_cloud_and_prints_handoff_summary() {
     let cloud = MockCloud::start();
     let fixture = HarnessFixture::new();
     let cases: [(&str, &[&str], bool); 4] = [
-        ("dev", &["inspect repo"], true),
+        ("dev", &["--profile", "structured", "inspect repo"], true),
         ("claude", &["--claude", "inspect repo"], true),
         ("codex", &["--codex", "inspect repo"], true),
         ("gemini", &["--gemini", "inspect repo"], false),

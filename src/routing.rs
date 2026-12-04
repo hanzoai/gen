@@ -100,26 +100,21 @@ pub(crate) fn resolve_effort(
 }
 
 /// Resolve the harness execution profile by precedence: an explicit `--profile`
-/// flag wins, then `HANZO_GEN_PROFILE`, then `~/.hanzo/settings.json` `profile`,
-/// else the unchanged built-in default ([`crate::contract::HarnessProfile::Structured`]).
+/// flag wins, then `~/.hanzo/settings.json` `profile`, else the zero-config
+/// built-in default ([`crate::contract::HarnessProfile::Adaptive`]).
 /// Invalid non-empty values fail closed rather than silently downgrading.
 pub(crate) fn resolve_profile(
     flag: Option<crate::contract::HarnessProfile>,
-    user_env: Option<&str>,
     settings: Option<&str>,
 ) -> Result<crate::contract::HarnessProfile> {
     if let Some(p) = flag {
         return Ok(p);
     }
-    if let Some(raw) = user_env.map(str::trim).filter(|s| !s.is_empty()) {
-        return crate::contract::HarnessProfile::parse(raw)
-            .map_err(|e| anyhow::anyhow!("{e} — from HANZO_GEN_PROFILE"));
-    }
     if let Some(raw) = settings.map(str::trim).filter(|s| !s.is_empty()) {
         return crate::contract::HarnessProfile::parse(raw)
             .map_err(|e| anyhow::anyhow!("{e} — from `profile` in ~/.hanzo/settings.json"));
     }
-    Ok(crate::contract::HarnessProfile::Structured)
+    Ok(crate::contract::HarnessProfile::default())
 }
 
 /// The resolved gateway model selection for a run — carried into `Routing::Gateway`
@@ -407,23 +402,22 @@ mod tests {
     #[test]
     fn resolve_profile_precedence_and_fail_closed_on_invalid() {
         use crate::contract::HarnessProfile;
-        // Default stays structured.
-        assert_eq!(resolve_profile(None, None, None).unwrap(), HarnessProfile::Structured);
-        // Precedence: CLI flag > HANZO_GEN_PROFILE > settings.profile > Structured.
+        // Zero-config default is Adaptive (`auto`).
+        assert_eq!(resolve_profile(None, None).unwrap(), HarnessProfile::Adaptive);
+        // Precedence: CLI `--profile` flag > settings.profile > Adaptive (`auto`).
         assert_eq!(
-            resolve_profile(Some(HarnessProfile::Minimal), Some("structured"), Some("adaptive")).unwrap(),
+            resolve_profile(Some(HarnessProfile::Minimal), Some("structured")).unwrap(),
             HarnessProfile::Minimal
         );
         assert_eq!(
-            resolve_profile(None, Some("adaptive"), Some("minimal")).unwrap(),
+            resolve_profile(None, Some("structured")).unwrap(),
+            HarnessProfile::Structured
+        );
+        assert_eq!(
+            resolve_profile(None, Some("  ")).unwrap(),
             HarnessProfile::Adaptive
         );
-        assert_eq!(
-            resolve_profile(None, Some("  "), Some("minimal")).unwrap(),
-            HarnessProfile::Minimal
-        );
         // Invalid values fail closed.
-        assert!(resolve_profile(None, Some("bogus"), None).is_err());
-        assert!(resolve_profile(None, None, Some("bogus")).is_err());
+        assert!(resolve_profile(None, Some("bogus")).is_err());
     }
 }
