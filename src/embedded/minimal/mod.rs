@@ -34,6 +34,7 @@ use crate::zap::{self, ZapAddr, ZapClient};
 
 use super::{EmbeddedAction, EmbeddedTurnResult};
 
+pub mod cli;
 mod shell;
 mod store;
 
@@ -44,7 +45,7 @@ pub use shell::{
     DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_STEPS,
     HARD_MAX_COMMAND_TIMEOUT_SECS,
 };
-pub use store::{SessionStore, WorkingContext};
+pub use store::{format_live_meter, SessionStore, WorkingContext};
 
 /// Maximum automatic compactions per turn on provider context-overflow errors.
 const MAX_OVERFLOW_COMPACTIONS: u32 = 3;
@@ -55,14 +56,20 @@ const MAX_OVERFLOW_COMPACTIONS: u32 = 3;
 /// tool catalogs) to preserve KV / prompt prefix-cache efficiency across turns,
 /// session resumes, and post-compaction continuations.
 pub const MINIMAL_SYSTEM_PROMPT: &str = "\
-You are an autonomous software engineering agent operating inside a verified minimal harness.
-You have exactly one execution tool: `shell` (bash/sh on Unix, powershell on Windows).
-Use `shell` to inspect files, search code, edit files, run builds/tests, and discover \
-policy-brokered CLI tools (such as `git`, `rg`, `hanzo`) on demand.
-Large command outputs spill to a scratch file path; inspect slices with shell utilities \
-instead of printing entire large files.
-Sandbox isolation, approvals, timeout ceilings, and budgets are enforced externally.
-Complete the task thoroughly, verify your changes, and return a concise final answer.";
+Runtime: Hanzo native minimal harness executing inside the workspace directory.
+
+Tool: `shell` — the sole execution tool in this environment (bash/sh on Unix, powershell on Windows). Parameters:
+- `command` (string, required): shell command to run.
+- `timeout_secs` (integer, optional): per-command timeout in seconds, up to the external runtime ceiling.
+- `workdir` (string, optional): workspace-relative subdirectory.
+
+Output & Spill: combined stdout/stderr returns inline up to the runtime byte cap; longer output truncates with a pointer to a scratch spill file.
+
+Working Context & Audit: the active session history is exposed at `$GEN_HISTORY_FILE` as JSON. Edits written to `$GEN_HISTORY_FILE` take effect on the next model turn. A separate append-only runtime audit log records execution outside model context.
+
+Meter: each tool result appends `[meter] turn=N in=X out=Y ctx=P% elapsed=Zs` reporting turn, tokens, context utilization, and elapsed wall time.
+
+Boundaries: workspace containment, sandbox mode, credential stripping, approvals, timeout ceiling, and execution budgets are enforced externally by the runtime.";
 
 /// Build the serialized OpenAI-compatible Chat Completions request body for
 /// native minimal mode, along with its verified [`HarnessProfileStatus`].
@@ -406,6 +413,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
     let mut acc_usage = Usage::default();
     let mut overflow_compactions: u32 = 0;
     let mut step: u32 = 0;
+    let run_started = std::time::Instant::now();
     let cancel_rx = params.cancel;
 
     let make_result = |ok: bool,
@@ -702,8 +710,15 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let req_timeout = parsed_args.get("timeout_seconds").and_then(Value::as_u64);
-            let req_workdir = parsed_args.get("workdir").and_then(Value::as_str);
+            let req_timeout = parsed_args
+                .get("timeout_secs")
+                .or_else(|| parsed_args.get("timeout_seconds"))
+                .or_else(|| parsed_args.get("timeout"))
+                .and_then(Value::as_u64);
+            let req_workdir = parsed_args
+                .get("workdir")
+                .or_else(|| parsed_args.get("working_dir"))
+                .and_then(Value::as_str);
             tool_calls_total += 1;
 
             if command.is_empty() {
@@ -784,25 +799,45 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
 
             let effective_timeout = clamp_timeout(req_timeout, &params.policy);
             let spill_file = store.spill_path(ctx.turn, step, call_idx);
-            let exec = shell::execute_shell_tool(
-                params.root,
-                params.cwd,
-                &workdir,
+            let hist_snapshot = store.snapshot_context(&ctx)?;
+            let exec = shell::execute_shell_tool(shell::ShellExecRequest {
+                root: params.root,
+                workspace: params.cwd,
+                workdir: &workdir,
                 command,
-                effective_timeout,
-                &params.policy,
-                &spill_file,
-            )
+                timeout: effective_timeout,
+                policy: &params.policy,
+                spill_path: &spill_file,
+                history_file: Some(&store.working_context_path),
+            })
             .await?;
+            if store.sync_model_history_edit(&mut ctx, &hist_snapshot) {
+                store.append_audit(&json!({
+                    "kind": "context-edited-by-model",
+                    "turn": ctx.turn,
+                    "step": step,
+                    "messages_after": ctx.messages.len(),
+                }))?;
+            }
 
             let failed = exec.exit_code != 0 || exec.timed_out;
+            let meter_line = format_live_meter(
+                ctx.turn,
+                acc_usage.input_tokens.unwrap_or(0),
+                acc_usage.output_tokens.unwrap_or(0),
+                ctx.estimated_bytes(),
+                params.policy.compaction_trigger_bytes,
+                run_started.elapsed().as_secs(),
+            );
             let tool_payload = json!({
                 "exit_code": exec.exit_code,
                 "timed_out": exec.timed_out,
+                "timeout_secs": effective_timeout.as_secs(),
                 "timeout_seconds": effective_timeout.as_secs(),
                 "raw_bytes": exec.raw_bytes,
                 "spill_path": exec.spill_path.as_ref().map(|p| p.display().to_string()),
                 "output": exec.output,
+                "meter": meter_line,
             });
             store.append_audit(&json!({
                 "kind": "shell-exec",

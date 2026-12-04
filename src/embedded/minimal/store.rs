@@ -156,4 +156,65 @@ impl SessionStore {
         self.scratch_dir
             .join(format!("spill-t{turn:04}-s{step:04}-c{call_idx:02}.log"))
     }
+
+    /// Snapshot `working_context.json` before shell execution and return its bytes.
+    pub fn snapshot_context(&self, ctx: &WorkingContext) -> Result<Vec<u8>> {
+        let bytes =
+            serde_json::to_vec_pretty(ctx).context("serializing minimal working_context.json")?;
+        crate::private::write(&self.working_context_path, &bytes)
+            .context("writing minimal working_context.json")?;
+        Ok(bytes)
+    }
+
+    /// If the model edited `$GEN_HISTORY_FILE` during a shell call (accepting
+    /// either a `WorkingContext` object or a plain JSON message array), reload
+    /// `ctx.messages` while keeping index 0's static system prompt intact for
+    /// prefix-cache stability. Returns `true` if modified.
+    pub fn sync_model_history_edit(&self, ctx: &mut WorkingContext, before: &[u8]) -> bool {
+        let Ok(after) = std::fs::read(&self.working_context_path) else {
+            return false;
+        };
+        if after == before {
+            return false;
+        }
+        let parsed: Option<Vec<Value>> = serde_json::from_slice::<WorkingContext>(&after)
+            .ok()
+            .map(|wc| wc.messages)
+            .or_else(|| serde_json::from_slice::<Vec<Value>>(&after).ok());
+        let Some(mut msgs) = parsed else {
+            return false;
+        };
+        if msgs.is_empty() {
+            return false;
+        }
+        let sys = ctx.messages.first().cloned();
+        if let Some(s) = sys {
+            let keeps_sys = msgs.first().is_some_and(|m| m == &s);
+            if !keeps_sys {
+                msgs.insert(0, s);
+            }
+        }
+        ctx.messages = msgs;
+        true
+    }
+}
+
+/// Format the concise Freehand 1-line execution meter appended after tool output:
+/// `[meter] turn=N in=X out=Y ctx=P% elapsed=Zs`.
+pub fn format_live_meter(
+    turn: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    context_bytes: usize,
+    context_budget_bytes: usize,
+    elapsed_secs: u64,
+) -> String {
+    let ctx_pct = context_bytes
+        .saturating_mul(100)
+        .checked_div(context_budget_bytes)
+        .unwrap_or(0)
+        .min(100);
+    format!(
+        "[meter] turn={turn} in={input_tokens} out={output_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
+    )
 }

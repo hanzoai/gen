@@ -36,6 +36,9 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("__a2ui") {
         return hanzo_gen::a2ui::tool::main().await;
     }
+    if argv.get(1).map(String::as_str) == Some("harness") {
+        return hanzo_gen::embedded::minimal::cli::run(&argv[2..], hanzo_gen::Root::user()).await;
+    }
     let argv = hanzo_gen::args::expand(&Cli::command(), argv);
     let cli = Cli::from_arg_matches(&Cli::command().get_matches_from(argv))?;
     let opts = cli.args.dev("gen")?.into_options(hanzo_gen::Root::need()?)?;

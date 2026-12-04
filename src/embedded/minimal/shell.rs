@@ -12,14 +12,14 @@ use crate::backend::{Approval, Launch, Scratch};
 use crate::contract::PLATFORM_SHELL_TOOL_NAME;
 use crate::root::Root;
 
-/// Default per-command timeout when the model omits `timeout_seconds`.
-pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
+/// Default per-command timeout when the model omits `timeout_secs` (no 30s cap).
+pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 
-/// Default external ceiling on model-requested `timeout_seconds`.
-pub const DEFAULT_MAX_COMMAND_TIMEOUT_SECS: u64 = 120;
+/// Default external ceiling on model-requested `timeout_secs`.
+pub const DEFAULT_MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
 
 /// Absolute hard ceiling that no policy override may exceed.
-pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 300;
+pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
 
 /// Default combined stdout+stderr byte budget before deterministic spill-to-file.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -138,9 +138,10 @@ pub fn platform_shell_tool_schema() -> Value {
                         "type": "string",
                         "description": "Shell command to execute."
                     },
-                    "timeout_seconds": {
+                    "timeout_secs": {
                         "type": "integer",
-                        "description": "Optional timeout in seconds (clamped to external policy ceiling)."
+                        "minimum": 1,
+                        "description": "Per-command timeout in seconds (model-controlled up to the runtime ceiling)."
                     },
                     "workdir": {
                         "type": "string",
@@ -412,15 +413,28 @@ pub(super) struct ShellExecOutcome {
     pub raw_bytes: usize,
 }
 
-pub(super) async fn execute_shell_tool(
-    root: &Root,
-    workspace: &Path,
-    workdir: &Path,
-    command: &str,
-    timeout: Duration,
-    policy: &MinimalPolicy,
-    spill_path: &Path,
-) -> Result<ShellExecOutcome> {
+pub(super) struct ShellExecRequest<'a> {
+    pub root: &'a Root,
+    pub workspace: &'a Path,
+    pub workdir: &'a Path,
+    pub command: &'a str,
+    pub timeout: Duration,
+    pub policy: &'a MinimalPolicy,
+    pub spill_path: &'a Path,
+    pub history_file: Option<&'a Path>,
+}
+
+pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<ShellExecOutcome> {
+    let ShellExecRequest {
+        root,
+        workspace,
+        workdir,
+        command,
+        timeout,
+        policy,
+        spill_path,
+        history_file,
+    } = req;
     let mut cmd = if cfg!(windows) {
         let mut c = tokio::process::Command::from(crate::exe::command("powershell"));
         c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
@@ -441,6 +455,9 @@ pub(super) async fn execute_shell_tool(
     for var in STRIPPED_SHELL_ENV {
         cmd.env_remove(var);
     }
+    if let Some(hist) = history_file {
+        cmd.env("GEN_HISTORY_FILE", hist);
+    }
 
     let mut launch = Launch {
         command: cmd,
@@ -455,12 +472,27 @@ pub(super) async fn execute_shell_tool(
         recipe.guard(&mut launch)?;
     }
 
+    #[cfg(unix)]
+    launch.command.process_group(0);
+
     let child = launch
         .command
         .spawn()
         .context("spawning native minimal shell tool")?;
+    #[cfg(unix)]
+    let child_pid = child.id();
 
     let timed = tokio::time::timeout(timeout, child.wait_with_output()).await;
+    if timed.is_err() {
+        #[cfg(unix)]
+        if let Some(pid) = child_pid {
+            // SAFETY: kill the fresh process group created via process_group(0) so
+            // descendant processes (e.g. `sleep`) cannot outlive the timed-out shell.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
     drop(launch.cleanup);
 
     match timed {

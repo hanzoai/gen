@@ -51,15 +51,35 @@ impl HarnessProfile {
         }
     }
 
-    /// Parse a profile name (`minimal` | `adaptive` | `structured`), case-insensitive.
+    /// Parse a profile name (`minimal` | `adaptive`/`auto` | `structured`/`standard`/`default`), case-insensitive.
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "minimal" => Ok(HarnessProfile::Minimal),
-            "adaptive" => Ok(HarnessProfile::Adaptive),
-            "structured" => Ok(HarnessProfile::Structured),
+            "minimal" | "freehand" | "shell-only" | "single-shell" => Ok(HarnessProfile::Minimal),
+            "adaptive" | "auto" => Ok(HarnessProfile::Adaptive),
+            "structured" | "standard" | "default" => Ok(HarnessProfile::Structured),
             other => bail!(
-                "invalid harness profile '{other}' (expected: minimal | adaptive | structured)"
+                "invalid harness profile '{other}' (expected: minimal | adaptive | auto | structured | standard)"
             ),
+        }
+    }
+
+    /// Adaptive model-tier routing (`--profile auto` / `--profile adaptive`):
+    /// frontier models run unrestricted Freehand (`Minimal`), while smaller or
+    /// fast-tier models keep structured scaffolding (`Structured`) where
+    /// Freehand empirically drops 5–7 points (arXiv:2612.02442).
+    pub fn select_for_model(model: &str) -> Self {
+        let m = model.trim().to_ascii_lowercase();
+        if m.is_empty() {
+            return HarnessProfile::Minimal;
+        }
+        const SMALL_TIER: &[&str] = &[
+            "flash", "mini", "nano", "haiku", "small", "tiny", "lite", "instant",
+            "1.5b", "3b", "4b", "7b", "8b", "9b", "14b",
+        ];
+        if SMALL_TIER.iter().any(|k| m.contains(k)) {
+            HarnessProfile::Structured
+        } else {
+            HarnessProfile::Minimal
         }
     }
 }
