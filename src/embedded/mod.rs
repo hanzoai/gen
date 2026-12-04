@@ -15,10 +15,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::backend::{
-    self, resolve, resolve_or_install_mcp_direct, Approval, BackendKind, Mode, Route, Routing, Spec,
+    self, effective_sandbox_mode, reject_minimal_for_external, resolve, resolve_or_install_mcp_direct,
+    Approval, BackendKind, Mode, Route, Routing, Spec,
 };
 use crate::context::Snapshot;
-use crate::event::{Kind, Status, Usage};
+use crate::contract::{HarnessProfile, HarnessProfileStatus};
+use crate::event::{harness_profile_payload, Kind, ProfilePhase, Status, Usage};
 use crate::host::{self, Account, Host, Pending, Profile, Provider};
 use crate::root::Root;
 use crate::routing::{gateway_models, resolve_routing};
@@ -27,6 +29,9 @@ use crate::settings::Settings;
 use crate::stream::{cut, reason_of};
 use crate::supervise::{supervise_opts, SuperviseEnd, SuperviseOpts};
 use crate::{home, kit};
+
+pub mod minimal;
+pub use minimal::MinimalPolicy;
 
 /// Dynamic IAM bearer callback invoked on every embedded turn so rotated tokens
 /// from `hanzo-identity` / `hanzod` take effect immediately.
@@ -200,10 +205,21 @@ pub struct EmbeddedTurnRequest {
     /// Optional structured incoming A2UI 1.0 user action (`a2ui.action`) from a
     /// rendered interactive surface in `/chat` or `/dev`.
     pub a2ui_action: Option<crate::a2ui::UserAction>,
+    /// Requested harness execution profile (`structured` by default).
+    pub profile: HarnessProfile,
+    /// Optional explicit sandbox mode (`"read-only"`, `"workspace-write"`, `"danger-full-access"`).
+    pub sandbox: Option<String>,
+    /// Enforce OS-level read-only workspace containment.
+    pub read_only: bool,
+    /// Approval policy (`Auto` by default).
+    pub approval: Approval,
+    /// Optional external policy overrides for native minimal execution mode.
+    pub minimal_policy: Option<MinimalPolicy>,
 }
 
 impl EmbeddedTurnRequest {
-    /// Construct a request defaulting to `BackendKind::Dev` and `mcp: true`.
+    /// Construct a request defaulting to `BackendKind::Dev`, `HarnessProfile::Structured`,
+    /// and `mcp: true`.
     pub fn new(root: Root, cwd: impl Into<PathBuf>, prompt: impl Into<String>) -> Self {
         Self {
             root,
@@ -218,6 +234,11 @@ impl EmbeddedTurnRequest {
             mcp: true,
             cancel: None,
             a2ui_action: None,
+            profile: HarnessProfile::Structured,
+            sandbox: None,
+            read_only: false,
+            approval: Approval::Auto,
+            minimal_policy: None,
         }
     }
 }
@@ -251,6 +272,12 @@ pub struct EmbeddedTurnResult {
     pub tool_calls: u64,
     pub usage: Usage,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_status: Option<HarnessProfileStatus>,
+    #[serde(default)]
+    pub policy_violations: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_events: Vec<Value>,
 }
 
 const ACTION_SUMMARY_MAX: usize = 240;
@@ -374,6 +401,14 @@ pub async fn run_embedded_turn(
 ) -> Result<EmbeddedTurnResult> {
     let kind = req.backend.unwrap_or(backend::DEFAULT);
     let backend = resolve(kind);
+
+    // Fail closed: explicit `--profile minimal` against any external / non-native
+    // backend (`claude`, `codex`, `interpreter`, ACP/CLI agents) MUST reject cleanly
+    // rather than silently falling back or mislabeling an unverified binary.
+    if req.profile == HarnessProfile::Minimal && kind != BackendKind::Dev {
+        reject_minimal_for_external(backend.label(), req.profile)?;
+    }
+
     let profile = host.profile().await;
     let api = profile.api.clone();
     let local = profile.local;
@@ -382,13 +417,6 @@ pub async fn run_embedded_turn(
     let bearer = identity.as_ref().map(|a| a.token.clone());
     let who = identity.as_ref().map(Account::to_string).unwrap_or_default();
     let settings = Settings::load(&req.root);
-
-    let mcp_on = req.mcp && settings.mcp.unwrap_or(true);
-    let mcp = if mcp_on {
-        resolve_or_install_mcp_direct(&req.root, &req.cwd).await
-    } else {
-        None
-    };
 
     let model_opt = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let active_org = profile
@@ -427,10 +455,6 @@ pub async fn run_embedded_turn(
         _ => model_opt.unwrap_or("default").to_string(),
     };
 
-    if kind == BackendKind::Claude {
-        home::prepare(&req.root, &routing);
-    }
-
     let link_id = req
         .link_session_id
         .as_deref()
@@ -441,9 +465,103 @@ pub async fn run_embedded_turn(
         (Some(_), Some(token)) => Some(SessionClient::new(&api, token)?.with_org(profile.org.as_deref())),
         _ => None,
     };
+
+    let effort = req.effort.as_deref().and_then(crate::reasoning::ReasoningEffort::parse);
+    let resume = req
+        .resume_backend_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let effective_sandbox = if req.read_only {
+        Some("read-only".to_string())
+    } else {
+        req.sandbox.clone()
+    };
+    let sandbox_mode = effective_sandbox_mode(req.approval, effective_sandbox.as_deref());
+
+    let native_minimal_route_ok = matches!(
+        routing,
+        Route::Via(Routing::Gateway { .. } | Routing::OpenAI { .. })
+    );
+    let run_native_minimal = match req.profile {
+        HarnessProfile::Minimal => kind == BackendKind::Dev,
+        HarnessProfile::Adaptive => {
+            if matches!(routing, Route::FailClosed) {
+                anyhow::bail!(
+                    "adaptive harness failed closed: offline or missing credential for selected provider"
+                );
+            }
+            kind == BackendKind::Dev && native_minimal_route_ok
+        }
+        HarnessProfile::Structured => false,
+    };
+
+    if run_native_minimal {
+        if let (Some(c), Some(sid)) = (&client, link_id.as_deref()) {
+            let snapshot = Snapshot::capture(
+                &req.root,
+                &req.cwd,
+                "native-minimal",
+                Some(env!("CARGO_PKG_VERSION").to_string()),
+            );
+            let _ = c.event(sid, Kind::Status, snapshot.context_payload(None)).await;
+        }
+        let prompt = match req.a2ui_action {
+            Some(action) => {
+                action.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+                action.to_turn_prompt(Some(&req.prompt))
+            }
+            None => req.prompt,
+        };
+        let mut policy = req.minimal_policy.unwrap_or_default();
+        policy.sandbox_mode = sandbox_mode;
+        policy.read_only = policy.read_only || req.read_only;
+        policy.approval = req.approval;
+
+        let cloud_ref = client.as_ref().zip(link_id.as_deref());
+        return minimal::run_native_minimal_turn(minimal::MinimalTurnParams {
+            root: &req.root,
+            cwd: &req.cwd,
+            prompt: &prompt,
+            instructions: req.instructions.as_deref(),
+            routing: &routing,
+            model: &model_id,
+            effort,
+            requested_profile: req.profile,
+            resume_session_id: resume.as_deref(),
+            policy,
+            cloud: cloud_ref,
+            cancel: req.cancel,
+        })
+        .await;
+    }
+
+    let mcp_on = req.mcp && settings.mcp.unwrap_or(true);
+    let mcp = if mcp_on {
+        resolve_or_install_mcp_direct(&req.root, &req.cwd).await
+    } else {
+        None
+    };
+
+    if kind == BackendKind::Claude {
+        home::prepare(&req.root, &routing);
+    }
+
+    let profile_status = backend.profile_status(req.profile, &sandbox_mode);
+    let initial_phase = if resume.is_some() {
+        ProfilePhase::Resume
+    } else {
+        ProfilePhase::Start
+    };
+    let initial_profile_event = harness_profile_payload(initial_phase, &profile_status);
+    let mut profile_events = vec![initial_profile_event.clone()];
+
     if let (Some(c), Some(sid)) = (&client, link_id.as_deref()) {
         let snapshot = Snapshot::capture(&req.root, &req.cwd, backend.label(), backend.version(&req.root));
         let _ = c.event(sid, Kind::Status, snapshot.context_payload(None)).await;
+        let _ = c.event(sid, Kind::Status, initial_profile_event).await;
     }
 
     let equipped = match kit::root(&req.root, kind, &routing) {
@@ -495,21 +613,13 @@ pub async fn run_embedded_turn(
         passthrough.push("-c".to_string());
         passthrough.push("model_providers.hanzocode.wire_api=\"chat\"".to_string());
     }
-    let effort = req.effort.as_deref().and_then(crate::reasoning::ReasoningEffort::parse);
-
-    let resume = req
-        .resume_backend_session
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
 
     let spec = Spec {
         mode: Mode::Headless,
         task: Some(task),
         cwd: req.cwd,
         routing,
-        approval: Approval::Auto,
+        approval: req.approval,
         mcp,
         remote: equipped.and_then(|e| e.remote),
         structured: true,
@@ -520,8 +630,9 @@ pub async fn run_embedded_turn(
         passthrough,
         refresh: host.refresh(host::BRAND),
         root: req.root,
-        sandbox: None,
+        sandbox: effective_sandbox,
         skip_git_repo_check: false,
+        profile: req.profile,
     };
 
     let mirror_sid = client.as_ref().and(link_id);
@@ -590,6 +701,15 @@ pub async fn run_embedded_turn(
         .cloned()
         .or_else(|| ok.then(|| outcome.final_summary.clone()).flatten());
 
+    if outcome.compactions > 0 {
+        for _ in 0..outcome.compactions {
+            profile_events.push(harness_profile_payload(
+                ProfilePhase::Compaction,
+                &profile_status,
+            ));
+        }
+    }
+
     Ok(EmbeddedTurnResult {
         ok,
         status: status_str,
@@ -603,8 +723,13 @@ pub async fn run_embedded_turn(
         tool_calls: outcome.tool_calls,
         usage: outcome.usage,
         error,
+        profile_status: Some(profile_status),
+        policy_violations: 0,
+        profile_events,
     })
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod minimal_tests;

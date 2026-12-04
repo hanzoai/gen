@@ -411,6 +411,7 @@ impl Backend for Session {
     }
 
     fn build(&self, spec: &Spec) -> Result<Launch> {
+        super::backend::reject_minimal_for_external(self.label(), spec.profile)?;
         let a = self.agent;
         let program = program(&spec.root, a).map(|p| p.display().to_string()).unwrap_or_else(|| a.programs[0].to_string());
         let mut run = Run::new(spec, &program);
@@ -454,6 +455,7 @@ pub(crate) mod test {
             root: crate::root::scratch(),
             sandbox: None,
             skip_git_repo_check: false,
+            profile: crate::contract::HarnessProfile::Structured,
         }
     }
 
@@ -694,5 +696,26 @@ mod tests {
         assert_eq!(shell_word("/opt/hanzo"), "/opt/hanzo");
         assert_eq!(shell_word("/my dir/x"), "'/my dir/x'");
         assert_eq!(shell_word("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn every_external_agent_rejects_minimal_and_reports_external_unverified() {
+        use crate::contract::{HarnessProfile, HarnessVerificationStatus};
+        for a in AGENTS {
+            let session = Session::new(a);
+            let mut s = test::spec(Mode::Headless, Route::Inherit);
+            s.mcp = None;
+            s.profile = HarnessProfile::Minimal;
+            let err = session
+                .build(&s)
+                .err()
+                .expect("external agent must reject --profile minimal");
+            assert!(err.to_string().contains("--profile minimal"), "{}: {err}", a.name);
+
+            let status = session.profile_status(HarnessProfile::Structured, "workspace-write");
+            assert_eq!(status.verification_status, HarnessVerificationStatus::ExternalUnverified);
+            assert!(!status.verified_minimal);
+            assert!(status.validate().passed);
+        }
     }
 }

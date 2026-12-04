@@ -11,6 +11,12 @@ use sha2::{Digest, Sha256};
 
 use crate::event::Usage;
 
+pub mod profile;
+pub use profile::{
+    extract_tool_names, is_platform_shell_tool, parse_cli_profile, serialized_tool_schema_bytes,
+    HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus, PLATFORM_SHELL_TOOL_NAME,
+};
+
 /// Conformance contract specification version implemented by this crate.
 pub const SPEC_VERSION: &str = "1.0.0";
 
@@ -92,6 +98,8 @@ pub struct AgentRun {
     pub usage: UsageTelemetry,
     pub verification: VerificationTelemetry,
     pub trace_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_profile: Option<HarnessProfileStatus>,
 }
 
 impl AgentRun {
@@ -115,6 +123,7 @@ impl AgentRun {
             usage: UsageTelemetry::default(),
             verification: VerificationTelemetry::default(),
             trace_uri: trace_uri.into(),
+            harness_profile: None,
         }
     }
 

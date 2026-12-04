@@ -6,9 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::backend::{self, resolve, resolve_or_install_mcp, Approval, BackendKind, Mode, Routing, Spec};
+use crate::backend::{self, effective_sandbox_mode, resolve, resolve_or_install_mcp, Approval, BackendKind, Mode, Routing, Spec};
 use crate::context::{ResumeRecord, Snapshot};
-use crate::event::{Kind, Status};
+use crate::contract::HarnessProfile;
+use crate::event::{harness_profile_payload, Kind, ProfilePhase, Status};
 use crate::host::{Account, Host};
 use crate::root::Root;
 use crate::routing::resolve_routing;
@@ -86,8 +87,17 @@ pub(crate) async fn run_routed_agent(
         Some(token) => Some(SessionClient::new(&api, token)?.with_org(profile.org.as_deref())),
         None => None,
     };
+    let sandbox_mode = effective_sandbox_mode(Approval::Auto, sandbox);
+    let profile_status = backend.profile_status(HarnessProfile::Structured, &sandbox_mode);
     if let Some(c) = &client {
         let _ = c.event(session_id, Kind::Status, snapshot.context_payload(None)).await;
+        let _ = c
+            .event(
+                session_id,
+                Kind::Status,
+                harness_profile_payload(ProfilePhase::Start, &profile_status),
+            )
+            .await;
     }
 
     let equipped = match kit::root(root, kind, &routing) {
@@ -146,6 +156,7 @@ pub(crate) async fn run_routed_agent(
         root: root.clone(),
         sandbox: sandbox.map(str::to_string),
         skip_git_repo_check,
+        profile: HarnessProfile::Structured,
     };
     let mut launch = match backend.build(&spec) {
         Ok(launch) => launch,
@@ -223,6 +234,7 @@ pub(crate) async fn run_routed_agent(
         critic_verdict: None,
         grader_result: None,
     };
+    telemetry.harness_profile = Some(profile_status);
 
     Ok(Some(telemetry))
 }

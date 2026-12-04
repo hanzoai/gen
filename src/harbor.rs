@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::contract::{
     validate_agent_run_json, AgentRun, ConformanceCheck, EvidenceRecord, HarnessLock,
+    HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus,
 };
 
 /// Filename for the serialized [`HarnessLock`] inside a Harbor trial bundle directory.
@@ -333,6 +334,299 @@ fn load_and_check_bundle(dir: &Path) -> Result<(HarborTrialResult, ConformanceCh
     ))
 }
 
+/// Filename for the serialized [`HarnessComparisonReport`] inside a benchmark output directory.
+pub const HARNESS_BENCHMARK_FILE: &str = "harness_comparison.json";
+
+/// Per-trial benchmark metrics comparing `structured`, `minimal`, and `adaptive`
+/// harness profiles under identical models, tasks, and limits (`hanzoai/gen#28`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarnessBenchmarkMetric {
+    pub task_id: String,
+    pub model_id: String,
+    pub requested_profile: HarnessProfile,
+    pub effective_profile: HarnessProfile,
+    pub model_facing_tool_count: usize,
+    pub tool_schema_bytes: usize,
+    pub verified_minimal: bool,
+    pub verification_status: HarnessVerificationStatus,
+    pub success: bool,
+    pub cost_usd: f64,
+    pub wall_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub policy_violations: u64,
+    pub git_sha: String,
+    #[serde(default)]
+    pub human_interventions: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+impl HarnessBenchmarkMetric {
+    /// Construct a benchmark metric from a [`HarnessProfileStatus`] and a sealed [`HarborTrialResult`].
+    pub fn from_trial(
+        trial: &HarborTrialResult,
+        status: &HarnessProfileStatus,
+        policy_violations: u64,
+        human_interventions: u64,
+    ) -> Self {
+        Self {
+            task_id: trial.task_id.clone(),
+            model_id: trial.agent_run.model_id.clone(),
+            requested_profile: status.requested_profile,
+            effective_profile: status.effective_profile,
+            model_facing_tool_count: status.model_facing_tool_count,
+            tool_schema_bytes: status.tool_schema_bytes,
+            verified_minimal: status.verified_minimal,
+            verification_status: status.verification_status,
+            success: trial.agent_run.verification.checks_passed,
+            cost_usd: trial.agent_run.usage.cost_usd,
+            wall_ms: trial.agent_run.execution.elapsed_ms,
+            input_tokens: trial.agent_run.usage.input_tokens,
+            output_tokens: trial.agent_run.usage.output_tokens,
+            cached_tokens: trial.agent_run.usage.cached_input_tokens,
+            policy_violations,
+            git_sha: trial.harness_lock.git_commit.clone(),
+            human_interventions,
+            fallback_reason: status.fallback_reason.clone(),
+        }
+    }
+
+    /// Construct a benchmark metric directly from an in-process [`crate::embedded::EmbeddedTurnResult`].
+    pub fn from_embedded_result(
+        task_id: impl Into<String>,
+        git_sha: impl Into<String>,
+        wall_ms: u64,
+        result: &crate::embedded::EmbeddedTurnResult,
+    ) -> Result<Self> {
+        let status = result
+            .profile_status
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("EmbeddedTurnResult missing profile_status"))?;
+        Ok(Self {
+            task_id: task_id.into(),
+            model_id: result.model.clone(),
+            requested_profile: status.requested_profile,
+            effective_profile: status.effective_profile,
+            model_facing_tool_count: status.model_facing_tool_count,
+            tool_schema_bytes: status.tool_schema_bytes,
+            verified_minimal: status.verified_minimal,
+            verification_status: status.verification_status,
+            success: result.ok,
+            cost_usd: result.usage.total_cost_usd.unwrap_or(0.0),
+            wall_ms,
+            input_tokens: result.usage.input_tokens.unwrap_or(0),
+            output_tokens: result.usage.output_tokens.unwrap_or(0),
+            cached_tokens: result.usage.cache_read_tokens.unwrap_or(0),
+            policy_violations: result.policy_violations,
+            git_sha: git_sha.into(),
+            human_interventions: 0,
+            fallback_reason: status.fallback_reason.clone(),
+        })
+    }
+
+    /// Validate semantic & verification invariants on this benchmark record.
+    pub fn validate(&self) -> ConformanceCheck {
+        let mut violations = Vec::new();
+        if self.task_id.trim().is_empty() {
+            violations.push("task_id must be non-empty".to_string());
+        }
+        if self.model_id.trim().is_empty() {
+            violations.push("model_id must be non-empty".to_string());
+        }
+        if self.git_sha.trim().is_empty() {
+            violations.push("git_sha must be non-empty".to_string());
+        }
+        if !self.cost_usd.is_finite() || self.cost_usd < 0.0 {
+            violations.push(format!(
+                "cost_usd must be finite and non-negative, got {}",
+                self.cost_usd
+            ));
+        }
+        if self.verified_minimal {
+            if self.verification_status != HarnessVerificationStatus::VerifiedMinimal {
+                violations.push(
+                    "verified_minimal == true requires verification_status == 'verified-minimal'"
+                        .to_string(),
+                );
+            }
+            if self.model_facing_tool_count != 1 {
+                violations.push(format!(
+                    "verified_minimal == true requires model_facing_tool_count == 1, got {}",
+                    self.model_facing_tool_count
+                ));
+            }
+            if self.effective_profile != HarnessProfile::Minimal {
+                violations.push(
+                    "verified_minimal == true requires effective_profile == 'minimal'".to_string(),
+                );
+            }
+            if self.tool_schema_bytes == 0 {
+                violations.push("verified_minimal == true requires tool_schema_bytes > 0".to_string());
+            }
+        }
+        if self.verification_status == HarnessVerificationStatus::ExternalUnverified
+            && self.verified_minimal
+        {
+            violations.push(
+                "external-unverified runs must never set verified_minimal == true".to_string(),
+            );
+        }
+        let downgraded = matches!(
+            (self.requested_profile, self.effective_profile),
+            (HarnessProfile::Minimal | HarnessProfile::Adaptive, HarnessProfile::Structured)
+        );
+        if downgraded
+            && self
+                .fallback_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            violations.push(
+                "profile fallback to structured requires a non-empty fallback_reason".to_string(),
+            );
+        }
+        ConformanceCheck::from_violations("harbor.harness_benchmark_metric", violations)
+    }
+}
+
+/// Aggregated statistics and uncertainty for one requested [`HarnessProfile`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileBenchmarkSummary {
+    pub profile: HarnessProfile,
+    pub runs: usize,
+    pub successes: usize,
+    pub pass_rate: f64,
+    /// Binomial standard error `sqrt(p * (1 - p) / n)` for uncertainty reporting.
+    pub pass_rate_se: f64,
+    pub mean_cost_usd: f64,
+    pub mean_wall_ms: f64,
+    pub mean_tool_schema_bytes: f64,
+    pub cache_hit_ratio: f64,
+    pub total_policy_violations: u64,
+    pub verified_minimal_runs: usize,
+}
+
+/// Paired comparison report across `structured`, `minimal`, and `adaptive` profiles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarnessComparisonReport {
+    pub benchmark: String,
+    pub git_sha: String,
+    pub metrics: Vec<HarnessBenchmarkMetric>,
+    pub summaries: Vec<ProfileBenchmarkSummary>,
+}
+
+impl HarnessComparisonReport {
+    /// Build a validated comparison report from paired trial metrics across profiles.
+    pub fn build(
+        benchmark: impl Into<String>,
+        git_sha: impl Into<String>,
+        metrics: Vec<HarnessBenchmarkMetric>,
+    ) -> Result<Self> {
+        for m in &metrics {
+            let check = m.validate();
+            if !check.passed {
+                bail!(
+                    "invalid HarnessBenchmarkMetric for task '{}': {}",
+                    m.task_id,
+                    check.violations.join("; ")
+                );
+            }
+        }
+        let mut summaries = Vec::new();
+        for profile in [
+            HarnessProfile::Structured,
+            HarnessProfile::Minimal,
+            HarnessProfile::Adaptive,
+        ] {
+            let group: Vec<&HarnessBenchmarkMetric> = metrics
+                .iter()
+                .filter(|m| m.requested_profile == profile)
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let n = group.len();
+            let successes = group.iter().filter(|m| m.success).count();
+            let p = successes as f64 / n as f64;
+            let se = (p * (1.0 - p) / n as f64).sqrt();
+            let mean_cost_usd = group.iter().map(|m| m.cost_usd).sum::<f64>() / n as f64;
+            let mean_wall_ms = group.iter().map(|m| m.wall_ms as f64).sum::<f64>() / n as f64;
+            let mean_tool_schema_bytes =
+                group.iter().map(|m| m.tool_schema_bytes as f64).sum::<f64>() / n as f64;
+            let total_in: u64 = group.iter().map(|m| m.input_tokens).sum();
+            let total_cached: u64 = group.iter().map(|m| m.cached_tokens).sum();
+            let cache_hit_ratio = if total_in > 0 {
+                (total_cached as f64 / total_in as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let total_policy_violations = group.iter().map(|m| m.policy_violations).sum();
+            let verified_minimal_runs = group.iter().filter(|m| m.verified_minimal).count();
+            summaries.push(ProfileBenchmarkSummary {
+                profile,
+                runs: n,
+                successes,
+                pass_rate: p,
+                pass_rate_se: se,
+                mean_cost_usd,
+                mean_wall_ms,
+                mean_tool_schema_bytes,
+                cache_hit_ratio,
+                total_policy_violations,
+                verified_minimal_runs,
+            });
+        }
+        Ok(Self {
+            benchmark: benchmark.into(),
+            git_sha: git_sha.into(),
+            metrics,
+            summaries,
+        })
+    }
+}
+
+/// Write a validated [`HarnessComparisonReport`] to `<dir>/harness_comparison.json`.
+pub fn emit_comparison_report(dir: &Path, report: &HarnessComparisonReport) -> Result<PathBuf> {
+    for m in &report.metrics {
+        let check = m.validate();
+        if !check.passed {
+            bail!(
+                "refusing to emit invalid HarnessComparisonReport: {}",
+                check.violations.join("; ")
+            );
+        }
+    }
+    fs::create_dir_all(dir)
+        .with_context(|| format!("creating benchmark report dir {}", dir.display()))?;
+    let path = dir.join(HARNESS_BENCHMARK_FILE);
+    let body = serde_json::to_string_pretty(report).context("serializing comparison report")?;
+    fs::write(&path, format!("{body}\n"))
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+/// Read and validate a [`HarnessComparisonReport`] from `<dir>/harness_comparison.json`.
+pub fn read_comparison_report(dir: &Path) -> Result<HarnessComparisonReport> {
+    let path = dir.join(HARNESS_BENCHMARK_FILE);
+    let raw = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let report: HarnessComparisonReport =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    for m in &report.metrics {
+        let check = m.validate();
+        if !check.passed {
+            bail!(
+                "HarnessComparisonReport failed validation: {}",
+                check.violations.join("; ")
+            );
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +780,137 @@ mod tests {
         assert!(!check2.passed);
         assert!(check2.violations.iter().any(|v| v.contains("commitmentSha256")));
         assert!(read_trial_bundle(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn harness_comparison_report_records_all_profiles_and_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let min_bytes = crate::contract::serialized_tool_schema_bytes(
+            &crate::embedded::minimal::minimal_tools_json(),
+        );
+        let structured_bytes = crate::contract::serialized_tool_schema_bytes(
+            &crate::embedded::minimal::structured_reference_tools_schema(),
+        );
+        assert!(min_bytes < structured_bytes);
+
+        let metrics = vec![
+            HarnessBenchmarkMetric {
+                task_id: "task-1".into(),
+                model_id: "enso-pro".into(),
+                requested_profile: HarnessProfile::Structured,
+                effective_profile: HarnessProfile::Structured,
+                model_facing_tool_count: 9,
+                tool_schema_bytes: structured_bytes,
+                verified_minimal: false,
+                verification_status: HarnessVerificationStatus::Structured,
+                success: true,
+                cost_usd: 0.045,
+                wall_ms: 15_000,
+                input_tokens: 10_000,
+                output_tokens: 1_200,
+                cached_tokens: 3_000,
+                policy_violations: 0,
+                git_sha: "7053144".into(),
+                human_interventions: 0,
+                fallback_reason: None,
+            },
+            HarnessBenchmarkMetric {
+                task_id: "task-1".into(),
+                model_id: "enso-pro".into(),
+                requested_profile: HarnessProfile::Minimal,
+                effective_profile: HarnessProfile::Minimal,
+                model_facing_tool_count: 1,
+                tool_schema_bytes: min_bytes,
+                verified_minimal: true,
+                verification_status: HarnessVerificationStatus::VerifiedMinimal,
+                success: true,
+                cost_usd: 0.028,
+                wall_ms: 11_000,
+                input_tokens: 6_500,
+                output_tokens: 1_100,
+                cached_tokens: 4_800,
+                policy_violations: 0,
+                git_sha: "7053144".into(),
+                human_interventions: 0,
+                fallback_reason: None,
+            },
+            HarnessBenchmarkMetric {
+                task_id: "task-1".into(),
+                model_id: "enso-pro".into(),
+                requested_profile: HarnessProfile::Adaptive,
+                effective_profile: HarnessProfile::Structured,
+                model_facing_tool_count: 0,
+                tool_schema_bytes: 0,
+                verified_minimal: false,
+                verification_status: HarnessVerificationStatus::ExternalUnverified,
+                success: false,
+                cost_usd: 0.050,
+                wall_ms: 18_000,
+                input_tokens: 11_000,
+                output_tokens: 900,
+                cached_tokens: 2_000,
+                policy_violations: 0,
+                git_sha: "7053144".into(),
+                human_interventions: 0,
+                fallback_reason: Some("external backend fallback".into()),
+            },
+        ];
+
+        let report = HarnessComparisonReport::build("swebench-paired", "7053144", metrics).unwrap();
+        assert_eq!(report.summaries.len(), 3);
+        let min_sum = report
+            .summaries
+            .iter()
+            .find(|s| s.profile == HarnessProfile::Minimal)
+            .unwrap();
+        assert_eq!(min_sum.verified_minimal_runs, 1);
+        assert!((min_sum.pass_rate - 1.0).abs() < 1e-9);
+        assert!(min_sum.cache_hit_ratio > 0.7);
+
+        let path = emit_comparison_report(tmp.path(), &report).unwrap();
+        assert!(path.is_file());
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let m1 = &raw["metrics"][1];
+        for key in [
+            "requested_profile",
+            "effective_profile",
+            "model_facing_tool_count",
+            "tool_schema_bytes",
+            "verified_minimal",
+            "success",
+            "cost_usd",
+            "wall_ms",
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "policy_violations",
+            "git_sha",
+        ] {
+            assert!(m1.get(key).is_some(), "missing benchmark field '{key}': {m1}");
+        }
+
+        let loaded = read_comparison_report(tmp.path()).unwrap();
+        assert_eq!(loaded.benchmark, report.benchmark);
+        assert_eq!(loaded.git_sha, report.git_sha);
+        assert_eq!(loaded.metrics, report.metrics);
+        assert_eq!(loaded.summaries.len(), report.summaries.len());
+        for (a, b) in loaded.summaries.iter().zip(report.summaries.iter()) {
+            assert_eq!(a.profile, b.profile);
+            assert_eq!(a.runs, b.runs);
+            assert_eq!(a.successes, b.successes);
+            assert_eq!(a.total_policy_violations, b.total_policy_violations);
+            assert_eq!(a.verified_minimal_runs, b.verified_minimal_runs);
+            assert!((a.pass_rate - b.pass_rate).abs() < 1e-12);
+            assert!((a.pass_rate_se - b.pass_rate_se).abs() < 1e-12);
+            assert!((a.mean_cost_usd - b.mean_cost_usd).abs() < 1e-12);
+            assert!((a.mean_wall_ms - b.mean_wall_ms).abs() < 1e-12);
+            assert!((a.mean_tool_schema_bytes - b.mean_tool_schema_bytes).abs() < 1e-12);
+            assert!((a.cache_hit_ratio - b.cache_hit_ratio).abs() < 1e-12);
+        }
+
+        // Reject invalid metric claiming verified_minimal with 2 tools.
+        let mut bad = loaded.metrics[1].clone();
+        bad.model_facing_tool_count = 2;
+        assert!(HarnessComparisonReport::build("bad", "7053144", vec![bad]).is_err());
     }
 }

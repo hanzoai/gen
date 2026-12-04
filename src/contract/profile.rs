@@ -1,0 +1,325 @@
+//! Shared harness profile and verification contract (`hanzoai/gen#28`).
+//!
+//! Defines the wire-stable [`HarnessProfile`], [`HarnessVerificationStatus`],
+//! and [`HarnessProfileStatus`] types shared across `hanzoai/gen`, `hanzoai/dev`,
+//! and `hanzod`.
+//!
+//! Security & honesty invariants:
+//! - Default profile remains [`HarnessProfile::Structured`] until paired
+//!   benchmark results and security regressions pass.
+//! - `verified_minimal` is `true` **only** when a native engine inspects the
+//!   actual serialized model request `tools` array and proves
+//!   `model_facing_tool_count == 1` with the platform shell tool exclusively.
+//! - External harnesses (`codex`, `claude`, ACP/CLI agents, external `dev`
+//!   subprocesses) MUST report [`HarnessVerificationStatus::ExternalUnverified`]
+//!   and `verified_minimal: false` — never inferred from MCP configuration.
+//! - Adaptive fallback MUST record a non-empty `fallback_reason` (never silent).
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use std::str::FromStr;
+
+use super::ConformanceCheck;
+
+/// Canonical name of the single platform shell tool exposed in native minimal mode.
+pub const PLATFORM_SHELL_TOOL_NAME: &str = "shell";
+
+/// Harness execution profile requested via `--profile`, `HANZO_GEN_PROFILE`,
+/// or `~/.hanzo/settings.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessProfile {
+    /// Native minimal harness: exactly one model-facing execution tool (platform shell).
+    Minimal,
+    /// Adaptive harness: prefers verified native minimal when supported, falling back
+    /// explicitly (with recorded `fallback_reason`) to structured when required.
+    Adaptive,
+    /// Structured harness (current default): full toolset / external backend wiring.
+    #[default]
+    Structured,
+}
+
+impl HarnessProfile {
+    /// Canonical lowercase wire string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HarnessProfile::Minimal => "minimal",
+            HarnessProfile::Adaptive => "adaptive",
+            HarnessProfile::Structured => "structured",
+        }
+    }
+
+    /// Parse a profile name (`minimal` | `adaptive` | `structured`), case-insensitive.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Ok(HarnessProfile::Minimal),
+            "adaptive" => Ok(HarnessProfile::Adaptive),
+            "structured" => Ok(HarnessProfile::Structured),
+            other => bail!(
+                "invalid harness profile '{other}' (expected: minimal | adaptive | structured)"
+            ),
+        }
+    }
+}
+
+impl fmt::Display for HarnessProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HarnessProfile {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
+/// Clap value parser for `--profile` / `HANZO_GEN_PROFILE`.
+pub fn parse_cli_profile(raw: &str) -> std::result::Result<HarnessProfile, String> {
+    HarnessProfile::parse(raw).map_err(|e| e.to_string())
+}
+
+/// Verification status for the effective harness execution surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessVerificationStatus {
+    /// Native engine verified on the actual serialized JSON request that
+    /// `model_facing_tool_count == 1` with the platform shell tool only.
+    VerifiedMinimal,
+    /// Native engine running in structured multi-tool mode.
+    Structured,
+    /// External subprocess / ACP / Codex / Claude harness whose built-in model-facing
+    /// tool manifest cannot be verified by `hanzo-gen` (never labeled minimal).
+    ExternalUnverified,
+}
+
+impl HarnessVerificationStatus {
+    /// Canonical kebab-case wire string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HarnessVerificationStatus::VerifiedMinimal => "verified-minimal",
+            HarnessVerificationStatus::Structured => "structured",
+            HarnessVerificationStatus::ExternalUnverified => "external-unverified",
+        }
+    }
+}
+
+impl fmt::Display for HarnessVerificationStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Shared harness profile & verification status contract emitted on session
+/// start, resume, compaction, and benchmark records (`hanzoai/gen`, `hanzoai/dev`, `hanzod`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessProfileStatus {
+    #[serde(alias = "requestedProfile")]
+    pub requested_profile: HarnessProfile,
+    #[serde(alias = "effectiveProfile")]
+    pub effective_profile: HarnessProfile,
+    #[serde(alias = "modelFacingToolCount")]
+    pub model_facing_tool_count: usize,
+    #[serde(alias = "toolNames")]
+    pub tool_names: Vec<String>,
+    #[serde(alias = "toolSchemaBytes")]
+    pub tool_schema_bytes: usize,
+    #[serde(alias = "verifiedMinimal")]
+    pub verified_minimal: bool,
+    #[serde(alias = "verificationStatus")]
+    pub verification_status: HarnessVerificationStatus,
+    pub provider: String,
+    #[serde(alias = "sandboxMode")]
+    pub sandbox_mode: String,
+    #[serde(default, alias = "fallbackReason")]
+    pub fallback_reason: Option<String>,
+}
+
+/// Whether `name` identifies the single platform shell tool.
+pub fn is_platform_shell_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "shell" | "bash" | "sh" | "powershell"
+    )
+}
+
+/// Extract tool names from a serialized OpenAI-compatible `tools` JSON array.
+pub fn extract_tool_names(tools: &Value) -> Vec<String> {
+    let Some(arr) = tools.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            item.pointer("/function/name")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Compute exact UTF-8 byte length of the compact serialized `tools` JSON value.
+pub fn serialized_tool_schema_bytes(tools: &Value) -> usize {
+    serde_json::to_string(tools).map(|s| s.len()).unwrap_or(0)
+}
+
+impl HarnessProfileStatus {
+    /// Build a [`HarnessProfileStatus`] directly from the ACTUAL serialized `tools`
+    /// JSON array sent by the native engine.
+    ///
+    /// `verified_minimal` is set to `true` **iff**:
+    /// - `tools` is a JSON array with `len() == 1`
+    /// - the single extracted tool name is the platform shell tool
+    /// - `tool_schema_bytes > 0`
+    pub fn from_serialized_native_tools(
+        requested_profile: HarnessProfile,
+        tools: &Value,
+        provider: impl Into<String>,
+        sandbox_mode: impl Into<String>,
+        fallback_reason: Option<String>,
+    ) -> Self {
+        let tool_names = extract_tool_names(tools);
+        let model_facing_tool_count = tools.as_array().map_or(0, Vec::len);
+        let tool_schema_bytes = serialized_tool_schema_bytes(tools);
+        let is_single_shell = model_facing_tool_count == 1
+            && tool_names.len() == 1
+            && is_platform_shell_tool(&tool_names[0])
+            && tool_schema_bytes > 0;
+
+        let (effective_profile, verified_minimal, verification_status) = if is_single_shell {
+            (
+                HarnessProfile::Minimal,
+                true,
+                HarnessVerificationStatus::VerifiedMinimal,
+            )
+        } else {
+            (
+                HarnessProfile::Structured,
+                false,
+                HarnessVerificationStatus::Structured,
+            )
+        };
+
+        Self {
+            requested_profile,
+            effective_profile,
+            model_facing_tool_count,
+            tool_names,
+            tool_schema_bytes,
+            verified_minimal,
+            verification_status,
+            provider: provider.into(),
+            sandbox_mode: sandbox_mode.into(),
+            fallback_reason,
+        }
+    }
+
+    /// Build a status record for an external subprocess / ACP / Codex / Claude
+    /// harness whose internal built-in tools cannot be verified by `hanzo-gen`.
+    ///
+    /// Always reports `verification_status: ExternalUnverified`, `verified_minimal: false`,
+    /// and `effective_profile: Structured` (never infers minimal from MCP configuration).
+    pub fn external_unverified(
+        requested_profile: HarnessProfile,
+        provider: impl Into<String>,
+        sandbox_mode: impl Into<String>,
+        fallback_reason: Option<String>,
+    ) -> Self {
+        Self {
+            requested_profile,
+            effective_profile: HarnessProfile::Structured,
+            model_facing_tool_count: 0,
+            tool_names: Vec::new(),
+            tool_schema_bytes: 0,
+            verified_minimal: false,
+            verification_status: HarnessVerificationStatus::ExternalUnverified,
+            provider: provider.into(),
+            sandbox_mode: sandbox_mode.into(),
+            fallback_reason,
+        }
+    }
+
+    /// Validate all contract invariants on this profile status record.
+    pub fn validate(&self) -> ConformanceCheck {
+        let mut violations = Vec::new();
+
+        if self.provider.trim().is_empty() {
+            violations.push("provider must be non-empty".to_string());
+        }
+        if self.sandbox_mode.trim().is_empty() {
+            violations.push("sandbox_mode must be non-empty".to_string());
+        }
+
+        if self.verified_minimal {
+            if self.verification_status != HarnessVerificationStatus::VerifiedMinimal {
+                violations.push(
+                    "verified_minimal == true requires verification_status == 'verified-minimal'"
+                        .to_string(),
+                );
+            }
+            if self.effective_profile != HarnessProfile::Minimal {
+                violations.push(
+                    "verified_minimal == true requires effective_profile == 'minimal'".to_string(),
+                );
+            }
+            if self.model_facing_tool_count != 1 {
+                violations.push(format!(
+                    "verified_minimal == true requires model_facing_tool_count == 1, got {}",
+                    self.model_facing_tool_count
+                ));
+            }
+            if self.tool_names.len() != 1 || !is_platform_shell_tool(&self.tool_names[0]) {
+                violations.push(format!(
+                    "verified_minimal == true requires tool_names to contain only platform shell, got {:?}",
+                    self.tool_names
+                ));
+            }
+            if self.tool_schema_bytes == 0 {
+                violations.push(
+                    "verified_minimal == true requires tool_schema_bytes > 0".to_string(),
+                );
+            }
+        } else if self.verification_status == HarnessVerificationStatus::VerifiedMinimal {
+            violations.push(
+                "verification_status == 'verified-minimal' requires verified_minimal == true"
+                    .to_string(),
+            );
+        }
+
+        if self.verification_status == HarnessVerificationStatus::ExternalUnverified
+            && (self.verified_minimal || self.effective_profile == HarnessProfile::Minimal)
+        {
+            violations.push(
+                "external-unverified harness must never claim verified_minimal or effective_profile == 'minimal'"
+                    .to_string(),
+            );
+        }
+
+        // Adaptive selecting Minimal natively is not a fallback; downgrading to Structured
+        // when Minimal or Adaptive was requested requires a recorded non-empty fallback_reason.
+        let downgraded = matches!(
+            (self.requested_profile, self.effective_profile),
+            (HarnessProfile::Minimal, HarnessProfile::Structured)
+                | (HarnessProfile::Adaptive, HarnessProfile::Structured)
+        );
+        if downgraded
+            && self
+                .fallback_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            violations.push(
+                "downgrade to structured profile requires a non-empty fallback_reason (no silent fallback)"
+                    .to_string(),
+            );
+        }
+
+        ConformanceCheck::from_violations("harness_profile_status.semantic", violations)
+    }
+}

@@ -74,6 +74,7 @@ impl Backend for Agent {
     }
 
     fn build(&self, spec: &Spec) -> Result<Launch> {
+        super::backend::reject_minimal_for_external(self.label(), spec.profile)?;
         let mut cmd = tokio::process::Command::from(crate::exe::command(
             crate::exe::find_for_root(&spec.root, self.program).unwrap_or_else(|| self.program.into()),
         ));

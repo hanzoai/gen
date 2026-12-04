@@ -20,6 +20,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::backend::BackendKind;
 use crate::root::Root;
 
+pub use crate::contract::{
+    parse_cli_profile, HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus,
+    PLATFORM_SHELL_TOOL_NAME,
+};
+
 /// One account the harness can run as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {

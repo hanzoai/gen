@@ -61,6 +61,7 @@ fn dummy_spec() -> Spec {
         root: crate::root::scratch(),
         sandbox: None,
         skip_git_repo_check: false,
+        profile: crate::contract::HarnessProfile::Structured,
     }
 }
 
@@ -190,6 +191,7 @@ fn spec_for(task: &str) -> Spec {
         root: crate::root::scratch(),
         sandbox: None,
         skip_git_repo_check: false,
+        profile: crate::contract::HarnessProfile::Structured,
     }
 }
 

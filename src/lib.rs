@@ -76,6 +76,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use args::Args;
+pub use contract::{HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus};
 pub use enso::enso_glyph;
 pub use host::{Account, Host, Profile, Provider};
 pub use reasoning::ReasoningEffort;
@@ -85,9 +86,12 @@ pub use root::Root;
 pub(crate) use lifecycle::resolve_cloud_session;
 pub(crate) use lifecycle::{finalize, register_session, run_routed_agent};
 pub(crate) use routing::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MODEL, DEFAULT_SMALL_FAST_MODEL};
-use backend::{resolve, resolve_or_install_mcp, BackendKind, Mode, Route, Spec};
+use backend::{
+    effective_sandbox_mode, reject_minimal_for_external, resolve, resolve_or_install_mcp,
+    BackendKind, Mode, Route, Routing, Spec,
+};
 use context::{ResumeRecord, Snapshot};
-use event::{Kind, Status, Usage};
+use event::{harness_profile_payload, Kind, ProfilePhase, Status, Usage};
 use render::{banner, report_link, session_title};
 use routing::{resolve_approval, resolve_routing};
 use session::SessionClient;
@@ -139,6 +143,9 @@ pub struct Options {
     /// Reasoning effort level (`--effort` / `--reasoning-effort`): `auto`,
     /// `off` (`none`), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
     pub effort: Option<ReasoningEffort>,
+    /// Harness execution profile (`--profile` / `HANZO_GEN_PROFILE`):
+    /// `structured` (default), `minimal`, or `adaptive`.
+    pub profile: Option<HarnessProfile>,
     pub task: Option<String>,
     pub passthrough: Vec<String>,
     /// Where this session keeps what it writes, decided by the launcher.
@@ -352,6 +359,27 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         settings.effort.as_deref(),
     );
     opts.effort = effort;
+    let harness_profile = routing::resolve_profile(
+        opts.profile,
+        std::env::var("HANZO_GEN_PROFILE").ok().as_deref(),
+        settings.profile.as_deref(),
+    )?;
+    opts.profile = Some(harness_profile);
+
+    // Fail closed BEFORE launching anything when `--profile minimal` is requested
+    // on an external backend or interactive TUI that cannot guarantee serialized
+    // `model_facing_tool_count == 1`.
+    if harness_profile == HarnessProfile::Minimal {
+        if kind != BackendKind::Dev {
+            reject_minimal_for_external(backend.label(), harness_profile)?;
+        }
+        if mode != Mode::Headless {
+            bail!(
+                "--profile minimal requires a headless task (`gen --profile minimal \"<task>\"`) \
+                 so every serialized model request is verified for model_facing_tool_count == 1"
+            );
+        }
+    }
 
     // Auto-approve: run the agent's actions without a per-action prompt by default
     // (the confirmed default). `--ask`/`--safe` opt out; `--no-sandbox` escalates to
@@ -444,6 +472,145 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         }
     }
 
+    let sandbox_mode = effective_sandbox_mode(approval, None);
+    let native_minimal_route_ok = matches!(
+        routing,
+        Route::Via(Routing::Gateway { .. } | Routing::OpenAI { .. })
+    );
+    let use_native_minimal = match harness_profile {
+        HarnessProfile::Minimal => kind == BackendKind::Dev && mode == Mode::Headless,
+        HarnessProfile::Adaptive => {
+            if matches!(routing, Route::FailClosed) {
+                bail!(
+                    "adaptive harness failed closed: selected provider has no usable credential"
+                );
+            }
+            kind == BackendKind::Dev && mode == Mode::Headless && native_minimal_route_ok
+        }
+        HarnessProfile::Structured => false,
+    };
+
+    if use_native_minimal {
+        let minimal_snapshot = Snapshot::capture(
+            &root,
+            &cwd,
+            "native-minimal",
+            Some(env!("CARGO_PKG_VERSION").to_string()),
+        );
+        let client = if do_link {
+            Some(SessionClient::new(&api, bearer.as_deref().unwrap())?.with_org(profile.org.as_deref()))
+        } else {
+            None
+        };
+        let session_id = if let Some(c) = client.as_ref() {
+            let title = session_title(&opts);
+            let (id, forked_from) = register_session(
+                c,
+                &minimal_snapshot,
+                &title,
+                resume_from.as_deref(),
+                REGISTER_WITHIN,
+                REGISTER_WAIT,
+            )
+            .await?;
+            let _ = c
+                .event(&id, Kind::Status, minimal_snapshot.context_payload(forked_from.as_deref()))
+                .await;
+            Some(id)
+        } else {
+            None
+        };
+        let model_id = match routing.via() {
+            Some(Routing::Gateway { model, .. }) => model.clone(),
+            _ => opts.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+        };
+        let policy = embedded::MinimalPolicy {
+            sandbox_mode,
+            approval,
+            ..Default::default()
+        };
+        let cloud_ref = client.as_ref().zip(session_id.as_deref());
+        let turn = embedded::minimal::run_native_minimal_turn(embedded::minimal::MinimalTurnParams {
+            root: &root,
+            cwd: &cwd,
+            prompt: opts.task.as_deref().unwrap_or_default(),
+            instructions: None,
+            routing: &routing,
+            model: &model_id,
+            effort,
+            requested_profile: harness_profile,
+            resume_session_id: resume_handle.as_deref(),
+            policy,
+            cloud: cloud_ref,
+            cancel: None,
+        })
+        .await;
+        match turn {
+            Ok(res) => {
+                if let Some(text) = &res.text {
+                    println!("{text}");
+                }
+                let final_status = Status::of(res.ok);
+                if let (Some(c), Some(id)) = (&client, &session_id) {
+                    let outcome = Outcome {
+                        backend_session: res.backend_session_id.clone(),
+                        usage: res.usage.clone(),
+                        tool_calls: res.tool_calls,
+                        saw_error: !res.ok,
+                        final_summary: res.text.clone(),
+                        ..Default::default()
+                    };
+                    finalize(
+                        c,
+                        id,
+                        &outcome,
+                        final_status,
+                        &minimal_snapshot,
+                        &api,
+                        &who,
+                        None,
+                        &root,
+                        res.error.as_deref(),
+                    )
+                    .await;
+                    report_link(id);
+                }
+                if !res.ok {
+                    bail!(
+                        "{}",
+                        res.error
+                            .unwrap_or_else(|| "native-minimal did not complete the task".to_string())
+                    );
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                if let (Some(c), Some(id)) = (&client, &session_id) {
+                    let why = cut(&format!("{e:#}"), REASON_MAX);
+                    finalize(
+                        c,
+                        id,
+                        &Outcome::default(),
+                        Status::Error,
+                        &minimal_snapshot,
+                        &api,
+                        &who,
+                        None,
+                        &root,
+                        Some(&why),
+                    )
+                    .await;
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    let profile_status = backend.profile_status(harness_profile, &sandbox_mode);
+    if let Some(reason) = &profile_status.fallback_reason {
+        crate::warn(reason);
+    }
+
     // Seed Hanzo's OWN Claude config home (`~/.hanzo/claude`) with the first-run
     // defaults a wrapped session needs — but only on a route that relocates it, so
     // a direct run never writes Hanzo's defaults into the user's own install. This
@@ -524,6 +691,14 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             register_session(c, &snapshot, &title, resume_from.as_deref(), REGISTER_WITHIN, REGISTER_WAIT).await?;
         // The "where it runs" context snapshot (no secrets).
         let _ = c.event(&id, Kind::Status, snapshot.context_payload(forked_from.as_deref())).await;
+        let phase = if opts.resume.is_some() {
+            ProfilePhase::Resume
+        } else {
+            ProfilePhase::Start
+        };
+        let _ = c
+            .event(&id, Kind::Status, harness_profile_payload(phase, &profile_status))
+            .await;
         Ok::<_, anyhow::Error>(Some(id))
     };
     let (equipped, session_id) = tokio::join!(equip, link);
@@ -585,6 +760,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         root: root.clone(),
         sandbox: None,
         skip_git_repo_check: false,
+        profile: harness_profile,
     };
     // The route also decides which config home the backend wrote its transcript in,
     // so keep it for the pointer recorded after the child exits — the supervisor

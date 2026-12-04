@@ -68,6 +68,10 @@ pub struct Settings {
     /// `medium`, `high`, `xhigh`, `max`). Unset ⇒ `auto`.
     #[serde(alias = "reasoningEffort", skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Default harness execution profile (`structured` | `minimal` | `adaptive`).
+    /// Unset ⇒ `structured` (the unchanged default).
+    #[serde(alias = "harnessProfile", skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 impl Settings {
@@ -161,6 +165,7 @@ fn defaults_document() -> Settings {
         mcp: Some(true),
         context_window: Some(super::DEFAULT_CONTEXT_WINDOW),
         effort: None,
+        profile: None,
         agent: Some(super::backend::DEFAULT.as_str().to_string()),
         harness: None,
     }

@@ -190,6 +190,50 @@ impl Mapped {
             })),
         }
     }
+
+    /// A harness profile & verification status event carried on cloud's `status`
+    /// plane with `type = "harness-profile"` and `phase` (`start` | `resume` | `compaction`).
+    pub fn harness_profile(
+        phase: ProfilePhase,
+        status: &crate::contract::HarnessProfileStatus,
+    ) -> Mapped {
+        Mapped::Event {
+            kind: Kind::Status,
+            payload: cap(harness_profile_payload(phase, status)),
+        }
+    }
+}
+
+/// Lifecycle phase at which a [`crate::contract::HarnessProfileStatus`] event is emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfilePhase {
+    Start,
+    Resume,
+    Compaction,
+}
+
+impl ProfilePhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProfilePhase::Start => "start",
+            ProfilePhase::Resume => "resume",
+            ProfilePhase::Compaction => "compaction",
+        }
+    }
+}
+
+/// Build the `Kind::Status` event payload for a [`crate::contract::HarnessProfileStatus`].
+pub fn harness_profile_payload(
+    phase: ProfilePhase,
+    status: &crate::contract::HarnessProfileStatus,
+) -> Value {
+    let mut payload = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("type".to_string(), json!("harness-profile"));
+        obj.insert("phase".to_string(), json!(phase.as_str()));
+    }
+    payload
 }
 
 /// Cloud rejects an event payload over 64 KiB (`maxEventPayload`). Keep a safe
