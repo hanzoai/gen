@@ -16,6 +16,10 @@ use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::root::Root;
 use crate::settings::Settings;
 
+use super::freehand::{
+    builtin_suites, fetch_cloud_results, run_freehand_eval, FreehandProfileMode, FreehandRunConfig,
+    DEFAULT_CLOUD_DATASET,
+};
 use super::shell::{
     minimal_tools_json, structured_reference_tools_schema, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
@@ -23,7 +27,7 @@ use super::shell::{
 };
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
-/// Dispatch `gen harness <inspect|bench> [flags]`.
+/// Dispatch `gen harness <inspect|bench|freehand|eval> [flags]`.
 pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         print_help();
@@ -32,23 +36,277 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
     match sub {
         "inspect" => run_inspect(&args[1..], root),
         "bench" => run_bench(&args[1..]).await,
+        "freehand" | "eval" => run_freehand_cli(&args[1..]).await,
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
         }
-        other => bail!("unknown `gen harness` subcommand `{other}` — expected `inspect` or `bench`"),
+        other => bail!(
+            "unknown `gen harness` subcommand `{other}` — expected `inspect`, `bench`, `freehand`, or `eval`"
+        ),
     }
 }
 
 fn print_help() {
     println!(
         "\
-gen harness — inspect effective harness profile, tools, and boundaries
+gen harness — inspect effective harness profile, run Freehand evals, and sync distributed results
 
 USAGE:
   gen harness inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
-  gen harness bench [--json]"
+  gen harness bench [--json]
+  gen harness freehand run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--mock] [--share] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  gen harness freehand suites [--json]
+  gen harness freehand results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]"
     );
+}
+
+/// Public entrypoint for `gen freehand ...` and `hanzo freehand ...` CLI dispatch.
+pub async fn run_freehand_cli(args: &[String]) -> Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("run");
+    match sub {
+        "run" => run_freehand_subcmd(&args[1..]).await,
+        "suites" => run_freehand_suites(&args[1..]),
+        "results" | "fleet" | "leaderboard" => run_freehand_results(&args[1..]).await,
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        flag if flag.starts_with('-') => run_freehand_subcmd(args).await,
+        other => bail!(
+            "unknown `freehand` subcommand `{other}` — expected `run`, `suites`, or `results`"
+        ),
+    }
+}
+
+fn run_freehand_suites(args: &[String]) -> Result<()> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let suites = builtin_suites();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&suites)?);
+    } else {
+        for s in suites {
+            println!("{} ({} tasks) — {}", s.id, s.task_count, s.description);
+            for t in s.tasks {
+                println!("  • {:20} [{}] {}", t.id, t.category, t.title);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
+    let mut cfg = FreehandRunConfig::default();
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
+        };
+        match a {
+            "--json" => as_json = true,
+            "--mock" => cfg.mock = true,
+            "--share" | "--cloud" => cfg.share = true,
+            "--suite" => cfg.suite = next(&mut i, "--suite")?,
+            "--profile" => cfg.profile = FreehandProfileMode::parse(&next(&mut i, "--profile")?)?,
+            "--model" => cfg.model = Some(next(&mut i, "--model")?),
+            "--api" => cfg.api = Some(next(&mut i, "--api")?),
+            "--token" => cfg.token = Some(next(&mut i, "--token")?),
+            "--org" => cfg.org = Some(next(&mut i, "--org")?),
+            "--dataset" => cfg.dataset = next(&mut i, "--dataset")?,
+            "--source" => cfg.source = next(&mut i, "--source")?,
+            "--max-steps" => {
+                cfg.max_steps = Some(
+                    next(&mut i, "--max-steps")?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--max-steps must be an integer"))?,
+                )
+            }
+            "--out" => cfg.out = Some(PathBuf::from(next(&mut i, "--out")?)),
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--suite=") {
+                    cfg.suite = v.to_string();
+                } else if let Some(v) = other.strip_prefix("--profile=") {
+                    cfg.profile = FreehandProfileMode::parse(v)?;
+                } else if let Some(v) = other.strip_prefix("--model=") {
+                    cfg.model = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--api=") {
+                    cfg.api = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--dataset=") {
+                    cfg.dataset = v.to_string();
+                } else if let Some(v) = other.strip_prefix("--source=") {
+                    cfg.source = v.to_string();
+                } else if let Some(v) = other.strip_prefix("--out=") {
+                    cfg.out = Some(PathBuf::from(v));
+                } else {
+                    bail!("unexpected argument `{other}` to `gen harness freehand run`");
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let receipt = run_freehand_eval(cfg).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+    } else {
+        println!(
+            "Freehand Eval {} | suite={} | model={} | live={}",
+            receipt.run_id, receipt.suite, receipt.model_id, receipt.live_model_evaluated
+        );
+        for p in &receipt.profiles {
+            println!(
+                "  {:10} pass={}/{} ({:>5.1}%) verified_minimal={} tools={} ({}B, -{:.1}%) tokens={}+{} dur={}ms blocked={}",
+                p.profile,
+                p.passed,
+                p.total,
+                p.pass_rate,
+                p.verified_minimal,
+                p.effective_tool_count,
+                p.tool_schema_bytes,
+                p.schema_byte_reduction_pct,
+                p.total_input_tokens,
+                p.total_output_tokens,
+                p.duration_ms,
+                p.policy_violations_blocked,
+            );
+            for t in &p.tasks {
+                println!(
+                    "    {} {:20} calls={} dur={}ms ({})",
+                    if t.passed { "PASS" } else { "FAIL" },
+                    t.task_id,
+                    t.tool_calls,
+                    t.duration_ms,
+                    t.verify_summary
+                );
+            }
+        }
+        if let Some(cloud) = &receipt.cloud {
+            if cloud.shared {
+                println!(
+                    "  cloud: shared -> {}/v1/eval/datasets/{}/items ({})",
+                    cloud.api, cloud.dataset, cloud.item_id
+                );
+            } else {
+                println!(
+                    "  cloud: share failed ({})",
+                    cloud.error.as_deref().unwrap_or("unknown")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_freehand_results(args: &[String]) -> Result<()> {
+    let mut as_json = false;
+    let mut dataset = DEFAULT_CLOUD_DATASET.to_string();
+    let mut suite: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut api: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut org: Option<String> = None;
+    let mut limit: usize = 50;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
+        };
+        match a {
+            "--json" => as_json = true,
+            "--dataset" => dataset = next(&mut i, "--dataset")?,
+            "--suite" => suite = Some(next(&mut i, "--suite")?),
+            "--model" => model = Some(next(&mut i, "--model")?),
+            "--api" => api = Some(next(&mut i, "--api")?),
+            "--token" => token = Some(next(&mut i, "--token")?),
+            "--org" => org = Some(next(&mut i, "--org")?),
+            "--limit" => {
+                limit = next(&mut i, "--limit")?
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--limit must be an integer"))?
+            }
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--dataset=") {
+                    dataset = v.to_string();
+                } else if let Some(v) = other.strip_prefix("--suite=") {
+                    suite = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--model=") {
+                    model = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--api=") {
+                    api = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--limit=") {
+                    limit = v.parse().map_err(|_| anyhow::anyhow!("--limit must be an integer"))?;
+                } else {
+                    bail!("unexpected argument `{other}` to `gen harness freehand results`");
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let report = fetch_cloud_results(
+        api.as_deref(),
+        token.as_deref(),
+        org.as_deref(),
+        &dataset,
+        suite.as_deref(),
+        model.as_deref(),
+        limit,
+    )
+    .await?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Distributed Freehand Cloud Results ({}/v1/eval/datasets/{}) — {} runs ({} live) · {} models · {} nodes",
+            report.api,
+            report.dataset,
+            report.total_runs,
+            report.live_runs,
+            report.unique_models,
+            report.unique_nodes,
+        );
+        for e in &report.entries {
+            let min_s = e
+                .minimal_pass_rate
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "—".into());
+            let str_s = e
+                .structured_pass_rate
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "—".into());
+            println!(
+                "  {} | {:7} | {:6} | {:28} | min={:>6} struct={:>6} | verified={} | node={}",
+                e.run_id,
+                e.source,
+                e.suite,
+                crate::stream::cut(&e.model_id, 28),
+                min_s,
+                str_s,
+                e.verified_minimal,
+                e.node_fingerprint
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
