@@ -96,7 +96,7 @@ pub(crate) enum Signal {
 /// Cloud's closed steering set, as the supervisor consumes it. `message` carries
 /// the instruction to continue with; the rest carry nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Command {
+pub enum Command {
     Pause,
     Resume,
     Stop,
@@ -221,7 +221,7 @@ pub(crate) struct Page {
 /// The channel is the seam the tests drive: production fills it from this task,
 /// a test fills it by hand. No trait, no mock object — a `Receiver<Command>` is
 /// already the whole interface the supervisor needs.
-pub(crate) fn drain(
+pub fn drain(
     client: SessionClient,
     session_id: String,
     stop: Arc<AtomicBool>,
@@ -449,6 +449,24 @@ pub(crate) fn send(pid: u32, sig: Signal) -> Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn send(_pid: u32, _sig: Signal) -> Result<()> {
     anyhow::bail!("signalling a child is not supported on this platform")
+}
+
+/// Suspend (`SIGSTOP`) or resume (`SIGCONT`) a child process on Unix.
+#[cfg(unix)]
+pub(crate) fn suspend(pid: u32, resume: bool) -> Result<()> {
+    let raw = if resume { libc::SIGCONT } else { libc::SIGSTOP };
+    if unsafe { libc::kill(pid as i32, raw) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            anyhow::bail!("suspending/resuming pid {pid}: {e}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn suspend(_pid: u32, _resume: bool) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]

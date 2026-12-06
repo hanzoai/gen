@@ -64,7 +64,7 @@ pub(crate) fn how(status: &std::process::ExitStatus) -> Option<String> {
 
 /// Whether a person ended the process (Ctrl-C, a hangup, or the shell's 130/143):
 /// that is not a failure.
-fn interrupted(status: &std::process::ExitStatus) -> bool {
+pub(crate) fn interrupted(status: &std::process::ExitStatus) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -178,7 +178,7 @@ pub(crate) fn format_stderr_tail(raw: &[u8]) -> Option<String> {
     Some(cut(&picked.join(" | "), REASON_MAX))
 }
 
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -212,23 +212,33 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-fn redact_tokens(line: &str) -> String {
+pub(crate) fn redact_tokens(line: &str) -> String {
     let mut prev_bearer = false;
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for word in line.split_whitespace() {
         let lower = word.to_ascii_lowercase();
         let trimmed = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
-        let secret = prev_bearer
-            || trimmed.starts_with("hk-") && trimmed.len() >= 11
-            || trimmed.starts_with("sk-") && trimmed.len() >= 11
-            || trimmed.starts_with("hz-") && trimmed.len() >= 11
-            || trimmed.starts_with("eyJ") && trimmed.matches('.').count() >= 2;
-        if secret {
-            out.push("<redacted>");
+        let is_secret_val = |v: &str| {
+            let v = v.trim_matches(|c: char| matches!(c, '"' | '\''));
+            v.starts_with("hk-") && v.len() >= 11
+                || v.starts_with("sk-") && v.len() >= 11
+                || v.starts_with("hz-") && v.len() >= 11
+                || v.starts_with("eyJ") && v.matches('.').count() >= 2
+        };
+        if prev_bearer || is_secret_val(trimmed) {
+            out.push("<redacted>".to_string());
             prev_bearer = false;
+        } else if let Some((prefix, val)) = trimmed.rsplit_once(['=', ':']) {
+            if is_secret_val(val) {
+                let sep = &trimmed[prefix.len()..prefix.len() + 1];
+                out.push(format!("{prefix}{sep}<redacted>"));
+            } else {
+                prev_bearer = lower == "bearer" || lower.ends_with("bearer:");
+                out.push(word.to_string());
+            }
         } else {
             prev_bearer = lower == "bearer" || lower.ends_with("bearer:");
-            out.push(word);
+            out.push(word.to_string());
         }
     }
     out.join(" ")
@@ -427,6 +437,18 @@ pub(crate) async fn run_stream<R: AsyncBufRead + Unpin>(
 }
 
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InteractiveEnd {
+    Clean,
+    StoppedRemotely,
+}
+
+impl InteractiveEnd {
+    pub(crate) fn is_clean(self) -> bool {
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_interactive(
     backend: &dyn Backend,
@@ -434,19 +456,17 @@ pub(crate) async fn run_interactive(
     client: Option<SessionClient>,
     session_id: Option<String>,
     root: &Root,
-    // The route this run launched with — it names the config home the transcript
-    // is written in, so the tail must resolve against the same one.
     route: &Route,
     cwd: &Path,
     watch_sid: Option<String>,
-) -> Result<bool> {
+) -> Result<InteractiveEnd> {
     let Launch { mut command, cleanup, .. } = launch;
     command.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     let mut relay = control::relay();
     let mut child = spawn(&mut command, backend.label())?;
-    relay.to(child.id());
+    let pid = child.id();
+    relay.to(pid);
 
-    // Linked interactive per-event streaming rides the backend transcript tail.
     let stop = Arc::new(AtomicBool::new(false));
     let tail = match (&client, &session_id, &watch_sid) {
         (Some(c), Some(id), Some(sid)) => backend.transcript_path(root, route, cwd, sid).map(|path| {
@@ -455,15 +475,98 @@ pub(crate) async fn run_interactive(
         _ => None,
     };
 
-    let status = child.wait().await.context("waiting for backend")?;
+    let mut ctrl_rx = match (&client, &session_id) {
+        (Some(c), Some(id)) => Some(control::drain(c.clone(), id.clone(), stop.clone())),
+        _ => None,
+    };
+    let mut stopped_remotely = false;
+
+    let status = loop {
+        tokio::select! {
+            waited = child.wait() => break waited.context("waiting for backend")?,
+            Some(cmd) = async {
+                match ctrl_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match cmd {
+                    control::Command::Stop => {
+                        stopped_remotely = true;
+                        #[cfg(unix)]
+                        if let Some(p) = pid {
+                            let _ = control::send(p, control::Signal::Term);
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = child.start_kill();
+                        }
+                    }
+                    control::Command::Pause => {
+                        if let Some(p) = pid {
+                            let _ = control::suspend(p, false);
+                        }
+                        if let (Some(c), Some(id)) = (&client, &session_id) {
+                            let _ = c.set_status(id, Status::Paused).await;
+                            let _ = c.event(id, Kind::Status, serde_json::json!({
+                                "type": "progress",
+                                "phase": "blocked",
+                                "text": "Paused remotely",
+                            })).await;
+                        }
+                    }
+                    control::Command::Resume => {
+                        if let Some(p) = pid {
+                            let _ = control::suspend(p, true);
+                        }
+                        if let (Some(c), Some(id)) = (&client, &session_id) {
+                            let _ = c.set_status(id, Status::Running).await;
+                            let _ = c.event(id, Kind::Status, serde_json::json!({
+                                "type": "progress",
+                                "phase": "running",
+                                "text": "Running",
+                            })).await;
+                        }
+                    }
+                    control::Command::Message(text) => {
+                        let msg = text.trim().to_string();
+                        if !msg.is_empty() {
+                            if let (Some(c), Some(id)) = (&client, &session_id) {
+                                let _ = c.event(id, Kind::Message, serde_json::json!({
+                                    "role": "user",
+                                    "text": redact_tokens(&strip_ansi(&msg)),
+                                })).await;
+                            }
+                            if let Ok(pane) = std::env::var("TMUX_PANE") {
+                                if !pane.trim().is_empty() {
+                                    let _ = tokio::process::Command::new("tmux")
+                                        .args(["send-keys", "-t", pane.trim(), "-l", &msg])
+                                        .status()
+                                        .await;
+                                    let _ = tokio::process::Command::new("tmux")
+                                        .args(["send-keys", "-t", pane.trim(), "Enter"])
+                                        .status()
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     drop(relay);
     stop.store(true, Ordering::Relaxed);
     if let Some(h) = tail {
         let _ = h.await;
     }
     drop(cleanup);
+    if stopped_remotely {
+        return Ok(InteractiveEnd::StoppedRemotely);
+    }
     if status.success() || interrupted(&status) {
-        return Ok(true);
+        return Ok(InteractiveEnd::Clean);
     }
     Err(anyhow!(
         "{} {}",
@@ -472,7 +575,7 @@ pub(crate) async fn run_interactive(
     ))
 }
 
-/// Follow a Claude transcript JSONL, forwarding newly-appended events to the
+/// Follow a backend transcript JSONL, forwarding newly-appended events to the
 /// linked session. Best-effort: parse/forward failures are ignored so the live
 /// TUI is never disturbed.
 async fn tail_transcript(path: PathBuf, client: SessionClient, session_id: String, stop: Arc<AtomicBool>) {
@@ -482,8 +585,6 @@ async fn tail_transcript(path: PathBuf, client: SessionClient, session_id: Strin
         if let Ok(mut f) = tokio::fs::File::open(&path).await {
             let len = f.metadata().await.map(|m| m.len()).unwrap_or(0);
             if len > pos && f.seek(std::io::SeekFrom::Start(pos)).await.is_ok() {
-                // Read a bounded slice per poll so a huge single append can't be
-                // slurped whole; advance `pos` by what we actually read.
                 let want = (len - pos).min(MAX_TAIL_CHUNK);
                 let mut chunk: Vec<u8> = Vec::new();
                 if (&mut f).take(want).read_to_end(&mut chunk).await.is_ok() {
@@ -492,14 +593,17 @@ async fn tail_transcript(path: PathBuf, client: SessionClient, session_id: Strin
                     while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
                         let line: Vec<u8> = buf.drain(..=nl).collect();
                         let text = String::from_utf8_lossy(&line[..line.len() - 1]);
-                        for m in claude::Claude.parse(text.trim_end()) {
+                        let trimmed = text.trim_end();
+                        let mut mapped = claude::Claude.parse(trimmed);
+                        if mapped.is_empty() {
+                            mapped = crate::dev::Agent::DEV.parse(trimmed);
+                        }
+                        for m in mapped {
                             if let Mapped::Event { kind, payload } = m {
                                 let _ = client.event(&session_id, kind, payload).await;
                             }
                         }
                     }
-                    // Drop an over-long, newline-free line so a hostile or corrupt
-                    // transcript can't grow the buffer without bound.
                     if buf.len() > MAX_LINE {
                         buf.clear();
                     }

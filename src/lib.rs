@@ -29,7 +29,7 @@ pub mod args;
 pub mod backend;
 mod claude;
 pub mod context;
-mod control;
+pub mod control;
 pub mod contract;
 mod dev;
 pub mod embedded;
@@ -49,6 +49,7 @@ pub mod ledger;
 pub mod mcp;
 pub mod native;
 pub mod private;
+pub mod proc;
 pub mod reasoning;
 pub mod root;
 pub mod runner;
@@ -829,7 +830,13 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
                     .as_ref()
                     .and_then(|s| backend.transcript_path(&root, &route, &cwd, s))
                     .map(|p| p.display().to_string());
-                let status = interactive_end(&run, outcome.backend_session.is_some());
+                let forced_done = matches!(&run, Ok(stream::InteractiveEnd::StoppedRemotely));
+                let bool_run = run.as_ref().map(|e| e.is_clean()).map_err(|e| anyhow!("{e}"));
+                let status = if forced_done {
+                    Status::Done
+                } else {
+                    interactive_end(&bool_run, outcome.backend_session.is_some())
+                };
                 let reason = match (&run, status) {
                     (Err(e), Status::Error) => Some(cut(&format!("{e:#}"), REASON_MAX)),
                     (_, Status::Error) => Some(format!("{} ended without starting", backend.label())),
