@@ -325,4 +325,146 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn freehand_share_private_blind_fhe_upload_and_homomorphic_sum_against_mock_api() {
+        // Mutual exclusion check: --share + --share-private fails closed.
+        let both_err = run_freehand_eval(FreehandRunConfig {
+            suite: "quick".to_string(),
+            profile: FreehandProfileMode::Minimal,
+            mock: true,
+            share: true,
+            share_private: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(both_err.to_string().contains("cannot combine --share and --share-private"));
+
+        let kp = BfvKeyPair::generate();
+        let pk_spec = format!("lux-bfv-pk-v1:{}", kp.public_key.encode_base64());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let items_store = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let scores_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store_clone = items_store.clone();
+        let scores_clone = scores_hits.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut head_end = None;
+                let mut clen = 0usize;
+                while let Ok(n) = stream.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if head_end.is_none() {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head_end = Some(p + 4);
+                            for line in String::from_utf8_lossy(&buf[..p]).lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(s) = head_end {
+                        if buf.len() >= s + clen {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..head_end.unwrap_or(0)]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                let body_str = head_end
+                    .and_then(|s| std::str::from_utf8(&buf[s..buf.len().min(s + clen)]).ok())
+                    .unwrap_or("");
+
+                let (status, resp_json) = if first_line.starts_with("POST /v1/eval/datasets ") {
+                    ("201 Created", json!({"name": "freehand-results"}))
+                } else if first_line.starts_with("POST /v1/eval/datasets/freehand-results/items") {
+                    let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    store_clone.lock().await.push(parsed.clone());
+                    ("201 Created", parsed)
+                } else if first_line.starts_with("POST /v1/eval/scores") {
+                    scores_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ("201 Created", json!({"ok": true}))
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}))
+                };
+                let payload = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let api = format!("http://127.0.0.1:{}", addr.port());
+        let mut receipts = Vec::new();
+        for _ in 0..2 {
+            let r = run_freehand_eval(FreehandRunConfig {
+                suite: "quick".to_string(),
+                profile: FreehandProfileMode::Minimal,
+                mock: true,
+                share_private: true,
+                cohort_pubkey: Some(pk_spec.clone()),
+                api: Some(api.clone()),
+                token: Some("test-bearer-token".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("blind FHE run and upload");
+            let cloud = r.cloud.as_ref().expect("cloud share receipt");
+            assert!(cloud.shared, "blind share error: {:?}", cloud.error);
+            assert_eq!(cloud.privacy_mode.as_deref(), Some("blind-fhe"));
+            assert_eq!(
+                cloud.pubkey_fingerprint.as_deref(),
+                Some(kp.public_key.fingerprint().as_str())
+            );
+            assert!(cloud.ciphertext_bytes.unwrap_or(0) > 20_000);
+            receipts.push(r);
+        }
+
+        // Plaintext /v1/eval/scores MUST NOT be called in blind-fhe mode.
+        assert_eq!(scores_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let stored = items_store.lock().await.clone();
+        assert_eq!(stored.len(), 2);
+        let mut envelopes = Vec::new();
+        for (item, receipt) in stored.iter().zip(receipts.iter()) {
+            let wire = serde_json::to_string(item).unwrap();
+            assert!(!wire.contains(&receipt.node_fingerprint), "node fingerprint leaked");
+            assert!(!wire.contains("passRate"), "passRate leaked");
+            assert!(!wire.contains("totalTokens"), "totalTokens leaked");
+            let env: FreehandBlindCohortEnvelope =
+                serde_json::from_value(item["expectedOutput"]["blindCohort"].clone()).unwrap();
+            envelopes.push(env);
+        }
+
+        // Server sums ciphertexts WITHOUT the secret key; cohort holder decrypts the aggregate.
+        let summed = homomorphic_sum_envelopes(&envelopes).unwrap();
+        let agg = decrypt_cohort_envelope(&summed, &kp.secret_key).unwrap();
+        let exp0 = FreehandCohortMetrics::from_receipt(&receipts[0]);
+        let exp1 = FreehandCohortMetrics::from_receipt(&receipts[1]);
+        assert_eq!(agg.run_count, 2);
+        assert_eq!(agg.minimal_verified, 2);
+        assert_eq!(agg.minimal_passed, exp0.minimal_passed + exp1.minimal_passed);
+        assert_eq!(agg.minimal_total, exp0.minimal_total + exp1.minimal_total);
+        assert_eq!(agg.total_tokens, exp0.total_tokens + exp1.total_tokens);
+        assert_eq!(agg.duration_ms, exp0.duration_ms + exp1.duration_ms);
+
+        server.abort();
+    }
 }

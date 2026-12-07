@@ -37,10 +37,18 @@ use super::{
 
 
 mod cloud;
+pub mod fhe;
 mod mock;
 mod suites;
 
-pub use cloud::{fetch_cloud_results, resolve_cloud_auth, share_receipt_to_cloud};
+pub use cloud::{
+    check_cloud_egress_env, check_cloud_egress_policy, fetch_cloud_results, resolve_cloud_auth,
+    share_private_cohort_to_cloud, share_receipt_to_cloud, PlacementPolicyError,
+};
+pub use fhe::{
+    decrypt_cohort_envelope, encrypt_receipt_blind_cohort, homomorphic_sum_envelopes, BfvCiphertext,
+    BfvKeyPair, BfvPublicKey, BfvSecretKey, FreehandBlindCohortEnvelope, FreehandCohortMetrics,
+};
 pub use suites::{builtin_suites, load_suite};
 use mock::start_freehand_mock;
 
@@ -141,6 +149,8 @@ pub struct FreehandRunConfig {
     pub org: Option<String>,
     pub mock: bool,
     pub share: bool,
+    pub share_private: bool,
+    pub cohort_pubkey: Option<String>,
     pub dataset: String,
     pub source: String,
     pub max_steps: Option<u32>,
@@ -158,6 +168,8 @@ impl Default for FreehandRunConfig {
             org: None,
             mock: false,
             share: false,
+            share_private: false,
+            cohort_pubkey: None,
             dataset: DEFAULT_CLOUD_DATASET.to_string(),
             source: "cli".to_string(),
             max_steps: None,
@@ -224,6 +236,14 @@ pub struct FreehandCloudShareReceipt {
     pub score_telemetry: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fhe_scheme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pubkey_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ciphertext_bytes: Option<usize>,
 }
 
 /// Full receipt emitted by `gen harness freehand run --json`.
@@ -753,6 +773,12 @@ fn aggregate_profile(
 /// Run a full Freehand evaluation suite (live model or deterministic mock) and
 /// optionally share the sanitized receipt to Hanzo Cloud.
 pub async fn run_freehand_eval(cfg: FreehandRunConfig) -> Result<FreehandEvalReceipt> {
+    if cfg.share && cfg.share_private {
+        bail!("cannot combine --share and --share-private (choose either plaintext --share or blind FHE --share-private)");
+    }
+    if cfg.share || cfg.share_private {
+        check_cloud_egress_env()?;
+    }
     let (suite_name, tasks) = load_suite(&cfg.suite)?;
     let structured_schema = structured_reference_tools_schema();
     let minimal_schema = minimal_tools_json();
@@ -872,7 +898,18 @@ pub async fn run_freehand_eval(cfg: FreehandRunConfig) -> Result<FreehandEvalRec
         cloud: None,
     };
 
-    if cfg.share {
+    if cfg.share_private {
+        let share_res = share_private_cohort_to_cloud(
+            &receipt,
+            cfg.api.as_deref(),
+            cfg.token.as_deref(),
+            cfg.org.as_deref(),
+            &cfg.dataset,
+            cfg.cohort_pubkey.as_deref(),
+        )
+        .await;
+        receipt.cloud = Some(share_res);
+    } else if cfg.share {
         let share_res = share_receipt_to_cloud(
             &receipt,
             cfg.api.as_deref(),

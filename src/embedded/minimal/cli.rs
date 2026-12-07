@@ -17,8 +17,8 @@ use crate::root::Root;
 use crate::settings::Settings;
 
 use super::freehand::{
-    builtin_suites, fetch_cloud_results, run_freehand_eval, FreehandProfileMode, FreehandRunConfig,
-    DEFAULT_CLOUD_DATASET,
+    builtin_suites, fetch_cloud_results, run_freehand_eval, BfvKeyPair, FreehandProfileMode,
+    FreehandRunConfig, DEFAULT_CLOUD_DATASET,
 };
 use super::shell::{
     minimal_tools_json, structured_reference_tools_schema, MinimalPolicy,
@@ -55,9 +55,10 @@ gen harness — inspect effective harness profile, run Freehand evals, and sync 
 USAGE:
   gen harness inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   gen harness bench [--json]
-  gen harness freehand run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--mock] [--share] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  gen harness freehand run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   gen harness freehand suites [--json]
-  gen harness freehand results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]"
+  gen harness freehand results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
+  gen harness freehand fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]"
     );
 }
 
@@ -68,6 +69,7 @@ pub async fn run_freehand_cli(args: &[String]) -> Result<()> {
         "run" => run_freehand_subcmd(&args[1..]).await,
         "suites" => run_freehand_suites(&args[1..]),
         "results" | "fleet" | "leaderboard" => run_freehand_results(&args[1..]).await,
+        "fhe-keygen" | "keygen" => run_freehand_fhe_keygen(&args[1..]),
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
@@ -77,6 +79,71 @@ pub async fn run_freehand_cli(args: &[String]) -> Result<()> {
             "unknown `freehand` subcommand `{other}` — expected `run`, `suites`, or `results`"
         ),
     }
+}
+
+fn run_freehand_fhe_keygen(args: &[String]) -> Result<()> {
+    let mut as_json = false;
+    let mut out_pk: Option<PathBuf> = None;
+    let mut out_sk: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
+        };
+        match a {
+            "--json" => as_json = true,
+            "--out-pk" => out_pk = Some(PathBuf::from(next(&mut i, "--out-pk")?)),
+            "--out-sk" => out_sk = Some(PathBuf::from(next(&mut i, "--out-sk")?)),
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            other => bail!("unexpected argument `{other}` to `gen harness freehand fhe-keygen`"),
+        }
+        i += 1;
+    }
+    let kp = BfvKeyPair::generate();
+    let pk_b64 = kp.public_key.encode_base64();
+    let sk_b64 = kp.secret_key.encode_base64();
+    let fp = kp.public_key.fingerprint();
+    if let Some(p) = &out_pk {
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, format!("lux-bfv-pk-v1:{pk_b64}\n"))?;
+    }
+    if let Some(p) = &out_sk {
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::private::write(p, format!("lux-bfv-sk-v1:{sk_b64}\n").as_bytes())
+            .map_err(|e| anyhow::anyhow!("writing secret key {}: {e}", p.display()))?;
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "scheme": super::freehand::fhe::BFV_SCHEME_ID,
+            "params": super::freehand::fhe::BFV_PARAMS_NAME,
+            "pubkeyFingerprint": fp,
+            "pubkey": pk_b64,
+            "secretKeyWritten": out_sk.as_ref().map(|p| p.display().to_string()),
+            "publicKeyWritten": out_pk.as_ref().map(|p| p.display().to_string()),
+        }))?);
+    } else {
+        println!("Generated Lux BFV PN11QP54 cohort keypair (fingerprint={fp})");
+        if let Some(p) = &out_pk {
+            println!("  public key: {}", p.display());
+        } else {
+            println!("  HANZO_FHE_COHORT_PUBKEY=lux-bfv-pk-v1:{pk_b64}");
+        }
+        if let Some(p) = &out_sk {
+            println!("  secret key: {} (0600)", p.display());
+        }
+    }
+    Ok(())
 }
 
 fn run_freehand_suites(args: &[String]) -> Result<()> {
@@ -111,6 +178,8 @@ async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
             "--json" => as_json = true,
             "--mock" => cfg.mock = true,
             "--share" | "--cloud" => cfg.share = true,
+            "--share-private" => cfg.share_private = true,
+            "--cohort-pubkey" => cfg.cohort_pubkey = Some(next(&mut i, "--cohort-pubkey")?),
             "--suite" => cfg.suite = next(&mut i, "--suite")?,
             "--profile" => cfg.profile = FreehandProfileMode::parse(&next(&mut i, "--profile")?)?,
             "--model" => cfg.model = Some(next(&mut i, "--model")?),
@@ -144,6 +213,8 @@ async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
                     cfg.dataset = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--source=") {
                     cfg.source = v.to_string();
+                } else if let Some(v) = other.strip_prefix("--cohort-pubkey=") {
+                    cfg.cohort_pubkey = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     cfg.out = Some(PathBuf::from(v));
                 } else {
@@ -191,10 +262,22 @@ async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
         }
         if let Some(cloud) = &receipt.cloud {
             if cloud.shared {
-                println!(
-                    "  cloud: shared -> {}/v1/eval/datasets/{}/items ({})",
-                    cloud.api, cloud.dataset, cloud.item_id
-                );
+                if cloud.privacy_mode.as_deref() == Some("blind-fhe") {
+                    println!(
+                        "  cloud: blind-fhe shared ({}, pk={}, {}B) -> {}/v1/eval/datasets/{}/items ({})",
+                        cloud.fhe_scheme.as_deref().unwrap_or("bfv-additive-rlwe"),
+                        cloud.pubkey_fingerprint.as_deref().unwrap_or("unknown"),
+                        cloud.ciphertext_bytes.unwrap_or(0),
+                        cloud.api,
+                        cloud.dataset,
+                        cloud.item_id
+                    );
+                } else {
+                    println!(
+                        "  cloud: shared -> {}/v1/eval/datasets/{}/items ({})",
+                        cloud.api, cloud.dataset, cloud.item_id
+                    );
+                }
             } else {
                 println!(
                     "  cloud: share failed ({})",
