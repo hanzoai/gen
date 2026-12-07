@@ -35,6 +35,7 @@ use crate::zap::{self, ZapAddr, ZapClient};
 use super::{EmbeddedAction, EmbeddedTurnResult};
 
 pub mod cli;
+pub mod freehand;
 mod shell;
 mod store;
 
@@ -120,6 +121,43 @@ pub fn build_verified_minimal_request(
         );
     }
     Ok((serialized, status))
+}
+
+/// Build an HTTPS client that trusts Mozilla roots, OS native roots (via
+/// `rustls-tls-native-roots`), Hanzo's local dev Root CA (`~/.hanzo/up/pki/ca.crt`),
+/// and optional `HANZO_CA_BUNDLE` / `SSL_CERT_FILE` PEM bundles.
+pub(super) fn build_http_client(no_proxy: bool, timeout: Duration) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .user_agent(concat!("hanzo-gen/", env!("CARGO_PKG_VERSION")));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    let mut ca_paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        ca_paths.push(std::path::PathBuf::from(home).join(".hanzo/up/pki/ca.crt"));
+    }
+    for env_key in ["HANZO_CA_BUNDLE", "SSL_CERT_FILE"] {
+        if let Ok(p) = std::env::var(env_key) {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                ca_paths.push(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    for path in ca_paths {
+        if let Ok(pem) = std::fs::read(&path) {
+            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+        }
+    }
+    builder
+        .build()
+        .context("building HTTP client for native minimal engine")
 }
 
 /// Parameters for a single native minimal execution turn.
@@ -418,16 +456,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         .await;
     }
 
-    let mut http_builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
-        .user_agent(concat!("hanzo-gen/", env!("CARGO_PKG_VERSION")));
-    if endpoint.is_loopback_http() {
-        http_builder = http_builder.no_proxy();
-    }
-    let http = http_builder
-        .build()
-        .context("building HTTP client for native minimal engine")?;
+    let http = build_http_client(endpoint.is_loopback_http(), Duration::from_secs(180))?;
 
     let mut actions: Vec<EmbeddedAction> = Vec::new();
     let mut messages_out: Vec<String> = Vec::new();

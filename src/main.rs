@@ -39,6 +39,9 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("harness") {
         return hanzo_gen::embedded::minimal::cli::run(&argv[2..], hanzo_gen::Root::user()).await;
     }
+    if argv.get(1).map(String::as_str) == Some("freehand") {
+        return hanzo_gen::embedded::minimal::cli::run_freehand_cli(&argv[2..]).await;
+    }
     let argv = hanzo_gen::args::expand(&Cli::command(), argv);
     let cli = Cli::from_arg_matches(&Cli::command().get_matches_from(argv))?;
     let opts = cli.args.dev("gen")?.into_options(hanzo_gen::Root::need()?)?;

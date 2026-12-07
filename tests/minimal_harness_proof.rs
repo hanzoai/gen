@@ -816,3 +816,36 @@ async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stde
         );
     }
 }
+
+#[test]
+fn cli_freehand_refuses_share_and_share_private_under_sovereign_airgapped_local_only() {
+    let cases: &[(&str, &str)] = &[
+        ("HANZO_PLACEMENT", "sovereign"),
+        ("HANZO_AIRGAPPED", "1"),
+        ("HANZO_AIRGAPPED", "true"),
+        ("HANZO_LOCAL_ONLY", "1"),
+        ("HANZO_LOCAL_ONLY", "true"),
+    ];
+    for &(env_key, env_val) in cases {
+        for flag in ["--share", "--share-private"] {
+            let out = std::process::Command::new(gen_bin())
+                .args(["harness", "freehand", "run", "--mock", "--suite", "quick", flag])
+                .env_remove("HANZO_PLACEMENT")
+                .env_remove("HANZO_AIRGAPPED")
+                .env_remove("HANZO_LOCAL_ONLY")
+                .env(env_key, env_val)
+                .output()
+                .expect("run gen harness freehand");
+            assert!(
+                !out.status.success(),
+                "expected fail-closed refusal for {flag} with {env_key}={env_val}, stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("PLACEMENT_POLICY_DENIED"),
+                "expected PLACEMENT_POLICY_DENIED for {flag} with {env_key}={env_val}, got: {stderr}"
+            );
+        }
+    }
+}

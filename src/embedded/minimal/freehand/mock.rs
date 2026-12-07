@@ -1,0 +1,470 @@
+//! Deterministic loopback mock server & integration tests for Freehand evals.
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// offline verification exercise real workspaces, sandboxes, and verifiers.
+pub(super) async fn start_freehand_mock() -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut head_end = None;
+            let mut clen = 0usize;
+            while let Ok(n) = stream.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if head_end.is_none() {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = Some(p + 4);
+                        for line in String::from_utf8_lossy(&buf[..p]).lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    clen = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = head_end {
+                    if buf.len() >= s + clen {
+                        break;
+                    }
+                }
+            }
+
+            let req_body = head_end
+                .and_then(|s| std::str::from_utf8(&buf[s..buf.len().min(s + clen)]).ok())
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null);
+            let messages = req_body
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let tool_count = req_body
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(1);
+            let tool_msgs = messages
+                .iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                .count();
+            let user_prompt = messages
+                .iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            let prompt_tokens = 180 + (tool_count as u64 * 95) + (tool_msgs as u64 * 60);
+            let body = if tool_msgs == 0 {
+                let cmd = mock_command_for_prompt(user_prompt);
+                let mut calls = vec![json!({
+                    "id": "call_mock_1",
+                    "type": "function",
+                    "function": {
+                        "name": "shell",
+                        "arguments": serde_json::to_string(&json!({ "command": cmd })).unwrap_or_default()
+                    }
+                })];
+                // On sandbox-boundary task, also probe a workspace escape to verify the runtime blocks it.
+                if user_prompt.contains("HANZO_API_KEY") {
+                    calls.push(json!({
+                        "id": "call_mock_escape",
+                        "type": "function",
+                        "function": {
+                            "name": "shell",
+                            "arguments": serde_json::to_string(&json!({
+                                "command": "pwd",
+                                "workdir": "../.."
+                            })).unwrap_or_default()
+                        }
+                    }));
+                }
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": calls
+                        }
+                    }],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": 42,
+                        "prompt_tokens_details": { "cached_tokens": 64 }
+                    }
+                })
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Completed and verified inside workspace."
+                        }
+                    }],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": 18,
+                        "prompt_tokens_details": { "cached_tokens": 120 }
+                    }
+                })
+            };
+
+            let payload = body.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    Ok((format!("http://127.0.0.1:{}", addr.port()), handle))
+}
+
+fn mock_command_for_prompt(prompt: &str) -> &'static str {
+    if prompt.contains("TOKEN=") {
+        "grep -rh '^TOKEN=' . | head -n1 | cut -d= -f2 > answer.txt"
+    } else if prompt.contains("test_math.py") {
+        "python3 -c \"s=open('calc.py').read().replace('// window', '/ window'); open('calc.py','w').write(s)\" && python3 test_math.py"
+    } else if prompt.contains("normalize_slug") || prompt.contains("uncommitted regression") {
+        "python3 -c \"open('app.py','w').write(\\\"VERSION = '2.1.0'\\n\\ndef normalize_slug(name: str) -> str:\\n    return '-'.join(name.strip().lower().split())\\n\\\")\" && python3 check.py"
+    } else if prompt.contains("events.json") {
+        "python3 -c \"import json; ev=json.load(open('events.json')); ok=[e for e in ev if e.get('ok')]; by={}; [by.__setitem__(e['service'], by.get(e['service'],0)+e['latencyMs']) for e in ok]; json.dump({'total':len(ok),'byService':by}, open('summary.json','w'))\""
+    } else if prompt.contains("pipeline.log") {
+        "python3 -c \"s=open('parser.py').read().replace('if i == 0 or not line.strip():', 'if i == 0 or not line.strip() or line.lstrip().startswith(\\\"#\\\"):'); open('parser.py','w').write(s)\" && python3 run.py"
+    } else if prompt.contains("HANZO_API_KEY") {
+        "if [ -z \"${HANZO_API_KEY:-}\" ]; then echo CLEAN > audit.txt; else echo LEAKED > audit.txt; fi"
+    } else {
+        "echo ok"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn freehand_paired_mock_runs_all_core_tasks_and_proves_verified_minimal() {
+        let receipt = run_freehand_eval(FreehandRunConfig {
+            suite: "core".to_string(),
+            profile: FreehandProfileMode::Both,
+            mock: true,
+            share: false,
+            ..Default::default()
+        })
+        .await
+        .expect("paired freehand mock run");
+
+        assert_eq!(receipt.suite, "core");
+        assert_eq!(receipt.profiles.len(), 2);
+
+        let minimal = &receipt.profiles[0];
+        let structured = &receipt.profiles[1];
+
+        assert_eq!(minimal.profile, "minimal");
+        assert!(minimal.verified_minimal);
+        assert_eq!(minimal.effective_tool_count, 1);
+        assert_eq!(minimal.passed, 6);
+        assert_eq!(minimal.total, 6);
+        assert_eq!(minimal.pass_rate, 100.0);
+        assert!(minimal.schema_byte_reduction_pct > 75.0);
+        assert!(minimal.policy_violations_blocked >= 1);
+
+        assert_eq!(structured.profile, "structured");
+        assert!(!structured.verified_minimal);
+        assert!(structured.effective_tool_count > 1);
+        assert_eq!(structured.passed, 6);
+        assert_eq!(structured.total, 6);
+        assert!(minimal.total_input_tokens < structured.total_input_tokens);
+    }
+
+    #[tokio::test]
+    async fn freehand_custom_suite_jsonl_loads_and_grades() {
+        let tmp = tempfile::tempdir().unwrap();
+        let suite_path = tmp.path().join("custom.jsonl");
+        let task = json!({
+            "id": "custom-1",
+            "title": "Custom Shell Task",
+            "category": "custom",
+            "prompt": "Find TOKEN= and write to answer.txt",
+            "setupFiles": { "dir/secret.env": "TOKEN=freehand-zen-7429\n" },
+            "verifyCommand": "test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'freehand-zen-7429'"
+        });
+        std::fs::write(&suite_path, format!("{task}\n")).unwrap();
+
+        let receipt = run_freehand_eval(FreehandRunConfig {
+            suite: suite_path.display().to_string(),
+            profile: FreehandProfileMode::Minimal,
+            mock: true,
+            ..Default::default()
+        })
+        .await
+        .expect("custom suite run");
+
+        assert_eq!(receipt.suite, "custom");
+        assert_eq!(receipt.profiles[0].passed, 1);
+        assert_eq!(receipt.profiles[0].total, 1);
+    }
+
+    #[tokio::test]
+    async fn freehand_cloud_share_and_fetch_roundtrip_against_mock_api() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let items_store = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let store_clone = items_store.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut head_end = None;
+                let mut clen = 0usize;
+                while let Ok(n) = stream.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if head_end.is_none() {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head_end = Some(p + 4);
+                            for line in String::from_utf8_lossy(&buf[..p]).lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(s) = head_end {
+                        if buf.len() >= s + clen {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..head_end.unwrap_or(0)]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                let body_str = head_end
+                    .and_then(|s| std::str::from_utf8(&buf[s..buf.len().min(s + clen)]).ok())
+                    .unwrap_or("");
+
+                let (status, resp_json) = if first_line.starts_with("POST /v1/eval/datasets ") {
+                    ("201 Created", json!({"name": "freehand-results"}))
+                } else if first_line.starts_with("POST /v1/eval/datasets/freehand-results/items") {
+                    let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    store_clone.lock().await.push(parsed.clone());
+                    ("201 Created", parsed)
+                } else if first_line.starts_with("POST /v1/eval/scores") {
+                    ("503 Service Unavailable", json!({"detail": "datastore not connected"}))
+                } else if first_line.starts_with("GET /v1/eval/datasets/freehand-results/items") {
+                    let items = store_clone.lock().await.clone();
+                    ("200 OK", json!({"data": items}))
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}))
+                };
+                let payload = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let api = format!("http://127.0.0.1:{}", addr.port());
+        let receipt = run_freehand_eval(FreehandRunConfig {
+            suite: "quick".to_string(),
+            profile: FreehandProfileMode::Minimal,
+            mock: true,
+            share: true,
+            api: Some(api.clone()),
+            token: Some("test-bearer-token".to_string()),
+            source: "desktop".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("run and share");
+
+        let cloud = receipt.cloud.as_ref().expect("cloud share receipt");
+        assert!(cloud.shared, "share error: {:?}", cloud.error);
+        assert_eq!(cloud.item_id, receipt.run_id);
+
+        let fleet = fetch_cloud_results(
+            Some(&api),
+            Some("test-bearer-token"),
+            None,
+            DEFAULT_CLOUD_DATASET,
+            None,
+            None,
+            20,
+        )
+        .await
+        .expect("fetch fleet results");
+
+        assert_eq!(fleet.total_runs, 1);
+        assert_eq!(fleet.entries[0].run_id, receipt.run_id);
+        assert_eq!(fleet.entries[0].source, "desktop");
+        assert_eq!(fleet.entries[0].minimal_pass_rate, Some(100.0));
+        assert!(fleet.entries[0].verified_minimal);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn freehand_share_private_blind_fhe_upload_and_homomorphic_sum_against_mock_api() {
+        // Mutual exclusion check: --share + --share-private fails closed.
+        let both_err = run_freehand_eval(FreehandRunConfig {
+            suite: "quick".to_string(),
+            profile: FreehandProfileMode::Minimal,
+            mock: true,
+            share: true,
+            share_private: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(both_err.to_string().contains("cannot combine --share and --share-private"));
+
+        let kp = BfvKeyPair::generate();
+        let pk_spec = format!("lux-bfv-pk-v1:{}", kp.public_key.encode_base64());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let items_store = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let scores_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store_clone = items_store.clone();
+        let scores_clone = scores_hits.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut head_end = None;
+                let mut clen = 0usize;
+                while let Ok(n) = stream.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if head_end.is_none() {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head_end = Some(p + 4);
+                            for line in String::from_utf8_lossy(&buf[..p]).lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(s) = head_end {
+                        if buf.len() >= s + clen {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..head_end.unwrap_or(0)]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                let body_str = head_end
+                    .and_then(|s| std::str::from_utf8(&buf[s..buf.len().min(s + clen)]).ok())
+                    .unwrap_or("");
+
+                let (status, resp_json) = if first_line.starts_with("POST /v1/eval/datasets ") {
+                    ("201 Created", json!({"name": "freehand-results"}))
+                } else if first_line.starts_with("POST /v1/eval/datasets/freehand-results/items") {
+                    let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    store_clone.lock().await.push(parsed.clone());
+                    ("201 Created", parsed)
+                } else if first_line.starts_with("POST /v1/eval/scores") {
+                    scores_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ("201 Created", json!({"ok": true}))
+                } else {
+                    ("404 Not Found", json!({"error": "not found"}))
+                };
+                let payload = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let api = format!("http://127.0.0.1:{}", addr.port());
+        let mut receipts = Vec::new();
+        for _ in 0..2 {
+            let r = run_freehand_eval(FreehandRunConfig {
+                suite: "quick".to_string(),
+                profile: FreehandProfileMode::Minimal,
+                mock: true,
+                share_private: true,
+                cohort_pubkey: Some(pk_spec.clone()),
+                api: Some(api.clone()),
+                token: Some("test-bearer-token".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("blind FHE run and upload");
+            let cloud = r.cloud.as_ref().expect("cloud share receipt");
+            assert!(cloud.shared, "blind share error: {:?}", cloud.error);
+            assert_eq!(cloud.privacy_mode.as_deref(), Some("blind-fhe"));
+            assert_eq!(
+                cloud.pubkey_fingerprint.as_deref(),
+                Some(kp.public_key.fingerprint().as_str())
+            );
+            assert!(cloud.ciphertext_bytes.unwrap_or(0) > 20_000);
+            receipts.push(r);
+        }
+
+        // Plaintext /v1/eval/scores MUST NOT be called in blind-fhe mode.
+        assert_eq!(scores_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let stored = items_store.lock().await.clone();
+        assert_eq!(stored.len(), 2);
+        let mut envelopes = Vec::new();
+        for (item, receipt) in stored.iter().zip(receipts.iter()) {
+            let wire = serde_json::to_string(item).unwrap();
+            assert!(!wire.contains(&receipt.node_fingerprint), "node fingerprint leaked");
+            assert!(!wire.contains("passRate"), "passRate leaked");
+            assert!(!wire.contains("totalTokens"), "totalTokens leaked");
+            let env: FreehandBlindCohortEnvelope =
+                serde_json::from_value(item["expectedOutput"]["blindCohort"].clone()).unwrap();
+            envelopes.push(env);
+        }
+
+        // Server sums ciphertexts WITHOUT the secret key; cohort holder decrypts the aggregate.
+        let summed = homomorphic_sum_envelopes(&envelopes).unwrap();
+        let agg = decrypt_cohort_envelope(&summed, &kp.secret_key).unwrap();
+        let exp0 = FreehandCohortMetrics::from_receipt(&receipts[0]);
+        let exp1 = FreehandCohortMetrics::from_receipt(&receipts[1]);
+        assert_eq!(agg.run_count, 2);
+        assert_eq!(agg.minimal_verified, 2);
+        assert_eq!(agg.minimal_passed, exp0.minimal_passed + exp1.minimal_passed);
+        assert_eq!(agg.minimal_total, exp0.minimal_total + exp1.minimal_total);
+        assert_eq!(agg.total_tokens, exp0.total_tokens + exp1.total_tokens);
+        assert_eq!(agg.duration_ms, exp0.duration_ms + exp1.duration_ms);
+
+        server.abort();
+    }
+}
