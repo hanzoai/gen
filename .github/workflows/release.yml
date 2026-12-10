@@ -129,53 +129,129 @@ jobs:
         run: |
           set -euo pipefail
           missing=""
-          for t in cc make perl curl jq tar xz sha256sum; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          for t in cc make perl curl jq tar xz sha256sum flock; do command -v "$t" >/dev/null || missing="$missing $t"; done
           [ -z "$missing" ] || { echo "::error::the runner lacks:$missing"; exit 1; }
           echo "the toolchain is here"
       - name: Rust (pinned by rust-toolchain.toml)
         run: |
           set -euo pipefail
-          command -v rustup >/dev/null || { curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; }
-          export PATH="$HOME/.cargo/bin:$PATH"; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          CACHE_ROOT="$HOME/.cache/hanzo-toolchains"
+          mkdir -p "$CACHE_ROOT"
           CH=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$CH" --profile minimal
-          rustup target add --toolchain "$CH" ${{ matrix.target.rust }}
+          (
+            flock 9
+            command -v rustup >/dev/null || { curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; }
+            export PATH="$HOME/.cargo/bin:$PATH"
+            rustup toolchain install "$CH" --profile minimal
+            rustup target add --toolchain "$CH" ${{ matrix.target.rust }}
+          ) 9>"$CACHE_ROOT/rustup.lock"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Zig (the cross-linker)
         if: ${{ !matrix.target.msvc }}
         run: |
           set -euo pipefail
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz \
-            || curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
-          echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
-          mkdir -p "$HOME/zig" && tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
-          echo "$HOME/zig" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --version "${ZIGBUILD_VERSION}" --locked
+          CACHE_ROOT="$HOME/.cache/hanzo-toolchains"
+          mkdir -p "$CACHE_ROOT"
+          ZIG_DIR="$CACHE_ROOT/zig-${ZIG_VERSION}-${ZIG_SHA256:0:12}"
+          (
+            flock 9
+            if [ ! -f "$ZIG_DIR/.ready" ]; then
+              tmp=$(mktemp -d "$CACHE_ROOT/.zig.tmp.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "$tmp/zig.tar.xz" \
+                || curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o "$tmp/zig.tar.xz"
+              echo "${ZIG_SHA256}  $tmp/zig.tar.xz" | sha256sum -c -
+              mkdir -p "$tmp/unpacked"
+              tar -xf "$tmp/zig.tar.xz" -C "$tmp/unpacked" --strip-components=1
+              touch "$tmp/unpacked/.ready"
+              rm -rf "$ZIG_DIR"
+              mv "$tmp/unpacked" "$ZIG_DIR"
+            fi
+          ) 9>"${ZIG_DIR}.lock"
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+
+          ZIGBUILD_DIR="$CACHE_ROOT/cargo-zigbuild-${ZIGBUILD_VERSION}"
+          (
+            flock 9
+            if [ ! -f "$ZIGBUILD_DIR/.ready" ]; then
+              tmp=$(mktemp -d "$CACHE_ROOT/.zigbuild.tmp.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              cargo install --root "$tmp/root" cargo-zigbuild --version "${ZIGBUILD_VERSION}" --locked
+              touch "$tmp/root/.ready"
+              rm -rf "$ZIGBUILD_DIR"
+              mv "$tmp/root" "$ZIGBUILD_DIR"
+            fi
+          ) 9>"${ZIGBUILD_DIR}.lock"
+          echo "$ZIGBUILD_DIR/bin" >> "$GITHUB_PATH"
+          "$ZIGBUILD_DIR/bin/cargo-zigbuild" --version
       - name: Vendor macOS SDK
         if: ${{ matrix.target.apple }}
         run: |
           set -euo pipefail
-          curl -fsSL "${MACOS_SDK_URL}" -o macsdk.tar.xz
-          echo "${MACOS_SDK_SHA256}  macsdk.tar.xz" | sha256sum -c -
-          tar -xf macsdk.tar.xz -C "$HOME"
-          echo "SDKROOT=$HOME/MacOSX11.3.sdk" >> "$GITHUB_ENV"
+          CACHE_ROOT="$HOME/.cache/hanzo-toolchains"
+          mkdir -p "$CACHE_ROOT"
+          MACOS_SDK_DIR="$CACHE_ROOT/macos-sdk-${MACOS_SDK_SHA256:0:12}"
+          (
+            flock 9
+            if [ ! -f "$MACOS_SDK_DIR/.ready" ]; then
+              tmp=$(mktemp -d "$CACHE_ROOT/.macsdk.tmp.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fsSL "${MACOS_SDK_URL}" -o "$tmp/macsdk.tar.xz"
+              echo "${MACOS_SDK_SHA256}  $tmp/macsdk.tar.xz" | sha256sum -c -
+              mkdir -p "$tmp/unpacked"
+              tar -xf "$tmp/macsdk.tar.xz" -C "$tmp/unpacked"
+              test -d "$tmp/unpacked/MacOSX11.3.sdk"
+              touch "$tmp/unpacked/.ready"
+              rm -rf "$MACOS_SDK_DIR"
+              mv "$tmp/unpacked" "$MACOS_SDK_DIR"
+            fi
+          ) 9>"${MACOS_SDK_DIR}.lock"
+          echo "SDKROOT=$MACOS_SDK_DIR/MacOSX11.3.sdk" >> "$GITHUB_ENV"
       - name: LLVM for windows-msvc
         # clang-cl compiles the C the crates carry, lld-link links, llvm-lib
         # archives: three names for two binaries of one LLVM release.
         if: ${{ matrix.target.msvc }}
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/LLVM-${LLVM_VERSION}-Linux-X64.tar.xz" -o llvm.tar.xz
-          echo "${LLVM_SHA256}  llvm.tar.xz" | sha256sum -c -
-          mkdir -p "$HOME/llvm"
-          tar -xJf llvm.tar.xz -C "$HOME/llvm" --strip-components=1 --wildcards \
-            '*/bin/clang' '*/bin/clang-[0-9]*' '*/bin/lld' '*/bin/llvm-ar' '*/lib/clang/*'
-          rm llvm.tar.xz
-          ln -sf clang "$HOME/llvm/bin/clang-cl"
-          ln -sf lld "$HOME/llvm/bin/lld-link"
-          ln -sf llvm-ar "$HOME/llvm/bin/llvm-lib"
-          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
-          "$HOME/llvm/bin/clang-cl" --version | head -1
-          cargo install cargo-xwin --version "${XWIN_CRATE_VERSION}" --locked
+          CACHE_ROOT="$HOME/.cache/hanzo-toolchains"
+          mkdir -p "$CACHE_ROOT"
+          LLVM_DIR="$CACHE_ROOT/llvm-${LLVM_VERSION}-${LLVM_SHA256:0:12}"
+          (
+            flock 9
+            if [ ! -f "$LLVM_DIR/.ready" ]; then
+              tmp=$(mktemp -d "$CACHE_ROOT/.llvm.tmp.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/LLVM-${LLVM_VERSION}-Linux-X64.tar.xz" -o "$tmp/llvm.tar.xz"
+              echo "${LLVM_SHA256}  $tmp/llvm.tar.xz" | sha256sum -c -
+              mkdir -p "$tmp/unpacked"
+              tar -xJf "$tmp/llvm.tar.xz" -C "$tmp/unpacked" --strip-components=1 --wildcards \
+                '*/bin/clang' '*/bin/clang-[0-9]*' '*/bin/lld' '*/bin/llvm-ar' '*/lib/clang/*'
+              ln -sf clang "$tmp/unpacked/bin/clang-cl"
+              ln -sf lld "$tmp/unpacked/bin/lld-link"
+              ln -sf llvm-ar "$tmp/unpacked/bin/llvm-lib"
+              touch "$tmp/unpacked/.ready"
+              rm -rf "$LLVM_DIR"
+              mv "$tmp/unpacked" "$LLVM_DIR"
+            fi
+          ) 9>"${LLVM_DIR}.lock"
+          echo "$LLVM_DIR/bin" >> "$GITHUB_PATH"
+          "$LLVM_DIR/bin/clang-cl" --version | head -1
+
+          XWIN_DIR="$CACHE_ROOT/cargo-xwin-${XWIN_CRATE_VERSION}"
+          (
+            flock 9
+            if [ ! -f "$XWIN_DIR/.ready" ]; then
+              tmp=$(mktemp -d "$CACHE_ROOT/.xwin.tmp.XXXXXX")
+              trap 'rm -rf "$tmp"' EXIT
+              cargo install --root "$tmp/root" cargo-xwin --version "${XWIN_CRATE_VERSION}" --locked
+              touch "$tmp/root/.ready"
+              rm -rf "$XWIN_DIR"
+              mv "$tmp/root" "$XWIN_DIR"
+            fi
+          ) 9>"${XWIN_DIR}.lock"
+          echo "$XWIN_DIR/bin" >> "$GITHUB_PATH"
+          "$XWIN_DIR/bin/cargo-xwin" --version
       - name: Build
         run: |
           set -euo pipefail
