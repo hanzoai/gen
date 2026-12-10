@@ -360,7 +360,8 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         settings.effort.as_deref(),
     );
     opts.effort = effort;
-    let harness_profile = routing::resolve_profile(opts.profile, settings.profile.as_deref())?;
+    let requested_profile = opts.profile;
+    let harness_profile = routing::resolve_profile(requested_profile, settings.profile.as_deref())?;
     opts.profile = Some(harness_profile);
 
     // Fail closed BEFORE launching anything when `--profile minimal` is requested
@@ -613,7 +614,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     let profile_status = backend.profile_status(harness_profile, &sandbox_mode);
     if should_warn_profile_fallback(
         mode,
-        opts.profile,
+        requested_profile,
         profile_status.fallback_reason.as_deref(),
     ) {
         if let Some(reason) = &profile_status.fallback_reason {
