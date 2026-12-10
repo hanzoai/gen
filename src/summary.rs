@@ -95,7 +95,11 @@ pub fn asks(e: &Ended) -> bool {
 /// The block, one line per fact, labelled. `book` prices the reported tokens;
 /// `meter` is the cloud's answer for the window, when it was asked.
 pub fn lines(e: &Ended, book: Option<&Book>, meter: Option<&Result<serde_json::Value, String>>) -> Vec<String> {
-    let mut head = format!("{} · {}", e.backend, span(e.took));
+    let mut head = if e.backend == "dev" {
+        span(e.took)
+    } else {
+        format!("{} · {}", e.backend, span(e.took))
+    };
     if let Some(turns) = e.usage.num_turns {
         head.push_str(&format!(" · {turns} turns"));
     }

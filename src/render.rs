@@ -10,16 +10,23 @@ use crate::{summary, Options};
 
 fn banner_header(backend: &str, cwd: &Path, resume: bool, colored: bool) -> String {
     let verb = if resume { "resume" } else { "start" };
-    if colored {
-        format!(
+    let show_backend = backend != "dev";
+    match (colored, show_backend) {
+        (true, false) => format!(
+            "{} · {} · {}",
+            "hanzo gen".bold(),
+            cwd.display().to_string().dimmed(),
+            verb.dimmed(),
+        ),
+        (true, true) => format!(
             "{} · {} · {} · {}",
             "hanzo gen".bold(),
             backend.cyan(),
             cwd.display().to_string().dimmed(),
             verb.dimmed(),
-        )
-    } else {
-        format!("hanzo gen · {backend} · {} · {verb}", cwd.display())
+        ),
+        (false, false) => format!("hanzo gen · {} · {verb}", cwd.display()),
+        (false, true) => format!("hanzo gen · {backend} · {} · {verb}", cwd.display()),
     }
 }
 
@@ -281,7 +288,8 @@ mod tests {
     #[test]
     fn banner_header_brands_gen_driving_backend_without_duplicating_dev() {
         let cwd = Path::new("/tmp/repo");
-        assert_eq!(banner_header("dev", cwd, false, false), "hanzo gen · dev · /tmp/repo · start");
+        assert_eq!(banner_header("dev", cwd, false, false), "hanzo gen · /tmp/repo · start");
+        assert_eq!(banner_header("dev", cwd, true, false), "hanzo gen · /tmp/repo · resume");
         assert_eq!(banner_header("claude", cwd, true, false), "hanzo gen · claude · /tmp/repo · resume");
     }
 
