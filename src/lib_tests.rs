@@ -294,6 +294,19 @@ fn uuid_is_v4_shaped() {
     assert!(matches!(u.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
 }
 
+#[test]
+fn interactive_default_adaptive_does_not_warn_while_explicit_or_headless_does() {
+    let reason = Some("external harness 'dev' fallback");
+    assert!(!should_warn_profile_fallback(Mode::Interactive, None, reason));
+    assert!(should_warn_profile_fallback(
+        Mode::Interactive,
+        Some(HarnessProfile::Adaptive),
+        reason,
+    ));
+    assert!(should_warn_profile_fallback(Mode::Headless, None, reason));
+    assert!(!should_warn_profile_fallback(Mode::Headless, None, None));
+}
+
 
 /// A missing / deleted cwd yields a CLEAR message, not the cryptic
 /// `resolving current dir` chain — a fresh or odd environment never dies

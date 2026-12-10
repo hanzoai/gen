@@ -256,7 +256,7 @@ impl Run {
             None
         };
         println!();
-        println!("{}", "hanzo dev · session summary".bold());
+        println!("{}", "hanzo gen · session summary".bold());
         for line in lines(&e, book.as_ref(), meter.as_ref()) {
             println!("{}", line.dimmed());
         }
