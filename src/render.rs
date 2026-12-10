@@ -8,6 +8,28 @@ use crate::backend::{BackendKind, Routing};
 use crate::event::Kind;
 use crate::{summary, Options};
 
+fn banner_header(backend: &str, cwd: &Path, resume: bool, colored: bool) -> String {
+    let verb = if resume { "resume" } else { "start" };
+    let show_backend = backend != "dev";
+    match (colored, show_backend) {
+        (true, false) => format!(
+            "{} · {} · {}",
+            "hanzo gen".bold(),
+            cwd.display().to_string().dimmed(),
+            verb.dimmed(),
+        ),
+        (true, true) => format!(
+            "{} · {} · {} · {}",
+            "hanzo gen".bold(),
+            backend.cyan(),
+            cwd.display().to_string().dimmed(),
+            verb.dimmed(),
+        ),
+        (false, false) => format!("hanzo gen · {} · {verb}", cwd.display()),
+        (false, true) => format!("hanzo gen · {backend} · {} · {verb}", cwd.display()),
+    }
+}
+
 pub(crate) fn banner(
     opts: &Options,
     backend: &str,
@@ -18,13 +40,7 @@ pub(crate) fn banner(
     session: Option<&str>,
 ) {
     let _ = api; // the route line carries its own host
-    println!(
-        "{} {} · {} · {}",
-        "hanzo dev".bold(),
-        backend.cyan(),
-        cwd.display().to_string().dimmed(),
-        opts.resume.as_deref().map(|_| "resume").unwrap_or("start").dimmed(),
-    );
+    println!("{}", banner_header(backend, cwd, opts.resume.is_some(), true));
     let (route_line, stream_line) = status_lines(opts, routing, signed_in, session);
     let route_line = if routing.is_some() { route_line.green() } else { route_line.dimmed() };
     let stream_line = if session.is_some() { stream_line.green() } else { stream_line.dimmed() };
@@ -267,6 +283,14 @@ mod tests {
         };
         let (route, _) = status_lines(&opts, Some(&ultra), true, None);
         assert!(route.contains("◕ enso-ultra") && route.contains("effort xhigh"), "got: {route}");
+    }
+
+    #[test]
+    fn banner_header_brands_gen_driving_backend_without_duplicating_dev() {
+        let cwd = Path::new("/tmp/repo");
+        assert_eq!(banner_header("dev", cwd, false, false), "hanzo gen · /tmp/repo · start");
+        assert_eq!(banner_header("dev", cwd, true, false), "hanzo gen · /tmp/repo · resume");
+        assert_eq!(banner_header("claude", cwd, true, false), "hanzo gen · claude · /tmp/repo · resume");
     }
 
 }

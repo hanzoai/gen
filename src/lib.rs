@@ -360,7 +360,8 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         settings.effort.as_deref(),
     );
     opts.effort = effort;
-    let harness_profile = routing::resolve_profile(opts.profile, settings.profile.as_deref())?;
+    let requested_profile = opts.profile;
+    let harness_profile = routing::resolve_profile(requested_profile, settings.profile.as_deref())?;
     opts.profile = Some(harness_profile);
 
     // Fail closed BEFORE launching anything when `--profile minimal` is requested
@@ -611,8 +612,14 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     }
 
     let profile_status = backend.profile_status(harness_profile, &sandbox_mode);
-    if let Some(reason) = &profile_status.fallback_reason {
-        crate::warn(reason);
+    if should_warn_profile_fallback(
+        mode,
+        requested_profile,
+        profile_status.fallback_reason.as_deref(),
+    ) {
+        if let Some(reason) = &profile_status.fallback_reason {
+            crate::warn(reason);
+        }
     }
 
     // Seed Hanzo's OWN Claude config home (`~/.hanzo/claude`) with the first-run
@@ -867,6 +874,19 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
 /// was coming back, and the cloud billed it as alive (hanzo-inc/cloud#768).
 ///
 /// A crash, or a TUI that never got off the ground, is an error either way.
+/// Warn on stderr when a profile fallback occurs in headless mode or when the
+/// caller explicitly passed `--profile`. Default interactive launches (`hanzo`
+/// / `gen` with no `--profile`) intentionally drive the interactive TUI harness
+/// while still recording `fallback_reason` in `HarnessProfileStatus` for
+/// contract/telemetry integrity.
+fn should_warn_profile_fallback(
+    mode: Mode,
+    requested_profile: Option<HarnessProfile>,
+    fallback_reason: Option<&str>,
+) -> bool {
+    fallback_reason.is_some() && (mode == Mode::Headless || requested_profile.is_some())
+}
+
 fn interactive_end(run: &Result<bool>, resumable: bool) -> Status {
     match run {
         Ok(true) if resumable => Status::Paused,

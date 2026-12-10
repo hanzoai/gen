@@ -555,7 +555,7 @@ fn headless_matrix_attaches_mcp_streams_cloud_and_prints_handoff_summary() {
         }
 
         assert!(
-            stdout.contains("hanzo dev · session summary"),
+            stdout.contains("hanzo gen · session summary"),
             "{stem}: {stdout}"
         );
         assert!(
