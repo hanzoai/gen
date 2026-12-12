@@ -74,7 +74,8 @@ impl SessionLink {
         }
         let client = SessionClient::new(&profile.api, &identity.token)
             .ok()?
-            .with_org(profile.org.as_deref());
+            .with_org(profile.org.as_deref())
+            .with_host(host.clone(), brand);
         let snapshot = Snapshot::capture(root, cwd, agent, None);
         let cwd_str = cwd.display().to_string();
         let reg = client
@@ -208,7 +209,9 @@ pub async fn run_command(host: Arc<dyn Host>, opts: ProcOpts) -> Result<i32> {
 
     let linked = if want_link {
         if let Some(tok) = bearer.as_deref() {
-            match SessionClient::new(&profile.api, tok).map(|c| c.with_org(profile.org.as_deref())) {
+            match SessionClient::new(&profile.api, tok)
+                .map(|c| c.with_org(profile.org.as_deref()).with_host(host.clone(), &opts.brand))
+            {
                 Ok(client) => {
                     let snapshot = Snapshot::capture(&opts.root, &cwd, &opts.agent, None);
                     let cwd_str = cwd.display().to_string();

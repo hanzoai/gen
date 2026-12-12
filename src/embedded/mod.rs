@@ -466,7 +466,11 @@ pub async fn run_embedded_turn(
         .filter(|s| !s.is_empty())
         .map(String::from);
     let client = match (&link_id, bearer.as_deref()) {
-        (Some(_), Some(token)) => Some(SessionClient::new(&api, token)?.with_org(profile.org.as_deref())),
+        (Some(_), Some(token)) => Some(
+            SessionClient::new(&api, token)?
+                .with_org(profile.org.as_deref())
+                .with_host(host.clone(), host::BRAND),
+        ),
         _ => None,
     };
 

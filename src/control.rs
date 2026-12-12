@@ -211,12 +211,38 @@ pub(crate) struct Page {
     pub cursor: i64,
 }
 
-/// Drain commands for `session_id` into a channel until `stop` is set.
+/// Backoff and retry policy for [`drain`]. Production uses [`PollPolicy::DEFAULT`];
+/// unit tests inject millisecond intervals to verify stop/backoff behavior quickly.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PollPolicy {
+    pub poll: Duration,
+    pub auth_backoff_base: Duration,
+    pub auth_max_retries: u32,
+    pub transient_backoff_cap: Duration,
+}
+
+impl PollPolicy {
+    pub const DEFAULT: Self = Self {
+        poll: POLL,
+        auth_backoff_base: Duration::from_secs(2),
+        auth_max_retries: 3,
+        transient_backoff_cap: Duration::from_secs(30),
+    };
+}
+
+/// Drain commands for `session_id` into a channel until `stop` is set or the
+/// server permanently rejects polling.
 ///
-/// Best-effort by construction: a failed poll is a network hiccup, not a reason
-/// to kill a developer's coding session, so it is swallowed and retried on the
-/// next tick. The cursor only ever advances on a SUCCESSFUL page, so commands
-/// issued during an outage are delivered — in order, once — when it clears.
+/// Best-effort by construction: transient network/5xx errors back off with a
+/// bounded cap instead of killing a developer's coding session, and the cursor
+/// only advances on a successful page.
+///
+/// Terminal / auth failures never spin at 1 req/s forever:
+/// - `404 Not Found` / `410 Gone`: stop polling immediately (session is gone/expired).
+/// - `403 Forbidden`: stop polling immediately (caller is not authorized).
+/// - `401 Unauthorized`: attempt at most ONE token refresh (when a host refresher
+///   is attached); if refresh is unavailable, fails, or still returns `401`,
+///   back off exponentially for a bounded number of attempts and stop polling.
 ///
 /// The channel is the seam the tests drive: production fills it from this task,
 /// a test fills it by hand. No trait, no mock object — a `Receiver<Command>` is
@@ -226,24 +252,93 @@ pub fn drain(
     session_id: String,
     stop: Arc<AtomicBool>,
 ) -> mpsc::Receiver<Command> {
+    drain_with_policy(client, session_id, stop, PollPolicy::DEFAULT)
+}
+
+pub(crate) fn drain_with_policy(
+    client: SessionClient,
+    session_id: String,
+    stop: Arc<AtomicBool>,
+    policy: PollPolicy,
+) -> mpsc::Receiver<Command> {
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
         let mut cursor: i64 = 0;
+        let mut auth_refreshed = false;
+        let mut auth_failures: u32 = 0;
+        let mut transient_failures: u32 = 0;
+
         while !stop.load(Ordering::Relaxed) {
-            if let Ok(page) = client.drain_control(&session_id, cursor).await {
-                cursor = page.cursor.max(cursor);
-                for w in page.commands {
-                    cursor = cursor.max(w.seq);
-                    if let Some(cmd) = Command::from_wire(&w.command, &w.message, &w.payload) {
-                        // A closed receiver means the run already ended; stop
-                        // draining rather than spin against a dead channel.
-                        if tx.send(cmd).await.is_err() {
-                            return;
+            match client.drain_control(&session_id, cursor).await {
+                Ok(page) => {
+                    auth_refreshed = false;
+                    auth_failures = 0;
+                    transient_failures = 0;
+                    cursor = page.cursor.max(cursor);
+                    for w in page.commands {
+                        cursor = cursor.max(w.seq);
+                        if let Some(cmd) = Command::from_wire(&w.command, &w.message, &w.payload) {
+                            // A closed receiver means the run already ended; stop
+                            // draining rather than spin against a dead channel.
+                            if tx.send(cmd).await.is_err() {
+                                return;
+                            }
                         }
                     }
+                    tokio::time::sleep(policy.poll).await;
                 }
+                Err(err) => match super::session::http_status(&err) {
+                    Some(status @ (404 | 410)) => {
+                        tracing::info!(
+                            session_id = %session_id,
+                            status,
+                            "stopping control poll: session gone or expired"
+                        );
+                        return;
+                    }
+                    Some(403) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            status = 403,
+                            "stopping control poll: forbidden"
+                        );
+                        return;
+                    }
+                    Some(401) => {
+                        if !auth_refreshed {
+                            auth_refreshed = true;
+                            if client.refresh_token().await.is_some() {
+                                tracing::info!(
+                                    session_id = %session_id,
+                                    "refreshed session token after HTTP 401; retrying control poll once"
+                                );
+                                continue;
+                            }
+                        }
+                        auth_failures = auth_failures.saturating_add(1);
+                        if auth_failures > policy.auth_max_retries {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                attempts = auth_failures,
+                                "stopping control poll after persistent HTTP 401 Unauthorized"
+                            );
+                            return;
+                        }
+                        let shift = (auth_failures - 1).min(10);
+                        let delay = policy.auth_backoff_base.saturating_mul(1u32 << shift);
+                        tokio::time::sleep(delay).await;
+                    }
+                    _ => {
+                        transient_failures = transient_failures.saturating_add(1);
+                        let shift = (transient_failures - 1).min(10);
+                        let delay = policy
+                            .poll
+                            .saturating_mul(1u32 << shift)
+                            .min(policy.transient_backoff_cap);
+                        tokio::time::sleep(delay).await;
+                    }
+                },
             }
-            tokio::time::sleep(POLL).await;
         }
     });
     rx
@@ -579,5 +674,206 @@ mod tests {
         });
         assert!(Command::from_wire("a2ui.action", "", &evil).is_none());
         assert!(Command::from_wire("message", "", &evil).is_none());
+    }
+
+    struct StaticStatusServer {
+        url: String,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for StaticStatusServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn start_control_server(
+        responder: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static,
+    ) -> StaticStatusServer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let responder = Arc::new(responder);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_bg = hits_bg.clone();
+                let responder = responder.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = responder(&req);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        StaticStatusServer {
+            url: format!("http://{addr}"),
+            hits,
+            handle,
+        }
+    }
+
+    const FAST_POLICY: PollPolicy = PollPolicy {
+        poll: Duration::from_millis(10),
+        auth_backoff_base: Duration::from_millis(10),
+        auth_max_retries: 2,
+        transient_backoff_cap: Duration::from_millis(50),
+    };
+
+    struct StubRefreshHost {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        next_token: Option<String>,
+    }
+
+    impl crate::host::Host for StubRefreshHost {
+        fn profile(&self) -> crate::host::Pending<'_, crate::host::Profile> {
+            Box::pin(async { crate::host::Profile::unread() })
+        }
+        fn account<'a>(&'a self, _brand: &'a str) -> crate::host::Pending<'a, Result<Option<crate::host::Account>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let next = self.next_token.clone();
+            Box::pin(async move {
+                Ok(next.map(|token| crate::host::Account {
+                    owner: "hanzo".into(),
+                    name: "tester".into(),
+                    token,
+                }))
+            })
+        }
+        fn refresh(&self, _brand: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn key(&self, _provider: crate::host::Provider) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn meter<'a>(
+            &'a self,
+            _brand: &'a str,
+            _query: &'a [String],
+        ) -> crate::host::Pending<'a, std::result::Result<Value, String>> {
+            Box::pin(async { Err("unused".into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_stops_immediately_on_404_410_and_403() {
+        for (status, expected_code) in [
+            ("404 Not Found", 404),
+            ("410 Gone", 410),
+            ("403 Forbidden", 403),
+        ] {
+            let srv = start_control_server(move |_| {
+                (status, format!(r#"{{"error":"status {expected_code}"}}"#))
+            })
+            .await;
+            let client = SessionClient::new(&srv.url, "TOK").unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut rx = drain_with_policy(client, "sess_gone".into(), stop, FAST_POLICY);
+
+            let recv = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("poller must exit instead of looping forever");
+            assert!(recv.is_none(), "channel must close when poller stops on {expected_code}");
+            assert_eq!(
+                srv.hits.load(Ordering::SeqCst),
+                1,
+                "HTTP {expected_code} must stop polling immediately after 1 request"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_401_without_refresher_backs_off_and_stops() {
+        let srv = start_control_server(|_| {
+            ("401 Unauthorized", r#"{"error":"expired token"}"#.into())
+        })
+        .await;
+        let client = SessionClient::new(&srv.url, "EXPIRED").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut rx = drain_with_policy(client, "sess_401".into(), stop, FAST_POLICY);
+
+        let recv = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("401 poller must stop after bounded backoff");
+        assert!(recv.is_none(), "channel must close after 401 backoff exhaustion");
+        // Initial 401 + auth_max_retries (2) = 3 requests total, never unbounded.
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn drain_401_attempts_single_token_refresh_and_recovers() {
+        let srv = start_control_server(|req| {
+            let lower = req.to_ascii_lowercase();
+            if lower.contains("authorization: bearer fresh-token") {
+                (
+                    "200 OK",
+                    r#"{"commands":[{"seq":1,"command":"stop"}],"cursor":1}"#.into(),
+                )
+            } else {
+                ("401 Unauthorized", r#"{"error":"expired"}"#.into())
+            }
+        })
+        .await;
+        let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host = Arc::new(StubRefreshHost {
+            calls: refresh_calls.clone(),
+            next_token: Some("fresh-token".into()),
+        });
+        let client = SessionClient::new(&srv.url, "stale-token")
+            .unwrap()
+            .with_host(host, "hanzo");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut rx = drain_with_policy(client, "sess_refresh".into(), stop.clone(), FAST_POLICY);
+
+        let cmd = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("should recover after single refresh")
+            .expect("should receive stop command");
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(cmd, Command::Stop);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1, "must refresh at most once");
+        assert!(srv.hits.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn drain_401_refresh_that_still_fails_stops_after_one_refresh() {
+        let srv = start_control_server(|_| {
+            ("401 Unauthorized", r#"{"error":"revoked"}"#.into())
+        })
+        .await;
+        let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host = Arc::new(StubRefreshHost {
+            calls: refresh_calls.clone(),
+            next_token: Some("still-bad-token".into()),
+        });
+        let client = SessionClient::new(&srv.url, "old-token")
+            .unwrap()
+            .with_host(host, "hanzo");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut rx = drain_with_policy(client, "sess_revoked".into(), stop, FAST_POLICY);
+
+        let recv = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("must stop when refreshed token also returns 401");
+        assert!(recv.is_none());
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1, "must attempt at most ONE refresh");
+        // 1 initial 401 (triggers single refresh) + 1 immediate retry with refreshed token + 2 backoff retries = 4 total.
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 4);
     }
 }
