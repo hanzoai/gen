@@ -84,7 +84,11 @@ pub(crate) async fn run_routed_agent(
     let agent_version = backend.version(root);
     let snapshot = Snapshot::capture(root, cwd, backend.label(), agent_version.clone());
     let client = match bearer.as_deref() {
-        Some(token) => Some(SessionClient::new(&api, token)?.with_org(profile.org.as_deref())),
+        Some(token) => Some(
+            SessionClient::new(&api, token)?
+                .with_org(profile.org.as_deref())
+                .with_host(host.clone(), brand),
+        ),
         None => None,
     };
     let sandbox_mode = effective_sandbox_mode(Approval::Auto, sandbox);

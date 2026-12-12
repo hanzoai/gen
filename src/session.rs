@@ -12,19 +12,52 @@ use hanzo_client::{Http, Method, Request, Transport};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use super::contract::HarnessProfileStatus;
 use super::event::{harness_profile_payload, Kind, ProfilePhase, Status};
+use super::host::Host;
 use super::zap::{self, ZapAddr, ZapClient};
+
+/// Typed non-2xx HTTP status returned over native ZAP transport so callers
+/// (such as [`crate::control::drain`]) can branch on 401/403/404/410 the same
+/// way they branch on [`hanzo_client::Error::Api`].
+#[derive(Debug)]
+struct ZapStatusError {
+    status: u16,
+    method: String,
+    target: String,
+}
+
+impl std::fmt::Display for ZapStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ZAP {}: {} returned {}", self.method, self.target, self.status)
+    }
+}
+
+impl std::error::Error for ZapStatusError {}
+
+/// Extract the HTTP status code from a [`SessionClient`] error, whether the
+/// call rode HTTP (`hanzo_client::Error::Api`) or native ZAP (`ZapStatusError`).
+pub(crate) fn http_status(err: &anyhow::Error) -> Option<u16> {
+    if let Some(hanzo_client::Error::Api { status, .. }) = err.downcast_ref::<hanzo_client::Error>() {
+        return Some(*status);
+    }
+    if let Some(z) = err.downcast_ref::<ZapStatusError>() {
+        return Some(z.status);
+    }
+    None
+}
 
 #[derive(Clone)]
 pub struct SessionClient {
     wire: Http,
     zap: Option<ZapClient>,
     api: String, // base origin, no trailing slash (e.g. https://api.hanzo.ai or zap://127.0.0.1:3690)
-    token: String,
+    token: Arc<RwLock<String>>,
+    /// Optional host + brand used for single-shot token refresh on HTTP 401.
+    refresher: Option<(Arc<dyn Host>, String)>,
     /// The org selected with `--org`, sent as `X-Org-Id` (`Config::org`).
     org: Option<String>,
     /// Set while the last event append was lost: see [`Self::event`]. Shared by
@@ -66,10 +99,40 @@ impl SessionClient {
             wire: Http::new(wire),
             zap,
             api: api.trim_end_matches('/').to_string(),
-            token: token.to_string(),
+            token: Arc::new(RwLock::new(token.to_string())),
+            refresher: None,
             org: None,
             lost: Arc::default(),
         })
+    }
+
+    /// Attach a [`Host`] and brand so long-lived background pollers (such as
+    /// [`crate::control::drain`]) can attempt a single token refresh on HTTP 401.
+    pub fn with_host(mut self, host: Arc<dyn Host>, brand: impl Into<String>) -> Self {
+        self.refresher = Some((host, brand.into()));
+        self
+    }
+
+    fn current_token(&self) -> String {
+        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Attempt to obtain a fresh access token from the attached [`Host`].
+    /// Returns `Some(new_token)` only if a host is attached and yields a
+    /// non-empty token distinct from the currently held one.
+    pub(crate) async fn refresh_token(&self) -> Option<String> {
+        let (host, brand) = self.refresher.as_ref()?;
+        let fresh = host.account(brand).await.ok().flatten()?;
+        let next = fresh.token.trim();
+        if next.is_empty() {
+            return None;
+        }
+        let mut guard = self.token.write().unwrap_or_else(|e| e.into_inner());
+        if *guard == next {
+            return None;
+        }
+        *guard = next.to_string();
+        Some(next.to_string())
     }
 
     /// Attach an explicit native ZAP transport client for `hanzod` / Enso RPCs.
@@ -93,8 +156,9 @@ impl SessionClient {
         status: &HarnessProfileStatus,
     ) -> Result<()> {
         if let Some(zap) = &self.zap {
+            let token = self.current_token();
             let resp = zap
-                .send_harness_profile_event(id, &self.token, self.org.as_deref(), phase, status)
+                .send_harness_profile_event(id, &token, self.org.as_deref(), phase, status)
                 .await?;
             if !(200..300).contains(&resp.status) {
                 anyhow::bail!(
@@ -297,9 +361,10 @@ impl SessionClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
+        let token = self.current_token();
         if let Some(zap) = &self.zap {
             let mut headers = vec![
-                ("Authorization".to_string(), format!("Bearer {}", self.token)),
+                ("Authorization".to_string(), format!("Bearer {}", token)),
                 ("Content-Type".to_string(), "application/json".to_string()),
             ];
             if let Some(org) = &self.org {
@@ -316,12 +381,12 @@ impl SessionClient {
             };
             let resp = zap.request(&req).await?;
             if !(200..300).contains(&resp.status) {
-                anyhow::bail!(
-                    "ZAP {}: {} returned {}",
-                    req.method,
-                    req.target,
-                    resp.status
-                );
+                return Err(ZapStatusError {
+                    status: resp.status,
+                    method: req.method,
+                    target: req.target,
+                }
+                .into());
             }
             if resp.body.is_empty() {
                 return Ok(Value::Null);
@@ -330,7 +395,7 @@ impl SessionClient {
                 .context("decoding JSON body from ZAP response");
         }
         let mut request =
-            Request::new(method, format!("{}{}", self.api, path)).token(&self.token);
+            Request::new(method, format!("{}{}", self.api, path)).token(&token);
         if let Some(org) = &self.org {
             request = request.org(org);
         }

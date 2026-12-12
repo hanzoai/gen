@@ -503,7 +503,11 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             Some(env!("CARGO_PKG_VERSION").to_string()),
         );
         let client = if do_link {
-            Some(SessionClient::new(&api, bearer.as_deref().unwrap())?.with_org(profile.org.as_deref()))
+            Some(
+                SessionClient::new(&api, bearer.as_deref().unwrap())?
+                    .with_org(profile.org.as_deref())
+                    .with_host(host.clone(), &opts.brand),
+            )
         } else {
             None
         };
@@ -642,7 +646,11 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     let snapshot = Snapshot::capture(&root, &cwd, backend.label(), backend.version(&root));
 
     let client = if do_link {
-        Some(SessionClient::new(&api, bearer.as_deref().unwrap())?.with_org(profile.org.as_deref()))
+        Some(
+            SessionClient::new(&api, bearer.as_deref().unwrap())?
+                .with_org(profile.org.as_deref())
+                .with_host(host.clone(), &opts.brand),
+        )
     } else {
         None
     };
