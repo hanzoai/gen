@@ -525,3 +525,10 @@ async fn hanzoskills_live_search_index_merges_with_kit_and_works_when_signed_out
     );
     assert!(skills_root.join("rust-sdk").join(DOC).is_file());
 }
+
+#[test]
+fn a_kit_refused_for_a_dead_credential_says_signed_out() {
+    assert_eq!(Miss::SignedOut.to_string(), crate::host::SIGNED_OUT);
+    assert_eq!(Miss::Refused(401).to_string(), crate::host::SIGNED_OUT);
+    assert_eq!(Miss::Refused(403).to_string(), "refused (403)");
+}

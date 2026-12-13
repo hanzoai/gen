@@ -84,7 +84,7 @@ fn status_lines(
             format!("model routing: on → api.openai.com{effort_suffix} (your OpenAI key; usage billed by OpenAI)")
         }
         None if opts.backend == BackendKind::Dev && !signed_in => {
-            "model routing: off (sign in with `hanzo auth login` to route + meter model calls)".to_string()
+            format!("model routing: off ({} with `hanzo auth login` to route + meter model calls)", crate::host::SIGNED_OUT)
         }
         None => format!("model routing: your account, direct{effort_suffix} (code stays with your provider)"),
     };

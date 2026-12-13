@@ -20,6 +20,10 @@ use serde_json::Value;
 /// The brand a session signs in under unless `--brand` names another.
 pub const BRAND: &str = "hanzo";
 
+/// What a refused credential is called to a person, wherever it is shown: the
+/// identity is signed out, and signing in is the way back.
+pub const SIGNED_OUT: &str = "signed out — sign in";
+
 /// A host's answer that takes a moment: a credential refresh, a cloud read.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

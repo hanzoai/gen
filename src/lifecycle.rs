@@ -302,8 +302,9 @@ pub(crate) async fn resolve_cloud_session(
             }
             Err(e) => {
                 crate::warn(&format!(
-                    "could not verify session {old} ({e}); starting a fresh cloud session with no \
-                     resume lineage."
+                    "could not verify session {old} ({}); starting a fresh cloud session with no \
+                     resume lineage.",
+                    crate::session::said(&e)
                 ));
                 let reg = register().await?;
                 return Ok((reg.id, None));

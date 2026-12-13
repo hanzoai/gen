@@ -50,6 +50,16 @@ pub(crate) fn http_status(err: &anyhow::Error) -> Option<u16> {
     None
 }
 
+/// What a failed cloud call says: a 401 is the identity signed out, in the one
+/// sentence; anything else keeps its own words.
+pub(crate) fn said(err: &anyhow::Error) -> String {
+    if http_status(err) == Some(401) {
+        super::host::SIGNED_OUT.to_string()
+    } else {
+        format!("{err:#}")
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionClient {
     wire: Http,
@@ -763,5 +773,20 @@ mod tests {
         let client = SessionClient::new(&mock.base_url(), "T").unwrap();
         let err = client.register("claude", "t", "evo", "/w").await.unwrap_err();
         assert!(err.to_string().contains("403"), "got: {err}");
+    }
+
+    /// A 401 is the identity signed out, in the one sentence, never the gateway's
+    /// body; any other refusal keeps its own words.
+    #[tokio::test]
+    async fn a_401_is_said_as_signed_out() {
+        let mock = MockCloud::start_status(401).await;
+        let client = SessionClient::new(&mock.base_url(), "T").unwrap();
+        let err = client.register("claude", "t", "evo", "/w").await.unwrap_err();
+        assert_eq!(said(&err), crate::host::SIGNED_OUT);
+
+        let mock = MockCloud::start_status(403).await;
+        let client = SessionClient::new(&mock.base_url(), "T").unwrap();
+        let err = client.register("claude", "t", "evo", "/w").await.unwrap_err();
+        assert!(said(&err).contains("403"), "got: {}", said(&err));
     }
 }

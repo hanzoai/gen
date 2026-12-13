@@ -69,6 +69,11 @@ pub trait Host: Send + Sync {
   for the default brand; another brand's meter is refused rather than read wrong
   (the CLI's generated commands take no brand).
 
+A refused credential is said once, `host::SIGNED_OUT` (`signed out — sign in`): a 401 from
+the cloud (`session::said`), a kit refused with 401, and no credential at all. Gen never
+shows the status or the gateway's body for it, and the CLI re-exports the sentence.
+Identities in `Profile` are the ones the CLI holds live (`hanzo auth list -o json` `live`).
+
 The brand rides everything a token is asked for: the session's account, the
 refresh command codex-grammar agents re-run (`auth.command`/`auth.args`), and the
 run-target beat. It must name the token's owner (the CLI), never `gen` itself.

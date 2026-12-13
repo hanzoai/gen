@@ -158,8 +158,7 @@ pub enum Miss {
 impl std::fmt::Display for Miss {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Miss::SignedOut => write!(f, "not signed in — `hanzo auth login`"),
-            Miss::Refused(code @ (401 | 403)) => write!(f, "refused ({code}) — `hanzo auth login`"),
+            Miss::SignedOut | Miss::Refused(401) => f.write_str(crate::host::SIGNED_OUT),
             Miss::Refused(code) => write!(f, "refused ({code})"),
             Miss::Unreachable => write!(f, "cloud unreachable"),
             Miss::Unreadable => write!(f, "unreadable answer"),

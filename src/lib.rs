@@ -80,7 +80,7 @@ use std::time::Duration;
 pub use args::Args;
 pub use contract::{HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus};
 pub use enso::enso_glyph;
-pub use host::{Account, Host, Profile, Provider};
+pub use host::{Account, Host, Profile, Provider, SIGNED_OUT};
 pub use reasoning::ReasoningEffort;
 pub use root::Root;
 
@@ -298,7 +298,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
 
     let mut do_link = effective_link(opts.link, opts.no_link, profile.link);
     if do_link && bearer.is_none() {
-        crate::warn("not signed in — run `hanzo auth login` to link this session. Continuing locally (no cloud stream).");
+        crate::warn(&format!("{} with `hanzo auth login` to link this session. Continuing locally (no cloud stream).", host::SIGNED_OUT));
         do_link = false;
     }
 

@@ -244,7 +244,8 @@ pub async fn run_command(host: Arc<dyn Host>, opts: ProcOpts) -> Result<i32> {
                         }
                         Err(e) => {
                             crate::warn(&format!(
-                                "could not register cloud session ({e}); running locally."
+                                "could not register cloud session ({}); running locally.",
+                                crate::session::said(&e)
                             ));
                             None
                         }
@@ -254,9 +255,10 @@ pub async fn run_command(host: Arc<dyn Host>, opts: ProcOpts) -> Result<i32> {
             }
         } else {
             if opts.link {
-                crate::warn(
-                    "not signed in — run `hanzo auth login` to link this process. Running locally.",
-                );
+                crate::warn(&format!(
+                    "{} with `hanzo auth login` to link this process. Running locally.",
+                    crate::host::SIGNED_OUT
+                ));
             }
             None
         }
