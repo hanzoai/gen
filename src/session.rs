@@ -183,6 +183,21 @@ impl SessionClient {
             .await
     }
 
+    /// Emit a privacy-safe project-local learning status event (metadata only —
+    /// never transmits raw weights, facts, or experiences).
+    pub async fn project_learning_event(
+        &self,
+        id: &str,
+        status: &crate::learning::LearningStatus,
+    ) -> Result<()> {
+        self.event(
+            id,
+            Kind::Status,
+            crate::event::project_learning_payload(status),
+        )
+        .await
+    }
+
     /// Act in `org` when one was selected (`--org`); `None` is the bearer's own.
     pub fn with_org(mut self, org: Option<&str>) -> Self {
         self.org = org.map(str::to_string);

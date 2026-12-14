@@ -668,6 +668,7 @@ pub async fn run_embedded_turn(
             render: false,
             null_stdio: true,
             cancel: req.cancel,
+            learning: None,
         },
     )
     .await

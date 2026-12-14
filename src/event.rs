@@ -202,6 +202,16 @@ impl Mapped {
             payload: cap(harness_profile_payload(phase, status)),
         }
     }
+
+    /// A privacy-safe project-local learning status event carried on cloud's `status`
+    /// plane (`type = "project-learning"`). Never carries raw weights, raw experiences,
+    /// or secrets — only metadata (model, scope, active revision id, verified counts).
+    pub fn project_learning(status: &crate::learning::LearningStatus) -> Mapped {
+        Mapped::Event {
+            kind: Kind::Status,
+            payload: cap(project_learning_payload(status)),
+        }
+    }
 }
 
 /// Lifecycle phase at which a [`crate::contract::HarnessProfileStatus`] event is emitted.
@@ -234,6 +244,26 @@ pub fn harness_profile_payload(
         obj.insert("phase".to_string(), json!(phase.as_str()));
     }
     payload
+}
+
+/// Build a privacy-safe `Kind::Status` metadata payload for project-local learning.
+/// Strictly omits raw facts, experiences, and weight bytes.
+pub fn project_learning_payload(status: &crate::learning::LearningStatus) -> Value {
+    json!({
+        "type": "project-learning",
+        "enabled": status.enabled,
+        "model": status.model,
+        "mode": status.mode,
+        "scope": status.scope.as_canonical(),
+        "projectId": status.project_id,
+        "activeRev": status.active_rev,
+        "activeEvalPassed": status.active_eval_passed,
+        "verifiedFacts": status.verified_facts,
+        "verifiedExperiences": status.verified_experiences,
+        "uploadWeights": status.upload_weights,
+        "uploadExperiences": status.upload_experiences,
+        "excludeSecrets": status.exclude_secrets,
+    })
 }
 
 /// Cloud rejects an event payload over 64 KiB (`maxEventPayload`). Keep a safe

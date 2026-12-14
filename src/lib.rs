@@ -45,6 +45,7 @@ mod home;
 pub mod host;
 pub mod instructions;
 mod kit;
+pub mod learning;
 pub mod ledger;
 pub mod mcp;
 pub mod native;
@@ -99,7 +100,7 @@ use routing::{resolve_approval, resolve_routing};
 use session::SessionClient;
 use settings::Settings;
 use stream::{cut, reason_of, run_interactive, Outcome, REASON_MAX};
-use supervise::supervise;
+use supervise::supervise_with_learning;
 
 /// every warning looks the same and none of them lands on stdout, where it would
 /// corrupt what a caller is piping (`hanzo auth token`).
@@ -142,6 +143,9 @@ pub struct Options {
     /// (see [`resolve_model`]). Applies ONLY to a gateway route; a direct provider
     /// route names no model.
     pub model: Option<String>,
+    /// Enable continuous project-local learning (`--learn` or `[learning] enabled = true`
+    /// in `.hanzo/project.toml`).
+    pub learn: bool,
     /// Reasoning effort level (`--effort` / `--reasoning-effort`): `auto`,
     /// `off` (`none`), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
     pub effort: Option<ReasoningEffort>,
@@ -348,6 +352,9 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         None => (cwd_or_friendly(std::env::current_dir())?, None, None),
     };
 
+    let session_learning =
+        learning::SessionLearning::activate(&cwd, opts.learn, opts.task.as_deref());
+
     // The native `~/.hanzo/settings.json` — the ONE home for the coding agent's
     // defaults (model, small/fast model, auto-approve, MCP on/off, context window).
     // Loaded once, read below; every value still yields to an explicit CLI flag /
@@ -525,6 +532,9 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             let _ = c
                 .event(&id, Kind::Status, minimal_snapshot.context_payload(forked_from.as_deref()))
                 .await;
+            if let Some(st) = session_learning.as_ref().and_then(|sl| sl.status.as_ref()) {
+                let _ = c.project_learning_event(&id, st).await;
+            }
             Some(id)
         } else {
             None
@@ -543,7 +553,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             root: &root,
             cwd: &cwd,
             prompt: opts.task.as_deref().unwrap_or_default(),
-            instructions: None,
+            instructions: session_learning.as_ref().and_then(|sl| sl.context.as_deref()),
             routing: &routing,
             model: &model_id,
             effort,
@@ -716,6 +726,9 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             ProfilePhase::Start
         };
         let _ = c.harness_profile_event(&id, phase, &profile_status).await;
+        if let Some(st) = session_learning.as_ref().and_then(|sl| sl.status.as_ref()) {
+            let _ = c.project_learning_event(&id, st).await;
+        }
         Ok::<_, anyhow::Error>(Some(id))
     };
     let (equipped, session_id) = tokio::join!(equip, link);
@@ -751,12 +764,20 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         bearer.is_some(),
         session_id.as_deref(),
     );
+    if let Some(line) = session_learning.as_ref().and_then(|sl| sl.banner_line()) {
+        println!("  {}", line.cyan());
+    }
 
-    let structured = client.is_some() && session_id.is_some();
+    let structured = (client.is_some() && session_id.is_some()) || session_learning.is_some();
     let spent = summary::Run::begin(&routing);
+    let task_with_memory = match (&opts.task, session_learning.as_ref().and_then(|sl| sl.context.as_deref())) {
+        (Some(task), Some(mem)) => Some(format!("{mem}\n---\n\n{task}")),
+        (Some(task), None) => Some(task.clone()),
+        (None, _) => None,
+    };
     let spec = Spec {
         mode,
-        task: opts.task.clone(),
+        task: task_with_memory,
         cwd: cwd.clone(),
         routing,
         effort,
@@ -783,7 +804,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     // so keep it for the pointer recorded after the child exits — the supervisor
     // consumes `spec`. One value, read twice; never re-derived.
     let route = spec.routing.clone();
-    let launch = match backend.build(&spec) {
+    let mut launch = match backend.build(&spec) {
         Ok(launch) => launch,
         Err(e) => {
             if let (Some(c), Some(id)) = (&client, &session_id) {
@@ -793,15 +814,26 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             return Err(e);
         }
     };
+    if let Some(sl) = session_learning.as_ref() {
+        sl.apply_env(&cwd, &mut launch.command);
+    }
+    let learning_observer = session_learning.map(|sl| sl.observer);
 
     // The session id we watch for the interactive transcript tail.
     let watch_sid = resume_handle.clone().or(preset_session);
 
     match mode {
         Mode::Headless => {
-            let run =
-                supervise(&*backend, spec, launch, structured, client.clone(), session_id.clone())
-                    .await;
+            let run = supervise_with_learning(
+                &*backend,
+                spec,
+                launch,
+                structured,
+                client.clone(),
+                session_id.clone(),
+                learning_observer,
+            )
+            .await;
             // A run that could not COMPLETE still ended. Propagating the error
             // straight out — which is what `?` here used to do — leaves the row
             // this run registered claiming to be running for good, and the
@@ -834,7 +866,18 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             }
         }
         Mode::Interactive => {
-            let run = run_interactive(&*backend, launch, client.clone(), session_id.clone(), &root, &route, &cwd, watch_sid).await;
+            let run = run_interactive(
+                &*backend,
+                launch,
+                client.clone(),
+                session_id.clone(),
+                &root,
+                &route,
+                &cwd,
+                watch_sid,
+                learning_observer,
+            )
+            .await;
             if let (Some(c), Some(id)) = (&client, &session_id) {
                 // Interactive per-event stream arrives via the transcript tail;
                 // the resume handle here is what we pre-set / resumed.
