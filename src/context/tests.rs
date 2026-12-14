@@ -175,12 +175,12 @@ fn spec_and_metrics_serialize_with_exact_wire_field_names() {
         gpu_power_limit: Some(120.0), gpu_mem_used: Some(1), gpu_mem_total: Some(2), disk_used: Some(3),
         disk_total: Some(4), disk_read: Some(5.0), disk_write: Some(6.0), net_rx: Some(7.0), net_tx: Some(8.0),
         model: Some("m".into()), decode: Some(40.0), prefill: Some(900.0), ttft: Some(0.2),
-        running: Some(1), waiting: Some(0), kv_cache: Some(0.1), ..m.clone()
+        running: Some(1), waiting: Some(0), kv_cache: Some(0.1), swap_used: Some(10), swap_total: Some(11), ..m.clone()
     };
     let fv = serde_json::to_value(&full).unwrap();
     let fkeys: std::collections::HashSet<&str> = fv.as_object().unwrap().keys().map(String::as_str).collect();
     let wire = [
-        "load1", "load5", "load15", "memUsed", "memFree", "gpuUtil", "cpuUtil", "cpuTemp", "gpuTemp",
+        "load1", "load5", "load15", "memUsed", "memFree", "swapUsed", "swapTotal", "gpuUtil", "cpuUtil", "cpuTemp", "gpuTemp",
         "gpuPower", "gpuPowerLimit", "gpuMemUsed", "gpuMemTotal", "diskUsed", "diskTotal", "diskRead",
         "diskWrite", "netRx", "netTx", "model", "decode", "prefill", "ttft", "running", "waiting", "kvCache",
     ];
@@ -319,6 +319,24 @@ fn parse_meminfo_computes_used_and_free() {
     assert_eq!(free, 20_000_000 * 1024);
     assert_eq!(used, (32_768_000 - 20_000_000) * 1024);
     assert_eq!(parse_meminfo(""), (0, 0, 0));
+}
+
+#[test]
+fn parse_swap_reads_total_less_free() {
+    let s = "SwapCached:            0 kB\nSwapTotal:       8388604 kB\nSwapFree:        8000000 kB\n";
+    assert_eq!(parse_swap(s), (8_388_604 * 1024, 388_604 * 1024));
+    // A machine without swap is (0, 0), which capture() reads as "none", not zero in use.
+    assert_eq!(parse_swap("SwapTotal:             0 kB\nSwapFree:              0 kB\n"), (0, 0));
+    assert_eq!(parse_swap(""), (0, 0));
+}
+
+#[test]
+fn parse_swapusage_reads_macos_units() {
+    let (total, used) = parse_swapusage("total = 2048.00M  used = 1.25M  free = 2046.75M  (encrypted)");
+    assert_eq!(total, 2048 * 1048576);
+    assert_eq!(used, (1.25f64 * 1048576.0) as i64);
+    assert_eq!(parse_swapusage("total = 1.00G  used = 512.00K  free = 1023.50M"), (1 << 30, 512 * 1024));
+    assert_eq!(parse_swapusage(""), (0, 0));
 }
 
 #[test]

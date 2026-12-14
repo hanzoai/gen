@@ -46,6 +46,21 @@ pub(super) async fn memory() -> (i64, i64, i64) {
     }
 }
 
+/// (total, used) swap in bytes, best-effort; (0, 0) where there is none. Linux reads
+/// /proc/meminfo; macOS reads `sysctl -n vm.swapusage`.
+pub(super) async fn swap() -> (i64, i64) {
+    match std::env::consts::OS {
+        "linux" => std::fs::read_to_string("/proc/meminfo")
+            .map(|s| parse_swap(&s))
+            .unwrap_or((0, 0)),
+        "macos" => probe("sysctl", &["-n", "vm.swapusage"], PROBE_TIMEOUT)
+            .await
+            .map(|s| parse_swapusage(&s))
+            .unwrap_or((0, 0)),
+        _ => (0, 0),
+    }
+}
+
 /// (load1, load5, load15), best-effort. Linux reads /proc/loadavg; macOS reads
 /// `sysctl -n vm.loadavg`.
 pub(super) async fn loadavg() -> (f64, f64, f64) {
@@ -152,6 +167,44 @@ pub(super) fn parse_meminfo(s: &str) -> (i64, i64, i64) {
     let total = kib("MemTotal:");
     let avail = kib("MemAvailable:");
     (nonneg(total), nonneg(total.saturating_sub(avail)), nonneg(avail))
+}
+
+/// Parse (total, used) swap bytes from /proc/meminfo: `SwapTotal` less `SwapFree`.
+pub(super) fn parse_swap(s: &str) -> (i64, i64) {
+    let kib = |key: &str| -> i64 {
+        s.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<i64>().ok())
+            .map(|k| k.saturating_mul(1024))
+            .unwrap_or(0)
+    };
+    let total = kib("SwapTotal:");
+    let free = kib("SwapFree:");
+    (nonneg(total), nonneg(total.saturating_sub(free)))
+}
+
+/// Parse macOS `vm.swapusage` ("total = 2048.00M  used = 1.25M  free = 2046.75M")
+/// into (total, used) bytes. The unit suffix is K, M or G.
+pub(super) fn parse_swapusage(s: &str) -> (i64, i64) {
+    let field = |key: &str| -> i64 {
+        s.split(key)
+            .nth(1)
+            .and_then(|rest| rest.trim_start_matches([' ', '=']).split_whitespace().next())
+            .and_then(|tok| {
+                let (num, unit) = tok.split_at(tok.len().saturating_sub(1));
+                let scale = match unit {
+                    "K" => 1024.0,
+                    "M" => 1048576.0,
+                    "G" => 1073741824.0,
+                    _ => return tok.parse::<f64>().ok(),
+                };
+                num.parse::<f64>().ok().map(|n| n * scale)
+            })
+            .map(|b| nonneg(b as i64))
+            .unwrap_or(0)
+    };
+    (field("total"), field("used"))
 }
 
 /// Parse the 1/5/15-minute load averages from a whitespace-separated string

@@ -142,6 +142,12 @@ pub struct Metrics {
     pub load15: f64,
     pub mem_used: i64,
     pub mem_free: i64,
+    /// Swap in use, bytes; `None` where the machine has no swap configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_used: Option<i64>,
+    /// Swap configured, bytes; `None` where there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_total: Option<i64>,
     pub gpu_util: f64,
     /// Busy fraction of all cores over the sample window, 0..1.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,6 +226,7 @@ impl Machine {
     pub async fn capture() -> Machine {
         let (gpus, gpu_util, board) = gpus().await;
         let (total, used, free) = memory().await;
+        let (swap_total, swap_used) = swap().await;
         let (load1, load5, load15) = loadavg().await;
         let mut machine = Machine {
             spec: Spec {
@@ -239,6 +246,8 @@ impl Machine {
                 load15: finite(load15),
                 mem_used: used,
                 mem_free: free,
+                swap_used: (swap_total > 0).then_some(swap_used),
+                swap_total: (swap_total > 0).then_some(swap_total),
                 gpu_util: finite(gpu_util),
                 ..Default::default()
             },
