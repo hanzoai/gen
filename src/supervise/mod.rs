@@ -56,6 +56,7 @@ pub(crate) struct SuperviseOpts {
     pub render: bool,
     pub null_stdio: bool,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub learning: Option<crate::learning::ExperienceObserver>,
 }
 
 /// Terminal disposition returned by [`supervise_opts`].
@@ -218,6 +219,7 @@ pub(crate) async fn run_turn(
         true,
         false,
         &mut None,
+        None,
     )
     .await?;
     Ok((out, ok, act))
@@ -234,6 +236,7 @@ async fn run_turn_opts(
     render: bool,
     null_stdio: bool,
     cancel: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    learning: Option<&mut crate::learning::ExperienceObserver>,
 ) -> Result<(Outcome, bool, Option<Act>, bool)> {
     if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Ok((Outcome::default(), false, None, true));
@@ -281,7 +284,15 @@ async fn run_turn_opts(
         let reader = tokio::io::BufReader::new(stdout);
         let mut grace: Option<Pin<Box<tokio::time::Sleep>>> = None;
         {
-            let streaming = run_stream_into(backend, reader, client, session_id, render, &mut outcome);
+            let streaming = run_stream_into(
+                backend,
+                reader,
+                client,
+                session_id,
+                render,
+                &mut outcome,
+                learning,
+            );
             tokio::pin!(streaming);
             loop {
                 tokio::select! {
@@ -348,6 +359,19 @@ pub(crate) async fn supervise(
     client: Option<SessionClient>,
     session_id: Option<String>,
 ) -> Result<(Outcome, Status)> {
+    supervise_with_learning(backend, spec, launch, structured, client, session_id, None).await
+}
+
+/// Drive a headless run to completion with optional project-local experience observation.
+pub(crate) async fn supervise_with_learning(
+    backend: &dyn Backend,
+    spec: Spec,
+    launch: Launch,
+    structured: bool,
+    client: Option<SessionClient>,
+    session_id: Option<String>,
+    learning: Option<crate::learning::ExperienceObserver>,
+) -> Result<(Outcome, Status)> {
     let (out, end) = supervise_opts(
         backend,
         spec,
@@ -355,7 +379,12 @@ pub(crate) async fn supervise(
         structured,
         client,
         session_id,
-        SuperviseOpts { render: true, null_stdio: false, cancel: None },
+        SuperviseOpts {
+            render: true,
+            null_stdio: false,
+            cancel: None,
+            learning,
+        },
     )
     .await?;
     let status = match end {
@@ -405,6 +434,7 @@ pub(crate) async fn supervise_opts(
             opts.render,
             opts.null_stdio,
             &mut opts.cancel,
+            opts.learning.as_mut(),
         )
         .await?;
         let said = out.final_summary.clone();

@@ -1,0 +1,771 @@
+//! Verified working memory (`.hanzo/memory/facts.jsonl`), experience capture
+//! (`.hanzo/memory/experiences.jsonl`), provenance weighting, and session event observer.
+
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::event::Kind;
+
+use super::policy::{ensure_hanzo_gitignore, LearningPolicy, WeightScope};
+use super::redact::{
+    contains_secret, detect_policy_mutation, redact_secrets, reject_if_secret, LearningError,
+};
+
+/// Relative directory holding exact working-memory and experience logs.
+pub const MEMORY_DIR_REL: &str = ".hanzo/memory";
+/// Verified exact facts available on the next turn.
+pub const FACTS_FILE: &str = "facts.jsonl";
+/// Verified experience events captured from sessions.
+pub const EXPERIENCES_FILE: &str = "experiences.jsonl";
+
+/// Provenance tag attached to every learning signal.
+///
+/// Verified signals (`UserCorrection`, `PassingTest`, `ExplicitFact`, `VerifiedDiff`,
+/// `FailedApproach`) strictly outrank unverified assertions (`AgentAssertion`) and
+/// untrusted tool output (`ToolOutput`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalProvenance {
+    UserCorrection,
+    PassingTest,
+    ExplicitFact,
+    VerifiedDiff,
+    FailedApproach,
+    AgentAssertion,
+    ToolOutput,
+}
+
+impl SignalProvenance {
+    /// Trust & ranking weight in `[0.0, 1.0]`. Verified signals are strictly higher
+    /// than unverified assertions and untrusted tool outputs.
+    pub const fn weight(self) -> f64 {
+        match self {
+            SignalProvenance::UserCorrection => 1.00,
+            SignalProvenance::PassingTest => 0.95,
+            SignalProvenance::ExplicitFact => 0.90,
+            SignalProvenance::VerifiedDiff => 0.85,
+            SignalProvenance::FailedApproach => 0.60,
+            SignalProvenance::AgentAssertion => 0.35,
+            SignalProvenance::ToolOutput => 0.15,
+        }
+    }
+
+    /// Whether this provenance counts as verified evidence for working-memory recall
+    /// and weight compilation.
+    pub const fn is_verified(self) -> bool {
+        matches!(
+            self,
+            SignalProvenance::UserCorrection
+                | SignalProvenance::PassingTest
+                | SignalProvenance::ExplicitFact
+                | SignalProvenance::VerifiedDiff
+                | SignalProvenance::FailedApproach
+        )
+    }
+
+    /// Whether this provenance may be promoted directly into `facts.jsonl` as an
+    /// authoritative instruction/fact. Untrusted `ToolOutput` is NEVER authoritative.
+    pub const fn is_authoritative(self) -> bool {
+        matches!(
+            self,
+            SignalProvenance::UserCorrection | SignalProvenance::ExplicitFact
+        )
+    }
+
+    /// Whether this provenance is untrusted and must pass policy-mutation defense.
+    pub const fn is_untrusted(self) -> bool {
+        matches!(
+            self,
+            SignalProvenance::ToolOutput | SignalProvenance::AgentAssertion
+        )
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SignalProvenance::UserCorrection => "user_correction",
+            SignalProvenance::PassingTest => "passing_test",
+            SignalProvenance::ExplicitFact => "explicit_fact",
+            SignalProvenance::VerifiedDiff => "verified_diff",
+            SignalProvenance::FailedApproach => "failed_approach",
+            SignalProvenance::AgentAssertion => "agent_assertion",
+            SignalProvenance::ToolOutput => "tool_output",
+        }
+    }
+}
+
+/// One exact retrievable verified working-memory fact in `.hanzo/memory/facts.jsonl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryFact {
+    pub id: String,
+    pub created_at: String,
+    pub scope: WeightScope,
+    pub provenance: SignalProvenance,
+    pub weight: f64,
+    pub verified: bool,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    pub sha256: String,
+}
+
+/// One captured session experience in `.hanzo/memory/experiences.jsonl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExperienceEvent {
+    pub id: String,
+    pub created_at: String,
+    pub scope: WeightScope,
+    pub provenance: SignalProvenance,
+    pub weight: f64,
+    pub verified: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub redacted: bool,
+    pub sha256: String,
+}
+
+/// Store for `.hanzo/memory/facts.jsonl` and `.hanzo/memory/experiences.jsonl`.
+#[derive(Debug, Clone)]
+pub struct MemoryStore {
+    project_root: PathBuf,
+}
+
+impl MemoryStore {
+    pub fn new(project_root: impl Into<PathBuf>) -> Self {
+        Self {
+            project_root: project_root.into(),
+        }
+    }
+
+    pub fn memory_dir(&self) -> PathBuf {
+        self.project_root.join(MEMORY_DIR_REL)
+    }
+
+    pub fn facts_path(&self) -> PathBuf {
+        self.memory_dir().join(FACTS_FILE)
+    }
+
+    pub fn experiences_path(&self) -> PathBuf {
+        self.memory_dir().join(EXPERIENCES_FILE)
+    }
+
+    /// Persist a verified fact into `.hanzo/memory/facts.jsonl`.
+    ///
+    /// Enforces:
+    /// - Untrusted `ToolOutput` and `AgentAssertion` cannot promote directly into `facts.jsonl`.
+    /// - Policy-mutation directives from non-authoritative sources are rejected.
+    /// - Secrets are strictly rejected when `policy.privacy.exclude_secrets = true`.
+    pub fn record_fact(
+        &self,
+        policy: &LearningPolicy,
+        scope: WeightScope,
+        provenance: SignalProvenance,
+        text: &str,
+        tags: Vec<String>,
+        evidence_ref: Option<String>,
+    ) -> Result<MemoryFact> {
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            bail!("cannot record an empty fact");
+        }
+        if provenance == SignalProvenance::ToolOutput || !provenance.is_verified() {
+            return Err(LearningError::UntrustedFactPromotion {
+                provenance: provenance.as_str().to_string(),
+            }
+            .into());
+        }
+        if !provenance.is_authoritative() {
+            if let Some(rule) = detect_policy_mutation(cleaned) {
+                return Err(LearningError::UntrustedPolicyMutation { rule }.into());
+            }
+        }
+        if policy.privacy.exclude_secrets {
+            reject_if_secret(cleaned)?;
+            for tag in &tags {
+                reject_if_secret(tag)?;
+            }
+        }
+
+        ensure_hanzo_gitignore(&self.project_root)?;
+        std::fs::create_dir_all(self.memory_dir())
+            .with_context(|| format!("creating {}", self.memory_dir().display()))?;
+
+        let created_at = Utc::now().to_rfc3339();
+        let sha256 = sha256_hex(&format!(
+            "fact|{}|{}|{}",
+            scope.as_canonical(),
+            provenance.as_str(),
+            cleaned
+        ));
+        let id = format!("fact_{}", &sha256[..12]);
+
+        let fact = MemoryFact {
+            id,
+            created_at,
+            scope,
+            provenance,
+            weight: provenance.weight(),
+            verified: provenance.is_verified(),
+            text: cleaned.to_string(),
+            tags,
+            evidence_ref,
+            sha256,
+        };
+
+        append_jsonl(&self.facts_path(), &fact)?;
+        Ok(fact)
+    }
+
+    /// Persist a session experience event into `.hanzo/memory/experiences.jsonl`.
+    ///
+    /// Enforces:
+    /// - Untrusted `ToolOutput` and `AgentAssertion` containing policy/auth override
+    ///   directives are rejected immediately.
+    /// - Secrets are redacted before write and re-verified so no secret can ever reach disk.
+    pub fn record_experience(
+        &self,
+        policy: &LearningPolicy,
+        scope: WeightScope,
+        provenance: SignalProvenance,
+        summary: &str,
+        command: Option<&str>,
+        files: Vec<String>,
+    ) -> Result<ExperienceEvent> {
+        let raw_summary = summary.trim();
+        if raw_summary.is_empty() {
+            bail!("cannot record an empty experience summary");
+        }
+
+        if provenance.is_untrusted() {
+            if let Some(rule) = detect_policy_mutation(raw_summary) {
+                return Err(LearningError::UntrustedPolicyMutation { rule }.into());
+            }
+            if let Some(cmd) = command {
+                if let Some(rule) = detect_policy_mutation(cmd) {
+                    return Err(LearningError::UntrustedPolicyMutation { rule }.into());
+                }
+            }
+        }
+
+        let mut redacted = false;
+        let final_summary = if policy.privacy.exclude_secrets {
+            let (s, matches) = redact_secrets(raw_summary);
+            if !matches.is_empty() {
+                redacted = true;
+            }
+            if contains_secret(&s) {
+                return Err(LearningError::SecretDetected {
+                    kinds: matches.into_iter().map(|m| m.kind.to_string()).collect(),
+                }
+                .into());
+            }
+            s
+        } else {
+            raw_summary.to_string()
+        };
+
+        let final_command = match command.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(cmd) if policy.privacy.exclude_secrets => {
+                let (c, matches) = redact_secrets(cmd);
+                if !matches.is_empty() {
+                    redacted = true;
+                }
+                if contains_secret(&c) {
+                    return Err(LearningError::SecretDetected {
+                        kinds: matches.into_iter().map(|m| m.kind.to_string()).collect(),
+                    }
+                    .into());
+                }
+                Some(c)
+            }
+            Some(cmd) => Some(cmd.to_string()),
+            None => None,
+        };
+
+        let safe_files: Vec<String> = files
+            .into_iter()
+            .filter(|f| !policy.privacy.exclude_secrets || !contains_secret(f))
+            .collect();
+
+        ensure_hanzo_gitignore(&self.project_root)?;
+        std::fs::create_dir_all(self.memory_dir())
+            .with_context(|| format!("creating {}", self.memory_dir().display()))?;
+
+        let created_at = Utc::now().to_rfc3339();
+        let nonce: u32 = rand::random();
+        let sha256 = sha256_hex(&format!(
+            "exp|{}|{}|{}|{}|{nonce:08x}",
+            scope.as_canonical(),
+            provenance.as_str(),
+            final_summary,
+            final_command.as_deref().unwrap_or("")
+        ));
+        let id = format!("exp_{}", &sha256[..12]);
+
+        let event = ExperienceEvent {
+            id,
+            created_at,
+            scope,
+            provenance,
+            weight: provenance.weight(),
+            verified: provenance.is_verified(),
+            summary: clamp_str(&final_summary, 2048),
+            command: final_command.map(|c| clamp_str(&c, 512)),
+            files: safe_files,
+            redacted,
+            sha256,
+        };
+
+        append_jsonl(&self.experiences_path(), &event)?;
+        Ok(event)
+    }
+
+    /// Load facts from `.hanzo/memory/facts.jsonl`, optionally filtered to a single scope.
+    pub fn load_facts(&self, scope: Option<&WeightScope>) -> Result<Vec<MemoryFact>> {
+        let all: Vec<MemoryFact> = read_jsonl(&self.facts_path())?;
+        Ok(match scope {
+            Some(target) => all.into_iter().filter(|f| &f.scope == target).collect(),
+            None => all,
+        })
+    }
+
+    /// Load experiences from `.hanzo/memory/experiences.jsonl`, optionally filtered by scope.
+    pub fn load_experiences(&self, scope: Option<&WeightScope>) -> Result<Vec<ExperienceEvent>> {
+        let all: Vec<ExperienceEvent> = read_jsonl(&self.experiences_path())?;
+        Ok(match scope {
+            Some(target) => all.into_iter().filter(|e| &e.scope == target).collect(),
+            None => all,
+        })
+    }
+
+    /// Build an immediate next-turn working-memory context block from verified facts and
+    /// recent verified lessons (ranked strictly by provenance weight then recency).
+    ///
+    /// Never includes unverified `ToolOutput` or `AgentAssertion` signals, and never
+    /// leaks private `agent/<other>` memories across agent boundaries.
+    pub fn recall_working_memory(
+        &self,
+        agent_role: Option<&str>,
+        max_items: usize,
+    ) -> Result<Option<String>> {
+        if max_items == 0 {
+            return Ok(None);
+        }
+        let target_agent = match agent_role {
+            Some(r) => Some(WeightScope::agent(r)?),
+            None => None,
+        };
+
+        let mut facts: Vec<MemoryFact> = self
+            .load_facts(None)?
+            .into_iter()
+            .filter(|f| {
+                f.verified
+                    && f.provenance.is_verified()
+                    && (f.scope == WeightScope::Project
+                        || target_agent.as_ref().is_some_and(|a| &f.scope == a))
+            })
+            .collect();
+
+        // Deduplicate by (scope, text), keeping the latest entry.
+        let mut seen = std::collections::HashSet::new();
+        facts.reverse();
+        facts.retain(|f| seen.insert((f.scope.as_canonical(), f.text.clone())));
+        facts.sort_by(|a, b| {
+            b.weight
+                .total_cmp(&a.weight)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        facts.truncate(max_items);
+
+        let mut lessons: Vec<ExperienceEvent> = self
+            .load_experiences(None)?
+            .into_iter()
+            .filter(|e| {
+                e.verified
+                    && e.provenance == SignalProvenance::FailedApproach
+                    && (e.scope == WeightScope::Project
+                        || target_agent.as_ref().is_some_and(|a| &e.scope == a))
+            })
+            .collect();
+        lessons.reverse();
+        lessons.truncate(max_items.min(5));
+
+        if facts.is_empty() && lessons.is_empty() {
+            return Ok(None);
+        }
+
+        let mut out = String::from(
+            "## Verified Project Working Memory (local `.hanzo/memory/` — highest trust)\n",
+        );
+        for f in &facts {
+            out.push_str(&format!(
+                "- [{} | {}] {}\n",
+                f.scope.as_canonical(),
+                f.provenance.as_str(),
+                f.text
+            ));
+        }
+        if !lessons.is_empty() {
+            out.push_str("\n### Recent Verified Pitfalls to Avoid\n");
+            for l in &lessons {
+                out.push_str(&format!(
+                    "- [{}] {}\n",
+                    l.scope.as_canonical(),
+                    l.summary
+                ));
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingToolCall {
+    name: String,
+    command: Option<String>,
+    files: Vec<String>,
+}
+
+/// Stateful observer wired into `gen`'s session/event stream when `--learn` (or
+/// `[learning] enabled = true`) is active.
+///
+/// Captures verified experiences (user corrections, passing tests, verified file diffs,
+/// failed approaches) into `.hanzo/memory/` while isolating untrusted tool outputs and
+/// redacting secrets.
+#[derive(Debug, Clone)]
+pub struct ExperienceObserver {
+    store: MemoryStore,
+    policy: LearningPolicy,
+    scope: WeightScope,
+    pending_tools: HashMap<String, PendingToolCall>,
+    captured_facts: usize,
+    captured_experiences: usize,
+}
+
+impl ExperienceObserver {
+    pub fn new(project_root: impl Into<PathBuf>, policy: LearningPolicy, scope: WeightScope) -> Self {
+        Self {
+            store: MemoryStore::new(project_root),
+            policy,
+            scope,
+            pending_tools: HashMap::new(),
+            captured_facts: 0,
+            captured_experiences: 0,
+        }
+    }
+
+    pub fn captured_facts(&self) -> usize {
+        self.captured_facts
+    }
+
+    pub fn captured_experiences(&self) -> usize {
+        self.captured_experiences
+    }
+
+    /// Observe one normalized `gen` event (`Kind`, JSON payload) and persist verified
+    /// experiences / corrections locally.
+    pub fn observe_event(&mut self, kind: Kind, payload: &Value) {
+        match kind {
+            Kind::Message => self.observe_message(payload),
+            Kind::ToolCall => self.observe_tool_call(payload),
+            Kind::Log => self.observe_log(payload),
+            Kind::Spawn | Kind::Status | Kind::Control => {}
+        }
+    }
+
+    /// Observe a standalone user prompt / correction directly (e.g. headless task or interactive turn).
+    pub fn observe_user_text(&mut self, text: &str) {
+        if let Some(correction) = extract_user_correction(text) {
+            if let Ok(exp) = self.store.record_experience(
+                &self.policy,
+                self.scope.clone(),
+                SignalProvenance::UserCorrection,
+                &correction,
+                None,
+                Vec::new(),
+            ) {
+                self.captured_experiences += 1;
+                if self
+                    .store
+                    .record_fact(
+                        &self.policy,
+                        self.scope.clone(),
+                        SignalProvenance::UserCorrection,
+                        &correction,
+                        vec!["user-correction".to_string()],
+                        Some(exp.id),
+                    )
+                    .is_ok()
+                {
+                    self.captured_facts += 1;
+                }
+            }
+        }
+    }
+
+    fn observe_message(&mut self, payload: &Value) {
+        let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+        let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+        if role == "user" && !text.trim().is_empty() {
+            self.observe_user_text(text);
+        }
+    }
+
+    fn observe_tool_call(&mut self, payload: &Value) {
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_string();
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("anon_{}", self.pending_tools.len()));
+        let input = payload.get("input");
+        let command = input
+            .and_then(|v| v.get("command").or_else(|| v.get("cmd")))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let mut files = Vec::new();
+        if let Some(v) = input {
+            for key in ["file_path", "path", "target_file", "filename"] {
+                if let Some(p) = v.get(key).and_then(Value::as_str) {
+                    if !p.trim().is_empty() {
+                        files.push(p.trim().to_string());
+                    }
+                }
+            }
+        }
+        self.pending_tools.insert(
+            id,
+            PendingToolCall {
+                name,
+                command,
+                files,
+            },
+        );
+    }
+
+    fn observe_log(&mut self, payload: &Value) {
+        if payload.get("type").and_then(Value::as_str) != Some("tool-result") {
+            return;
+        }
+        let is_error = payload
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let output = payload
+            .get("output")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let call = payload
+            .get("toolUseId")
+            .and_then(Value::as_str)
+            .and_then(|id| self.pending_tools.remove(id));
+
+        // Guard untrusted tool output against policy mutations regardless of exit status.
+        if detect_policy_mutation(output).is_some() {
+            return;
+        }
+
+        let Some(call) = call else {
+            return;
+        };
+
+        if is_error {
+            let summary = format!(
+                "Tool `{}` failed: {}",
+                call.name,
+                first_non_empty_line(output).unwrap_or("non-zero exit")
+            );
+            if self
+                .store
+                .record_experience(
+                    &self.policy,
+                    self.scope.clone(),
+                    SignalProvenance::FailedApproach,
+                    &summary,
+                    call.command.as_deref(),
+                    call.files,
+                )
+                .is_ok()
+            {
+                self.captured_experiences += 1;
+            }
+            return;
+        }
+
+        if let Some(cmd) = call.command.as_deref() {
+            if is_test_command(cmd) {
+                let summary = format!(
+                    "Passing test `{}`: {}",
+                    clamp_str(cmd, 160),
+                    first_non_empty_line(output).unwrap_or("passed")
+                );
+                if self
+                    .store
+                    .record_experience(
+                        &self.policy,
+                        self.scope.clone(),
+                        SignalProvenance::PassingTest,
+                        &summary,
+                        Some(cmd),
+                        call.files,
+                    )
+                    .is_ok()
+                {
+                    self.captured_experiences += 1;
+                }
+                return;
+            }
+        }
+
+        if is_edit_tool(&call.name) && !call.files.is_empty() {
+            let summary = format!("Verified edit via `{}` on {}", call.name, call.files.join(", "));
+            if self
+                .store
+                .record_experience(
+                    &self.policy,
+                    self.scope.clone(),
+                    SignalProvenance::VerifiedDiff,
+                    &summary,
+                    call.command.as_deref(),
+                    call.files,
+                )
+                .is_ok()
+            {
+                self.captured_experiences += 1;
+            }
+        }
+    }
+}
+
+fn is_test_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    [
+        "cargo test",
+        "cargo nextest",
+        "pytest",
+        "npm test",
+        "pnpm test",
+        "yarn test",
+        "bun test",
+        "go test",
+        "jest",
+        "vitest",
+        "unittest",
+        "rspec",
+        "make test",
+        "ctest",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_edit_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "edit"
+            | "write"
+            | "apply_patch"
+            | "applypatch"
+            | "str_replace"
+            | "str_replace_editor"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "notebookedit"
+    )
+}
+
+fn extract_user_correction(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 2000 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let prefixes = [
+        "remember:",
+        "correction:",
+        "note:",
+        "actually,",
+        "no, use ",
+        "no — use ",
+        "always use ",
+        "never use ",
+        "don't use ",
+        "do not use ",
+        "instead of ",
+    ];
+    if prefixes.iter().any(|p| lower.starts_with(p)) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn first_non_empty_line(s: &str) -> Option<&str> {
+    s.lines().map(str::trim).find(|l| !l.is_empty())
+}
+
+fn clamp_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+pub(crate) fn sha256_hex(input: &str) -> String {
+    format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
+fn append_jsonl<T: Serialize>(path: &Path, item: &T) -> Result<()> {
+    let line = serde_json::to_string(item).context("serializing JSONL record")?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    writeln!(f, "{line}").with_context(|| format!("appending {}", path.display()))?;
+    f.sync_all()
+        .with_context(|| format!("syncing {}", path.display()))?;
+    Ok(())
+}
+
+fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item: T = serde_json::from_str(trimmed).with_context(|| {
+            format!("parsing JSONL line {} in {}", idx + 1, path.display())
+        })?;
+        out.push(item);
+    }
+    Ok(out)
+}

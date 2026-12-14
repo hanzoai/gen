@@ -96,11 +96,15 @@ pub struct Args {
     pub theme: Option<String>,
 
     /// The gateway model to use, e.g. `enso-auto`, `enso-ultra`, `enso-max`,
-    /// `enso-pro`, `enso-flash`, `zen6`. Applies on the metered Hanzo gateway
+    /// `enso-pro`, `enso-flash`, `zen7`. Applies on the metered Hanzo gateway
     /// route only; a direct provider key names its own model. No client-side
     /// allowlist — the gateway validates the id.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+
+    /// Enable continuous project-local learning (`.hanzo/memory/` & `.hanzo/weights/`).
+    #[arg(long)]
+    pub learn: bool,
 
     /// Reasoning effort level: auto | off (none) | minimal | low | medium | high | xhigh | max
     #[arg(
@@ -218,6 +222,7 @@ impl Args {
             brand: self.brand,
             theme: self.theme,
             model: self.model,
+            learn: self.learn,
             effort: self.effort,
             profile: self.profile,
             task,
@@ -355,5 +360,21 @@ mod tests {
             assert_eq!(o.profile, Some(want), "--profile {raw}");
         }
         assert!(parse(&["gen", "--profile", "turbo"]).is_err());
+    }
+
+    #[test]
+    fn learn_flag_parses_with_zen7_model() {
+        let default_opts = parse(&["gen"])
+            .unwrap()
+            .into_options(crate::root::scratch())
+            .unwrap();
+        assert!(!default_opts.learn);
+
+        let learning_opts = parse(&["gen", "--model", "zen7", "--learn"])
+            .unwrap()
+            .into_options(crate::root::scratch())
+            .unwrap();
+        assert!(learning_opts.learn);
+        assert_eq!(learning_opts.model.as_deref(), Some("zen7"));
     }
 }

@@ -265,6 +265,7 @@ struct Sink<'a> {
     session_id: Option<String>,
     render: bool,
     out: &'a mut Outcome,
+    learning: Option<&'a mut crate::learning::ExperienceObserver>,
 }
 
 impl Sink<'_> {
@@ -289,6 +290,9 @@ impl Sink<'_> {
     async fn handle(&mut self, m: Mapped) {
         match m {
             Mapped::Event { kind, payload } => {
+                if let Some(observer) = self.learning.as_deref_mut() {
+                    observer.observe_event(kind, &payload);
+                }
                 let mut extracted_surfaces = Vec::new();
                 if kind == Kind::ToolCall {
                     self.out.tool_calls = self.out.tool_calls.saturating_add(1);
@@ -405,6 +409,7 @@ async fn next_bounded_line<R: AsyncBufRead + Unpin>(
 }
 
 /// Drive a backend's structured line stream into an existing [`Outcome`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_stream_into<R: AsyncBufRead + Unpin>(
     backend: &dyn Backend,
     mut reader: R,
@@ -412,8 +417,9 @@ pub(crate) async fn run_stream_into<R: AsyncBufRead + Unpin>(
     session_id: Option<String>,
     render: bool,
     out: &mut Outcome,
+    learning: Option<&mut crate::learning::ExperienceObserver>,
 ) -> Result<()> {
-    let mut sink = Sink { client, session_id, render, out };
+    let mut sink = Sink { client, session_id, render, out, learning };
     while let Some(line) = next_bounded_line(&mut reader, MAX_LINE).await.context("reading backend stream")? {
         for m in backend.parse(&line) {
             sink.handle(m).await;
@@ -432,7 +438,7 @@ pub(crate) async fn run_stream<R: AsyncBufRead + Unpin>(
     render: bool,
 ) -> Result<Outcome> {
     let mut out = Outcome::default();
-    run_stream_into(backend, reader, client, session_id, render, &mut out).await?;
+    run_stream_into(backend, reader, client, session_id, render, &mut out, None).await?;
     Ok(out)
 }
 
@@ -459,6 +465,7 @@ pub(crate) async fn run_interactive(
     route: &Route,
     cwd: &Path,
     watch_sid: Option<String>,
+    learning: Option<crate::learning::ExperienceObserver>,
 ) -> Result<InteractiveEnd> {
     let Launch { mut command, cleanup, .. } = launch;
     command.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
@@ -470,7 +477,10 @@ pub(crate) async fn run_interactive(
     let stop = Arc::new(AtomicBool::new(false));
     let tail = match (&client, &session_id, &watch_sid) {
         (Some(c), Some(id), Some(sid)) => backend.transcript_path(root, route, cwd, sid).map(|path| {
-            tokio::spawn(tail_transcript(path, c.clone(), id.clone(), stop.clone()))
+            tokio::spawn(tail_transcript(path, Some((c.clone(), id.clone())), learning, stop.clone()))
+        }),
+        (_, _, Some(sid)) if learning.is_some() => backend.transcript_path(root, route, cwd, sid).map(|path| {
+            tokio::spawn(tail_transcript(path, None, learning, stop.clone()))
         }),
         _ => None,
     };
@@ -576,9 +586,14 @@ pub(crate) async fn run_interactive(
 }
 
 /// Follow a backend transcript JSONL, forwarding newly-appended events to the
-/// linked session. Best-effort: parse/forward failures are ignored so the live
-/// TUI is never disturbed.
-async fn tail_transcript(path: PathBuf, client: SessionClient, session_id: String, stop: Arc<AtomicBool>) {
+/// linked session and/or local project learning observer. Best-effort: parse/forward
+/// failures are ignored so the live TUI is never disturbed.
+async fn tail_transcript(
+    path: PathBuf,
+    cloud: Option<(SessionClient, String)>,
+    mut learning: Option<crate::learning::ExperienceObserver>,
+    stop: Arc<AtomicBool>,
+) {
     let mut pos: u64 = 0;
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -600,7 +615,12 @@ async fn tail_transcript(path: PathBuf, client: SessionClient, session_id: Strin
                         }
                         for m in mapped {
                             if let Mapped::Event { kind, payload } = m {
-                                let _ = client.event(&session_id, kind, payload).await;
+                                if let Some(obs) = learning.as_mut() {
+                                    obs.observe_event(kind, &payload);
+                                }
+                                if let Some((client, session_id)) = &cloud {
+                                    let _ = client.event(session_id, kind, payload).await;
+                                }
                             }
                         }
                     }
@@ -884,7 +904,12 @@ mod tests {
         let mock = MockCloud::start().await;
         let client = SessionClient::new(&mock.base_url(), "T").unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let handle = tokio::spawn(tail_transcript(path.clone(), client, "sess_t".into(), stop.clone()));
+        let handle = tokio::spawn(tail_transcript(
+            path.clone(),
+            Some((client, "sess_t".into())),
+            None,
+            stop.clone(),
+        ));
 
         tokio::time::sleep(Duration::from_millis(120)).await;
         {
