@@ -42,6 +42,8 @@ struct Counters {
 /// A model server's counters at one instant.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Serve {
+    /// When this scrape was taken; a carried-forward scrape keeps its own.
+    pub at: Option<Instant>,
     pub model: Option<String>,
     pub generated: Option<f64>,
     pub prompt: Option<f64>,
@@ -111,7 +113,8 @@ impl Sampler {
         ports.sort_unstable();
         ports.dedup();
         for port in ports {
-            if let Some(serve) = self.serve(port).await {
+            if let Some(mut serve) = self.serve(port).await {
+                serve.at = Some(now);
                 next.serve.insert(port, serve);
             }
         }
@@ -122,14 +125,18 @@ impl Sampler {
         machine
     }
 
-    /// Commit a reading as the window the next one is diffed against. A reading
-    /// that carried no server counters says nothing about the interval, so it
-    /// must not replace it: that would cost the next reading its `prev` and lose
-    /// every rate for a tick on top of the one that just failed.
-    fn commit(&mut self, now: Instant, next: Counters) {
-        if !next.serve.is_empty() {
-            self.last = Some((now, next));
+    /// Commit a reading as the window the next one is diffed against. The host
+    /// counters are read every tick, so every reading is the new window. A scrape
+    /// that came back empty is a failed read, not an empty machine: the servers'
+    /// last counters carry forward, each stamped with its own instant, so the next
+    /// decode rate spans the real interval instead of being lost for two ticks.
+    fn commit(&mut self, now: Instant, mut next: Counters) {
+        if next.serve.is_empty() {
+            if let Some((_, prev)) = &self.last {
+                next.serve = prev.serve.clone();
+            }
         }
+        self.last = Some((now, next));
     }
 
     /// Read one model server's `/metrics`. Only a vLLM or SGLang exposition counts:
@@ -188,7 +195,7 @@ fn rates(m: &mut Metrics, next: &Counters, prev: Option<(f64, &Counters)>) {
     let (mut decode, mut prefill, mut ttft) = (None, None, Vec::new());
     for (port, s) in &next.serve {
         let Some(p) = prev.serve.get(port) else { continue };
-        let (d, f, t) = serve_rates(p, s, dt);
+        let (d, f, t) = serve_rates(p, s, span(p, s).unwrap_or(dt));
         decode = add(decode, d);
         prefill = add(prefill, f);
         ttft.extend(t);
@@ -203,6 +210,11 @@ fn rates(m: &mut Metrics, next: &Counters, prev: Option<(f64, &Counters)>) {
 /// step tokens beyond generation (live, even mid-request); with none, prompt
 /// tokens per second of time-to-first-token; with no TTFT either, per second of
 /// wall time. A counter that went backwards is a restarted server: no rate.
+/// Seconds between two scrapes of one server, when both say when they were taken.
+fn span(p: &Serve, s: &Serve) -> Option<f64> {
+    Some(s.at?.duration_since(p.at?).as_secs_f64()).filter(|dt| *dt > 0.0)
+}
+
 fn serve_rates(p: &Serve, s: &Serve, dt: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
     let delta = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| b - a).filter(|d| *d >= 0.0);
     let gen = delta(p.generated, s.generated);
@@ -509,6 +521,7 @@ pub(crate) fn parse_serve(text: &str) -> Option<Serve> {
     }
     let get = |names: &[&str]| names.iter().find_map(|n| sums.get(n).copied());
     Some(Serve {
+        at: None,
         model,
         generated: get(&["generation_tokens_total"]),
         prompt: get(&["prompt_tokens_total"]),
@@ -606,6 +619,34 @@ process_resident_memory_bytes 1.9e9
         let mut m = Metrics::default();
         rates(&mut m, &later, prev);
         assert!(m.decode.unwrap() > 0.0, "a failed tick must not cost two ticks of rates");
+    }
+
+    #[test]
+    fn a_machine_without_a_model_server_still_has_a_window() {
+        let mut s = Sampler::new();
+        let host = Counters { cpu: Some((800, 500)), disk: Some((0, 0)), net: Some((0, 0)), ..Default::default() };
+        s.commit(Instant::now(), host);
+        assert!(s.last.is_some(), "host counters alone make a window");
+        let next = Counters { cpu: Some((1000, 600)), disk: Some((4096, 8192)), net: Some((100, 50)), ..Default::default() };
+        let prev = s.last.as_ref().map(|(_, c)| (2.0, c));
+        let mut m = Metrics::default();
+        rates(&mut m, &next, prev);
+        assert_eq!((m.cpu_util, m.net_rx), (Some(0.5), Some(50.0)));
+    }
+
+    #[test]
+    fn a_carried_scrape_spans_its_own_interval() {
+        let t0 = Instant::now();
+        let mut p = parse_serve(VLLM).unwrap();
+        p.at = Some(t0);
+        let mut s = p.clone();
+        s.at = Some(t0 + Duration::from_secs(4));
+        if let Some(g) = s.generated.as_mut() {
+            *g += 100.0;
+        }
+        // The window is one 2 s tick, but this server was last scraped 4 s ago.
+        assert_eq!(span(&p, &s), Some(4.0));
+        assert_eq!(serve_rates(&p, &s, span(&p, &s).unwrap()).0, Some(25.0));
     }
 
     #[test]
