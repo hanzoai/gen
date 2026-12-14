@@ -34,6 +34,8 @@ const ANCESTORS: usize = 4;
 #[derive(Debug, Clone, Default)]
 struct Counters {
     cpu: Option<(u64, u64)>,
+    /// `(total, idle)` jiffies per core, in /proc/stat order.
+    cores: Vec<(u64, u64)>,
     disk: Option<(u64, u64)>,
     net: Option<(u64, u64)>,
     serve: HashMap<u16, Serve>,
@@ -85,7 +87,9 @@ impl Sampler {
         let mut next = Counters::default();
         let m = &mut machine.metrics;
 
-        next.cpu = read("/proc/stat").and_then(|s| parse_cpu(&s));
+        let stat = read("/proc/stat");
+        next.cpu = stat.as_deref().and_then(parse_cpu);
+        next.cores = stat.as_deref().map(parse_cores).unwrap_or_default();
         m.cpu_temp = cpu_temp();
 
         let apps = gpu_apps().await;
@@ -177,11 +181,17 @@ fn rates(m: &mut Metrics, next: &Counters, prev: Option<(f64, &Counters)>) {
     }
 
     let Some((dt, prev)) = prev.filter(|(dt, _)| *dt > 0.0) else { return };
-    if let (Some(a), Some(b)) = (prev.cpu, next.cpu) {
+    let busy = |a: (u64, u64), b: (u64, u64)| {
         let (total, idle) = (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1));
-        if total > 0 {
-            m.cpu_util = Some((total.saturating_sub(idle)) as f64 / total as f64);
-        }
+        (total > 0).then(|| (total.saturating_sub(idle)) as f64 / total as f64)
+    };
+    if let (Some(a), Some(b)) = (prev.cpu, next.cpu) {
+        m.cpu_util = busy(a, b);
+    }
+    // A core that came or went between readings makes the window unreadable.
+    if !next.cores.is_empty() && prev.cores.len() == next.cores.len() {
+        let cores: Vec<f64> = prev.cores.iter().zip(&next.cores).map(|(a, b)| busy(*a, *b).unwrap_or(0.0)).collect();
+        m.cores = Some(cores);
     }
     let per_sec = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (Some(a), Some(b)) if b >= a => Some((b - a) as f64 / dt),
@@ -249,6 +259,21 @@ fn add(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 
 fn read(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+/// `(total, idle)` jiffies per core from the `cpuN` lines of `/proc/stat`, in order.
+fn parse_cores(stat: &str) -> Vec<(u64, u64)> {
+    let mut cores: Vec<(usize, (u64, u64))> = stat
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let n: usize = it.next()?.strip_prefix("cpu")?.parse().ok()?;
+            let f: Vec<u64> = it.take(8).filter_map(|n| n.parse().ok()).collect();
+            (f.len() >= 5).then(|| (n, (f.iter().sum(), f[3] + f[4])))
+        })
+        .collect();
+    cores.sort_by_key(|c| c.0);
+    cores.into_iter().map(|c| c.1).collect()
 }
 
 /// `(total, idle)` jiffies from the aggregate `cpu` line of `/proc/stat`. Guest
@@ -622,6 +647,24 @@ process_resident_memory_bytes 1.9e9
     }
 
     #[test]
+    fn cores_read_in_order_and_rate_per_core() {
+        let a = "cpu  100 0 0 100 0 0 0 0\ncpu1 50 0 0 50 0 0 0 0\ncpu0 50 0 0 50 0 0 0 0\nintr 1 2\n";
+        let b = "cpu  300 0 0 200 0 0 0 0\ncpu1 150 0 0 50 0 0 0 0\ncpu0 150 0 0 150 0 0 0 0\n";
+        assert_eq!(parse_cores(a), vec![(100, 50), (100, 50)]);
+        let prev = Counters { cpu: parse_cpu(a), cores: parse_cores(a), ..Default::default() };
+        let next = Counters { cpu: parse_cpu(b), cores: parse_cores(b), ..Default::default() };
+        let mut m = Metrics::default();
+        rates(&mut m, &next, Some((2.0, &prev)));
+        assert_eq!(m.cpu_util, Some(2.0 / 3.0));
+        assert_eq!(m.cores, Some(vec![0.5, 1.0]), "cpu0 half busy, cpu1 fully busy");
+        // A core count that changed says nothing about any one core.
+        let odd = Counters { cores: vec![(200, 100)], ..Default::default() };
+        let mut m = Metrics::default();
+        rates(&mut m, &odd, Some((2.0, &prev)));
+        assert_eq!(m.cores, None);
+    }
+
+    #[test]
     fn a_machine_without_a_model_server_still_has_a_window() {
         let mut s = Sampler::new();
         let host = Counters { cpu: Some((800, 500)), disk: Some((0, 0)), net: Some((0, 0)), ..Default::default() };
@@ -659,7 +702,7 @@ process_resident_memory_bytes 1.9e9
         assert_eq!((m.running, m.waiting, m.kv_cache), (Some(1), Some(0), Some(0.12)));
         assert_eq!((m.cpu_util, m.decode, m.net_rx), (None, None, None), "no window, no rate");
 
-        let prev = Counters { cpu: Some((800, 500)), disk: Some((0, 0)), net: Some((0, 0)), serve: next.serve.clone() };
+        let prev = Counters { cpu: Some((800, 500)), disk: Some((0, 0)), net: Some((0, 0)), serve: next.serve.clone(), ..Default::default() };
         rates(&mut m, &next, Some((2.0, &prev)));
         assert_eq!(m.cpu_util, Some(0.5));
         assert_eq!((m.disk_read, m.disk_write), (Some(2048.0), Some(4096.0)));

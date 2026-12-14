@@ -175,12 +175,12 @@ fn spec_and_metrics_serialize_with_exact_wire_field_names() {
         gpu_power_limit: Some(120.0), gpu_mem_used: Some(1), gpu_mem_total: Some(2), disk_used: Some(3),
         disk_total: Some(4), disk_read: Some(5.0), disk_write: Some(6.0), net_rx: Some(7.0), net_tx: Some(8.0),
         model: Some("m".into()), decode: Some(40.0), prefill: Some(900.0), ttft: Some(0.2),
-        running: Some(1), waiting: Some(0), kv_cache: Some(0.1), swap_used: Some(10), swap_total: Some(11), ..m.clone()
+        running: Some(1), waiting: Some(0), kv_cache: Some(0.1), swap_used: Some(10), swap_total: Some(11), cores: Some(vec![0.5, 0.25]), ..m.clone()
     };
     let fv = serde_json::to_value(&full).unwrap();
     let fkeys: std::collections::HashSet<&str> = fv.as_object().unwrap().keys().map(String::as_str).collect();
     let wire = [
-        "load1", "load5", "load15", "memUsed", "memFree", "swapUsed", "swapTotal", "gpuUtil", "cpuUtil", "cpuTemp", "gpuTemp",
+        "load1", "load5", "load15", "memUsed", "memFree", "swapUsed", "swapTotal", "gpuUtil", "cpuUtil", "cores", "cpuTemp", "gpuTemp",
         "gpuPower", "gpuPowerLimit", "gpuMemUsed", "gpuMemTotal", "diskUsed", "diskTotal", "diskRead",
         "diskWrite", "netRx", "netTx", "model", "decode", "prefill", "ttft", "running", "waiting", "kvCache",
     ];

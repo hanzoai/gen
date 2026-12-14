@@ -152,6 +152,9 @@ pub struct Metrics {
     /// Busy fraction of all cores over the sample window, 0..1.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_util: Option<f64>,
+    /// Busy fraction of each core over the window, 0..1, in /proc/stat order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cores: Option<Vec<f64>>,
     /// CPU package temperature, °C.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_temp: Option<f64>,
