@@ -834,7 +834,11 @@ impl WeightsManager {
         let manifest = self.load_manifest(scope)?;
         let base_dir = self.base_weights_dir()?;
         let (facts, experiences) = self.collect_scoped_evidence(scope)?;
-        let project_id = compute_project_id(&self.project_root);
+        let project_id = if !manifest.project_id.trim().is_empty() {
+            manifest.project_id.clone()
+        } else {
+            compute_project_id(&self.project_root)
+        };
         let namespace = compute_scope_namespace(&project_id, scope);
         let org_id = manifest
             .org_id
