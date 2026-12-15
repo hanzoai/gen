@@ -483,15 +483,19 @@ impl EngineMemoryClient {
                 { "role": "user", "content": prompt }
             ],
             "temperature": 0.0,
+            "max_tokens": 64,
         });
         let probe = eval_probe_id.map(str::trim).filter(|s| !s.is_empty());
+        let with_principal_auth = probe.is_some()
+            || (project_id.map(str::trim).is_some_and(|p| !p.is_empty())
+                && self.admin_token.is_some());
         let resp = self
             .apply_scoped_headers_with_probe(
                 self.http.post(&url).json(&payload),
                 org_id,
                 project_id,
                 probe,
-                probe.is_some(),
+                with_principal_auth,
             )
             .send()
             .await
