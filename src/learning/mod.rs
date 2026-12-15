@@ -30,22 +30,24 @@ pub mod format;
 pub mod memory;
 pub mod policy;
 pub mod redact;
+pub mod runtime;
+mod verify;
 pub mod weights;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 pub use memory::{
     ExperienceEvent, ExperienceObserver, MemoryFact, MemoryStore, SignalProvenance,
     EXPERIENCES_FILE, FACTS_FILE, MEMORY_DIR_REL,
 };
 pub use policy::{
-    compute_project_id, compute_scope_namespace, ensure_hanzo_gitignore, is_hanzo_gitignored,
-    load_project_config, sanitize_role, save_project_config, AutoPromote, BudgetPolicy,
-    CompilerPolicy, LearningMode, LearningPolicy, MemoryPolicy, PrivacyPolicy, ProjectConfig,
-    ScopePolicy, WeightScope, DEFAULT_MAX_WEIGHTS_MB, DEFAULT_MODEL, DEFAULT_WEIGHTS_DIR,
-    HANZO_GITIGNORE_REL, PROJECT_TOML_REL,
+    compute_project_id, compute_scope_namespace, effective_org_id, ensure_hanzo_gitignore,
+    is_hanzo_gitignored, load_project_config, resolve_org_id, sanitize_role, save_project_config,
+    AutoPromote, BudgetPolicy, CompilerPolicy, LearningMode, LearningPolicy, MemoryPolicy,
+    PrivacyPolicy, ProjectConfig, ScopePolicy, WeightScope, DEFAULT_MAX_WEIGHTS_MB, DEFAULT_MODEL,
+    DEFAULT_WEIGHTS_DIR, HANZO_GITIGNORE_REL, ORG_ID_ENV, PROJECT_TOML_REL,
 };
 pub use redact::{
     contains_secret, detect_policy_mutation, detect_secrets, redact_secrets, reject_if_secret,
@@ -55,11 +57,13 @@ pub use weights::{
     dir_disk_usage, is_synthetic_model_digest, is_valid_sha256_hex, render_checksums_sha256,
     resolve_compiler_binary, resolve_engine_admin_token, resolve_engine_url, sha256_bytes,
     verify_compressed_delta_safetensors, verify_engine_hmem_file, verify_real_identity_digests,
-    verify_revision_checksums, ArtifactChecksums, CompilationPack, CompileOptions,
-    CompilerEvalHarnessReceipt, CompilerReceipt, EngineHmemHeader,
-    EngineMemoryBankMutationResponse, EngineMemoryBanksStatus, EngineMemoryClient,
-    EngineMountedBankSummary, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt,
-    HistoryReport, LearningStatus, LifecycleEvent, PromoteOptions, ResolvedCompiler,
+    verify_revision_checksums, ArtifactChecksums, ArtifactKind, ChatCompletionReply,
+    CompilationPack, CompileOptions, CompilerEvalHarnessReceipt, CompilerReceipt, EngineHmemHeader,
+    EngineLearningActivateRequest, EngineLearningActivateResponse, EngineLearningActiveProject,
+    EngineLearningDeactivateResponse, EngineLearningIdentity, EngineMemoryBankMutationResponse,
+    EngineMemoryBanksStatus, EngineMemoryClient, EngineMountedBankSummary, EvalCheck, EvalOptions,
+    EvalOutcome, EvalProbe, EvalReceipt, HistoryReport, LearningStatus, LifecycleEvent,
+    PromoteOptions, ReactivateOptions, ReactivationResult, ResolvedCompiler, RevisionMetadata,
     RevisionRecord, RevisionStatus, RollbackOptions, RollbackResult, WeightsManager,
     WeightsManifest, CHECKSUMS_SHA256_FILE, COMPILER_BIN_ENV, COMPILER_RECEIPT_FILE,
     DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, ENGINE_URL_ENV, EVAL_PROBES_REL,
@@ -107,7 +111,7 @@ impl SessionLearning {
         })
     }
 
-    /// Return the active isolated project namespace (sent as Engine `x-org-id` header).
+    /// Return the active isolated project namespace (sent as legacy Engine `x-org-id` header).
     pub fn namespace(&self) -> String {
         self.status
             .as_ref()
@@ -116,6 +120,88 @@ impl SessionLearning {
                 let pid = compute_project_id(self.project.project_root());
                 compute_scope_namespace(&pid, &WeightScope::Project)
             })
+    }
+
+    /// Return the project identifier sent in Engine's `x-project-id` header.
+    pub fn project_id(&self) -> String {
+        self.status
+            .as_ref()
+            .map(|s| s.project_id.clone())
+            .unwrap_or_else(|| compute_project_id(self.project.project_root()))
+    }
+
+    /// Return the canonical organization identifier sent in Engine's `x-org-id` header.
+    pub fn org_id(&self) -> String {
+        let resolved = self
+            .status
+            .as_ref()
+            .and_then(|s| s.org_id.as_deref())
+            .map(String::from)
+            .or_else(|| resolve_org_id(None, self.project.policy()));
+        effective_org_id(resolved.as_deref())
+    }
+
+    /// Return the active revision's Engine `delta_sku`, if any.
+    pub fn active_delta_sku(&self) -> Option<String> {
+        self.status
+            .as_ref()
+            .and_then(|s| s.active_delta_sku.clone())
+    }
+
+    /// Return the active revision's verified `delta.safetensors` SHA-256 digest, if any.
+    pub fn active_delta_sha256(&self) -> Option<String> {
+        self.status
+            .as_ref()
+            .and_then(|s| s.active_delta_sha256.clone())
+    }
+
+    /// Re-verify and reactivate `current/` on Engine after a fresh Gen or Engine restart,
+    /// refreshing `self.status` with the confirmed `delta_sku` and `delta_sha256`.
+    pub async fn reactivate_current_revision(
+        &mut self,
+        engine_url: Option<&str>,
+        admin_token: Option<String>,
+    ) -> Result<ReactivationResult> {
+        let res = self
+            .project
+            .reactivate_current_revision(ReactivateOptions {
+                scope: WeightScope::Project,
+                engine_url: engine_url.map(String::from),
+                admin_token,
+            })
+            .await?;
+        self.status = self.project.status(&WeightScope::Project).ok();
+        Ok(res)
+    }
+
+    /// Send a scoped inference request (`x-org-id` + `x-project-id`) to Engine and verify that
+    /// `x-hanzo-delta-sha256` matches the active `CompressedDeltaBundle` digest when one is active.
+    pub async fn infer_verified(
+        &self,
+        engine_url: &str,
+        admin_token: Option<String>,
+        prompt: &str,
+    ) -> Result<ChatCompletionReply> {
+        let client = EngineMemoryClient::new(engine_url, admin_token, self.project.policy())?;
+        let org = self.org_id();
+        let pid = self.project_id();
+        let reply = client
+            .chat_completion_scoped(&self.project.policy().model, Some(&org), Some(&pid), prompt)
+            .await?;
+        if let Some(expected_sha) = self.active_delta_sha256() {
+            let active_has_delta = self
+                .status
+                .as_ref()
+                .and_then(|s| s.active_artifact_kind)
+                .is_none_or(ArtifactKind::has_delta);
+            if active_has_delta && reply.delta_sha256.as_deref() != Some(expected_sha.as_str()) {
+                bail!(
+                    "Engine inference response delta_sha256 `{:?}` did not match active revision digest `{expected_sha}`",
+                    reply.delta_sha256
+                );
+            }
+        }
+        Ok(reply)
     }
 
     /// Format a one-line banner summary for terminal display.
@@ -136,11 +222,13 @@ impl SessionLearning {
         ))
     }
 
-    /// Inject `HANZO_PROJECT_LEARNING`, isolated namespace, and active weights env vars
+    /// Inject `HANZO_PROJECT_LEARNING`, isolated org/project headers, and active weights env vars
     /// onto a backend child process.
     pub fn apply_env(&self, cwd: &Path, cmd: &mut tokio::process::Command) {
         cmd.env("HANZO_PROJECT_LEARNING", "1");
         cmd.env("HANZO_WEIGHTS_NAMESPACE", self.namespace());
+        cmd.env("HANZO_PROJECT_ID", self.project_id());
+        cmd.env("HANZO_ORG_ID", self.org_id());
         if let Ok(wdir) = self.project.policy().resolve_weights_dir(cwd) {
             cmd.env("HANZO_WEIGHTS_DIR", wdir);
         }
@@ -150,6 +238,15 @@ impl SessionLearning {
             }
             if let Some(active_status) = st.active_status {
                 cmd.env("HANZO_WEIGHTS_ACTIVE_STATUS", active_status.as_str());
+            }
+            if let Some(kind) = st.active_artifact_kind {
+                cmd.env("HANZO_WEIGHTS_ARTIFACT_KIND", kind.as_str());
+            }
+            if let Some(sku) = st.active_delta_sku.as_deref() {
+                cmd.env("HANZO_WEIGHTS_DELTA_SKU", sku);
+            }
+            if let Some(sha) = st.active_delta_sha256.as_deref() {
+                cmd.env("HANZO_WEIGHTS_DELTA_SHA256", sha);
             }
         }
     }
@@ -194,6 +291,13 @@ impl ProjectLearning {
             project_root,
             config,
         })
+    }
+
+    /// Override the organization ID (`x-org-id`) bound to this project learning handle.
+    pub fn with_org_id(mut self, org_id: impl Into<String>) -> Self {
+        let trimmed = org_id.into().trim().to_string();
+        self.config.learning.org_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
     }
 
     pub fn project_root(&self) -> &Path {
@@ -278,6 +382,13 @@ impl ProjectLearning {
 
     pub async fn rollback(&self, opts: RollbackOptions) -> Result<RollbackResult> {
         self.weights().rollback(opts).await
+    }
+
+    pub async fn reactivate_current_revision(
+        &self,
+        opts: ReactivateOptions,
+    ) -> Result<ReactivationResult> {
+        self.weights().reactivate_current_revision(opts).await
     }
 
     pub fn history(&self, scope: &WeightScope) -> Result<HistoryReport> {
@@ -637,15 +748,17 @@ pub mod cli {
                     ))
                 } else {
                     let arts = rec.artifacts.as_ref();
-                    let delta_sha = arts
-                        .map(|a| &a.delta_safetensors_sha256[..16])
+                    let delta_sha = rec
+                        .resolved_delta_sha256()
+                        .and_then(|s| s.get(..16))
                         .unwrap_or("n/a");
                     let encoding = arts.map(|a| a.encoding.as_str()).unwrap_or("n/a");
                     let tensor_count = arts.map_or(0, |a| a.trainable_variable_manifest.len());
                     Ok(format!(
-                        "Compiled revision {} [status={}, scope={}, model={}, compiler={}]\n  evidence: {} facts, {} experiences\n  delta_sha256: {} (encoding={}, {} trainable modules)\n  next: run `hanzo weights eval --rev {} --engine-url <url>`",
+                        "Compiled revision {} [status={}, kind={}, scope={}, model={}, compiler={}]\n  evidence: {} facts, {} experiences\n  delta_sha256: {} (encoding={}, {} trainable modules)\n  next: run `hanzo weights eval --rev {} --engine-url <url>`",
                         rec.rev,
                         rec.status,
+                        rec.artifact_kind,
                         rec.scope,
                         rec.model,
                         rec.compiler,

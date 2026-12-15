@@ -19,13 +19,13 @@ pub use super::compiler::{
 pub use super::format::{
     dir_disk_usage, is_synthetic_model_digest, is_valid_sha256_hex, render_checksums_sha256,
     sha256_bytes, verify_compressed_delta_safetensors, verify_engine_hmem_file,
-    verify_real_identity_digests, verify_revision_checksums, ArtifactChecksums, CompileOptions,
-    EngineHmemHeader, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt, HistoryReport,
-    LearningStatus, LifecycleEvent, PromoteOptions, RevisionRecord, RevisionStatus,
-    RollbackOptions, RollbackResult, WeightsManifest, CHECKSUMS_SHA256_FILE, COMPILER_RECEIPT_FILE,
-    DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, EVAL_PROBES_REL, EVAL_RECEIPT_FILE,
-    HMEM_FORMAT_VERSION, HMEM_MAGIC, MANIFEST_SCHEMA_VERSION, MANIFEST_TOML_FILE,
-    PROJECT_HMEM_FILE, REVISION_TOML_FILE,
+    verify_real_identity_digests, verify_revision_checksums, ArtifactChecksums, ArtifactKind,
+    CompileOptions, EngineHmemHeader, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt,
+    HistoryReport, LearningStatus, LifecycleEvent, PromoteOptions, RevisionMetadata,
+    RevisionRecord, RevisionStatus, RollbackOptions, RollbackResult, WeightsManifest,
+    CHECKSUMS_SHA256_FILE, COMPILER_RECEIPT_FILE, DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE,
+    EVAL_PROBES_REL, EVAL_RECEIPT_FILE, HMEM_FORMAT_VERSION, HMEM_MAGIC, MANIFEST_SCHEMA_VERSION,
+    MANIFEST_TOML_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
 use super::format::{
     atomic_switch_current, capture_git_rev, list_agent_scopes, remove_current_pointer,
@@ -34,9 +34,14 @@ use super::format::{
 use super::memory::{ExperienceEvent, MemoryFact, MemoryStore};
 use super::policy::{
     atomic_write, compute_project_id, compute_scope_namespace, ensure_hanzo_gitignore,
-    is_hanzo_gitignored, LearningPolicy, WeightScope,
+    is_hanzo_gitignored, resolve_org_id, LearningPolicy, WeightScope,
 };
 use super::redact::{contains_secret, LearningError};
+pub use super::runtime::{
+    ChatCompletionReply, EngineLearningActivateRequest, EngineLearningActivateResponse,
+    EngineLearningActiveProject, EngineLearningDeactivateResponse, EngineLearningIdentity,
+    ReactivateOptions, ReactivationResult,
+};
 
 /// Manages `.hanzo/weights/` and `.hanzo/weights/agents/<role>/` atomic lifecycle.
 #[derive(Debug, Clone)]
@@ -93,11 +98,13 @@ impl WeightsManager {
     pub fn load_manifest(&self, scope: &WeightScope) -> Result<WeightsManifest> {
         let path = self.manifest_path(scope)?;
         if !path.is_file() {
-            return Ok(WeightsManifest::empty(
+            let mut m = WeightsManifest::empty(
                 compute_project_id(&self.project_root),
                 self.policy.model.clone(),
                 scope.clone(),
-            ));
+            );
+            m.org_id = resolve_org_id(None, &self.policy);
+            return Ok(m);
         }
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -118,15 +125,6 @@ impl WeightsManager {
 
     /// Compile verified working memory and experiences for `opts.scope` via a real local
     /// semantic compiler binary.
-    ///
-    /// - When NO real compiler binary is configured or available, records a clearly marked
-    ///   [`RevisionStatus::Pending`] revision (`pending_reason = Some("compiler_unavailable")`)
-    ///   and writes **ZERO** `.safetensors` or `.hmem` files.
-    /// - When a real compiler IS available, records [`RevisionStatus::Compiling`] while the
-    ///   async compilation runs (keeping any active `Qualified` revision live and untouched),
-    ///   then verifies every returned tensor, digest, and real base/tokenizer identity before
-    ///   atomically committing `versions/<rev>/` (`delta.safetensors`, optional `project.hmem`,
-    ///   `compiler_receipt.json`, `checksums.sha256`, `revision.toml`) as [`RevisionStatus::Compiled`].
     pub async fn compile(&self, opts: CompileOptions) -> Result<RevisionRecord> {
         let base_dir = self.base_weights_dir()?;
         let store_dir = self.store_dir(&opts.scope)?;
@@ -178,6 +176,10 @@ impl WeightsManager {
         }
 
         let mut manifest = self.load_manifest(&opts.scope)?;
+        let org_id = resolve_org_id(None, &self.policy);
+        if manifest.org_id.is_none() && org_id.is_some() {
+            manifest.org_id = org_id.clone();
+        }
         let project_id = compute_project_id(&self.project_root);
         let namespace = compute_scope_namespace(&project_id, &opts.scope);
         let git_rev = capture_git_rev(&self.project_root);
@@ -213,6 +215,10 @@ impl WeightsManager {
                 pending_reason: Some("compiler_unavailable".to_string()),
                 created_at: created_at.clone(),
                 model: self.policy.model.clone(),
+                artifact_kind: ArtifactKind::CompressedDeltaBundle,
+                delta_sku: None,
+                delta_sha256: None,
+                org_id,
                 base_model_sha256: None,
                 tokenizer_sha256: None,
                 content_sha256: None,
@@ -254,6 +260,10 @@ impl WeightsManager {
             pending_reason: None,
             created_at: created_at.clone(),
             model: self.policy.model.clone(),
+            artifact_kind: ArtifactKind::CompressedDeltaBundle,
+            delta_sku: None,
+            delta_sha256: None,
+            org_id: org_id.clone(),
             base_model_sha256: None,
             tokenizer_sha256: None,
             content_sha256: None,
@@ -337,12 +347,17 @@ impl WeightsManager {
         }
 
         // Build final verified `Compiled` record.
+        let delta_sha256 = (!bundle.checksums.delta_safetensors_sha256.is_empty())
+            .then(|| bundle.checksums.delta_safetensors_sha256.clone());
         let compiled_record = {
             let entry = manifest
                 .find_rev_mut(&rev)
                 .ok_or_else(|| anyhow!("missing compiling revision `{rev}` in manifest"))?;
             entry.status = RevisionStatus::Compiled;
             entry.pending_reason = None;
+            entry.artifact_kind = bundle.artifact_kind;
+            entry.delta_sha256 = delta_sha256;
+            entry.org_id = org_id;
             entry.compiler = bundle.receipt.compiler_id.clone();
             entry.base_model_sha256 = Some(bundle.receipt.base_model_sha256.clone());
             entry.tokenizer_sha256 = Some(bundle.receipt.tokenizer_sha256.clone());
@@ -360,10 +375,9 @@ impl WeightsManager {
             .with_context(|| format!("creating {}", staging_dir.display()))?;
 
         let write_result = (|| -> Result<()> {
-            std::fs::write(
-                staging_dir.join(DELTA_SAFETENSORS_FILE),
-                &bundle.compressed_delta_bytes,
-            )?;
+            if let Some(delta_bytes) = &bundle.compressed_delta_bytes {
+                std::fs::write(staging_dir.join(DELTA_SAFETENSORS_FILE), delta_bytes)?;
+            }
             if let Some(hmem_bytes) = &bundle.project_hmem_bytes {
                 std::fs::write(staging_dir.join(PROJECT_HMEM_FILE), hmem_bytes)?;
             }
@@ -396,10 +410,11 @@ impl WeightsManager {
             rev: rev.clone(),
             from_rev: compiled_record.parent_rev.clone(),
             detail: format!(
-                "compiled {} facts and {} experiences via {} ({} tensors, encoding={})",
+                "compiled {} facts and {} experiences via {} (kind={}, {} tensors, encoding={})",
                 compiled_record.fact_count,
                 compiled_record.experience_count,
                 compiled_record.compiler,
+                compiled_record.artifact_kind,
                 bundle.checksums.trainable_variable_manifest.len(),
                 bundle.checksums.encoding
             ),
@@ -497,56 +512,85 @@ impl WeightsManager {
             .into());
         }
 
-        // 4. Verify artifact checksums, CompressedDeltaBundle structure, and .hmem namespace.
+        // 4. Verify artifact checksums and binary framing strictly according to ArtifactKind.
         let ver_dir = self.version_dir(&opts.scope, &target_rev)?;
+        let kind = record.effective_artifact_kind();
         verify_revision_checksums(&ver_dir, &record)?;
-        let expected_manifest = record
-            .artifacts
-            .as_ref()
-            .map(|a| a.trainable_variable_manifest.as_slice())
-            .unwrap_or(&[]);
-        verify_compressed_delta_safetensors(&ver_dir.join(DELTA_SAFETENSORS_FILE), expected_manifest)?;
-
-        let hmem_path = ver_dir.join(PROJECT_HMEM_FILE);
-        if !hmem_path.is_file() {
-            bail!(
-                "cannot activate revision `{target_rev}` on Engine: missing `{PROJECT_HMEM_FILE}` in {}",
-                ver_dir.display()
-            );
+        if kind.has_delta() {
+            let expected_manifest = record
+                .artifacts
+                .as_ref()
+                .map(|a| a.trainable_variable_manifest.as_slice())
+                .unwrap_or(&[]);
+            verify_compressed_delta_safetensors(
+                &ver_dir.join(DELTA_SAFETENSORS_FILE),
+                expected_manifest,
+            )?;
         }
-        verify_engine_hmem_file(
-            &hmem_path,
-            Some(&record.namespace),
-            self.policy.privacy.exclude_secrets,
-        )?;
+        if kind.has_hmem() {
+            let hmem_path = ver_dir.join(PROJECT_HMEM_FILE);
+            if !hmem_path.is_file() {
+                bail!(
+                    "cannot activate `{kind}` revision `{target_rev}` on Engine: missing `{PROJECT_HMEM_FILE}` in {}",
+                    ver_dir.display()
+                );
+            }
+            verify_engine_hmem_file(
+                &hmem_path,
+                Some(&record.namespace),
+                self.policy.privacy.exclude_secrets,
+            )?;
+        }
 
-        // 5. Confirm live Engine project activation (`POST /v1/memory/banks/mount`) BEFORE
-        // switching `current/` and marking `Qualified`!
+        // 5. Confirm live Engine project activation routed by ArtifactKind BEFORE switching
+        // `current/` and marking `Qualified`!
         let engine_url = resolve_engine_url(opts.engine_url.as_deref(), &self.policy)
             .ok_or_else(|| {
                 anyhow!(
-                    "cannot promote revision `{target_rev}` to Qualified without confirming Engine activation via POST /v1/memory/banks/mount — pass `--engine-url <url>` or set `HANZO_ENGINE_URL`"
+                    "cannot promote `{kind}` revision `{target_rev}` to Qualified without confirming Engine activation — pass `--engine-url <url>` or set `HANZO_ENGINE_URL`"
                 )
             })?;
         let admin_token = resolve_engine_admin_token(opts.admin_token.as_deref(), &self.policy);
         let client = EngineMemoryClient::new(&engine_url, admin_token, &self.policy)?;
-        let mount_resp = client
-            .mount_bank(&hmem_path, Some(&record.model), &record.namespace)
+        let activation = self
+            .activate_revision_on_engine(&client, &ver_dir, &record, "activate")
             .await
-            .with_context(|| format!("activating revision `{target_rev}` on Engine"))?;
+            .with_context(|| format!("activating `{kind}` revision `{target_rev}` on Engine"))?;
 
         // 6. Atomically flip `current/` and persist `Qualified` state.
         let store_dir = self.store_dir(&opts.scope)?;
         atomic_switch_current(&store_dir, &target_rev)?;
 
         let previous = manifest.active_rev.clone();
+        let org_id = record
+            .org_id
+            .clone()
+            .or_else(|| resolve_org_id(None, &self.policy));
+        let delta_sha256 = activation
+            .delta_sha256
+            .clone()
+            .or_else(|| record.resolved_delta_sha256().map(String::from));
         manifest.active_rev = Some(target_rev.clone());
+        manifest.artifact_kind = Some(kind);
+        manifest.delta_sku = activation.delta_sku.clone();
+        manifest.delta_sha256 = delta_sha256.clone();
+        if manifest.org_id.is_none() && org_id.is_some() {
+            manifest.org_id = org_id.clone();
+        }
         if let Some(entry) = manifest.find_rev_mut(&target_rev) {
             entry.status = RevisionStatus::Qualified;
             entry.promoted = true;
-            entry.engine_mvcc_rev = Some(mount_resp.mvcc_rev);
-            if mount_resp.bank_id.is_some() {
-                entry.engine_bank_id = mount_resp.bank_id.clone();
+            entry.artifact_kind = kind;
+            entry.delta_sku = activation.delta_sku.clone();
+            entry.delta_sha256 = delta_sha256.clone();
+            if entry.org_id.is_none() && org_id.is_some() {
+                entry.org_id = org_id;
+            }
+            if activation.engine_mvcc_rev.is_some() {
+                entry.engine_mvcc_rev = activation.engine_mvcc_rev;
+            }
+            if activation.engine_bank_id.is_some() {
+                entry.engine_bank_id = activation.engine_bank_id.clone();
             }
             let rev_toml = toml::to_string_pretty(entry).context("updating revision.toml")?;
             atomic_write(&ver_dir.join(REVISION_TOML_FILE), rev_toml.as_bytes())?;
@@ -557,8 +601,11 @@ impl WeightsManager {
             rev: target_rev.clone(),
             from_rev: previous,
             detail: format!(
-                "promoted to Qualified and activated on Engine (mvcc_rev={}, namespace={})",
-                mount_resp.mvcc_rev, record.namespace
+                "promoted `{kind}` to Qualified and activated on Engine (learning_api={}, delta_sku={:?}, mvcc_rev={:?}, namespace={})",
+                activation.used_learning_api,
+                activation.delta_sku,
+                activation.engine_mvcc_rev,
+                record.namespace
             ),
         });
         self.save_manifest(&opts.scope, &manifest)?;
@@ -568,7 +615,7 @@ impl WeightsManager {
 
     /// Atomically roll back `current/` to a previous verified revision (or pure baseline when
     /// no prior revision exists or `rev = Some("base" | "0")`), confirming Engine runtime
-    /// rollback/unmount via `POST /v1/memory/banks/rollback` (+ `unmount` if needed).
+    /// rollback/deactivation routed by `ArtifactKind`.
     pub async fn rollback(&self, opts: RollbackOptions) -> Result<RollbackResult> {
         let mut manifest = self.load_manifest(&opts.scope)?;
         let current_active = manifest.active_rev.clone();
@@ -613,13 +660,16 @@ impl WeightsManager {
         let store_dir = self.store_dir(&opts.scope)?;
         let project_id = compute_project_id(&self.project_root);
         let namespace = compute_scope_namespace(&project_id, &opts.scope);
+        let active_was_on_engine = active_record
+            .as_ref()
+            .is_some_and(|r| r.engine_mvcc_rev.is_some() || r.delta_sku.is_some());
 
         let engine_url = resolve_engine_url(opts.engine_url.as_deref(), &self.policy);
         let admin_token = resolve_engine_admin_token(opts.admin_token.as_deref(), &self.policy);
 
         match target_rev_opt {
             Some(target_rev) => {
-                let record = manifest
+                let mut record = manifest
                     .find_rev(&target_rev)
                     .cloned()
                     .ok_or_else(|| {
@@ -628,40 +678,73 @@ impl WeightsManager {
                             opts.scope
                         )
                     })?;
-                verify_revision_checksums(&self.version_dir(&opts.scope, &target_rev)?, &record)?;
+                let target_ver_dir = self.version_dir(&opts.scope, &target_rev)?;
+                let target_kind = record.effective_artifact_kind();
+                verify_revision_checksums(&target_ver_dir, &record)?;
                 verify_real_identity_digests(
                     record.base_model_sha256.as_deref(),
                     record.tokenizer_sha256.as_deref(),
                     &record.model,
                 )?;
+                if target_kind.has_delta() {
+                    let expected_manifest = record
+                        .artifacts
+                        .as_ref()
+                        .map(|a| a.trainable_variable_manifest.as_slice())
+                        .unwrap_or(&[]);
+                    verify_compressed_delta_safetensors(
+                        &target_ver_dir.join(DELTA_SAFETENSORS_FILE),
+                        expected_manifest,
+                    )?;
+                }
 
-                let target_mvcc = record.engine_mvcc_rev.unwrap_or(0);
                 let mut confirmed_mvcc = None;
+                let mut confirmed_sku = record.delta_sku.clone();
+                let mut confirmed_sha = record.resolved_delta_sha256().map(String::from);
+
                 if let Some(url) = engine_url.as_deref() {
                     let client = EngineMemoryClient::new(url, admin_token, &self.policy)?;
-                    let rb = client
-                        .rollback_banks(target_mvcc, Some(&record.model), &record.namespace)
-                        .await
-                        .with_context(|| {
-                            format!("rolling back Engine to mvcc_rev={target_mvcc} for `{target_rev}`")
-                        })?;
-                    confirmed_mvcc = Some(rb.mvcc_rev);
-                } else if active_record.as_ref().is_some_and(|r| r.engine_mvcc_rev.is_some()) {
+                    let (mvcc, sku, sha) = self
+                        .rollback_engine_to_revision(
+                            &client,
+                            &target_ver_dir,
+                            &record,
+                            active_record.as_ref(),
+                        )
+                        .await?;
+                    confirmed_mvcc = mvcc;
+                    confirmed_sku = sku;
+                    confirmed_sha = sha.or(confirmed_sha);
+                } else if active_was_on_engine {
                     bail!(
-                        "cannot roll back Engine-activated revision without `--engine-url` or `HANZO_ENGINE_URL` to confirm POST /v1/memory/banks/rollback"
+                        "cannot roll back Engine-activated revision without `--engine-url` or `HANZO_ENGINE_URL`"
                     );
                 }
 
                 atomic_switch_current(&store_dir, &target_rev)?;
+                record.delta_sku = confirmed_sku.clone();
+                record.delta_sha256 = confirmed_sha.clone();
+                if let Some(entry) = manifest.find_rev_mut(&target_rev) {
+                    entry.delta_sku = confirmed_sku.clone();
+                    entry.delta_sha256 = confirmed_sha.clone();
+                    if confirmed_mvcc.is_some() {
+                        entry.engine_mvcc_rev = confirmed_mvcc;
+                    }
+                    let rev_toml = toml::to_string_pretty(entry).context("updating revision.toml")?;
+                    atomic_write(&target_ver_dir.join(REVISION_TOML_FILE), rev_toml.as_bytes())?;
+                }
                 manifest.active_rev = Some(target_rev.clone());
+                manifest.artifact_kind = Some(target_kind);
+                manifest.delta_sku = confirmed_sku.clone();
+                manifest.delta_sha256 = confirmed_sha.clone();
                 manifest.events.push(LifecycleEvent {
                     timestamp: Utc::now().to_rfc3339(),
                     action: "rollback".to_string(),
                     rev: target_rev,
                     from_rev: current_active.clone(),
                     detail: format!(
-                        "rolled back atomically; checksums verified (engine_mvcc_rev={:?})",
-                        confirmed_mvcc
+                        "rolled back atomically; checksums verified (delta_sku={:?}, engine_mvcc_rev={:?})",
+                        confirmed_sku, confirmed_mvcc
                     ),
                 });
                 self.save_manifest(&opts.scope, &manifest)?;
@@ -670,6 +753,9 @@ impl WeightsManager {
                     from_rev: current_active,
                     restored_rev: Some(record),
                     engine_mvcc_rev: confirmed_mvcc,
+                    delta_sku: confirmed_sku,
+                    delta_sha256: confirmed_sha,
+                    unmounted_delta: false,
                     baseline_restored: false,
                 })
             }
@@ -681,24 +767,21 @@ impl WeightsManager {
                     );
                 }
                 let mut confirmed_mvcc = None;
+                let mut unmounted_delta = false;
                 if let Some(url) = engine_url.as_deref() {
                     let client = EngineMemoryClient::new(url, admin_token, &self.policy)?;
-                    let rb = client
-                        .rollback_banks(0, Some(&self.policy.model), &namespace)
-                        .await
-                        .context("rolling back Engine to baseline (mvcc_rev=0)")?;
-                    if rb.active_banks > 0 {
-                        if let Some(bank_id) = active_record
-                            .as_ref()
-                            .and_then(|r| r.engine_bank_id.as_deref())
-                        {
-                            let _ = client
-                                .unmount_bank(bank_id, Some(&namespace), Some(&self.policy.model))
-                                .await?;
-                        }
-                    }
-                    confirmed_mvcc = Some(rb.mvcc_rev);
-                } else if active_record.as_ref().is_some_and(|r| r.engine_mvcc_rev.is_some()) {
+                    let (mvcc, unmounted) = self
+                        .deactivate_engine_to_baseline(
+                            &client,
+                            &project_id,
+                            &namespace,
+                            manifest.org_id.as_deref(),
+                            active_record.as_ref(),
+                        )
+                        .await?;
+                    confirmed_mvcc = mvcc;
+                    unmounted_delta = unmounted;
+                } else if active_was_on_engine {
                     bail!(
                         "cannot roll back Engine-activated revision to baseline without `--engine-url` or `HANZO_ENGINE_URL`"
                     );
@@ -706,13 +789,16 @@ impl WeightsManager {
 
                 remove_current_pointer(&store_dir)?;
                 manifest.active_rev = None;
+                manifest.artifact_kind = None;
+                manifest.delta_sku = None;
+                manifest.delta_sha256 = None;
                 manifest.events.push(LifecycleEvent {
                     timestamp: Utc::now().to_rfc3339(),
                     action: "rollback".to_string(),
                     rev: "base".to_string(),
                     from_rev: current_active.clone(),
                     detail: format!(
-                        "rolled back to pure baseline (engine_mvcc_rev={:?})",
+                        "rolled back to pure baseline (unmounted_delta={unmounted_delta}, engine_mvcc_rev={:?})",
                         confirmed_mvcc
                     ),
                 });
@@ -722,6 +808,9 @@ impl WeightsManager {
                     from_rev: current_active,
                     restored_rev: None,
                     engine_mvcc_rev: confirmed_mvcc,
+                    delta_sku: None,
+                    delta_sha256: None,
+                    unmounted_delta,
                     baseline_restored: true,
                 })
             }
@@ -746,12 +835,25 @@ impl WeightsManager {
         let (facts, experiences) = self.collect_scoped_evidence(scope)?;
         let project_id = compute_project_id(&self.project_root);
         let namespace = compute_scope_namespace(&project_id, scope);
+        let org_id = manifest
+            .org_id
+            .clone()
+            .or_else(|| resolve_org_id(None, &self.policy));
 
         let active_record = manifest
             .active_rev
             .as_deref()
             .and_then(|id| manifest.find_rev(id));
         let active_status = active_record.map(|r| r.status);
+        let active_artifact_kind = active_record
+            .map(RevisionRecord::effective_artifact_kind)
+            .or(manifest.artifact_kind);
+        let active_delta_sku = active_record
+            .and_then(|r| r.delta_sku.clone())
+            .or_else(|| manifest.delta_sku.clone());
+        let active_delta_sha256 = active_record
+            .and_then(|r| r.resolved_delta_sha256().map(String::from))
+            .or_else(|| manifest.delta_sha256.clone());
         let active_eval_passed = active_record
             .and_then(|r| r.eval_receipt.as_ref())
             .map(|r| r.passed);
@@ -778,6 +880,7 @@ impl WeightsManager {
 
         Ok(LearningStatus {
             project_root: self.project_root.display().to_string(),
+            org_id,
             project_id,
             namespace,
             enabled: self.policy.enabled,
@@ -788,6 +891,9 @@ impl WeightsManager {
             gitignored: is_hanzo_gitignored(&self.project_root),
             active_rev: manifest.active_rev,
             active_status,
+            active_artifact_kind,
+            active_delta_sku,
+            active_delta_sha256,
             active_eval_passed,
             active_eval_outcome,
             engine_mvcc_rev,

@@ -162,6 +162,8 @@ pub struct LearningPolicy {
     pub model: String,
     pub mode: LearningMode,
     pub weights_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     pub auto_compile: bool,
     pub require_eval: bool,
     pub auto_promote: AutoPromote,
@@ -179,6 +181,7 @@ impl Default for LearningPolicy {
             model: DEFAULT_MODEL.to_string(),
             mode: LearningMode::Local,
             weights_dir: DEFAULT_WEIGHTS_DIR.to_string(),
+            org_id: None,
             auto_compile: true,
             require_eval: true,
             auto_promote: AutoPromote::Verified,
@@ -466,6 +469,40 @@ pub fn compute_scope_namespace(project_id: &str, scope: &WeightScope) -> String 
         WeightScope::Personal => format!("{project_id}:personal"),
         WeightScope::Org => format!("{project_id}:org"),
     }
+}
+
+/// Optional env var supplying the caller's organization identifier (`x-org-id`).
+pub const ORG_ID_ENV: &str = "HANZO_ORG_ID";
+
+/// Resolve the optional organization ID from explicit override, `[learning].org_id`, or `HANZO_ORG_ID`.
+pub fn resolve_org_id(explicit: Option<&str>, policy: &LearningPolicy) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            policy
+                .org_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| {
+            std::env::var(ORG_ID_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Canonical organization identifier used in `x-org-id` and `org:<o>:project:<p>:rev:<r>` SKUs.
+pub fn effective_org_id(org_id: Option<&str>) -> String {
+    org_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string()
 }
 
 /// Atomically write `bytes` to `path` via a sibling temporary file + `rename`.

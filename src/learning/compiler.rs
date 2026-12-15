@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use super::format::{
     is_valid_sha256_hex, sha256_bytes, verify_compressed_delta_safetensors,
-    verify_engine_hmem_file, verify_real_identity_digests, ArtifactChecksums,
+    verify_engine_hmem_file, verify_real_identity_digests, ArtifactChecksums, ArtifactKind,
     COMPILER_RECEIPT_FILE, DELTA_SAFETENSORS_FILE, PROJECT_HMEM_FILE,
 };
 use super::memory::{ExperienceEvent, MemoryFact};
@@ -75,10 +75,13 @@ pub struct CompilerEvalHarnessReceipt {
 pub struct CompilerReceipt {
     pub compiler_id: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<ArtifactKind>,
     pub base_model_sha256: String,
     pub tokenizer_sha256: String,
     pub content_sha256: String,
     pub encoding: String,
+    #[serde(default)]
     pub trainable_variable_manifest: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compressed_delta_path: Option<String>,
@@ -105,9 +108,10 @@ pub struct ResolvedCompiler {
 /// Verified artifact bundle returned by [`invoke_local_compiler`].
 #[derive(Debug, Clone)]
 pub struct CompiledArtifactBundle {
+    pub artifact_kind: ArtifactKind,
     pub receipt: CompilerReceipt,
     pub receipt_bytes: Vec<u8>,
-    pub compressed_delta_bytes: Vec<u8>,
+    pub compressed_delta_bytes: Option<Vec<u8>>,
     pub project_hmem_bytes: Option<Vec<u8>>,
     pub bank_id: Option<String>,
     pub checksums: ArtifactChecksums,
@@ -333,9 +337,6 @@ pub async fn invoke_local_compiler(
     if receipt.encoding.trim().is_empty() {
         bail!("invalid artifact: compiler_receipt.json missing non-empty `encoding`");
     }
-    if receipt.trainable_variable_manifest.is_empty() {
-        bail!("invalid artifact: compiler_receipt.json must declare at least one entry in `trainable_variable_manifest`");
-    }
     if let Some(ns) = receipt.namespace.as_deref() {
         if ns != pack.namespace {
             bail!(
@@ -344,31 +345,57 @@ pub async fn invoke_local_compiler(
             );
         }
     }
-
-    let default_delta_name = if out_dir.join(DELTA_SAFETENSORS_FILE).is_file() {
-        DELTA_SAFETENSORS_FILE
-    } else {
-        "compressed_delta.safetensors"
-    };
-    let delta_path = resolve_artifact_path(
-        &out_dir,
-        receipt.compressed_delta_path.as_deref(),
-        default_delta_name,
-    )
-    .map_err(|e| anyhow!("invalid artifact: {e}"))?;
-    let compressed_delta_bytes = std::fs::read(&delta_path)
-        .with_context(|| format!("reading compiled delta {}", delta_path.display()))?;
-    let actual_delta_sha = sha256_bytes(&compressed_delta_bytes);
-    if actual_delta_sha != receipt.content_sha256 {
-        bail!(
-            "invalid artifact: compiled delta SHA-256 mismatch: receipt declared `{}`, actual bytes are `{actual_delta_sha}`",
-            receipt.content_sha256
-        );
-    }
-    verify_compressed_delta_safetensors(&delta_path, &receipt.trainable_variable_manifest)
-        .map_err(|e| anyhow!("invalid artifact: {e}"))?;
-
+    let has_delta = receipt.compressed_delta_path.is_some()
+        || out_dir.join(DELTA_SAFETENSORS_FILE).is_file()
+        || out_dir.join("compressed_delta.safetensors").is_file();
     let has_hmem = receipt.hmem_path.is_some() || out_dir.join(PROJECT_HMEM_FILE).is_file();
+    let artifact_kind = match (has_delta, has_hmem) {
+        (true, true) => ArtifactKind::Hybrid,
+        (true, false) => ArtifactKind::CompressedDeltaBundle,
+        (false, true) => ArtifactKind::HmemMemoryBank,
+        (false, false) => {
+            bail!("invalid artifact: compiler produced neither `{DELTA_SAFETENSORS_FILE}` nor `{PROJECT_HMEM_FILE}`");
+        }
+    };
+    if let Some(declared) = receipt.artifact_kind {
+        if declared != artifact_kind {
+            bail!(
+                "invalid artifact: compiler_receipt.json declared artifact_kind `{declared}`, but emitted `{artifact_kind}`"
+            );
+        }
+    }
+
+    let (compressed_delta_bytes, actual_delta_sha) = if has_delta {
+        if receipt.trainable_variable_manifest.is_empty() {
+            bail!("invalid artifact: compiler_receipt.json must declare at least one entry in `trainable_variable_manifest`");
+        }
+        let default_delta_name = if out_dir.join(DELTA_SAFETENSORS_FILE).is_file() {
+            DELTA_SAFETENSORS_FILE
+        } else {
+            "compressed_delta.safetensors"
+        };
+        let delta_path = resolve_artifact_path(
+            &out_dir,
+            receipt.compressed_delta_path.as_deref(),
+            default_delta_name,
+        )
+        .map_err(|e| anyhow!("invalid artifact: {e}"))?;
+        let bytes = std::fs::read(&delta_path)
+            .with_context(|| format!("reading compiled delta {}", delta_path.display()))?;
+        let sha = sha256_bytes(&bytes);
+        if sha != receipt.content_sha256 {
+            bail!(
+                "invalid artifact: compiled delta SHA-256 mismatch: receipt declared `{}`, actual bytes are `{sha}`",
+                receipt.content_sha256
+            );
+        }
+        verify_compressed_delta_safetensors(&delta_path, &receipt.trainable_variable_manifest)
+            .map_err(|e| anyhow!("invalid artifact: {e}"))?;
+        (Some(bytes), sha)
+    } else {
+        (None, String::new())
+    };
+
     let (project_hmem_bytes, project_hmem_sha256, bank_id) = if has_hmem {
         let hmem_path =
             resolve_artifact_path(&out_dir, receipt.hmem_path.as_deref(), PROJECT_HMEM_FILE)
@@ -388,13 +415,19 @@ pub async fn invoke_local_compiler(
                 );
             }
         }
+        if !has_delta && sha != receipt.content_sha256 {
+            bail!(
+                "invalid artifact: pure .hmem SHA-256 mismatch: receipt content_sha256 `{}` != `{sha}`",
+                receipt.content_sha256
+            );
+        }
         (Some(bytes), Some(sha), Some(header.bank_id))
     } else {
         (None, None, receipt.bank_id.clone())
     };
 
     let receipt_sha = sha256_bytes(&receipt_bytes);
-    let total_bytes = (compressed_delta_bytes.len()
+    let total_bytes = (compressed_delta_bytes.as_ref().map_or(0, Vec::len)
         + project_hmem_bytes.as_ref().map_or(0, Vec::len)
         + receipt_bytes.len()) as u64;
 
@@ -410,6 +443,7 @@ pub async fn invoke_local_compiler(
     };
 
     Ok(CompiledArtifactBundle {
+        artifact_kind,
         receipt,
         receipt_bytes,
         compressed_delta_bytes,
@@ -535,12 +569,13 @@ pub fn resolve_engine_url(cli_url: Option<&str>, policy: &LearningPolicy) -> Opt
         })
 }
 
-/// Typed HTTP client for `hanzo-engine`'s exact `/v1/memory/banks*` and `/v1/chat/completions` API.
+/// Typed HTTP client for `hanzo-engine`'s `/v1/learning/*`, `/v1/memory/banks*`, and
+/// `/v1/chat/completions` APIs.
 #[derive(Debug, Clone)]
 pub struct EngineMemoryClient {
-    base_url: String,
-    admin_token: Option<String>,
-    http: reqwest::Client,
+    pub(super) base_url: String,
+    pub(super) admin_token: Option<String>,
+    pub(super) http: reqwest::Client,
 }
 
 impl EngineMemoryClient {
@@ -563,7 +598,7 @@ impl EngineMemoryClient {
         })
     }
 
-    fn apply_headers(
+    pub(super) fn apply_headers(
         &self,
         mut req: reqwest::RequestBuilder,
         namespace: Option<&str>,
@@ -571,6 +606,27 @@ impl EngineMemoryClient {
     ) -> reqwest::RequestBuilder {
         if let Some(ns) = namespace.filter(|s| !s.is_empty()) {
             req = req.header("x-org-id", ns);
+        }
+        if with_admin_auth {
+            if let Some(tok) = self.admin_token.as_deref() {
+                req = req.bearer_auth(tok);
+            }
+        }
+        req
+    }
+
+    pub(super) fn apply_scoped_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        org_id: Option<&str>,
+        project_id: Option<&str>,
+        with_admin_auth: bool,
+    ) -> reqwest::RequestBuilder {
+        if let Some(org) = org_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("x-org-id", org);
+        }
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("x-project-id", pid);
         }
         if with_admin_auth {
             if let Some(tok) = self.admin_token.as_deref() {
@@ -609,12 +665,19 @@ impl EngineMemoryClient {
     }
 
     /// `POST /v1/memory/banks/mount` — atomically mount a compiled `.hmem` bank for `namespace`.
+    /// NEVER accepts `.safetensors` files (`CompressedDeltaBundle` must use `/v1/learning/activate`).
     pub async fn mount_bank(
         &self,
         hmem_path: &Path,
         model: Option<&str>,
         namespace: &str,
     ) -> Result<EngineMemoryBankMutationResponse> {
+        if hmem_path.extension().and_then(|e| e.to_str()) != Some("hmem") {
+            bail!(
+                "refusing to send non-.hmem artifact `{}` to POST /v1/memory/banks/mount — use POST /v1/learning/activate for CompressedDeltaBundle (.safetensors)",
+                hmem_path.display()
+            );
+        }
         let canon = std::fs::canonicalize(hmem_path)
             .with_context(|| format!("canonicalizing .hmem path {}", hmem_path.display()))?;
         let url = format!("{}/v1/memory/banks/mount", self.base_url);
