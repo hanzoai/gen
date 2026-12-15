@@ -139,6 +139,21 @@ impl Default for BudgetPolicy {
     }
 }
 
+/// External semantic compiler & local Engine activation settings (`[learning.compiler]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompilerPolicy {
+    /// Path or binary name for the real semantic compiler (e.g. `zen7_semantic_compiler`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
+    /// Optional local `hanzo-engine` URL (e.g. `http://127.0.0.1:1234`) exposing `/v1/memory/banks*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_url: Option<String>,
+    /// Optional env var name holding the Engine memory admin bearer token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token_env: Option<String>,
+}
+
 /// `[learning]` section of `.hanzo/project.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -154,6 +169,7 @@ pub struct LearningPolicy {
     pub scope: ScopePolicy,
     pub privacy: PrivacyPolicy,
     pub budget: BudgetPolicy,
+    pub compiler: CompilerPolicy,
 }
 
 impl Default for LearningPolicy {
@@ -170,6 +186,7 @@ impl Default for LearningPolicy {
             scope: ScopePolicy::default(),
             privacy: PrivacyPolicy::default(),
             budget: BudgetPolicy::default(),
+            compiler: CompilerPolicy::default(),
         }
     }
 }
@@ -437,6 +454,18 @@ pub fn compute_project_id(project_root: &Path) -> String {
     };
     let digest = format!("{:x}", Sha256::digest(basis.as_bytes()));
     format!("proj_{}", &digest[..16])
+}
+
+/// Deterministic tenant/project namespace sent in Engine's `x-org-id` header and `.hmem`
+/// `namespace` field to enforce strict cross-project and per-agent isolation.
+pub fn compute_scope_namespace(project_id: &str, scope: &WeightScope) -> String {
+    match scope {
+        WeightScope::Project => project_id.to_string(),
+        WeightScope::Agent(role) => format!("{project_id}:agent:{role}"),
+        WeightScope::Domain => format!("{project_id}:domain"),
+        WeightScope::Personal => format!("{project_id}:personal"),
+        WeightScope::Org => format!("{project_id}:org"),
+    }
 }
 
 /// Atomically write `bytes` to `path` via a sibling temporary file + `rename`.
