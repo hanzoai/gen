@@ -6,16 +6,19 @@
 //! tensors. Real weight artifacts must be produced by an external semantic compiler and
 //! strictly verified against their receipt and binary framing before storage or activation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::policy::WeightScope;
-use super::redact::{contains_secret, LearningError};
+use super::redact::LearningError;
+pub use super::verify::{
+    is_synthetic_model_digest, is_valid_sha256_hex, sha256_bytes,
+    verify_compressed_delta_safetensors, verify_engine_hmem_file, verify_real_identity_digests,
+};
 
 /// Engine `.hmem` binary header magic (`b"HMEM"` + `u32 LE version` + `u64 LE json_len` + JSON).
 pub const HMEM_MAGIC: &[u8; 4] = b"HMEM";
@@ -113,10 +116,45 @@ impl fmt::Display for EvalOutcome {
     }
 }
 
+/// Explicit artifact format carried by a compiled revision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    #[default]
+    CompressedDeltaBundle,
+    HmemMemoryBank,
+    Hybrid,
+}
+
+impl ArtifactKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ArtifactKind::CompressedDeltaBundle => "compressed_delta_bundle",
+            ArtifactKind::HmemMemoryBank => "hmem_memory_bank",
+            ArtifactKind::Hybrid => "hybrid",
+        }
+    }
+
+    pub const fn has_delta(self) -> bool {
+        matches!(self, ArtifactKind::CompressedDeltaBundle | ArtifactKind::Hybrid)
+    }
+
+    pub const fn has_hmem(self) -> bool {
+        matches!(self, ArtifactKind::HmemMemoryBank | ArtifactKind::Hybrid)
+    }
+}
+
+impl fmt::Display for ArtifactKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// SHA-256 checksums, encoding, variable manifest, and total byte size of a real compiled
 /// weight revision's artifacts. Absent (`None`) on `Pending` revisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactChecksums {
+    #[serde(default)]
     pub delta_safetensors_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_hmem_sha256: Option<String>,
@@ -159,6 +197,10 @@ pub struct EvalReceipt {
     pub evaluated_at: String,
     pub outcome: EvalOutcome,
     pub passed: bool,
+    #[serde(default)]
+    pub engine_evaluated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_delta_sha256: Option<String>,
     pub score: f64,
     pub threshold: f64,
     pub checks: Vec<EvalCheck>,
@@ -166,7 +208,10 @@ pub struct EvalReceipt {
     pub receipt_sha256: String,
 }
 
-/// Immutable provenance and verification record for one revision.
+/// Alias matching `revision.toml` metadata terminology.
+pub type RevisionMetadata = RevisionRecord;
+
+/// Immutable provenance and verification record for one revision (`revision.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RevisionRecord {
     pub rev: String,
@@ -175,6 +220,14 @@ pub struct RevisionRecord {
     pub pending_reason: Option<String>,
     pub created_at: String,
     pub model: String,
+    #[serde(default)]
+    pub artifact_kind: ArtifactKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_model_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +259,36 @@ pub struct RevisionRecord {
     pub engine_bank_id: Option<String>,
 }
 
+impl RevisionRecord {
+    /// Resolve the effective [`ArtifactKind`], also classifying legacy revisions serialized
+    /// before `artifact_kind` existed.
+    pub fn effective_artifact_kind(&self) -> ArtifactKind {
+        match &self.artifacts {
+            Some(arts) => {
+                let has_delta = !arts.delta_safetensors_sha256.is_empty();
+                let has_hmem = arts.project_hmem_sha256.is_some();
+                match (has_delta, has_hmem) {
+                    (true, true) => ArtifactKind::Hybrid,
+                    (true, false) => ArtifactKind::CompressedDeltaBundle,
+                    (false, true) => ArtifactKind::HmemMemoryBank,
+                    (false, false) => self.artifact_kind,
+                }
+            }
+            None => self.artifact_kind,
+        }
+    }
+
+    /// Return the revision's verified `delta.safetensors` SHA-256 digest, if any.
+    pub fn resolved_delta_sha256(&self) -> Option<&str> {
+        self.delta_sha256.as_deref().or_else(|| {
+            self.artifacts
+                .as_ref()
+                .map(|a| a.delta_safetensors_sha256.as_str())
+                .filter(|s| !s.is_empty())
+        })
+    }
+}
+
 /// Audit event stored in `manifest.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifecycleEvent {
@@ -221,11 +304,19 @@ pub struct LifecycleEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeightsManifest {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     pub project_id: String,
     pub model: String,
     pub scope: WeightScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<ArtifactKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sha256: Option<String>,
     #[serde(default)]
     pub revisions: Vec<RevisionRecord>,
     #[serde(default)]
@@ -236,10 +327,14 @@ impl WeightsManifest {
     pub fn empty(project_id: String, model: String, scope: WeightScope) -> Self {
         Self {
             schema_version: MANIFEST_SCHEMA_VERSION,
+            org_id: None,
             project_id,
             model,
             scope,
             active_rev: None,
+            artifact_kind: None,
+            delta_sku: None,
+            delta_sha256: None,
             revisions: Vec::new(),
             events: Vec::new(),
         }
@@ -358,6 +453,8 @@ impl Default for RollbackOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LearningStatus {
     pub project_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     pub project_id: String,
     pub namespace: String,
     pub enabled: bool,
@@ -368,6 +465,12 @@ pub struct LearningStatus {
     pub gitignored: bool,
     pub active_rev: Option<String>,
     pub active_status: Option<RevisionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_artifact_kind: Option<ArtifactKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_delta_sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_delta_sha256: Option<String>,
     pub active_eval_passed: Option<bool>,
     pub active_eval_outcome: Option<EvalOutcome>,
     pub engine_mvcc_rev: Option<u32>,
@@ -407,6 +510,12 @@ pub struct RollbackResult {
     pub restored_rev: Option<RevisionRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_mvcc_rev: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sha256: Option<String>,
+    #[serde(default)]
+    pub unmounted_delta: bool,
     pub baseline_restored: bool,
 }
 
@@ -514,10 +623,12 @@ pub(crate) fn remove_current_pointer(store_dir: &Path) -> Result<()> {
 /// Render a standard `sha256sum`-compatible `checksums.sha256` manifest for a revision.
 pub fn render_checksums_sha256(artifacts: &ArtifactChecksums) -> String {
     let mut lines = Vec::new();
-    lines.push(format!(
-        "{}  {}",
-        artifacts.delta_safetensors_sha256, DELTA_SAFETENSORS_FILE
-    ));
+    if !artifacts.delta_safetensors_sha256.is_empty() {
+        lines.push(format!(
+            "{}  {}",
+            artifacts.delta_safetensors_sha256, DELTA_SAFETENSORS_FILE
+        ));
+    }
     if let Some(hmem) = &artifacts.project_hmem_sha256 {
         lines.push(format!("{hmem}  {PROJECT_HMEM_FILE}"));
     }
@@ -574,15 +685,45 @@ pub fn verify_revision_checksums(ver_dir: &Path, record: &RevisionRecord) -> Res
         Ok(())
     };
 
-    check_one(DELTA_SAFETENSORS_FILE, &artifacts.delta_safetensors_sha256)?;
-    if artifacts.delta_safetensors_sha256 != artifacts.content_sha256 {
-        return Err(LearningError::IntegrityViolation {
-            rev: record.rev.clone(),
-            detail: "delta.safetensors digest does not match content_sha256".to_string(),
+    let kind = record.effective_artifact_kind();
+    if kind.has_delta() {
+        if artifacts.delta_safetensors_sha256.is_empty() {
+            return Err(LearningError::IntegrityViolation {
+                rev: record.rev.clone(),
+                detail: format!("{kind} revision missing delta_safetensors_sha256"),
+            }
+            .into());
         }
-        .into());
+        check_one(DELTA_SAFETENSORS_FILE, &artifacts.delta_safetensors_sha256)?;
+        if artifacts.delta_safetensors_sha256 != artifacts.content_sha256 {
+            return Err(LearningError::IntegrityViolation {
+                rev: record.rev.clone(),
+                detail: "delta.safetensors digest does not match content_sha256".to_string(),
+            }
+            .into());
+        }
+        if let Some(meta_sha) = record.delta_sha256.as_deref() {
+            if meta_sha != artifacts.delta_safetensors_sha256 {
+                return Err(LearningError::IntegrityViolation {
+                    rev: record.rev.clone(),
+                    detail: format!(
+                        "revision metadata delta_sha256 `{meta_sha}` != delta.safetensors `{}`",
+                        artifacts.delta_safetensors_sha256
+                    ),
+                }
+                .into());
+            }
+        }
     }
-    if let Some(hmem_sha) = &artifacts.project_hmem_sha256 {
+    if kind.has_hmem() {
+        let hmem_sha = artifacts.project_hmem_sha256.as_deref().ok_or_else(|| {
+            LearningError::IntegrityViolation {
+                rev: record.rev.clone(),
+                detail: format!("{kind} revision missing project_hmem_sha256"),
+            }
+        })?;
+        check_one(PROJECT_HMEM_FILE, hmem_sha)?;
+    } else if let Some(hmem_sha) = &artifacts.project_hmem_sha256 {
         check_one(PROJECT_HMEM_FILE, hmem_sha)?;
     }
     check_one(COMPILER_RECEIPT_FILE, &artifacts.compiler_receipt_sha256)?;
@@ -613,7 +754,12 @@ pub fn verify_revision_checksums(ver_dir: &Path, record: &RevisionRecord) -> Res
         check_one(filename.trim(), digest.trim())?;
         listed.insert(filename.trim().to_string());
     }
-    if !listed.contains(DELTA_SAFETENSORS_FILE) || !listed.contains(COMPILER_RECEIPT_FILE) {
+    let has_primary = if kind.has_delta() {
+        listed.contains(DELTA_SAFETENSORS_FILE)
+    } else {
+        listed.contains(PROJECT_HMEM_FILE)
+    };
+    if !has_primary || !listed.contains(COMPILER_RECEIPT_FILE) {
         return Err(LearningError::IntegrityViolation {
             rev: record.rev.clone(),
             detail: format!("{CHECKSUMS_SHA256_FILE} missing required artifact entries"),
@@ -621,252 +767,6 @@ pub fn verify_revision_checksums(ver_dir: &Path, record: &RevisionRecord) -> Res
         .into());
     }
     Ok(())
-}
-
-/// Validate a 64-character hex SHA-256 string (and reject all-zero placeholder digests).
-pub fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes().all(|b| b.is_ascii_hexdigit())
-        && !s.bytes().all(|b| b == b'0')
-}
-
-/// Reject synthetic name-derived placeholder hashes (e.g. `sha256("hanzo:base-model:zen7:v1")`
-/// or `sha256("zen7")`). Learned weights MUST bind to real checkpoint & tokenizer file digests.
-pub fn is_synthetic_model_digest(digest: &str, model: &str) -> bool {
-    let lower = digest.to_ascii_lowercase();
-    let synthetic_inputs = [
-        format!("hanzo:base-model:{model}:v1"),
-        format!("hanzo:tokenizer:{model}:v1"),
-        format!("base-model:{model}"),
-        format!("tokenizer:{model}"),
-        model.to_string(),
-        format!("{model}:base"),
-        format!("{model}:tokenizer"),
-    ];
-    synthetic_inputs
-        .iter()
-        .any(|s| sha256_bytes(s.as_bytes()) == lower)
-}
-
-/// Fail-closed check ensuring verified base-model and tokenizer digests are real, distinct
-/// 64-hex SHA-256 values and NEVER name-derived placeholders.
-pub fn verify_real_identity_digests(
-    base_model_sha256: Option<&str>,
-    tokenizer_sha256: Option<&str>,
-    model: &str,
-) -> Result<()> {
-    let base = base_model_sha256.ok_or_else(|| {
-        anyhow!("missing verified base_model_sha256 — refusing learned-weight compatibility check")
-    })?;
-    let tok = tokenizer_sha256.ok_or_else(|| {
-        anyhow!("missing verified tokenizer_sha256 — refusing learned-weight compatibility check")
-    })?;
-    if !is_valid_sha256_hex(base) || is_synthetic_model_digest(base, model) {
-        bail!("base_model_sha256 `{base}` is invalid or synthetic (model-name derived)");
-    }
-    if !is_valid_sha256_hex(tok) || is_synthetic_model_digest(tok, model) {
-        bail!("tokenizer_sha256 `{tok}` is invalid or synthetic (model-name derived)");
-    }
-    if base.eq_ignore_ascii_case(tok) {
-        bail!("base_model_sha256 and tokenizer_sha256 must be distinct verified file digests");
-    }
-    Ok(())
-}
-
-/// Verify an Engine-compatible `.hmem` binary bank (`HMEM` + u32 version=1 + u64 len + JSON)
-/// and optionally confirm its `namespace` and secret hygiene.
-pub fn verify_engine_hmem_file(
-    path: &Path,
-    expected_namespace: Option<&str>,
-    enforce_secret_hygiene: bool,
-) -> Result<EngineHmemHeader> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if bytes.len() < 16 {
-        bail!("invalid .hmem file (too short: {} bytes): {}", bytes.len(), path.display());
-    }
-    if &bytes[..4] != HMEM_MAGIC {
-        bail!("invalid .hmem magic header in {}", path.display());
-    }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if version != HMEM_FORMAT_VERSION {
-        bail!(
-            "unsupported .hmem format version {version} in {} (expected {HMEM_FORMAT_VERSION})",
-            path.display()
-        );
-    }
-    let declared_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-    if declared_len == 0 || declared_len > MAX_HMEM_PAYLOAD_BYTES {
-        bail!(
-            "invalid .hmem declared payload length {declared_len} in {}",
-            path.display()
-        );
-    }
-    if 16usize.saturating_add(declared_len) > bytes.len() {
-        bail!(
-            ".hmem declared payload length {declared_len} exceeds file length {} in {}",
-            bytes.len(),
-            path.display()
-        );
-    }
-    let payload_slice = &bytes[16..16 + declared_len];
-    if enforce_secret_hygiene {
-        let text = std::str::from_utf8(payload_slice)
-            .with_context(|| format!(".hmem payload is not valid UTF-8 JSON in {}", path.display()))?;
-        if contains_secret(text) {
-            bail!("secret pattern detected inside compiled .hmem bank {}", path.display());
-        }
-    }
-    let header: EngineHmemHeader = serde_json::from_slice(payload_slice)
-        .with_context(|| format!("parsing Engine .hmem JSON payload in {}", path.display()))?;
-    if header.bank_id.trim().is_empty() {
-        bail!(".hmem bank_id must be non-empty in {}", path.display());
-    }
-    if header.namespace.trim().is_empty() {
-        bail!(".hmem namespace must be non-empty in {}", path.display());
-    }
-    if let Some(expected_ns) = expected_namespace {
-        if header.namespace != expected_ns {
-            bail!(
-                ".hmem namespace mismatch in {}: expected `{expected_ns}`, got `{}`",
-                path.display(),
-                header.namespace
-            );
-        }
-    }
-    Ok(header)
-}
-
-/// Strictly verify a `CompressedDeltaBundle` `.safetensors` file matching
-/// `hanzo-quant/src/compressed_delta.rs`:
-/// - valid `[u64 LE header_len][JSON header][payload]` framing and tensor byte offsets
-/// - every module carries paired `<module>.u.{data,q}` + `<module>.v.{data,q}` 2D factors
-///   with matching rank `r > 0` (and `.scale` tensors for quantized `.q` encodings)
-/// - if `expected_manifest` is non-empty, confirms exact module set parity with the
-///   compiler's `trainable_variable_manifest`
-pub fn verify_compressed_delta_safetensors(
-    path: &Path,
-    expected_manifest: &[String],
-) -> Result<Vec<String>> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if bytes.len() < 8 {
-        bail!("safetensors file too short: {}", path.display());
-    }
-    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    if header_len == 0 || 8usize.saturating_add(header_len) > bytes.len() {
-        bail!("invalid safetensors header length in {}", path.display());
-    }
-    let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len])
-        .with_context(|| format!("invalid safetensors JSON header in {}", path.display()))?;
-    let obj = header
-        .as_object()
-        .ok_or_else(|| anyhow!("safetensors header must be a JSON object"))?;
-
-    let data_len = bytes.len() - (8 + header_len);
-    let mut tensors: BTreeMap<&str, (String, Vec<usize>)> = BTreeMap::new();
-    for (key, val) in obj {
-        if key == "__metadata__" {
-            continue;
-        }
-        let offsets = val
-            .get("data_offsets")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| anyhow!("tensor `{key}` missing data_offsets"))?;
-        if offsets.len() != 2 {
-            bail!("tensor `{key}` invalid data_offsets");
-        }
-        let start = offsets[0].as_u64().unwrap_or(u64::MAX) as usize;
-        let end = offsets[1].as_u64().unwrap_or(u64::MAX) as usize;
-        if start > end || end > data_len {
-            bail!("tensor `{key}` offsets [{start}, {end}] exceed payload length {data_len}");
-        }
-        let dtype = val
-            .get("dtype")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| anyhow!("tensor `{key}` missing dtype"))?
-            .to_string();
-        let shape: Vec<usize> = val
-            .get("shape")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| anyhow!("tensor `{key}` missing shape"))?
-            .iter()
-            .map(|d| {
-                d.as_u64()
-                    .map(|n| n as usize)
-                    .ok_or_else(|| anyhow!("tensor `{key}` non-integer shape dim"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        tensors.insert(key.as_str(), (dtype, shape));
-    }
-
-    let mut modules: BTreeSet<String> = BTreeSet::new();
-    for key in tensors.keys() {
-        if let Some(prefix) = key
-            .strip_suffix(".u.data")
-            .or_else(|| key.strip_suffix(".u.q"))
-        {
-            modules.insert(prefix.to_string());
-        }
-    }
-    if modules.is_empty() {
-        bail!(
-            "CompressedDeltaBundle {} contains no `<module>.u.data` or `<module>.u.q` tensors",
-            path.display()
-        );
-    }
-
-    for module in &modules {
-        let u_data_key = format!("{module}.u.data");
-        let v_data_key = format!("{module}.v.data");
-        let u_q_key = format!("{module}.u.q");
-        let v_q_key = format!("{module}.v.q");
-        let u_scale_key = format!("{module}.u.scale");
-        let v_scale_key = format!("{module}.v.scale");
-
-        let (u_shape, v_shape) = if let (Some((_, us)), Some((_, vs))) =
-            (tensors.get(u_data_key.as_str()), tensors.get(v_data_key.as_str()))
-        {
-            (us, vs)
-        } else if let (Some((_, us)), Some((_, vs))) =
-            (tensors.get(u_q_key.as_str()), tensors.get(v_q_key.as_str()))
-        {
-            if !tensors.contains_key(u_scale_key.as_str())
-                || !tensors.contains_key(v_scale_key.as_str())
-            {
-                bail!("quantized CompressedDeltaBundle module `{module}` missing .u.scale/.v.scale");
-            }
-            (us, vs)
-        } else {
-            bail!(
-                "CompressedDeltaBundle module `{module}` missing paired U/V factor tensors in {}",
-                path.display()
-            );
-        };
-
-        if u_shape.len() != 2 || v_shape.len() != 2 {
-            bail!(
-                "CompressedDeltaBundle module `{module}` must have 2D U and V shapes, got U={u_shape:?} V={v_shape:?}"
-            );
-        }
-        let rank_u = u_shape[1];
-        let rank_v = v_shape[0];
-        if rank_u == 0 || rank_u != rank_v {
-            bail!(
-                "CompressedDeltaBundle module `{module}` rank mismatch: U={u_shape:?}, V={v_shape:?}"
-            );
-        }
-    }
-
-    let found: Vec<String> = modules.into_iter().collect();
-    if !expected_manifest.is_empty() {
-        let expected_set: BTreeSet<&str> = expected_manifest.iter().map(String::as_str).collect();
-        let found_set: BTreeSet<&str> = found.iter().map(String::as_str).collect();
-        if expected_set != found_set {
-            bail!(
-                "CompressedDeltaBundle trainable_variable_manifest mismatch: manifest={expected_set:?}, safetensors={found_set:?}"
-            );
-        }
-    }
-    Ok(found)
 }
 
 pub(crate) fn validate_rev_name(rev: &str) -> Result<()> {
@@ -880,10 +780,6 @@ pub(crate) fn validate_rev_name(rev: &str) -> Result<()> {
         bail!("invalid revision id '{rev}'");
     }
     Ok(())
-}
-
-pub fn sha256_bytes(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 pub(crate) fn capture_git_rev(project_root: &Path) -> String {

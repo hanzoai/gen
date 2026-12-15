@@ -15,13 +15,14 @@ use super::compiler::{
 use super::format::{
     dir_disk_usage, render_checksums_sha256, sha256_bytes, verify_compressed_delta_safetensors,
     verify_engine_hmem_file, verify_real_identity_digests, verify_revision_checksums,
-    ArtifactChecksums, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt, LifecycleEvent,
-    RevisionRecord, RevisionStatus, CHECKSUMS_SHA256_FILE, COMPILER_RECEIPT_FILE,
-    DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, EVAL_PROBES_REL, EVAL_RECEIPT_FILE,
-    PROJECT_HMEM_FILE, REVISION_TOML_FILE,
+    ArtifactChecksums, ArtifactKind, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt,
+    LifecycleEvent, RevisionRecord, RevisionStatus, WeightsManifest, CHECKSUMS_SHA256_FILE,
+    COMPILER_RECEIPT_FILE, DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, EVAL_PROBES_REL,
+    EVAL_RECEIPT_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
 use super::policy::{atomic_write, WeightScope};
 use super::redact::contains_secret;
+use super::runtime::{verify_engine_identity_matches, EngineLearningIdentity};
 use super::weights::WeightsManager;
 
 impl WeightsManager {
@@ -50,74 +51,58 @@ impl WeightsManager {
                 )
             })?;
 
-        // Pending / Compiling revisions have ZERO compiled weights -> explicit Pending outcome.
-        if matches!(
-            record.status,
-            RevisionStatus::Pending | RevisionStatus::Compiling
-        ) {
+        // Pending / Compiling / Failed / Invalid revisions have no usable compiled artifacts.
+        if !record.status.has_compiled_artifacts() {
+            let is_pending = matches!(
+                record.status,
+                RevisionStatus::Pending | RevisionStatus::Compiling
+            );
+            let outcome = if is_pending {
+                EvalOutcome::Pending
+            } else {
+                EvalOutcome::Failed
+            };
+            let detail = format!(
+                "revision is `{}` ({})",
+                record.status,
+                record
+                    .pending_reason
+                    .as_deref()
+                    .unwrap_or(if is_pending { "awaiting compiler" } else { "failed/invalid" })
+            );
             let checks = vec![EvalCheck {
                 name: "compiled_artifacts".to_string(),
                 passed: false,
                 score: 0.0,
-                detail: format!(
-                    "revision is `{}` ({}); zero compiled weight files exist",
-                    record.status,
-                    record
-                        .pending_reason
-                        .as_deref()
-                        .unwrap_or("awaiting compiler")
-                ),
+                detail,
             }];
             let receipt = build_eval_receipt(
                 &target_rev,
-                EvalOutcome::Pending,
+                outcome,
                 0.0,
                 checks,
                 &record.artifacts,
+                false,
+                None,
             );
             if let Some(entry) = manifest.find_rev_mut(&target_rev) {
                 entry.eval_receipt = Some(receipt.clone());
             }
-            manifest.events.push(LifecycleEvent {
-                timestamp: receipt.evaluated_at.clone(),
-                action: "eval".to_string(),
-                rev: target_rev,
-                from_rev: None,
-                detail: receipt.summary.clone(),
-            });
-            self.save_manifest(&opts.scope, &manifest)?;
-            return Ok(receipt);
-        }
-
-        if matches!(
-            record.status,
-            RevisionStatus::Failed | RevisionStatus::Invalid
-        ) {
-            let checks = vec![EvalCheck {
-                name: "compiled_artifacts".to_string(),
-                passed: false,
-                score: 0.0,
-                detail: format!(
-                    "revision is `{}` ({})",
-                    record.status,
-                    record.pending_reason.as_deref().unwrap_or("failed/invalid")
-                ),
-            }];
-            let receipt = build_eval_receipt(
-                &target_rev,
-                EvalOutcome::Failed,
-                0.0,
-                checks,
-                &record.artifacts,
-            );
-            if let Some(entry) = manifest.find_rev_mut(&target_rev) {
-                entry.eval_receipt = Some(receipt.clone());
+            if is_pending {
+                manifest.events.push(LifecycleEvent {
+                    timestamp: receipt.evaluated_at.clone(),
+                    action: "eval".to_string(),
+                    rev: target_rev,
+                    from_rev: None,
+                    detail: receipt.summary.clone(),
+                });
             }
             self.save_manifest(&opts.scope, &manifest)?;
             return Ok(receipt);
         }
 
         let ver_dir = self.version_dir(&opts.scope, &target_rev)?;
+        let kind = record.effective_artifact_kind();
         let mut checks = Vec::new();
         let mut structural_failed = false;
 
@@ -131,7 +116,9 @@ impl WeightsManager {
                 name: "checksum_integrity".to_string(),
                 passed: true,
                 score: 1.0,
-                detail: "SHA-256 verified for delta.safetensors, compiler_receipt.json, project.hmem, and checksums.sha256".to_string(),
+                detail: format!(
+                    "SHA-256 verified for `{kind}` revision artifacts, compiler_receipt.json, and checksums.sha256"
+                ),
             },
             Err(e) => EvalCheck {
                 name: "checksum_integrity".to_string(),
@@ -141,36 +128,61 @@ impl WeightsManager {
             },
         });
 
-        // 2. Real CompressedDeltaBundle tensor framing + trainable_variable_manifest parity.
-        let expected_manifest = record
-            .artifacts
-            .as_ref()
-            .map(|a| a.trainable_variable_manifest.as_slice())
-            .unwrap_or(&[]);
-        let delta_check = verify_compressed_delta_safetensors(
-            &ver_dir.join(DELTA_SAFETENSORS_FILE),
-            expected_manifest,
-        );
-        if delta_check.is_err() {
-            structural_failed = true;
+        // 2. Artifact binary framing check routed by ArtifactKind.
+        if kind.has_delta() {
+            let expected_manifest = record
+                .artifacts
+                .as_ref()
+                .map(|a| a.trainable_variable_manifest.as_slice())
+                .unwrap_or(&[]);
+            let delta_check = verify_compressed_delta_safetensors(
+                &ver_dir.join(DELTA_SAFETENSORS_FILE),
+                expected_manifest,
+            );
+            if delta_check.is_err() {
+                structural_failed = true;
+            }
+            checks.push(match delta_check {
+                Ok(mods) => EvalCheck {
+                    name: "compressed_delta_format".to_string(),
+                    passed: true,
+                    score: 1.0,
+                    detail: format!(
+                        "verified CompressedDeltaBundle ({} trainable modules)",
+                        mods.len()
+                    ),
+                },
+                Err(e) => EvalCheck {
+                    name: "compressed_delta_format".to_string(),
+                    passed: false,
+                    score: 0.0,
+                    detail: format!("{e}"),
+                },
+            });
+        } else {
+            let hmem_check = verify_engine_hmem_file(
+                &ver_dir.join(PROJECT_HMEM_FILE),
+                Some(&record.namespace),
+                self.policy.privacy.exclude_secrets,
+            );
+            if hmem_check.is_err() {
+                structural_failed = true;
+            }
+            checks.push(match hmem_check {
+                Ok(hdr) => EvalCheck {
+                    name: "hmem_bank_format".to_string(),
+                    passed: true,
+                    score: 1.0,
+                    detail: format!("verified HmemMemoryBank `{}`", hdr.bank_id),
+                },
+                Err(e) => EvalCheck {
+                    name: "hmem_bank_format".to_string(),
+                    passed: false,
+                    score: 0.0,
+                    detail: format!("{e}"),
+                },
+            });
         }
-        checks.push(match delta_check {
-            Ok(mods) => EvalCheck {
-                name: "compressed_delta_format".to_string(),
-                passed: true,
-                score: 1.0,
-                detail: format!(
-                    "verified CompressedDeltaBundle ({} trainable modules)",
-                    mods.len()
-                ),
-            },
-            Err(e) => EvalCheck {
-                name: "compressed_delta_format".to_string(),
-                passed: false,
-                score: 0.0,
-                detail: format!("{e}"),
-            },
-        });
 
         // 3. Real base-model & tokenizer identity binding (rejects None & synthetic name hashes).
         let id_check = verify_real_identity_digests(
@@ -209,7 +221,7 @@ impl WeightsManager {
             },
         });
 
-        // 4. Secret hygiene & .hmem namespace isolation check.
+        // 4. Secret hygiene & .hmem namespace isolation check (when .hmem is present).
         let hygiene = (|| -> Result<Option<CompilerReceipt>> {
             let receipt_raw = std::fs::read_to_string(ver_dir.join(COMPILER_RECEIPT_FILE))
                 .context("reading compiler_receipt.json")?;
@@ -219,7 +231,7 @@ impl WeightsManager {
             let parsed: CompilerReceipt = serde_json::from_str(&receipt_raw)
                 .context("parsing compiler_receipt.json")?;
             let hmem_path = ver_dir.join(PROJECT_HMEM_FILE);
-            if hmem_path.is_file() {
+            if kind.has_hmem() || hmem_path.is_file() {
                 verify_engine_hmem_file(
                     &hmem_path,
                     Some(&record.namespace),
@@ -235,7 +247,7 @@ impl WeightsManager {
                     passed: true,
                     score: 1.0,
                     detail: format!(
-                        "zero secrets detected; .hmem namespace bound to `{}`",
+                        "zero secrets detected; artifact_kind=`{kind}`, namespace=`{}`",
                         record.namespace
                     ),
                 });
@@ -272,6 +284,8 @@ impl WeightsManager {
         let engine_url = resolve_engine_url(opts.engine_url.as_deref(), &self.policy);
         let mut behavioral_pending = false;
         let mut behavioral_failed = false;
+        let mut engine_evaluated = false;
+        let mut verified_delta_sha256: Option<String> = None;
 
         if !structural_failed {
             if let Some(url) = engine_url.as_deref() {
@@ -286,6 +300,8 @@ impl WeightsManager {
                     .run_engine_generated_answer_eval(
                         url,
                         admin_token,
+                        &opts.scope,
+                        &manifest,
                         &ver_dir,
                         &record,
                         &probes,
@@ -293,7 +309,9 @@ impl WeightsManager {
                     )
                     .await
                 {
-                    Ok(engine_checks) => {
+                    Ok((engine_checks, delta_sha)) => {
+                        engine_evaluated = true;
+                        verified_delta_sha256 = delta_sha;
                         if engine_checks.iter().any(|c| !c.passed) {
                             behavioral_failed = true;
                         }
@@ -314,6 +332,7 @@ impl WeightsManager {
                 .and_then(|r| r.eval_harness.as_ref())
                 .filter(|h| h.engine_verified)
             {
+                engine_evaluated = true;
                 let gen_ok = harness.passed
                     && harness.probe_count > 0
                     && harness.mounted_pass_rate >= DEFAULT_EVAL_THRESHOLD
@@ -380,7 +399,15 @@ impl WeightsManager {
             EvalOutcome::Failed
         };
 
-        let receipt = build_eval_receipt(&target_rev, outcome, score, checks, &record.artifacts);
+        let receipt = build_eval_receipt(
+            &target_rev,
+            outcome,
+            score,
+            checks,
+            &record.artifacts,
+            engine_evaluated,
+            verified_delta_sha256,
+        );
 
         // Persist `eval_receipt.json`, update `checksums.sha256` and `revision.toml`.
         let eval_json =
@@ -459,10 +486,312 @@ impl WeightsManager {
             .collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_engine_generated_answer_eval(
         &self,
         engine_url: &str,
         admin_token: Option<String>,
+        scope: &WeightScope,
+        manifest: &WeightsManifest,
+        ver_dir: &std::path::Path,
+        record: &RevisionRecord,
+        probes: &[EvalProbe],
+        isolation_namespace: &str,
+    ) -> Result<(Vec<EvalCheck>, Option<String>)> {
+        let client = EngineMemoryClient::new(engine_url, admin_token, &self.policy)?;
+        let kind = record.effective_artifact_kind();
+        let org_id = self.resolved_org_for(record);
+
+        match kind {
+            ArtifactKind::CompressedDeltaBundle => {
+                let identity = client
+                    .learning_identity(
+                        Some(&record.model),
+                        Some(&org_id),
+                        Some(&record.project_id),
+                    )
+                    .await
+                    .context("querying Engine /v1/learning/identity before delta eval")?;
+                self.run_typed_learning_eval(
+                    &client,
+                    &identity,
+                    scope,
+                    manifest,
+                    ver_dir,
+                    record,
+                    probes,
+                    isolation_namespace,
+                )
+                .await
+            }
+            ArtifactKind::Hybrid | ArtifactKind::HmemMemoryBank => {
+                if let Some(identity) = client
+                    .try_learning_identity(
+                        Some(&record.model),
+                        Some(&org_id),
+                        Some(&record.project_id),
+                    )
+                    .await?
+                {
+                    self.run_typed_learning_eval(
+                        &client,
+                        &identity,
+                        scope,
+                        manifest,
+                        ver_dir,
+                        record,
+                        probes,
+                        isolation_namespace,
+                    )
+                    .await
+                } else {
+                    let checks = self
+                        .run_legacy_hmem_eval(
+                            &client,
+                            ver_dir,
+                            record,
+                            probes,
+                            isolation_namespace,
+                        )
+                        .await?;
+                    Ok((checks, None))
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_typed_learning_eval(
+        &self,
+        client: &EngineMemoryClient,
+        identity: &EngineLearningIdentity,
+        scope: &WeightScope,
+        manifest: &WeightsManifest,
+        ver_dir: &std::path::Path,
+        record: &RevisionRecord,
+        probes: &[EvalProbe],
+        isolation_project: &str,
+    ) -> Result<(Vec<EvalCheck>, Option<String>)> {
+        verify_engine_identity_matches(identity, record)?;
+        let org_id = self.resolved_org_for(record);
+        let kind = record.effective_artifact_kind();
+        let expected_delta_sha = record.resolved_delta_sha256().map(String::from);
+
+        let prior_active_rev = identity
+            .active_projects
+            .iter()
+            .find(|p| {
+                p.project_id == record.project_id
+                    && p.org_id.as_deref().unwrap_or("local") == org_id
+            })
+            .map(|p| p.revision.clone());
+
+        // (a1) Pre-activation answers on Project A `(x-org-id, x-project-id)`.
+        let mut baseline_hits = 0usize;
+        let mut baseline_answers = Vec::with_capacity(probes.len());
+        for probe in probes {
+            let reply = client
+                .chat_completion_scoped(
+                    &record.model,
+                    Some(&org_id),
+                    Some(&record.project_id),
+                    &probe.prompt,
+                )
+                .await
+                .with_context(|| format!("baseline chat probe `{}`", probe.id))?;
+            if answer_matches_expected(&reply.content, &probe.expected_contains) {
+                baseline_hits += 1;
+            }
+            baseline_answers.push(reply.content);
+        }
+        let baseline_rate = baseline_hits as f64 / probes.len() as f64;
+
+        // Activate candidate revision via `POST /v1/learning/activate` (ZERO `/v1/memory/banks/mount`!).
+        let req = self.build_activate_request(ver_dir, record, "eval_probe")?;
+        let activated = client
+            .activate_learning(&req)
+            .await
+            .context("activating candidate revision via POST /v1/learning/activate")?;
+        let active_delta_sku = activated.delta_sku.clone();
+
+        // (a2) Adapted generated answers + exact `x-hanzo-delta-sha256` verification + isolation.
+        let eval_res = async {
+            let mut mounted_hits = 0usize;
+            let mut digest_mismatches = 0usize;
+            for probe in probes {
+                let reply = client
+                    .chat_completion_scoped(
+                        &record.model,
+                        Some(&org_id),
+                        Some(&record.project_id),
+                        &probe.prompt,
+                    )
+                    .await
+                    .with_context(|| format!("adapted chat probe `{}`", probe.id))?;
+                if let Some(want_sha) = expected_delta_sha.as_deref() {
+                    if reply.delta_sha256.as_deref() != Some(want_sha) {
+                        digest_mismatches += 1;
+                    }
+                }
+                if answer_matches_expected(&reply.content, &probe.expected_contains) {
+                    mounted_hits += 1;
+                }
+            }
+            let mounted_rate = mounted_hits as f64 / probes.len() as f64;
+
+            // (b1) Zero cross-project leakage with Project B's `(x-org-id, x-project-id)`.
+            let mut leaked = 0usize;
+            for probe in probes {
+                let forbidden = if probe.forbidden_in_other_projects.is_empty() {
+                    &probe.expected_contains
+                } else {
+                    &probe.forbidden_in_other_projects
+                };
+                let other = client
+                    .chat_completion_scoped(
+                        &record.model,
+                        Some(&org_id),
+                        Some(isolation_project),
+                        &probe.prompt,
+                    )
+                    .await
+                    .with_context(|| format!("isolation chat probe `{}`", probe.id))?;
+                if answer_contains_any(&other.content, forbidden)
+                    || (expected_delta_sha.is_some() && other.delta_sha256 == expected_delta_sha)
+                {
+                    leaked += 1;
+                }
+            }
+
+            // (b2) Direct cross-project SKU invocation MUST fail closed (403 Forbidden).
+            let mut direct_sku_blocked = true;
+            if let Some(sku) = active_delta_sku.as_deref() {
+                let (code, _, _) = client
+                    .chat_completion_raw_status(
+                        sku,
+                        Some(&org_id),
+                        Some(isolation_project),
+                        &probes[0].prompt,
+                    )
+                    .await
+                    .context("direct cross-project delta_sku isolation probe")?;
+                if code != 403 {
+                    direct_sku_blocked = false;
+                    leaked += 1;
+                }
+            }
+            Ok::<(f64, usize, usize, bool), anyhow::Error>((
+                mounted_rate,
+                digest_mismatches,
+                leaked,
+                direct_sku_blocked,
+            ))
+        }
+        .await;
+
+        // (c) ALWAYS deactivate candidate (and restore prior active rev if one was live).
+        let deact = client
+            .deactivate_learning(Some(&org_id), &record.project_id, Some(&record.model))
+            .await;
+        let mut restored_prior = false;
+        if let Some(prev_rev) = prior_active_rev.as_deref() {
+            if let Some(prev_rec) = manifest.find_rev(prev_rev) {
+                if let Ok(prev_dir) = self.version_dir(scope, prev_rev) {
+                    if let Ok(prev_req) = self.build_activate_request(&prev_dir, prev_rec, "activate")
+                    {
+                        restored_prior = client.activate_learning(&prev_req).await.is_ok();
+                    }
+                }
+            }
+        }
+
+        let (mounted_rate, digest_mismatches, leaked, direct_sku_blocked) = eval_res?;
+        let unmounted_ok = match &deact {
+            Ok(d) => !kind.has_delta() || d.unmounted_delta,
+            Err(_) => false,
+        };
+        let rollback_restored = if unmounted_ok && (prior_active_rev.is_none() || restored_prior) {
+            let mut restored_ok = true;
+            for (probe, base_ans) in probes.iter().zip(baseline_answers.iter()) {
+                let after = client
+                    .chat_completion_scoped(
+                        &record.model,
+                        Some(&org_id),
+                        Some(&record.project_id),
+                        &probe.prompt,
+                    )
+                    .await?;
+                if prior_active_rev.is_none()
+                    && expected_delta_sha.is_some()
+                    && after.delta_sha256 == expected_delta_sha
+                {
+                    restored_ok = false;
+                    break;
+                }
+                let base_matched = answer_matches_expected(base_ans, &probe.expected_contains);
+                let after_matched =
+                    answer_matches_expected(&after.content, &probe.expected_contains);
+                if after_matched != base_matched {
+                    restored_ok = false;
+                    break;
+                }
+            }
+            restored_ok
+        } else {
+            false
+        };
+
+        let gen_ok = digest_mismatches == 0
+            && mounted_rate >= DEFAULT_EVAL_THRESHOLD
+            && mounted_rate >= baseline_rate;
+        let iso_ok = leaked == 0 && direct_sku_blocked;
+
+        let checks = vec![
+            EvalCheck {
+                name: "generated_answer_eval".to_string(),
+                passed: gen_ok,
+                score: if digest_mismatches == 0 {
+                    mounted_rate
+                } else {
+                    0.0
+                },
+                detail: format!(
+                    "baseline={:.0}% -> activated={:.0}% across {} probe(s) (delta_sha256_mismatches={digest_mismatches})",
+                    baseline_rate * 100.0,
+                    mounted_rate * 100.0,
+                    probes.len()
+                ),
+            },
+            EvalCheck {
+                name: "cross_project_isolation".to_string(),
+                passed: iso_ok,
+                score: if iso_ok { 1.0 } else { 0.0 },
+                detail: format!(
+                    "zero leakage vs `{isolation_project}`: {leaked} leaked, direct_sku_403={direct_sku_blocked}"
+                ),
+            },
+            EvalCheck {
+                name: "rollback_restoration".to_string(),
+                passed: rollback_restored,
+                score: if rollback_restored { 1.0 } else { 0.0 },
+                detail: if rollback_restored {
+                    "Engine /v1/learning/deactivate restored baseline behavior".to_string()
+                } else {
+                    "Engine /v1/learning/deactivate failed to restore baseline".to_string()
+                },
+            },
+        ];
+        let verified_sha = if digest_mismatches == 0 {
+            expected_delta_sha
+        } else {
+            None
+        };
+        Ok((checks, verified_sha))
+    }
+
+    async fn run_legacy_hmem_eval(
+        &self,
+        client: &EngineMemoryClient,
         ver_dir: &std::path::Path,
         record: &RevisionRecord,
         probes: &[EvalProbe],
@@ -470,9 +799,8 @@ impl WeightsManager {
     ) -> Result<Vec<EvalCheck>> {
         let hmem_path = ver_dir.join(PROJECT_HMEM_FILE);
         if !hmem_path.is_file() {
-            bail!("missing `{PROJECT_HMEM_FILE}` required for live Engine evaluation");
+            bail!("missing `{PROJECT_HMEM_FILE}` required for legacy Engine /v1/memory/banks evaluation");
         }
-        let client = EngineMemoryClient::new(engine_url, admin_token, &self.policy)?;
         let before = client
             .list_banks(Some(&record.model), Some(&record.namespace))
             .await
@@ -485,7 +813,6 @@ impl WeightsManager {
         }
         let pre_mvcc_rev = before.mvcc_rev;
 
-        // (a1) Baseline generated answers BEFORE mounting candidate revision.
         let mut baseline_hits = 0usize;
         let mut baseline_answers = Vec::with_capacity(probes.len());
         for probe in probes {
@@ -500,13 +827,11 @@ impl WeightsManager {
         }
         let baseline_rate = baseline_hits as f64 / probes.len() as f64;
 
-        // Mount candidate `.hmem` bank for the authorized project namespace.
         let _mount = client
             .mount_bank(&hmem_path, Some(&record.model), &record.namespace)
             .await
             .context("mounting candidate bank for evaluation")?;
 
-        // (a2) Mounted generated answers on authorized project namespace.
         let mounted_eval = async {
             let mut mounted_hits = 0usize;
             for probe in probes {
@@ -520,7 +845,6 @@ impl WeightsManager {
             }
             let mounted_rate = mounted_hits as f64 / probes.len() as f64;
 
-            // (b) Zero cross-project leakage check on a different project's namespace.
             let mut leaked = 0usize;
             for probe in probes {
                 let forbidden = if probe.forbidden_in_other_projects.is_empty() {
@@ -540,7 +864,6 @@ impl WeightsManager {
         }
         .await;
 
-        // (c) ALWAYS roll back Engine to pre_mvcc_rev after evaluation and verify restoration!
         let rb_result = client
             .rollback_banks(pre_mvcc_rev, Some(&record.model), &record.namespace)
             .await;
@@ -627,6 +950,8 @@ fn build_eval_receipt(
     score: f64,
     checks: Vec<EvalCheck>,
     artifacts: &Option<ArtifactChecksums>,
+    engine_evaluated: bool,
+    verified_delta_sha256: Option<String>,
 ) -> EvalReceipt {
     let passed = outcome == EvalOutcome::Passed;
     let evaluated_at = Utc::now().to_rfc3339();
@@ -646,6 +971,8 @@ fn build_eval_receipt(
         "evaluated_at": evaluated_at,
         "outcome": outcome,
         "passed": passed,
+        "engine_evaluated": engine_evaluated,
+        "verified_delta_sha256": verified_delta_sha256,
         "score": score,
         "checks": checks,
         "artifacts": artifacts,
@@ -656,6 +983,8 @@ fn build_eval_receipt(
         evaluated_at,
         outcome,
         passed,
+        engine_evaluated,
+        verified_delta_sha256,
         score,
         threshold: DEFAULT_EVAL_THRESHOLD,
         checks,
