@@ -91,6 +91,9 @@ pub struct EngineLearningActivateRequest {
     pub artifact_kind: Option<ArtifactKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Caller-owned isolated evaluation handle, also used for error cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_probe_id: Option<String>,
 }
 
 /// Response payload from `POST /v1/learning/activate`.
@@ -98,6 +101,10 @@ pub struct EngineLearningActivateRequest {
 pub struct EngineLearningActivateResponse {
     #[serde(default = "default_true")]
     pub activated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_probe_id: Option<String>,
     pub project_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
@@ -264,6 +271,7 @@ impl EngineMemoryClient {
         &self,
         req: &EngineLearningActivateRequest,
     ) -> Result<EngineLearningActivateResponse> {
+        super::eval_probe::validate_probe_request(req)?;
         if let Some(p) = req.delta_path.as_deref() {
             if Path::new(p).extension().and_then(|e| e.to_str()) != Some("safetensors") {
                 bail!("refusing non-.safetensors delta_path `{p}` for POST /v1/learning/activate");
@@ -292,6 +300,7 @@ impl EngineMemoryClient {
         }
         let parsed: EngineLearningActivateResponse = serde_json::from_str(&body)
             .with_context(|| format!("invalid JSON response from POST {url}: {body}"))?;
+        super::eval_probe::validate_probe_response(req, &parsed)?;
         if !parsed.activated {
             bail!("POST {url} reported activated=false");
         }
@@ -351,12 +360,27 @@ impl EngineMemoryClient {
         project_id: &str,
         model: Option<&str>,
     ) -> Result<EngineLearningDeactivateResponse> {
+        self.deactivate_learning_scoped(org_id, project_id, model, None)
+            .await
+    }
+
+    pub(super) async fn deactivate_learning_scoped(
+        &self,
+        org_id: Option<&str>,
+        project_id: &str,
+        model: Option<&str>,
+        eval_probe_id: Option<&str>,
+    ) -> Result<EngineLearningDeactivateResponse> {
         let url = format!("{}/v1/learning/deactivate", self.base_url);
-        let payload = json!({
+        let mut payload = json!({
             "org_id": org_id,
             "project_id": project_id,
             "model": model,
         });
+        if let Some(probe_id) = eval_probe_id {
+            super::eval_probe::validate_probe_id(probe_id)?;
+            payload["eval_probe_id"] = json!(probe_id);
+        }
         let resp = self
             .apply_scoped_headers(
                 self.http.post(&url).json(&payload),
@@ -377,6 +401,12 @@ impl EngineMemoryClient {
         if !parsed.deactivated {
             bail!("POST {url} reported deactivated=false");
         }
+        if let Some(probe_id) = eval_probe_id {
+            let expected = super::eval_probe::probe_namespace(org_id, project_id, probe_id);
+            if parsed.namespace.as_deref() != Some(expected.as_str()) {
+                bail!("POST {url} did not confirm isolated namespace `{expected}` cleanup");
+            }
+        }
         Ok(parsed)
     }
 
@@ -390,6 +420,18 @@ impl EngineMemoryClient {
         project_id: Option<&str>,
         prompt: &str,
     ) -> Result<(u16, Option<ChatCompletionReply>, String)> {
+        self.chat_completion_raw_status_with_probe(model, org_id, project_id, prompt, None)
+            .await
+    }
+
+    pub(super) async fn chat_completion_raw_status_with_probe(
+        &self,
+        model: &str,
+        org_id: Option<&str>,
+        project_id: Option<&str>,
+        prompt: &str,
+        eval_probe_id: Option<&str>,
+    ) -> Result<(u16, Option<ChatCompletionReply>, String)> {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let payload = json!({
             "model": model,
@@ -398,13 +440,17 @@ impl EngineMemoryClient {
             ],
             "temperature": 0.0,
         });
-        let resp = self
-            .apply_scoped_headers(
-                self.http.post(&url).json(&payload),
-                org_id,
-                project_id,
-                false,
-            )
+        let mut request = self.apply_scoped_headers(
+            self.http.post(&url).json(&payload),
+            org_id,
+            project_id,
+            eval_probe_id.is_some(),
+        );
+        if let Some(probe_id) = eval_probe_id {
+            super::eval_probe::validate_probe_id(probe_id)?;
+            request = request.header("x-hanzo-eval-probe", probe_id);
+        }
+        let resp = request
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
@@ -588,6 +634,8 @@ impl WeightsManager {
             delta_sha256,
             artifact_kind: Some(kind),
             mode: Some(mode.to_string()),
+            eval_probe_id: (mode == "eval_probe")
+                .then(|| format!("probe-{:032x}", rand::random::<u128>())),
         })
     }
 

@@ -1,4 +1,5 @@
-//! End-to-end acceptance tests for Track 13:
+//! Client integration tests using a deterministic HTTP/compiler fixture, not
+//! a real Engine, model-quality measurement, or GPU-residency measurement:
 //! Typed `CompressedDeltaBundle` runtime activation (`/v1/learning/{identity,activate,deactivate}`),
 //! strict dense-adapter isolation (403 Forbidden on cross-project SKU invocation), exact
 //! `delta_sha256` inference verification, rollback to prior revision & baseline (`resident_bytes = 0`),
@@ -41,6 +42,7 @@ struct TypedEngineState {
     base_model_sha256: String,
     tokenizer_sha256: String,
     active_by_tenant: BTreeMap<(String, String), ActiveDeltaSlot>,
+    probes_by_tenant: BTreeMap<(String, String, String), ActiveDeltaSlot>,
     resident_bytes_by_tenant: BTreeMap<(String, String), u64>,
 }
 
@@ -253,6 +255,12 @@ fn handle_request(
                 .unwrap_or("local").to_string();
             let project_id = req.get("project_id").and_then(Value::as_str).unwrap_or("").to_string();
             let revision = req.get("revision").and_then(Value::as_str).unwrap_or("").to_string();
+            let mode = req.get("mode").and_then(Value::as_str).unwrap_or("production");
+            let probe_id = req.get("eval_probe_id").and_then(Value::as_str);
+            let namespace = match probe_id {
+                Some(id) => format!("eval/{id}/org/{org_id}/project/{project_id}"),
+                None => format!("org/{org_id}/project/{project_id}"),
+            };
             let req_base = req.get("base_model_sha256").or_else(|| req.get("expected_base_model_sha256")).and_then(Value::as_str).unwrap_or("");
             let req_tok = req.get("tokenizer_sha256").or_else(|| req.get("expected_tokenizer_sha256")).and_then(Value::as_str).unwrap_or("");
             let delta_path = req.get("delta_path").and_then(Value::as_str).unwrap_or("");
@@ -290,11 +298,21 @@ fn handle_request(
                 delta_sha256: actual_sha.clone(),
                 learned_facts: extract_safetensors_learned_facts(p),
             };
-            st.active_by_tenant.insert((org_id.clone(), project_id.clone()), slot);
-            st.resident_bytes_by_tenant.insert((org_id.clone(), project_id.clone()), resident_bytes);
+            if mode == "eval_probe" {
+                let Some(probe_id) = probe_id else {
+                    return ("400 Bad Request", vec![], json!({"error": "missing eval_probe_id"}));
+                };
+                st.probes_by_tenant.insert((org_id.clone(), project_id.clone(), probe_id.to_string()), slot);
+            } else {
+                st.active_by_tenant.insert((org_id.clone(), project_id.clone()), slot);
+                st.resident_bytes_by_tenant.insert((org_id.clone(), project_id.clone()), resident_bytes);
+            }
 
             ("200 OK", vec![], json!({
                 "activated": true,
+                "mode": mode,
+                "eval_probe_id": probe_id,
+                "namespace": namespace,
                 "org_id": org_id,
                 "project_id": project_id,
                 "revision": revision,
@@ -318,12 +336,20 @@ fn handle_request(
                 .or_else(|| headers.get("x-project-id").map(String::as_str))
                 .unwrap_or("").to_string();
             let mut st = state.lock().unwrap();
-            let removed = st.active_by_tenant.remove(&(org_id.clone(), project_id.clone()));
-            st.resident_bytes_by_tenant.insert((org_id.clone(), project_id.clone()), 0);
+            let probe_id = req.get("eval_probe_id").and_then(Value::as_str);
+            let (removed, namespace) = if let Some(id) = probe_id {
+                (st.probes_by_tenant.remove(&(org_id.clone(), project_id.clone(), id.to_string())),
+                 format!("eval/{id}/org/{org_id}/project/{project_id}"))
+            } else {
+                st.resident_bytes_by_tenant.insert((org_id.clone(), project_id.clone()), 0);
+                (st.active_by_tenant.remove(&(org_id.clone(), project_id.clone())),
+                 format!("org/{org_id}/project/{project_id}"))
+            };
             ("200 OK", vec![], json!({
                 "deactivated": true,
                 "org_id": org_id,
                 "project_id": project_id,
+                "namespace": namespace,
                 "unmounted_bank": false,
                 "unmounted_delta": removed.is_some(),
                 "mvcc_rev": 0,
@@ -337,6 +363,15 @@ fn handle_request(
             let caller_project = headers.get("x-project-id").cloned().unwrap_or_default();
 
             let st = state.lock().unwrap();
+            if let Some(probe_id) = headers.get("x-hanzo-eval-probe") {
+                if !is_admin {
+                    return ("403 Forbidden", vec![], json!({"error": "probe requires evaluator authority"}));
+                }
+                return match st.probes_by_tenant.get(&(caller_org, caller_project, probe_id.clone())) {
+                    Some(slot) => delta_reply(slot),
+                    None => ("403 Forbidden", vec![], json!({"error": "isolated probe missing"})),
+                };
+            }
             if requested_model.starts_with("org:") && requested_model.contains(":project:") {
                 let owner_match = st.active_by_tenant.values().find(|slot| {
                     slot.delta_sku == requested_model

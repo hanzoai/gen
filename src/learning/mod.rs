@@ -26,6 +26,7 @@
 
 pub mod compiler;
 mod eval;
+mod eval_probe;
 pub mod format;
 pub mod memory;
 pub mod policy;

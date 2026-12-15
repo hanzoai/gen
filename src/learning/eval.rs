@@ -5,6 +5,10 @@
 //! leakage on another project's namespace, and rollback restoration) is mandatory before
 //! promotion to `Qualified`.
 
+#[cfg(test)]
+#[path = "eval_probe_tests.rs"]
+mod probe_tests;
+
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use serde_json::json;
@@ -565,8 +569,8 @@ impl WeightsManager {
         &self,
         client: &EngineMemoryClient,
         identity: &EngineLearningIdentity,
-        scope: &WeightScope,
-        manifest: &WeightsManifest,
+        _scope: &WeightScope,
+        _manifest: &WeightsManifest,
         ver_dir: &std::path::Path,
         record: &RevisionRecord,
         probes: &[EvalProbe],
@@ -576,15 +580,6 @@ impl WeightsManager {
         let org_id = self.resolved_org_for(record);
         let kind = record.effective_artifact_kind();
         let expected_delta_sha = record.resolved_delta_sha256().map(String::from);
-
-        let prior_active_rev = identity
-            .active_projects
-            .iter()
-            .find(|p| {
-                p.project_id == record.project_id
-                    && p.org_id.as_deref().unwrap_or("local") == org_id
-            })
-            .map(|p| p.revision.clone());
 
         // (a1) Pre-activation answers on Project A `(x-org-id, x-project-id)`.
         let mut baseline_hits = 0usize;
@@ -608,10 +603,11 @@ impl WeightsManager {
 
         // Activate candidate revision via `POST /v1/learning/activate` (ZERO `/v1/memory/banks/mount`!).
         let req = self.build_activate_request(ver_dir, record, "eval_probe")?;
-        let activated = client
-            .activate_learning(&req)
-            .await
-            .context("activating candidate revision via POST /v1/learning/activate")?;
+        let probe_id = req
+            .eval_probe_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("missing caller-owned eval_probe_id"))?;
+        let activated = client.activate_learning_probe(&req).await?;
         let active_delta_sku = activated.delta_sku.clone();
 
         // (a2) Adapted generated answers + exact `x-hanzo-delta-sha256` verification + isolation.
@@ -620,10 +616,11 @@ impl WeightsManager {
             let mut digest_mismatches = 0usize;
             for probe in probes {
                 let reply = client
-                    .chat_completion_scoped(
+                    .chat_completion_eval_probe(
                         &record.model,
                         Some(&org_id),
-                        Some(&record.project_id),
+                        &record.project_id,
+                        probe_id,
                         &probe.prompt,
                     )
                     .await
@@ -689,28 +686,22 @@ impl WeightsManager {
         }
         .await;
 
-        // (c) ALWAYS deactivate candidate (and restore prior active rev if one was live).
+        // (c) Remove ONLY the isolated candidate, even when evaluation failed.
+        // Production was never replaced; restoring an earlier snapshot here would
+        // overwrite a concurrent legitimate promotion.
         let deact = client
-            .deactivate_learning(Some(&org_id), &record.project_id, Some(&record.model))
-            .await;
-        let mut restored_prior = false;
-        if let Some(prev_rev) = prior_active_rev.as_deref() {
-            if let Some(prev_rec) = manifest.find_rev(prev_rev) {
-                if let Ok(prev_dir) = self.version_dir(scope, prev_rev) {
-                    if let Ok(prev_req) = self.build_activate_request(&prev_dir, prev_rec, "activate")
-                    {
-                        restored_prior = client.activate_learning(&prev_req).await.is_ok();
-                    }
-                }
-            }
-        }
+            .deactivate_learning_probe(
+                Some(&org_id),
+                &record.project_id,
+                Some(&record.model),
+                probe_id,
+            )
+            .await
+            .with_context(|| format!("isolated probe `{probe_id}` cleanup failed"))?;
 
         let (mounted_rate, digest_mismatches, leaked, direct_sku_blocked) = eval_res?;
-        let unmounted_ok = match &deact {
-            Ok(d) => !kind.has_delta() || d.unmounted_delta,
-            Err(_) => false,
-        };
-        let rollback_restored = if unmounted_ok && (prior_active_rev.is_none() || restored_prior) {
+        let unmounted_ok = !kind.has_delta() || deact.unmounted_delta;
+        let rollback_restored = if unmounted_ok {
             let mut restored_ok = true;
             for (probe, base_ans) in probes.iter().zip(baseline_answers.iter()) {
                 let after = client
@@ -721,13 +712,6 @@ impl WeightsManager {
                         &probe.prompt,
                     )
                     .await?;
-                if prior_active_rev.is_none()
-                    && expected_delta_sha.is_some()
-                    && after.delta_sha256 == expected_delta_sha
-                {
-                    restored_ok = false;
-                    break;
-                }
                 let base_matched = answer_matches_expected(base_ans, &probe.expected_contains);
                 let after_matched =
                     answer_matches_expected(&after.content, &probe.expected_contains);
