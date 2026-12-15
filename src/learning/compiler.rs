@@ -605,11 +605,21 @@ impl EngineMemoryClient {
             .or_else(|| std::env::var("HANZO_GATEWAY_SHARED_SECRET").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let authorized_projects = std::env::var("HANZO_AUTHORIZED_PROJECTS")
+            .ok()
+            .or_else(|| std::env::var("ENGINE_AUTHORIZED_PROJECTS").ok())
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             admin_token,
             gateway_secret,
-            authorized_projects: Vec::new(),
+            authorized_projects,
             http,
         })
     }
@@ -680,6 +690,8 @@ impl EngineMemoryClient {
         }
         if let Some(gw) = self.gateway_secret.as_deref() {
             req = req.header("x-hanzo-gateway-auth", gw);
+        }
+        if self.gateway_secret.is_some() || (with_admin_auth && self.admin_token.is_some()) {
             if !self.authorized_projects.is_empty() {
                 req = req.header(
                     "x-hanzo-authorized-projects",
