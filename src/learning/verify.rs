@@ -260,9 +260,15 @@ pub fn verify_compressed_delta_safetensors(
         }
     }
 
-    let found: Vec<String> = modules.into_iter().collect();
+    let found: Vec<String> = modules
+        .into_iter()
+        .map(|m| m.strip_suffix(".delta").unwrap_or(&m).to_string())
+        .collect();
     if !expected_manifest.is_empty() {
-        let expected_set: BTreeSet<&str> = expected_manifest.iter().map(String::as_str).collect();
+        let expected_set: BTreeSet<&str> = expected_manifest
+            .iter()
+            .map(|s| s.strip_suffix(".delta").unwrap_or(s.as_str()))
+            .collect();
         let found_set: BTreeSet<&str> = found.iter().map(String::as_str).collect();
         if expected_set != found_set {
             bail!(
