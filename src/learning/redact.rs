@@ -22,6 +22,8 @@ pub enum LearningError {
     UntrustedFactPromotion { provenance: String },
     /// Promotion blocked by `require_eval = true` (eval missing or failed).
     EvalRequired { rev: String, reason: String },
+    /// Attempted to promote or activate a Pending or Failed revision that has no compiled weights.
+    PendingRevision { rev: String, reason: String },
     /// Artifact checksum or format integrity verification failed.
     IntegrityViolation { rev: String, detail: String },
     /// Weights directory exceeded configured `budget.max_weights_mb`.
@@ -47,6 +49,10 @@ impl fmt::Display for LearningError {
             LearningError::EvalRequired { rev, reason } => write!(
                 f,
                 "promotion blocked for revision {rev}: {reason} (require_eval = true)"
+            ),
+            LearningError::PendingRevision { rev, reason } => write!(
+                f,
+                "refusing to promote pending/uncompiled revision {rev}: {reason}"
             ),
             LearningError::IntegrityViolation { rev, detail } => {
                 write!(f, "integrity violation in revision {rev}: {detail}")

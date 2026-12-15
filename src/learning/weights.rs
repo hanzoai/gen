@@ -1,38 +1,48 @@
-//! Atomic `.hanzo/weights/` lifecycle: compile, eval, promote, history, rollback,
-//! provenance binding, and per-agent scope isolation.
+//! Atomic `.hanzo/weights/` lifecycle: async real-compiler bridge, Engine generated-answer
+//! evaluation, verified promotion + Engine activation, byte-exact rollback, provenance binding,
+//! and strict project / per-agent scope isolation.
+//!
+//! Lifecycle states: `Pending | Compiling | Compiled | Evaluated | Qualified | Failed | Invalid`.
+//! Zero fake weights or synthetic model-name hashes are ever fabricated.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
-use serde_json::json;
 
+pub use super::compiler::{
+    resolve_compiler_binary, resolve_engine_admin_token, resolve_engine_url, CompilationPack,
+    CompilerEvalHarnessReceipt, CompilerReceipt, EngineMemoryBankMutationResponse,
+    EngineMemoryBanksStatus, EngineMemoryClient, EngineMountedBankSummary, ResolvedCompiler,
+    COMPILER_BIN_ENV, ENGINE_URL_ENV,
+};
 pub use super::format::{
-    dir_disk_usage, encode_safetensors, verify_revision_checksums, verify_safetensors,
-    ArtifactChecksums, CompileOptions, EvalCheck, EvalReceipt, HistoryReport, LearningStatus,
-    LifecycleEvent, RevisionRecord, WeightsManifest, DEFAULT_EVAL_THRESHOLD, HMEM_MAGIC,
-    KNOWLEDGE_SAFETENSORS_FILE, MANIFEST_SCHEMA_VERSION, MANIFEST_TOML_FILE, PROJECT_HMEM_FILE,
-    REVISION_TOML_FILE, SKILLS_SAFETENSORS_FILE,
+    dir_disk_usage, is_synthetic_model_digest, is_valid_sha256_hex, render_checksums_sha256,
+    sha256_bytes, verify_compressed_delta_safetensors, verify_engine_hmem_file,
+    verify_real_identity_digests, verify_revision_checksums, ArtifactChecksums, CompileOptions,
+    EngineHmemHeader, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt, HistoryReport,
+    LearningStatus, LifecycleEvent, PromoteOptions, RevisionRecord, RevisionStatus,
+    RollbackOptions, RollbackResult, WeightsManifest, CHECKSUMS_SHA256_FILE, COMPILER_RECEIPT_FILE,
+    DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, EVAL_PROBES_REL, EVAL_RECEIPT_FILE,
+    HMEM_FORMAT_VERSION, HMEM_MAGIC, MANIFEST_SCHEMA_VERSION, MANIFEST_TOML_FILE,
+    PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
 use super::format::{
-    atomic_switch_current, canonical_digest, capture_git_rev, decode_hmem,
-    derive_projection_weights, encode_hmem, list_agent_scopes, sha256_bytes, validate_rev_name,
-    HmemPayload,
+    atomic_switch_current, capture_git_rev, list_agent_scopes, remove_current_pointer,
+    validate_rev_name,
 };
 use super::memory::{ExperienceEvent, MemoryFact, MemoryStore};
 use super::policy::{
-    atomic_write, compute_project_id, ensure_hanzo_gitignore, is_hanzo_gitignored, LearningPolicy,
-    WeightScope,
+    atomic_write, compute_project_id, compute_scope_namespace, ensure_hanzo_gitignore,
+    is_hanzo_gitignored, LearningPolicy, WeightScope,
 };
-use super::redact::{contains_secret, detect_policy_mutation, LearningError};
+use super::redact::{contains_secret, LearningError};
 
 /// Manages `.hanzo/weights/` and `.hanzo/weights/agents/<role>/` atomic lifecycle.
 #[derive(Debug, Clone)]
 pub struct WeightsManager {
-    project_root: PathBuf,
-    policy: LearningPolicy,
+    pub(super) project_root: PathBuf,
+    pub(super) policy: LearningPolicy,
     memory: MemoryStore,
 }
 
@@ -96,17 +106,27 @@ impl WeightsManager {
         Ok(manifest)
     }
 
-    fn save_manifest(&self, scope: &WeightScope, manifest: &WeightsManifest) -> Result<()> {
+    pub(super) fn save_manifest(
+        &self,
+        scope: &WeightScope,
+        manifest: &WeightsManifest,
+    ) -> Result<()> {
         let path = self.manifest_path(scope)?;
         let rendered = toml::to_string_pretty(manifest).context("serializing manifest.toml")?;
         atomic_write(&path, rendered.as_bytes())
     }
 
-    /// Compile verified working memory and experiences for `opts.scope` into a new
-    /// immutable snapshot under `versions/<rev>/`.
+    /// Compile verified working memory and experiences for `opts.scope` via a real local
+    /// semantic compiler binary.
     ///
-    /// Does NOT touch `current/` — promotion happens exclusively through [`Self::promote`]
-    /// after verification passes (when `require_eval = true`).
+    /// - When NO real compiler binary is configured or available, records a clearly marked
+    ///   [`RevisionStatus::Pending`] revision (`pending_reason = Some("compiler_unavailable")`)
+    ///   and writes **ZERO** `.safetensors` or `.hmem` files.
+    /// - When a real compiler IS available, records [`RevisionStatus::Compiling`] while the
+    ///   async compilation runs (keeping any active `Qualified` revision live and untouched),
+    ///   then verifies every returned tensor, digest, and real base/tokenizer identity before
+    ///   atomically committing `versions/<rev>/` (`delta.safetensors`, optional `project.hmem`,
+    ///   `compiler_receipt.json`, `checksums.sha256`, `revision.toml`) as [`RevisionStatus::Compiled`].
     pub async fn compile(&self, opts: CompileOptions) -> Result<RevisionRecord> {
         let base_dir = self.base_weights_dir()?;
         let store_dir = self.store_dir(&opts.scope)?;
@@ -159,16 +179,8 @@ impl WeightsManager {
 
         let mut manifest = self.load_manifest(&opts.scope)?;
         let project_id = compute_project_id(&self.project_root);
+        let namespace = compute_scope_namespace(&project_id, &opts.scope);
         let git_rev = capture_git_rev(&self.project_root);
-        let base_model_sha256 = opts
-            .base_model_sha256
-            .or_else(|| std::env::var("HANZO_ZEN7_BASE_SHA256").ok().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| canonical_digest("base-model", &self.policy.model));
-        let tokenizer_sha256 = opts
-            .tokenizer_sha256
-            .or_else(|| std::env::var("HANZO_ZEN7_TOKENIZER_SHA256").ok().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| canonical_digest("tokenizer", &self.policy.model));
-
         let evidence_ids: Vec<String> = facts
             .iter()
             .map(|f| f.id.clone())
@@ -189,126 +201,177 @@ impl WeightsManager {
         );
         let rev = format!("rev-{next_num:04}-{}", &rev_seed[..8]);
 
-        let engine_url = opts
-            .engine_url
-            .or_else(|| std::env::var("HANZO_ENGINE_URL").ok().filter(|s| !s.trim().is_empty()));
-        let compiler = match engine_url.as_deref() {
-            Some(url) => {
-                self.policy.ensure_endpoint_allowed(url)?;
-                match self
-                    .try_engine_compile(url, &project_id, &opts.scope, &rev, &facts, &experiences)
-                    .await
-                {
-                    Ok(true) => format!("hanzo-engine:{}/v1/memory/banks", url.trim_end_matches('/')),
-                    Ok(false) | Err(_) => "offline-staging".to_string(),
-                }
-            }
-            None => "offline-staging".to_string(),
+        ensure_hanzo_gitignore(&self.project_root)?;
+
+        // Resolve real local semantic compiler — NEVER fabricate fake weights if absent!
+        let Some(resolved) =
+            resolve_compiler_binary(opts.compiler_bin.as_deref(), &self.policy)
+        else {
+            let pending_record = RevisionRecord {
+                rev: rev.clone(),
+                status: RevisionStatus::Pending,
+                pending_reason: Some("compiler_unavailable".to_string()),
+                created_at: created_at.clone(),
+                model: self.policy.model.clone(),
+                base_model_sha256: None,
+                tokenizer_sha256: None,
+                content_sha256: None,
+                project_id,
+                namespace,
+                git_rev,
+                scope: opts.scope.clone(),
+                compiler: "unavailable".to_string(),
+                evidence_ids,
+                fact_count: facts.len(),
+                experience_count: experiences.len(),
+                artifacts: None,
+                eval_receipt: None,
+                parent_rev: manifest.active_rev.clone(),
+                promoted: false,
+                engine_mvcc_rev: None,
+                engine_bank_id: None,
+            };
+            manifest.revisions.push(pending_record.clone());
+            manifest.events.push(LifecycleEvent {
+                timestamp: created_at,
+                action: "compile_pending".to_string(),
+                rev,
+                from_rev: pending_record.parent_rev.clone(),
+                detail: format!(
+                    "staged {} facts and {} experiences as Pending (compiler_unavailable; 0 weight files written)",
+                    pending_record.fact_count, pending_record.experience_count
+                ),
+            });
+            self.save_manifest(&opts.scope, &manifest)?;
+            return Ok(pending_record);
         };
 
-        let hmem_payload = HmemPayload {
-            version: 1,
+        // Record explicit `Compiling` state BEFORE invoking the async compiler so any active
+        // `Qualified` revision in `current/` continues serving uninterrupted.
+        let compiling_record = RevisionRecord {
+            rev: rev.clone(),
+            status: RevisionStatus::Compiling,
+            pending_reason: None,
+            created_at: created_at.clone(),
             model: self.policy.model.clone(),
+            base_model_sha256: None,
+            tokenizer_sha256: None,
+            content_sha256: None,
             project_id: project_id.clone(),
-            scope: opts.scope.clone(),
-            revision: rev.clone(),
+            namespace: namespace.clone(),
             git_rev: git_rev.clone(),
-            base_model_sha256: base_model_sha256.clone(),
-            tokenizer_sha256: tokenizer_sha256.clone(),
-            memory_engram: self.policy.memory.engram,
-            memory_compressed_deltas: self.policy.memory.compressed_deltas,
-            memory_lora: self.policy.memory.lora,
+            scope: opts.scope.clone(),
+            compiler: resolved.label.clone(),
             evidence_ids: evidence_ids.clone(),
-            facts: facts.clone(),
-            experiences: experiences.clone(),
+            fact_count: facts.len(),
+            experience_count: experiences.len(),
+            artifacts: None,
+            eval_receipt: None,
+            parent_rev: manifest.active_rev.clone(),
+            promoted: false,
+            engine_mvcc_rev: None,
+            engine_bank_id: None,
         };
-        let hmem_bytes = encode_hmem(&hmem_payload)?;
+        manifest.revisions.push(compiling_record);
+        manifest.events.push(LifecycleEvent {
+            timestamp: created_at.clone(),
+            action: "compiling".to_string(),
+            rev: rev.clone(),
+            from_rev: manifest.active_rev.clone(),
+            detail: format!("invoking real compiler `{}`", resolved.label),
+        });
+        self.save_manifest(&opts.scope, &manifest)?;
 
-        let mut knowledge_meta = BTreeMap::new();
-        knowledge_meta.insert("format".to_string(), "hanzo-engram-delta".to_string());
-        knowledge_meta.insert("model".to_string(), self.policy.model.clone());
-        knowledge_meta.insert("project_id".to_string(), project_id.clone());
-        knowledge_meta.insert("revision".to_string(), rev.clone());
-        knowledge_meta.insert("scope".to_string(), opts.scope.as_canonical());
-        knowledge_meta.insert("base_model_sha256".to_string(), base_model_sha256.clone());
-        knowledge_meta.insert("tokenizer_sha256".to_string(), tokenizer_sha256.clone());
-        knowledge_meta.insert("git_rev".to_string(), git_rev.clone());
-        knowledge_meta.insert("evidence_count".to_string(), evidence_ids.len().to_string());
-        let knowledge_bytes = encode_safetensors(
-            "engram.project_memory",
-            &derive_projection_weights(&rev_seed, "knowledge", facts.len().max(1) * 16),
-            knowledge_meta,
-        )?;
+        let pack = CompilationPack {
+            pack_version: 1,
+            project_id,
+            namespace,
+            scope: opts.scope.clone(),
+            model: self.policy.model.clone(),
+            revision: rev.clone(),
+            git_rev,
+            memory_policy: self.policy.memory.clone(),
+            evidence_ids,
+            facts,
+            experiences,
+        };
 
-        let mut skills_meta = BTreeMap::new();
-        skills_meta.insert("format".to_string(), "hanzo-skill-adapter".to_string());
-        skills_meta.insert("model".to_string(), self.policy.model.clone());
-        skills_meta.insert("project_id".to_string(), project_id.clone());
-        skills_meta.insert("revision".to_string(), rev.clone());
-        skills_meta.insert("scope".to_string(), opts.scope.as_canonical());
-        skills_meta.insert("base_model_sha256".to_string(), base_model_sha256.clone());
-        skills_meta.insert("lora_enabled".to_string(), self.policy.memory.lora.to_string());
-        skills_meta.insert(
-            "compressed_deltas".to_string(),
-            self.policy.memory.compressed_deltas.to_string(),
-        );
-        let skills_bytes = encode_safetensors(
-            "skills.delta_adapter",
-            &derive_projection_weights(&rev_seed, "skills", experiences.len().max(1) * 16),
-            skills_meta,
-        )?;
+        let bundle = match super::compiler::invoke_local_compiler(&resolved, &self.policy, &pack).await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                let err_msg = format!("{err:#}");
+                let failed_status = if err_msg.contains("invalid artifact:") {
+                    RevisionStatus::Invalid
+                } else {
+                    RevisionStatus::Failed
+                };
+                if let Some(entry) = manifest.find_rev_mut(&rev) {
+                    entry.status = failed_status;
+                    entry.pending_reason = Some(err_msg.clone());
+                }
+                manifest.events.push(LifecycleEvent {
+                    timestamp: Utc::now().to_rfc3339(),
+                    action: format!("compile_{}", failed_status.as_str()),
+                    rev: rev.clone(),
+                    from_rev: manifest.active_rev.clone(),
+                    detail: err_msg,
+                });
+                let _ = self.save_manifest(&opts.scope, &manifest);
+                return Err(err);
+            }
+        };
 
-        let total_bytes =
-            (hmem_bytes.len() + knowledge_bytes.len() + skills_bytes.len()) as u64;
-        if limit_bytes > 0 && current_bytes.saturating_add(total_bytes) > limit_bytes {
+        if limit_bytes > 0 && current_bytes.saturating_add(bundle.checksums.total_bytes) > limit_bytes
+        {
+            if let Some(entry) = manifest.find_rev_mut(&rev) {
+                entry.status = RevisionStatus::Failed;
+                entry.pending_reason = Some("weights_budget_exceeded".to_string());
+            }
+            let _ = self.save_manifest(&opts.scope, &manifest);
             return Err(LearningError::BudgetExceeded {
-                current_bytes: current_bytes.saturating_add(total_bytes),
+                current_bytes: current_bytes.saturating_add(bundle.checksums.total_bytes),
                 limit_bytes,
             }
             .into());
         }
 
-        let artifacts = ArtifactChecksums {
-            project_hmem_sha256: sha256_bytes(&hmem_bytes),
-            knowledge_safetensors_sha256: sha256_bytes(&knowledge_bytes),
-            skills_safetensors_sha256: sha256_bytes(&skills_bytes),
-            total_bytes,
+        // Build final verified `Compiled` record.
+        let compiled_record = {
+            let entry = manifest
+                .find_rev_mut(&rev)
+                .ok_or_else(|| anyhow!("missing compiling revision `{rev}` in manifest"))?;
+            entry.status = RevisionStatus::Compiled;
+            entry.pending_reason = None;
+            entry.compiler = bundle.receipt.compiler_id.clone();
+            entry.base_model_sha256 = Some(bundle.receipt.base_model_sha256.clone());
+            entry.tokenizer_sha256 = Some(bundle.receipt.tokenizer_sha256.clone());
+            entry.content_sha256 = Some(bundle.receipt.content_sha256.clone());
+            entry.artifacts = Some(bundle.checksums.clone());
+            entry.engine_bank_id = bundle.bank_id.clone();
+            entry.clone()
         };
 
-        let record = RevisionRecord {
-            rev: rev.clone(),
-            created_at: created_at.clone(),
-            model: self.policy.model.clone(),
-            base_model_sha256,
-            tokenizer_sha256,
-            project_id,
-            git_rev,
-            scope: opts.scope.clone(),
-            compiler,
-            evidence_ids,
-            fact_count: facts.len(),
-            experience_count: experiences.len(),
-            artifacts,
-            eval_receipt: None,
-            parent_rev: manifest.active_rev.clone(),
-            promoted: false,
-        };
-
-        ensure_hanzo_gitignore(&self.project_root)?;
         std::fs::create_dir_all(&versions_dir)
             .with_context(|| format!("creating {}", versions_dir.display()))?;
-
         let nonce: u64 = rand::random();
         let staging_dir = versions_dir.join(format!(".staging.{rev}.{nonce:016x}"));
         std::fs::create_dir_all(&staging_dir)
             .with_context(|| format!("creating {}", staging_dir.display()))?;
 
         let write_result = (|| -> Result<()> {
-            std::fs::write(staging_dir.join(PROJECT_HMEM_FILE), &hmem_bytes)?;
-            std::fs::write(staging_dir.join(KNOWLEDGE_SAFETENSORS_FILE), &knowledge_bytes)?;
-            std::fs::write(staging_dir.join(SKILLS_SAFETENSORS_FILE), &skills_bytes)?;
+            std::fs::write(
+                staging_dir.join(DELTA_SAFETENSORS_FILE),
+                &bundle.compressed_delta_bytes,
+            )?;
+            if let Some(hmem_bytes) = &bundle.project_hmem_bytes {
+                std::fs::write(staging_dir.join(PROJECT_HMEM_FILE), hmem_bytes)?;
+            }
+            std::fs::write(staging_dir.join(COMPILER_RECEIPT_FILE), &bundle.receipt_bytes)?;
+            let checksums_txt = render_checksums_sha256(&bundle.checksums);
+            std::fs::write(staging_dir.join(CHECKSUMS_SHA256_FILE), checksums_txt)?;
             let rev_toml =
-                toml::to_string_pretty(&record).context("serializing revision.toml")?;
+                toml::to_string_pretty(&compiled_record).context("serializing revision.toml")?;
             std::fs::write(staging_dir.join(REVISION_TOML_FILE), rev_toml)?;
             Ok(())
         })();
@@ -327,289 +390,164 @@ impl WeightsManager {
             )
         })?;
 
-        manifest.revisions.push(record.clone());
         manifest.events.push(LifecycleEvent {
-            timestamp: created_at,
+            timestamp: Utc::now().to_rfc3339(),
             action: "compile".to_string(),
             rev: rev.clone(),
-            from_rev: record.parent_rev.clone(),
+            from_rev: compiled_record.parent_rev.clone(),
             detail: format!(
-                "compiled {} facts and {} experiences via {}",
-                record.fact_count, record.experience_count, record.compiler
+                "compiled {} facts and {} experiences via {} ({} tensors, encoding={})",
+                compiled_record.fact_count,
+                compiled_record.experience_count,
+                compiled_record.compiler,
+                bundle.checksums.trainable_variable_manifest.len(),
+                bundle.checksums.encoding
             ),
         });
         self.save_manifest(&opts.scope, &manifest)?;
-        Ok(record)
+        Ok(compiled_record)
     }
 
-    /// Evaluate a compiled revision (defaults to the most recent revision in `scope`)
-    /// and record a cryptographic [`EvalReceipt`] gating promotion.
-    pub fn eval(&self, rev: Option<&str>, scope: &WeightScope) -> Result<EvalReceipt> {
-        let mut manifest = self.load_manifest(scope)?;
-        let target_rev = match rev {
-            Some(r) => r.to_string(),
-            None => manifest
-                .revisions
-                .last()
-                .map(|r| r.rev.clone())
-                .ok_or_else(|| anyhow!("no compiled revisions found for scope `{scope}`"))?,
-        };
-        let record = manifest
-            .find_rev(&target_rev)
-            .cloned()
-            .ok_or_else(|| anyhow!("revision `{target_rev}` not found for scope `{scope}`"))?;
-        let ver_dir = self.version_dir(scope, &target_rev)?;
-
-        let mut checks = Vec::new();
-
-        // 1. SHA-256 artifact integrity.
-        checks.push(match verify_revision_checksums(&ver_dir, &record) {
-            Ok(()) => EvalCheck {
-                name: "checksum_integrity".to_string(),
-                passed: true,
-                score: 1.0,
-                detail: "SHA-256 verified for project.hmem, knowledge.safetensors, skills.safetensors"
-                    .to_string(),
-            },
-            Err(e) => EvalCheck {
-                name: "checksum_integrity".to_string(),
-                passed: false,
-                score: 0.0,
-                detail: format!("{e}"),
-            },
-        });
-
-        // 2. Safetensors framing + Zen 7 metadata binding.
-        let st_check = (|| -> Result<()> {
-            verify_safetensors(&ver_dir.join(KNOWLEDGE_SAFETENSORS_FILE), &record.model)?;
-            verify_safetensors(&ver_dir.join(SKILLS_SAFETENSORS_FILE), &record.model)?;
-            Ok(())
-        })();
-        checks.push(match st_check {
-            Ok(()) => EvalCheck {
-                name: "safetensors_format".to_string(),
-                passed: true,
-                score: 1.0,
-                detail: format!("valid Safetensors framing bound to model `{}`", record.model),
-            },
-            Err(e) => EvalCheck {
-                name: "safetensors_format".to_string(),
-                passed: false,
-                score: 0.0,
-                detail: format!("{e}"),
-            },
-        });
-
-        // 3. `.hmem` decode & secret hygiene.
-        let decoded_hmem = decode_hmem(&ver_dir.join(PROJECT_HMEM_FILE));
-        let hygiene = match &decoded_hmem {
-            Ok(payload) => {
-                let leaked = payload.facts.iter().any(|f| contains_secret(&f.text))
-                    || payload.experiences.iter().any(|e| {
-                        contains_secret(&e.summary)
-                            || e.command.as_deref().is_some_and(contains_secret)
-                    });
-                if leaked {
-                    Err(anyhow!("secret pattern detected inside project.hmem"))
-                } else {
-                    Ok(())
-                }
-            }
-            Err(e) => Err(anyhow!("corrupt project.hmem: {e}")),
-        };
-        checks.push(match hygiene {
-            Ok(()) => EvalCheck {
-                name: "secret_hygiene".to_string(),
-                passed: true,
-                score: 1.0,
-                detail: "zero secret patterns detected in compiled memory bank".to_string(),
-            },
-            Err(e) => EvalCheck {
-                name: "secret_hygiene".to_string(),
-                passed: false,
-                score: 0.0,
-                detail: format!("{e}"),
-            },
-        });
-
-        // 4. Provenance binding & untrusted tool-output policy isolation.
-        let prov_ok = record.base_model_sha256.len() == 64
-            && record.tokenizer_sha256.len() == 64
-            && !record.project_id.is_empty()
-            && !record.evidence_ids.is_empty()
-            && decoded_hmem.as_ref().is_ok_and(|p| {
-                p.facts
-                    .iter()
-                    .all(|f| f.verified && f.provenance.is_verified())
-                    && p.experiences.iter().all(|e| {
-                        e.verified
-                            && (!e.provenance.is_untrusted()
-                                || detect_policy_mutation(&e.summary).is_none())
-                    })
-            });
-        checks.push(EvalCheck {
-            name: "provenance_binding".to_string(),
-            passed: prov_ok,
-            score: if prov_ok { 1.0 } else { 0.0 },
-            detail: if prov_ok {
-                format!(
-                    "bound to base_model={}.. tokenizer={}.. ({} evidence items)",
-                    &record.base_model_sha256[..12],
-                    &record.tokenizer_sha256[..12],
-                    record.evidence_ids.len()
-                )
-            } else {
-                "missing provenance digests or unverified evidence in revision".to_string()
-            },
-        });
-
-        // 5. Working memory recall coverage against verified facts in scope.
-        let (expected_facts, _) = self.collect_scoped_evidence(scope)?;
-        let recall_score = match &decoded_hmem {
-            Ok(payload) => {
-                if expected_facts.is_empty() {
-                    if payload.evidence_ids.is_empty() { 0.0 } else { 1.0 }
-                } else {
-                    let compiled_ids: std::collections::HashSet<&str> =
-                        payload.facts.iter().map(|f| f.id.as_str()).collect();
-                    let matched = expected_facts
-                        .iter()
-                        .filter(|f| compiled_ids.contains(f.id.as_str()))
-                        .count();
-                    matched as f64 / expected_facts.len() as f64
-                }
-            }
-            Err(_) => 0.0,
-        };
-        checks.push(EvalCheck {
-            name: "working_memory_recall".to_string(),
-            passed: recall_score >= DEFAULT_EVAL_THRESHOLD,
-            score: recall_score,
-            detail: format!("recall ratio {:.2}%", recall_score * 100.0),
-        });
-
-        // 6. Disk budget compliance.
-        let base_dir = self.base_weights_dir()?;
-        let disk_bytes = dir_disk_usage(&base_dir);
-        let limit_bytes = self.policy.max_weights_bytes();
-        let budget_ok = limit_bytes == 0 || disk_bytes <= limit_bytes;
-        checks.push(EvalCheck {
-            name: "budget_compliance".to_string(),
-            passed: budget_ok,
-            score: if budget_ok { 1.0 } else { 0.0 },
-            detail: format!("{} bytes used / {} bytes budget", disk_bytes, limit_bytes),
-        });
-
-        let all_passed = checks.iter().all(|c| c.passed);
-        let score = checks.iter().map(|c| c.score).sum::<f64>() / checks.len() as f64;
-        let passed = all_passed && score >= DEFAULT_EVAL_THRESHOLD;
-        let evaluated_at = Utc::now().to_rfc3339();
-        let passed_count = checks.iter().filter(|c| c.passed).count();
-        let summary = format!(
-            "{} ({passed_count}/{} checks passed, score {:.2})",
-            if passed { "PASS" } else { "FAIL" },
-            checks.len(),
-            score
-        );
-
-        let receipt_seed = serde_json::to_string(&json!({
-            "rev": target_rev,
-            "evaluated_at": evaluated_at,
-            "passed": passed,
-            "score": score,
-            "checks": checks,
-            "artifacts": record.artifacts,
-        }))
-        .unwrap_or_default();
-        let receipt = EvalReceipt {
-            rev: target_rev.clone(),
-            evaluated_at: evaluated_at.clone(),
-            passed,
-            score,
-            threshold: DEFAULT_EVAL_THRESHOLD,
-            checks,
-            summary: summary.clone(),
-            receipt_sha256: sha256_bytes(receipt_seed.as_bytes()),
-        };
-
-        if let Some(entry) = manifest.find_rev_mut(&target_rev) {
-            entry.eval_receipt = Some(receipt.clone());
-            let rev_toml =
-                toml::to_string_pretty(entry).context("serializing evaluated revision.toml")?;
-            atomic_write(&ver_dir.join(REVISION_TOML_FILE), rev_toml.as_bytes())?;
-        }
-        manifest.events.push(LifecycleEvent {
-            timestamp: evaluated_at,
-            action: "eval".to_string(),
-            rev: target_rev,
-            from_rev: None,
-            detail: summary,
-        });
-        self.save_manifest(scope, &manifest)?;
-        Ok(receipt)
-    }
-
-    /// Atomically promote a compiled revision to `current/`.
+    /// Atomically promote an evaluated revision to `current/` AND confirm live Engine
+    /// activation via `POST /v1/memory/banks/mount` (`RevisionStatus::Qualified`).
     ///
-    /// Enforces `policy.require_eval = true`: refuses to promote revisions that have not
-    /// been evaluated or failed evaluation. Always verifies artifact SHA-256 checksums.
-    pub fn promote(
-        &self,
-        rev: Option<&str>,
-        scope: &WeightScope,
-        force: bool,
-    ) -> Result<RevisionRecord> {
-        let mut manifest = self.load_manifest(scope)?;
-        let target_rev = match rev {
+    /// Fail-closed invariants:
+    /// - Refuses `Pending`, `Compiling`, `Failed`, `Invalid` revisions ALWAYS (even `--force`).
+    /// - Refuses revisions lacking real verified `base_model_sha256` & `tokenizer_sha256`.
+    /// - Enforces `EvalOutcome::Passed` (generated-answer Engine eval) when `require_eval = true`.
+    /// - Confirms Engine project activation (`POST /v1/memory/banks/mount` with `x-org-id`)
+    ///   BEFORE marking the revision `Qualified` and switching `current/`.
+    pub async fn promote(&self, opts: PromoteOptions) -> Result<RevisionRecord> {
+        let mut manifest = self.load_manifest(&opts.scope)?;
+        let target_rev = match opts.rev.as_deref() {
             Some(r) => r.to_string(),
             None => manifest
                 .revisions
                 .last()
                 .map(|r| r.rev.clone())
-                .ok_or_else(|| anyhow!("no compiled revisions found for scope `{scope}`"))?,
+                .ok_or_else(|| anyhow!("no revisions found for scope `{}`", opts.scope))?,
         };
         let record = manifest
             .find_rev(&target_rev)
             .cloned()
-            .ok_or_else(|| anyhow!("revision `{target_rev}` not found for scope `{scope}`"))?;
+            .ok_or_else(|| anyhow!("revision `{target_rev}` not found for scope `{}`", opts.scope))?;
 
+        // 1. Refuse Pending / Compiling / Failed / Invalid ALWAYS (even with force=true).
+        if !record.status.has_compiled_artifacts() {
+            return Err(LearningError::PendingRevision {
+                rev: target_rev,
+                reason: format!(
+                    "status is `{}` ({})",
+                    record.status,
+                    record
+                        .pending_reason
+                        .as_deref()
+                        .unwrap_or("no compiled artifacts")
+                ),
+            }
+            .into());
+        }
+
+        // 2. Enforce verified real base-model & tokenizer digests (rejects synthetic/None).
+        verify_real_identity_digests(
+            record.base_model_sha256.as_deref(),
+            record.tokenizer_sha256.as_deref(),
+            &record.model,
+        )?;
+
+        // 3. Enforce verified EvalOutcome::Passed gating.
         if self.policy.require_eval {
             match &record.eval_receipt {
-                Some(receipt) if receipt.passed => {}
-                Some(receipt) => {
+                Some(r) if r.outcome == EvalOutcome::Passed && r.passed => {}
+                Some(r) if r.outcome == EvalOutcome::Pending => {
                     return Err(LearningError::EvalRequired {
                         rev: target_rev,
-                        reason: format!("eval failed ({})", receipt.summary),
+                        reason: format!(
+                            "generated-answer eval is pending ({}); run `hanzo weights eval --engine-url <url>` first",
+                            r.summary
+                        ),
+                    }
+                    .into());
+                }
+                Some(r) => {
+                    return Err(LearningError::EvalRequired {
+                        rev: target_rev,
+                        reason: format!("eval failed ({})", r.summary),
                     }
                     .into());
                 }
                 None => {
                     return Err(LearningError::EvalRequired {
                         rev: target_rev,
-                        reason: "revision has not been evaluated yet; run `hanzo weights eval` first"
-                            .to_string(),
+                        reason: "revision has not been evaluated yet; run `hanzo weights eval --engine-url <url>` first".to_string(),
                     }
                     .into());
                 }
             }
-        } else if !force && record.eval_receipt.as_ref().is_some_and(|r| !r.passed) {
+        } else if !opts.force
+            && !record
+                .eval_receipt
+                .as_ref()
+                .is_some_and(|r| r.outcome == EvalOutcome::Passed && r.passed)
+        {
             return Err(LearningError::EvalRequired {
                 rev: target_rev,
-                reason: "eval failed; pass `--force` only when require_eval = false".to_string(),
+                reason: "eval not passed; pass `--force` only when require_eval = false".to_string(),
             }
             .into());
         }
 
-        let ver_dir = self.version_dir(scope, &target_rev)?;
+        // 4. Verify artifact checksums, CompressedDeltaBundle structure, and .hmem namespace.
+        let ver_dir = self.version_dir(&opts.scope, &target_rev)?;
         verify_revision_checksums(&ver_dir, &record)?;
+        let expected_manifest = record
+            .artifacts
+            .as_ref()
+            .map(|a| a.trainable_variable_manifest.as_slice())
+            .unwrap_or(&[]);
+        verify_compressed_delta_safetensors(&ver_dir.join(DELTA_SAFETENSORS_FILE), expected_manifest)?;
 
-        let store_dir = self.store_dir(scope)?;
+        let hmem_path = ver_dir.join(PROJECT_HMEM_FILE);
+        if !hmem_path.is_file() {
+            bail!(
+                "cannot activate revision `{target_rev}` on Engine: missing `{PROJECT_HMEM_FILE}` in {}",
+                ver_dir.display()
+            );
+        }
+        verify_engine_hmem_file(
+            &hmem_path,
+            Some(&record.namespace),
+            self.policy.privacy.exclude_secrets,
+        )?;
+
+        // 5. Confirm live Engine project activation (`POST /v1/memory/banks/mount`) BEFORE
+        // switching `current/` and marking `Qualified`!
+        let engine_url = resolve_engine_url(opts.engine_url.as_deref(), &self.policy)
+            .ok_or_else(|| {
+                anyhow!(
+                    "cannot promote revision `{target_rev}` to Qualified without confirming Engine activation via POST /v1/memory/banks/mount — pass `--engine-url <url>` or set `HANZO_ENGINE_URL`"
+                )
+            })?;
+        let admin_token = resolve_engine_admin_token(opts.admin_token.as_deref(), &self.policy);
+        let client = EngineMemoryClient::new(&engine_url, admin_token, &self.policy)?;
+        let mount_resp = client
+            .mount_bank(&hmem_path, Some(&record.model), &record.namespace)
+            .await
+            .with_context(|| format!("activating revision `{target_rev}` on Engine"))?;
+
+        // 6. Atomically flip `current/` and persist `Qualified` state.
+        let store_dir = self.store_dir(&opts.scope)?;
         atomic_switch_current(&store_dir, &target_rev)?;
 
         let previous = manifest.active_rev.clone();
         manifest.active_rev = Some(target_rev.clone());
         if let Some(entry) = manifest.find_rev_mut(&target_rev) {
+            entry.status = RevisionStatus::Qualified;
             entry.promoted = true;
+            entry.engine_mvcc_rev = Some(mount_resp.mvcc_rev);
+            if mount_resp.bank_id.is_some() {
+                entry.engine_bank_id = mount_resp.bank_id.clone();
+            }
             let rev_toml = toml::to_string_pretty(entry).context("updating revision.toml")?;
             atomic_write(&ver_dir.join(REVISION_TOML_FILE), rev_toml.as_bytes())?;
         }
@@ -618,72 +556,176 @@ impl WeightsManager {
             action: "promote".to_string(),
             rev: target_rev.clone(),
             from_rev: previous,
-            detail: if force {
-                "promoted atomically (--force)".to_string()
-            } else {
-                "promoted atomically after verified eval".to_string()
-            },
+            detail: format!(
+                "promoted to Qualified and activated on Engine (mvcc_rev={}, namespace={})",
+                mount_resp.mvcc_rev, record.namespace
+            ),
         });
-        self.save_manifest(scope, &manifest)?;
+        self.save_manifest(&opts.scope, &manifest)?;
 
         Ok(manifest.find_rev(&target_rev).cloned().unwrap_or(record))
     }
 
-    /// Atomically roll back `current/` to a previous revision (or the specified `rev`),
-    /// restoring the previous snapshot byte-for-byte after verifying its SHA-256 checksums.
-    pub fn rollback(&self, rev: Option<&str>, scope: &WeightScope) -> Result<RevisionRecord> {
-        let mut manifest = self.load_manifest(scope)?;
+    /// Atomically roll back `current/` to a previous verified revision (or pure baseline when
+    /// no prior revision exists or `rev = Some("base" | "0")`), confirming Engine runtime
+    /// rollback/unmount via `POST /v1/memory/banks/rollback` (+ `unmount` if needed).
+    pub async fn rollback(&self, opts: RollbackOptions) -> Result<RollbackResult> {
+        let mut manifest = self.load_manifest(&opts.scope)?;
         let current_active = manifest.active_rev.clone();
+        let active_record = current_active
+            .as_deref()
+            .and_then(|r| manifest.find_rev(r))
+            .cloned();
 
-        let target_rev = match rev {
-            Some(r) => r.to_string(),
-            None => {
-                let from_events = manifest.events.iter().rev().find_map(|ev| {
-                    if ev.action == "promote" || ev.action == "rollback" {
-                        ev.from_rev
-                            .as_deref()
-                            .filter(|prev| Some(*prev) != current_active.as_deref())
-                            .map(String::from)
-                    } else {
-                        None
-                    }
-                });
-                let fallback_promoted = manifest
-                    .revisions
-                    .iter()
-                    .rev()
-                    .find(|r| r.promoted && Some(r.rev.as_str()) != current_active.as_deref())
-                    .map(|r| r.rev.clone());
+        let explicit_base = opts
+            .rev
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("base") || r == "0");
 
-                from_events.or(fallback_promoted).ok_or_else(|| {
-                    anyhow!(
-                        "no previous promoted revision available to roll back to for scope `{scope}`"
-                    )
-                })?
-            }
+        let target_rev_opt: Option<String> = if explicit_base {
+            None
+        } else if let Some(r) = opts.rev.as_deref() {
+            Some(r.to_string())
+        } else {
+            let from_events = manifest.events.iter().rev().find_map(|ev| {
+                if ev.action == "promote" || ev.action == "rollback" {
+                    ev.from_rev
+                        .as_deref()
+                        .filter(|prev| Some(*prev) != current_active.as_deref())
+                        .map(String::from)
+                } else {
+                    None
+                }
+            });
+            let fallback_promoted = manifest
+                .revisions
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.promoted
+                        && r.status.has_compiled_artifacts()
+                        && Some(r.rev.as_str()) != current_active.as_deref()
+                })
+                .map(|r| r.rev.clone());
+            from_events.or(fallback_promoted)
         };
 
-        let record = manifest
-            .find_rev(&target_rev)
-            .cloned()
-            .ok_or_else(|| anyhow!("rollback target `{target_rev}` not found for scope `{scope}`"))?;
+        let store_dir = self.store_dir(&opts.scope)?;
+        let project_id = compute_project_id(&self.project_root);
+        let namespace = compute_scope_namespace(&project_id, &opts.scope);
 
-        let ver_dir = self.version_dir(scope, &target_rev)?;
-        verify_revision_checksums(&ver_dir, &record)?;
+        let engine_url = resolve_engine_url(opts.engine_url.as_deref(), &self.policy);
+        let admin_token = resolve_engine_admin_token(opts.admin_token.as_deref(), &self.policy);
 
-        let store_dir = self.store_dir(scope)?;
-        atomic_switch_current(&store_dir, &target_rev)?;
+        match target_rev_opt {
+            Some(target_rev) => {
+                let record = manifest
+                    .find_rev(&target_rev)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "rollback target `{target_rev}` not found for scope `{}`",
+                            opts.scope
+                        )
+                    })?;
+                verify_revision_checksums(&self.version_dir(&opts.scope, &target_rev)?, &record)?;
+                verify_real_identity_digests(
+                    record.base_model_sha256.as_deref(),
+                    record.tokenizer_sha256.as_deref(),
+                    &record.model,
+                )?;
 
-        manifest.active_rev = Some(target_rev.clone());
-        manifest.events.push(LifecycleEvent {
-            timestamp: Utc::now().to_rfc3339(),
-            action: "rollback".to_string(),
-            rev: target_rev,
-            from_rev: current_active,
-            detail: "rolled back atomically; checksums verified".to_string(),
-        });
-        self.save_manifest(scope, &manifest)?;
-        Ok(record)
+                let target_mvcc = record.engine_mvcc_rev.unwrap_or(0);
+                let mut confirmed_mvcc = None;
+                if let Some(url) = engine_url.as_deref() {
+                    let client = EngineMemoryClient::new(url, admin_token, &self.policy)?;
+                    let rb = client
+                        .rollback_banks(target_mvcc, Some(&record.model), &record.namespace)
+                        .await
+                        .with_context(|| {
+                            format!("rolling back Engine to mvcc_rev={target_mvcc} for `{target_rev}`")
+                        })?;
+                    confirmed_mvcc = Some(rb.mvcc_rev);
+                } else if active_record.as_ref().is_some_and(|r| r.engine_mvcc_rev.is_some()) {
+                    bail!(
+                        "cannot roll back Engine-activated revision without `--engine-url` or `HANZO_ENGINE_URL` to confirm POST /v1/memory/banks/rollback"
+                    );
+                }
+
+                atomic_switch_current(&store_dir, &target_rev)?;
+                manifest.active_rev = Some(target_rev.clone());
+                manifest.events.push(LifecycleEvent {
+                    timestamp: Utc::now().to_rfc3339(),
+                    action: "rollback".to_string(),
+                    rev: target_rev,
+                    from_rev: current_active.clone(),
+                    detail: format!(
+                        "rolled back atomically; checksums verified (engine_mvcc_rev={:?})",
+                        confirmed_mvcc
+                    ),
+                });
+                self.save_manifest(&opts.scope, &manifest)?;
+                Ok(RollbackResult {
+                    scope: opts.scope,
+                    from_rev: current_active,
+                    restored_rev: Some(record),
+                    engine_mvcc_rev: confirmed_mvcc,
+                    baseline_restored: false,
+                })
+            }
+            None => {
+                if current_active.is_none() {
+                    bail!(
+                        "no active revision available to roll back for scope `{}`",
+                        opts.scope
+                    );
+                }
+                let mut confirmed_mvcc = None;
+                if let Some(url) = engine_url.as_deref() {
+                    let client = EngineMemoryClient::new(url, admin_token, &self.policy)?;
+                    let rb = client
+                        .rollback_banks(0, Some(&self.policy.model), &namespace)
+                        .await
+                        .context("rolling back Engine to baseline (mvcc_rev=0)")?;
+                    if rb.active_banks > 0 {
+                        if let Some(bank_id) = active_record
+                            .as_ref()
+                            .and_then(|r| r.engine_bank_id.as_deref())
+                        {
+                            let _ = client
+                                .unmount_bank(bank_id, Some(&namespace), Some(&self.policy.model))
+                                .await?;
+                        }
+                    }
+                    confirmed_mvcc = Some(rb.mvcc_rev);
+                } else if active_record.as_ref().is_some_and(|r| r.engine_mvcc_rev.is_some()) {
+                    bail!(
+                        "cannot roll back Engine-activated revision to baseline without `--engine-url` or `HANZO_ENGINE_URL`"
+                    );
+                }
+
+                remove_current_pointer(&store_dir)?;
+                manifest.active_rev = None;
+                manifest.events.push(LifecycleEvent {
+                    timestamp: Utc::now().to_rfc3339(),
+                    action: "rollback".to_string(),
+                    rev: "base".to_string(),
+                    from_rev: current_active.clone(),
+                    detail: format!(
+                        "rolled back to pure baseline (engine_mvcc_rev={:?})",
+                        confirmed_mvcc
+                    ),
+                });
+                self.save_manifest(&opts.scope, &manifest)?;
+                Ok(RollbackResult {
+                    scope: opts.scope,
+                    from_rev: current_active,
+                    restored_rev: None,
+                    engine_mvcc_rev: confirmed_mvcc,
+                    baseline_restored: true,
+                })
+            }
+        }
     }
 
     /// Read revision history and lifecycle audit log for `scope`.
@@ -702,23 +744,42 @@ impl WeightsManager {
         let manifest = self.load_manifest(scope)?;
         let base_dir = self.base_weights_dir()?;
         let (facts, experiences) = self.collect_scoped_evidence(scope)?;
+        let project_id = compute_project_id(&self.project_root);
+        let namespace = compute_scope_namespace(&project_id, scope);
 
-        let active_eval_passed = manifest
+        let active_record = manifest
             .active_rev
             .as_deref()
-            .and_then(|id| manifest.find_rev(id))
+            .and_then(|id| manifest.find_rev(id));
+        let active_status = active_record.map(|r| r.status);
+        let active_eval_passed = active_record
             .and_then(|r| r.eval_receipt.as_ref())
             .map(|r| r.passed);
+        let active_eval_outcome = active_record
+            .and_then(|r| r.eval_receipt.as_ref())
+            .map(|r| r.outcome);
+        let engine_mvcc_rev = active_record.and_then(|r| r.engine_mvcc_rev);
 
         let pending_revisions = manifest
             .revisions
             .iter()
-            .filter(|r| Some(r.rev.as_str()) != manifest.active_rev.as_deref() && !r.promoted)
+            .filter(|r| matches!(r.status, RevisionStatus::Pending | RevisionStatus::Compiling))
+            .count();
+        let compiled_revisions = manifest
+            .revisions
+            .iter()
+            .filter(|r| matches!(r.status, RevisionStatus::Compiled | RevisionStatus::Evaluated))
+            .count();
+        let promoted_revisions = manifest
+            .revisions
+            .iter()
+            .filter(|r| r.status == RevisionStatus::Qualified)
             .count();
 
         Ok(LearningStatus {
             project_root: self.project_root.display().to_string(),
-            project_id: compute_project_id(&self.project_root),
+            project_id,
+            namespace,
             enabled: self.policy.enabled,
             model: self.policy.model.clone(),
             mode: self.policy.mode.as_str().to_string(),
@@ -726,9 +787,14 @@ impl WeightsManager {
             weights_dir: self.policy.weights_dir.clone(),
             gitignored: is_hanzo_gitignored(&self.project_root),
             active_rev: manifest.active_rev,
+            active_status,
             active_eval_passed,
+            active_eval_outcome,
+            engine_mvcc_rev,
             total_revisions: manifest.revisions.len(),
             pending_revisions,
+            compiled_revisions,
+            promoted_revisions,
             verified_facts: facts.len(),
             verified_experiences: experiences.len(),
             agent_scopes: list_agent_scopes(&base_dir),
@@ -743,9 +809,7 @@ impl WeightsManager {
         })
     }
 
-    /// Collect strictly verified facts and experiences for `scope` without leaking
-    /// private agent memories across scope boundaries.
-    fn collect_scoped_evidence(
+    pub(super) fn collect_scoped_evidence(
         &self,
         scope: &WeightScope,
     ) -> Result<(Vec<MemoryFact>, Vec<ExperienceEvent>)> {
@@ -773,41 +837,5 @@ impl WeightsManager {
             .collect();
 
         Ok((facts, experiences))
-    }
-
-    async fn try_engine_compile(
-        &self,
-        engine_url: &str,
-        project_id: &str,
-        scope: &WeightScope,
-        rev: &str,
-        facts: &[MemoryFact],
-        experiences: &[ExperienceEvent],
-    ) -> Result<bool> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(10))
-            .no_proxy()
-            .build()
-            .context("building local engine compiler client")?;
-
-        let endpoint = format!("{}/v1/memory/banks", engine_url.trim_end_matches('/'));
-        let body = json!({
-            "project_id": project_id,
-            "model": self.policy.model,
-            "revision": rev,
-            "scope": scope.as_canonical(),
-            "memory": {
-                "engram": self.policy.memory.engram,
-                "compressed_deltas": self.policy.memory.compressed_deltas,
-                "lora": self.policy.memory.lora,
-            },
-            "yield_to_inference": self.policy.budget.yield_to_inference,
-            "facts": facts,
-            "experiences": experiences,
-        });
-
-        let resp = client.post(&endpoint).json(&body).send().await?;
-        Ok(resp.status().is_success())
     }
 }

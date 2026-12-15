@@ -12,15 +12,20 @@
 //!     facts.jsonl        # exact retrievable verified working memory (available next turn)
 //!     experiences.jsonl  # verified events (passing tests, diffs, corrections, failed approaches)
 //!   weights/
-//!     manifest.toml      # active revision, history, provenance, scope boundaries
-//!     current/           # atomic pointer to the active verified revision
-//!       project.hmem
-//!       knowledge.safetensors
-//!       skills.safetensors
+//!     manifest.toml      # active revision, lifecycle states, provenance, scope boundaries
+//!     current/           # atomic pointer to the active Qualified revision
 //!     agents/            # per-agent private skills (architect/, developer/, reviewer/)
-//!     versions/          # immutable versioned snapshots for instant byte-exact rollback
+//!     versions/<rev>/    # immutable compiled snapshot:
+//!       revision.toml
+//!       delta.safetensors
+//!       project.hmem     # when emitted by real semantic compiler
+//!       compiler_receipt.json
+//!       eval_receipt.json
+//!       checksums.sha256
 //! ```
 
+pub mod compiler;
+mod eval;
 pub mod format;
 pub mod memory;
 pub mod policy;
@@ -36,21 +41,30 @@ pub use memory::{
     EXPERIENCES_FILE, FACTS_FILE, MEMORY_DIR_REL,
 };
 pub use policy::{
-    compute_project_id, ensure_hanzo_gitignore, is_hanzo_gitignored, load_project_config,
-    sanitize_role, save_project_config, AutoPromote, BudgetPolicy, LearningMode, LearningPolicy,
-    MemoryPolicy, PrivacyPolicy, ProjectConfig, ScopePolicy, WeightScope, DEFAULT_MAX_WEIGHTS_MB,
-    DEFAULT_MODEL, DEFAULT_WEIGHTS_DIR, HANZO_GITIGNORE_REL, PROJECT_TOML_REL,
+    compute_project_id, compute_scope_namespace, ensure_hanzo_gitignore, is_hanzo_gitignored,
+    load_project_config, sanitize_role, save_project_config, AutoPromote, BudgetPolicy,
+    CompilerPolicy, LearningMode, LearningPolicy, MemoryPolicy, PrivacyPolicy, ProjectConfig,
+    ScopePolicy, WeightScope, DEFAULT_MAX_WEIGHTS_MB, DEFAULT_MODEL, DEFAULT_WEIGHTS_DIR,
+    HANZO_GITIGNORE_REL, PROJECT_TOML_REL,
 };
 pub use redact::{
     contains_secret, detect_policy_mutation, detect_secrets, redact_secrets, reject_if_secret,
     LearningError, SecretMatch, REDACTED,
 };
 pub use weights::{
-    dir_disk_usage, encode_safetensors, verify_revision_checksums, verify_safetensors,
-    ArtifactChecksums, CompileOptions, EvalCheck, EvalReceipt, HistoryReport, LearningStatus,
-    LifecycleEvent, RevisionRecord, WeightsManager, WeightsManifest, DEFAULT_EVAL_THRESHOLD,
-    HMEM_MAGIC, KNOWLEDGE_SAFETENSORS_FILE, MANIFEST_TOML_FILE, PROJECT_HMEM_FILE,
-    REVISION_TOML_FILE, SKILLS_SAFETENSORS_FILE,
+    dir_disk_usage, is_synthetic_model_digest, is_valid_sha256_hex, render_checksums_sha256,
+    resolve_compiler_binary, resolve_engine_admin_token, resolve_engine_url, sha256_bytes,
+    verify_compressed_delta_safetensors, verify_engine_hmem_file, verify_real_identity_digests,
+    verify_revision_checksums, ArtifactChecksums, CompilationPack, CompileOptions,
+    CompilerEvalHarnessReceipt, CompilerReceipt, EngineHmemHeader,
+    EngineMemoryBankMutationResponse, EngineMemoryBanksStatus, EngineMemoryClient,
+    EngineMountedBankSummary, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt,
+    HistoryReport, LearningStatus, LifecycleEvent, PromoteOptions, ResolvedCompiler,
+    RevisionRecord, RevisionStatus, RollbackOptions, RollbackResult, WeightsManager,
+    WeightsManifest, CHECKSUMS_SHA256_FILE, COMPILER_BIN_ENV, COMPILER_RECEIPT_FILE,
+    DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, ENGINE_URL_ENV, EVAL_PROBES_REL,
+    EVAL_RECEIPT_FILE, HMEM_FORMAT_VERSION, HMEM_MAGIC, MANIFEST_SCHEMA_VERSION,
+    MANIFEST_TOML_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
 
 /// Active per-session learning handle prepared before launching a backend.
@@ -93,24 +107,50 @@ impl SessionLearning {
         })
     }
 
+    /// Return the active isolated project namespace (sent as Engine `x-org-id` header).
+    pub fn namespace(&self) -> String {
+        self.status
+            .as_ref()
+            .map(|s| s.namespace.clone())
+            .unwrap_or_else(|| {
+                let pid = compute_project_id(self.project.project_root());
+                compute_scope_namespace(&pid, &WeightScope::Project)
+            })
+    }
+
     /// Format a one-line banner summary for terminal display.
     pub fn banner_line(&self) -> Option<String> {
         let st = self.status.as_ref()?;
-        let rev_label = st.active_rev.as_deref().unwrap_or("staging");
+        let rev_label = st.active_rev.as_deref().unwrap_or("none");
+        let state_label = st
+            .active_status
+            .map(|s| s.as_str())
+            .unwrap_or(if st.pending_revisions > 0 {
+                "pending"
+            } else {
+                "staging"
+            });
         Some(format!(
-            "project learning: on ({} · {} · rev {} · {} verified facts)",
-            st.model, st.mode, rev_label, st.verified_facts
+            "project learning: on ({} · {} · rev {} [{}] · {} verified facts)",
+            st.model, st.mode, rev_label, state_label, st.verified_facts
         ))
     }
 
-    /// Inject `HANZO_PROJECT_LEARNING` and active weights directory env vars onto a backend child.
+    /// Inject `HANZO_PROJECT_LEARNING`, isolated namespace, and active weights env vars
+    /// onto a backend child process.
     pub fn apply_env(&self, cwd: &Path, cmd: &mut tokio::process::Command) {
         cmd.env("HANZO_PROJECT_LEARNING", "1");
+        cmd.env("HANZO_WEIGHTS_NAMESPACE", self.namespace());
         if let Ok(wdir) = self.project.policy().resolve_weights_dir(cwd) {
             cmd.env("HANZO_WEIGHTS_DIR", wdir);
         }
-        if let Some(active_rev) = self.status.as_ref().and_then(|s| s.active_rev.as_deref()) {
-            cmd.env("HANZO_WEIGHTS_ACTIVE_REV", active_rev);
+        if let Some(st) = self.status.as_ref() {
+            if let Some(active_rev) = st.active_rev.as_deref() {
+                cmd.env("HANZO_WEIGHTS_ACTIVE_REV", active_rev);
+            }
+            if let Some(active_status) = st.active_status {
+                cmd.env("HANZO_WEIGHTS_ACTIVE_STATUS", active_status.as_str());
+            }
         }
     }
 }
@@ -228,21 +268,16 @@ impl ProjectLearning {
         self.weights().compile(opts).await
     }
 
-    pub fn eval(&self, rev: Option<&str>, scope: &WeightScope) -> Result<EvalReceipt> {
-        self.weights().eval(rev, scope)
+    pub async fn eval(&self, opts: EvalOptions) -> Result<EvalReceipt> {
+        self.weights().eval(opts).await
     }
 
-    pub fn promote(
-        &self,
-        rev: Option<&str>,
-        scope: &WeightScope,
-        force: bool,
-    ) -> Result<RevisionRecord> {
-        self.weights().promote(rev, scope, force)
+    pub async fn promote(&self, opts: PromoteOptions) -> Result<RevisionRecord> {
+        self.weights().promote(opts).await
     }
 
-    pub fn rollback(&self, rev: Option<&str>, scope: &WeightScope) -> Result<RevisionRecord> {
-        self.weights().rollback(rev, scope)
+    pub async fn rollback(&self, opts: RollbackOptions) -> Result<RollbackResult> {
+        self.weights().rollback(opts).await
     }
 
     pub fn history(&self, scope: &WeightScope) -> Result<HistoryReport> {
@@ -279,12 +314,15 @@ pub fn resolve_scope(scope: Option<&str>, agent: Option<&str>) -> Result<WeightS
 /// Render human-readable status summary for `gen weights status` / `hanzo weights status`.
 pub fn format_status(status: &LearningStatus) -> String {
     let active = status.active_rev.as_deref().unwrap_or("none");
-    let eval_state = match status.active_eval_passed {
-        Some(true) => "verified (PASS)",
-        Some(false) => "FAILED",
-        None if status.active_rev.is_some() => "unverified",
-        None => "n/a",
+    let state_badge = match (status.active_status, status.active_eval_outcome) {
+        (Some(st), Some(ev)) => format!("status={}, eval={}", st.as_str(), ev.as_str()),
+        (Some(st), None) => format!("status={}, eval=unverified", st.as_str()),
+        (None, _) => "none".to_string(),
     };
+    let engine_mvcc = status
+        .engine_mvcc_rev
+        .map(|r| format!("mvcc_rev={r}"))
+        .unwrap_or_else(|| "not mounted".to_string());
     let mb_used = status.disk_bytes as f64 / (1024.0 * 1024.0);
     let mb_limit = status.max_weights_bytes as f64 / (1024.0 * 1024.0);
     let agents = if status.agent_scopes.is_empty() {
@@ -294,12 +332,12 @@ pub fn format_status(status: &LearningStatus) -> String {
     };
     format!(
         "Project Learning ({})\n\
-         \x20 project_id:     {}\n\
+         \x20 project_id:     {} (namespace: {})\n\
          \x20 enabled:        {} (mode: {}, model: {})\n\
          \x20 scope:          {}\n\
          \x20 weights_dir:    {} (gitignored: {})\n\
-         \x20 active_rev:     {} [{}]\n\
-         \x20 revisions:      {} total ({} pending)\n\
+         \x20 active_rev:     {} [{}] (engine: {})\n\
+         \x20 revisions:      {} total ({} pending, {} compiled, {} qualified/promoted)\n\
          \x20 memory:         {} verified facts, {} verified experiences\n\
          \x20 agent_scopes:   {}\n\
          \x20 budget:         {:.2} MiB / {:.0} MiB\n\
@@ -307,6 +345,7 @@ pub fn format_status(status: &LearningStatus) -> String {
          \x20 privacy:        upload_weights={}, upload_experiences={}, exclude_secrets={}",
         status.project_root,
         status.project_id,
+        status.namespace,
         status.enabled,
         status.mode,
         status.model,
@@ -314,9 +353,12 @@ pub fn format_status(status: &LearningStatus) -> String {
         status.weights_dir,
         status.gitignored,
         active,
-        eval_state,
+        state_badge,
+        engine_mvcc,
         status.total_revisions,
         status.pending_revisions,
+        status.compiled_revisions,
+        status.promoted_revisions,
         status.verified_facts,
         status.verified_experiences,
         agents,
@@ -334,8 +376,9 @@ pub fn format_status(status: &LearningStatus) -> String {
 /// Render human-readable eval receipt.
 pub fn format_eval_receipt(receipt: &EvalReceipt) -> String {
     let mut lines = vec![format!(
-        "Eval {} — {} (receipt: {})",
+        "Eval {} [outcome={}] — {} (receipt: {})",
         receipt.rev,
+        receipt.outcome,
         receipt.summary,
         &receipt.receipt_sha256[..12]
     )];
@@ -352,7 +395,7 @@ pub fn format_eval_receipt(receipt: &EvalReceipt) -> String {
 /// Render human-readable revision history.
 pub fn format_history(report: &HistoryReport) -> String {
     if report.revisions.is_empty() {
-        return format!("No compiled weight revisions found for scope `{}`.", report.scope);
+        return format!("No weight revisions found for scope `{}`.", report.scope);
     }
     let mut lines = vec![format!(
         "Weight Revisions (scope: {}, active: {})",
@@ -366,13 +409,22 @@ pub fn format_history(report: &HistoryReport) -> String {
             "  "
         };
         let eval_badge = match &rev.eval_receipt {
-            Some(r) if r.passed => format!("eval:PASS({:.2})", r.score),
-            Some(r) => format!("eval:FAIL({:.2})", r.score),
-            None => "eval:pending".to_string(),
+            Some(r) => match r.outcome {
+                EvalOutcome::Passed => format!("eval:PASS({:.2})", r.score),
+                EvalOutcome::Failed => format!("eval:FAIL({:.2})", r.score),
+                EvalOutcome::Pending => "eval:PENDING".to_string(),
+            },
+            None => "eval:none".to_string(),
         };
+        let reason_suffix = rev
+            .pending_reason
+            .as_deref()
+            .map(|r| format!("  reason={r}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "{active_marker}{}  model={}  {}  facts={} exp={}  git={}  ({})",
+            "{active_marker}{}  status={}  model={}  {}  facts={} exp={}  git={}  ({}){reason_suffix}",
             rev.rev,
+            rev.status,
             rev.model,
             eval_badge,
             rev.fact_count,
@@ -384,7 +436,7 @@ pub fn format_history(report: &HistoryReport) -> String {
     lines.join("\n")
 }
 
-/// Subcommand CLI surface shared by `gen weights ...` (and reusable by `hanzo weights ...`).
+/// Subcommand CLI surface shared by `gen weights ...` and `hanzo weights ...`.
 pub mod cli {
     use std::path::Path;
 
@@ -405,7 +457,7 @@ pub mod cli {
 
     #[derive(Subcommand, Debug, Clone)]
     pub enum WeightsSubcommand {
-        /// Show project learning policy, active Zen 7 weights revision, memory counts, and privacy status
+        /// Show project learning policy, active Zen 7 weights revision, lifecycle counts, and privacy status
         Status {
             /// Inspect per-agent private weights for this role (e.g. architect, developer, reviewer)
             #[arg(long)]
@@ -431,10 +483,14 @@ pub mod cli {
             #[arg(long)]
             json: bool,
         },
-        /// Compile verified working memory and experiences into an immutable Zen 7 revision under `.hanzo/weights/versions/`
+        /// Compile verified working memory via the real semantic compiler into `.hanzo/weights/versions/`
+        /// (records a Pending revision with ZERO fake weight files when no compiler is available)
         Compile {
-            /// Local hanzo-engine URL exposing `/v1/memory/banks` (falls back to offline staging if unreachable)
-            #[arg(long)]
+            /// Path or name of the real local semantic compiler binary (e.g. `zen7_semantic_compiler`)
+            #[arg(long, env = "HANZO_SEMANTIC_COMPILER_BIN")]
+            compiler_bin: Option<String>,
+            /// Local hanzo-engine URL (e.g. `http://127.0.0.1:1234`)
+            #[arg(long, env = "HANZO_ENGINE_URL")]
             engine_url: Option<String>,
             /// Compile per-agent private weights for this role
             #[arg(long)]
@@ -446,11 +502,14 @@ pub mod cli {
             #[arg(long)]
             json: bool,
         },
-        /// Evaluate a compiled weight revision and emit a cryptographic EvalReceipt
+        /// Evaluate a compiled revision via structural checks & Engine generated-answer probes
         Eval {
-            /// Revision ID to evaluate (defaults to latest compiled revision)
+            /// Revision ID to evaluate (defaults to latest revision)
             #[arg(long)]
             rev: Option<String>,
+            /// Local hanzo-engine URL exposing `/v1/memory/banks*` and `/v1/chat/completions`
+            #[arg(long, env = "HANZO_ENGINE_URL")]
+            engine_url: Option<String>,
             /// Evaluate per-agent private weights for this role
             #[arg(long)]
             agent: Option<String>,
@@ -461,12 +520,18 @@ pub mod cli {
             #[arg(long)]
             json: bool,
         },
-        /// Atomically promote a verified revision to `.hanzo/weights/current/` (enforces require_eval = true)
+        /// Atomically promote a verified revision to Qualified and mount into local Engine
         Promote {
-            /// Revision ID to promote (defaults to latest compiled revision)
+            /// Revision ID to promote (defaults to latest revision)
             #[arg(long)]
             rev: Option<String>,
-            /// Force promotion when require_eval = false (never bypasses require_eval = true)
+            /// Confirm live activation into local Engine (`POST /v1/memory/banks/mount`)
+            #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
+            activate: bool,
+            /// Local hanzo-engine URL exposing `POST /v1/memory/banks/mount`
+            #[arg(long, env = "HANZO_ENGINE_URL")]
+            engine_url: Option<String>,
+            /// Force promotion when require_eval = false (never bypasses require_eval = true or Pending)
             #[arg(long)]
             force: bool,
             /// Promote per-agent private weights for this role
@@ -479,7 +544,7 @@ pub mod cli {
             #[arg(long)]
             json: bool,
         },
-        /// Show immutable revision history and promotion/rollback audit trail
+        /// Show immutable revision history, lifecycle statuses, and promotion/rollback audit trail
         History {
             /// Show history for per-agent private weights
             #[arg(long)]
@@ -491,10 +556,13 @@ pub mod cli {
             #[arg(long)]
             json: bool,
         },
-        /// Atomically roll back `.hanzo/weights/current/` to the previous (or specified) verified revision
+        /// Atomically roll back `.hanzo/weights/current/` and confirm Engine MVCC rollback
         Rollback {
-            /// Revision ID to restore (defaults to previous promoted revision)
+            /// Revision ID to restore (defaults to previous promoted revision, or `base`/`0` for baseline)
             rev: Option<String>,
+            /// Local hanzo-engine URL exposing `POST /v1/memory/banks/rollback`
+            #[arg(long, env = "HANZO_ENGINE_URL")]
+            engine_url: Option<String>,
             /// Roll back per-agent private weights for this role
             #[arg(long)]
             agent: Option<String>,
@@ -539,6 +607,7 @@ pub mod cli {
                 }
             }
             WeightsSubcommand::Compile {
+                compiler_bin,
                 engine_url,
                 agent,
                 scope,
@@ -549,49 +618,77 @@ pub mod cli {
                 let rec = learning
                     .compile(CompileOptions {
                         scope: target_scope,
+                        compiler_bin,
                         engine_url,
-                        ..Default::default()
+                        admin_token: None,
                     })
                     .await?;
                 if json {
                     Ok(serde_json::to_string_pretty(&rec)?)
-                } else {
+                } else if rec.status == RevisionStatus::Pending {
                     Ok(format!(
-                        "Compiled revision {} [scope={}, model={}, compiler={}]\n  evidence: {} facts, {} experiences\n  hmem_sha256: {}\n  knowledge_sha256: {}\n  skills_sha256: {}\n  next: run `hanzo weights eval --rev {}`",
+                        "Revision {} recorded as PENDING [scope={}, model={}, reason={}]\n  evidence: {} facts, {} experiences (0 fake weight files written)\n  next: configure `--compiler-bin` or `HANZO_SEMANTIC_COMPILER_BIN` to compile real weights",
                         rec.rev,
+                        rec.scope,
+                        rec.model,
+                        rec.pending_reason.as_deref().unwrap_or("compiler_unavailable"),
+                        rec.fact_count,
+                        rec.experience_count
+                    ))
+                } else {
+                    let arts = rec.artifacts.as_ref();
+                    let delta_sha = arts
+                        .map(|a| &a.delta_safetensors_sha256[..16])
+                        .unwrap_or("n/a");
+                    let encoding = arts.map(|a| a.encoding.as_str()).unwrap_or("n/a");
+                    let tensor_count = arts.map_or(0, |a| a.trainable_variable_manifest.len());
+                    Ok(format!(
+                        "Compiled revision {} [status={}, scope={}, model={}, compiler={}]\n  evidence: {} facts, {} experiences\n  delta_sha256: {} (encoding={}, {} trainable modules)\n  next: run `hanzo weights eval --rev {} --engine-url <url>`",
+                        rec.rev,
+                        rec.status,
                         rec.scope,
                         rec.model,
                         rec.compiler,
                         rec.fact_count,
                         rec.experience_count,
-                        &rec.artifacts.project_hmem_sha256[..16],
-                        &rec.artifacts.knowledge_safetensors_sha256[..16],
-                        &rec.artifacts.skills_safetensors_sha256[..16],
+                        delta_sha,
+                        encoding,
+                        tensor_count,
                         rec.rev
                     ))
                 }
             }
             WeightsSubcommand::Eval {
                 rev,
+                engine_url,
                 agent,
                 scope,
                 json,
             } => {
                 let learning = ProjectLearning::open(project_root)?;
                 let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let receipt = learning.eval(rev.as_deref(), &target_scope)?;
+                let receipt = learning
+                    .eval(EvalOptions {
+                        rev,
+                        scope: target_scope,
+                        engine_url,
+                        ..Default::default()
+                    })
+                    .await?;
                 let rendered = if json {
                     serde_json::to_string_pretty(&receipt)?
                 } else {
                     format_eval_receipt(&receipt)
                 };
-                if !receipt.passed {
+                if receipt.outcome != EvalOutcome::Passed {
                     anyhow::bail!("{rendered}");
                 }
                 Ok(rendered)
             }
             WeightsSubcommand::Promote {
                 rev,
+                activate,
+                engine_url,
                 force,
                 agent,
                 scope,
@@ -599,13 +696,22 @@ pub mod cli {
             } => {
                 let learning = ProjectLearning::open(project_root)?;
                 let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let rec = learning.promote(rev.as_deref(), &target_scope, force)?;
+                let rec = learning
+                    .promote(PromoteOptions {
+                        rev,
+                        scope: target_scope,
+                        force,
+                        activate,
+                        engine_url,
+                        admin_token: None,
+                    })
+                    .await?;
                 if json {
                     Ok(serde_json::to_string_pretty(&rec)?)
                 } else {
                     Ok(format!(
-                        "Promoted revision {} [scope={}, model={}] -> .hanzo/weights/current/",
-                        rec.rev, rec.scope, rec.model
+                        "Promoted revision {} [status={}, scope={}, model={}, engine_mvcc_rev={:?}] -> .hanzo/weights/current/",
+                        rec.rev, rec.status, rec.scope, rec.model, rec.engine_mvcc_rev
                     ))
                 }
             }
@@ -621,19 +727,32 @@ pub mod cli {
             }
             WeightsSubcommand::Rollback {
                 rev,
+                engine_url,
                 agent,
                 scope,
                 json,
             } => {
                 let learning = ProjectLearning::open(project_root)?;
                 let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let rec = learning.rollback(rev.as_deref(), &target_scope)?;
+                let res = learning
+                    .rollback(RollbackOptions {
+                        rev,
+                        scope: target_scope,
+                        engine_url,
+                        admin_token: None,
+                    })
+                    .await?;
                 if json {
-                    Ok(serde_json::to_string_pretty(&rec)?)
+                    Ok(serde_json::to_string_pretty(&res)?)
+                } else if let Some(restored) = &res.restored_rev {
+                    Ok(format!(
+                        "Rolled back scope `{}` to revision {} [status={}] (engine_mvcc_rev={:?}; checksums verified)",
+                        res.scope, restored.rev, restored.status, res.engine_mvcc_rev
+                    ))
                 } else {
                     Ok(format!(
-                        "Rolled back scope `{}` to revision {} (byte-exact checksums verified)",
-                        rec.scope, rec.rev
+                        "Rolled back scope `{}` to pure baseline (engine_mvcc_rev={:?})",
+                        res.scope, res.engine_mvcc_rev
                     ))
                 }
             }
