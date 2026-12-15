@@ -191,8 +191,10 @@ pub struct EngineLearningDeactivateResponse {
     pub org_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
-    #[serde(default, alias = "unmounted_bank")]
+    #[serde(default)]
     pub unmounted_hmem: bool,
+    #[serde(default)]
+    pub unmounted_bank: bool,
     #[serde(default)]
     pub unmounted_delta: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -181,7 +181,11 @@ impl WeightsManager {
         if manifest.org_id.is_none() && org_id.is_some() {
             manifest.org_id = org_id.clone();
         }
-        let project_id = compute_project_id(&self.project_root);
+        let project_id = if !manifest.project_id.trim().is_empty() {
+            manifest.project_id.clone()
+        } else {
+            compute_project_id(&self.project_root)
+        };
         let namespace = compute_scope_namespace(&project_id, &opts.scope);
         let git_rev = capture_git_rev(&self.project_root);
         let evidence_ids: Vec<String> = facts
@@ -659,8 +663,19 @@ impl WeightsManager {
         };
 
         let store_dir = self.store_dir(&opts.scope)?;
-        let project_id = compute_project_id(&self.project_root);
-        let namespace = compute_scope_namespace(&project_id, &opts.scope);
+        let project_id = active_record
+            .as_ref()
+            .filter(|r| !r.project_id.trim().is_empty())
+            .map(|r| r.project_id.clone())
+            .or_else(|| {
+                (!manifest.project_id.trim().is_empty()).then(|| manifest.project_id.clone())
+            })
+            .unwrap_or_else(|| compute_project_id(&self.project_root));
+        let namespace = active_record
+            .as_ref()
+            .filter(|r| !r.namespace.trim().is_empty())
+            .map(|r| r.namespace.clone())
+            .unwrap_or_else(|| compute_scope_namespace(&project_id, &opts.scope));
         let active_was_on_engine = active_record
             .as_ref()
             .is_some_and(|r| r.engine_mvcc_rev.is_some() || r.delta_sku.is_some());
@@ -776,7 +791,10 @@ impl WeightsManager {
                             &client,
                             &project_id,
                             &namespace,
-                            manifest.org_id.as_deref(),
+                            active_record
+                                .as_ref()
+                                .and_then(|r| r.org_id.as_deref())
+                                .or(manifest.org_id.as_deref()),
                             active_record.as_ref(),
                         )
                         .await?;

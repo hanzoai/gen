@@ -403,6 +403,7 @@ fn handle(
                     "org_id": org_id,
                     "project_id": project_id,
                     "unmounted_hmem": false,
+                    "unmounted_bank": false,
                     "unmounted_delta": removed.is_some(),
                     "mvcc_rev": 0
                 }),
