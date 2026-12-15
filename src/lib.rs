@@ -352,8 +352,17 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         None => (cwd_or_friendly(std::env::current_dir())?, None, None),
     };
 
-    let session_learning =
+    let mut session_learning =
         learning::SessionLearning::activate(&cwd, opts.learn, opts.task.as_deref());
+    if let Some(ref mut sl) = session_learning {
+        if learning::resolve_engine_url(None, sl.project.policy()).is_some() {
+            if let Err(e) = sl.reactivate_current_revision(None, None).await {
+                crate::warn(&format!(
+                    "project learning Engine reactivation skipped: {e}"
+                ));
+            }
+        }
+    }
 
     // The native `~/.hanzo/settings.json` — the ONE home for the coding agent's
     // defaults (model, small/fast model, auto-approve, MCP on/off, context window).

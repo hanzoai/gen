@@ -23,9 +23,15 @@ use super::compiler::{resolve_engine_admin_token, resolve_engine_url, EngineMemo
 use super::format::{
     verify_compressed_delta_safetensors, verify_engine_hmem_file, verify_real_identity_digests,
     verify_revision_checksums, ArtifactKind, LifecycleEvent, RevisionRecord, RevisionStatus,
-    DELTA_SAFETENSORS_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
+    CHECKSUMS_SHA256_FILE, DELTA_SAFETENSORS_FILE, EVAL_RECEIPT_FILE, PROJECT_HMEM_FILE,
+    REVISION_TOML_FILE,
 };
 use super::policy::{atomic_write, effective_org_id, resolve_org_id, WeightScope};
+pub use super::receipt::{
+    canonical_eval_receipt_payload, compute_example_lineage_sha256, example_content_sha256,
+    hmac_sha256_hex, issue_authenticated_eval_receipt, verify_authenticated_eval_receipt,
+    AuthenticatedEvalReceipt, EvalDatasetManifest, EVAL_DATASET_MANIFEST_FILE,
+};
 use super::weights::WeightsManager;
 
 fn default_true() -> bool {
@@ -88,9 +94,17 @@ pub struct EngineLearningActivateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_receipt_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_manifest_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksums_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_kind: Option<ArtifactKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_probe_id: Option<String>,
 }
 
 /// Response payload from `POST /v1/learning/activate`.
@@ -115,6 +129,10 @@ pub struct EngineLearningActivateResponse {
     pub delta_sku: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_probe_id: Option<String>,
+    #[serde(default)]
+    pub server_receipt_verified: bool,
     #[serde(
         default,
         alias = "base_model_sha256",
@@ -572,6 +590,22 @@ impl WeightsManager {
             None
         };
 
+        let eval_receipt_path = ver_dir
+            .join(EVAL_RECEIPT_FILE)
+            .canonicalize()
+            .ok()
+            .map(|p| p.display().to_string());
+        let eval_manifest_path = ver_dir
+            .join(EVAL_DATASET_MANIFEST_FILE)
+            .canonicalize()
+            .ok()
+            .map(|p| p.display().to_string());
+        let checksums_path = ver_dir
+            .join(CHECKSUMS_SHA256_FILE)
+            .canonicalize()
+            .ok()
+            .map(|p| p.display().to_string());
+
         let org_id = Some(self.resolved_org_for(record));
         Ok(EngineLearningActivateRequest {
             org_id,
@@ -586,8 +620,12 @@ impl WeightsManager {
             expected_base_model_sha256: base_sha,
             expected_tokenizer_sha256: tok_sha,
             delta_sha256,
+            eval_receipt_path,
+            eval_manifest_path,
+            checksums_path,
             artifact_kind: Some(kind),
             mode: Some(mode.to_string()),
+            eval_probe_id: None,
         })
     }
 

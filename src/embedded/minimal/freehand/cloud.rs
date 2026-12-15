@@ -122,10 +122,7 @@ pub async fn resolve_cloud_auth(
     token_override: Option<&str>,
     org_override: Option<&str>,
 ) -> Result<(String, String, Option<String>)> {
-    let host = HostCommand::found().await;
-    let profile = host.profile().await;
-
-    let api = api_override
+    let explicit_api = api_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -133,26 +130,37 @@ pub async fn resolve_cloud_auth(
             std::env::var("HANZO_API_URL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| {
-            if profile.api.trim().is_empty() {
-                "https://api.hanzo.ai".to_string()
-            } else {
-                profile.api.clone()
-            }
         });
+    let explicit_tok = token_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            ["HANZO_API_KEY", "HANZO_TOKEN"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let (Some(api_raw), Some(tok)) = (explicit_api.as_deref(), explicit_tok.as_deref()) {
+        let api = api_raw.trim_end_matches('/').trim_end_matches("/v1").to_string();
+        return Ok((api, tok.to_string(), org_override.map(str::to_string)));
+    }
+
+    let host = HostCommand::found().await;
+    let profile = host.profile().await;
+
+    let api = explicit_api.unwrap_or_else(|| {
+        if profile.api.trim().is_empty() {
+            "https://api.hanzo.ai".to_string()
+        } else {
+            profile.api.clone()
+        }
+    });
     let api = api.trim_end_matches('/').trim_end_matches("/v1").to_string();
 
-    if let Some(tok) = token_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok((api, tok.to_string(), org_override.map(str::to_string).or(profile.org)));
-    }
-    for key_env in ["HANZO_API_KEY", "HANZO_TOKEN"] {
-        if let Ok(tok) = std::env::var(key_env) {
-            let t = tok.trim();
-            if !t.is_empty() {
-                return Ok((api, t.to_string(), org_override.map(str::to_string).or(profile.org)));
-            }
-        }
+    if let Some(tok) = explicit_tok {
+        return Ok((api, tok, org_override.map(str::to_string).or(profile.org)));
     }
     if let Ok(Some(acct)) = host.account(BRAND).await {
         if !acct.token.trim().is_empty() {

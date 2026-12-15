@@ -59,6 +59,7 @@ impl MockEngineHandle {
 /// - `POST /v1/memory/banks/unmount`
 /// - `POST /v1/memory/banks/rollback`
 /// - `POST /v1/chat/completions`
+///
 /// Persists mounted MVCC state to `state_path` so restarts reload mounted banks faithfully.
 async fn start_mock_engine(state_path: PathBuf) -> MockEngineHandle {
     let initial: MockEnginePersistedState = if state_path.is_file() {

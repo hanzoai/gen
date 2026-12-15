@@ -14,6 +14,7 @@
 //!    - `POST /v1/memory/banks/unmount`
 //!    - `POST /v1/memory/banks/rollback`
 //!    - `POST /v1/chat/completions`
+//!
 //!    Always passes `x-org-id` for strict project namespace isolation and parses exact JSON
 //!    response payloads (never trusting HTTP 200 alone).
 
@@ -575,6 +576,8 @@ pub fn resolve_engine_url(cli_url: Option<&str>, policy: &LearningPolicy) -> Opt
 pub struct EngineMemoryClient {
     pub(super) base_url: String,
     pub(super) admin_token: Option<String>,
+    pub(super) gateway_secret: Option<String>,
+    pub(super) authorized_projects: Vec<String>,
     pub(super) http: reqwest::Client,
 }
 
@@ -591,11 +594,36 @@ impl EngineMemoryClient {
             .no_proxy()
             .build()
             .context("building Engine HTTP client")?;
+        let gateway_secret = std::env::var("ENGINE_GATEWAY_SHARED_SECRET")
+            .ok()
+            .or_else(|| std::env::var("HANZO_GATEWAY_SHARED_SECRET").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             admin_token,
+            gateway_secret,
+            authorized_projects: Vec::new(),
             http,
         })
+    }
+
+    /// Attach a trusted gateway shared secret (`x-hanzo-gateway-auth`) for hosted Engine calls.
+    pub fn with_gateway_secret(mut self, secret: Option<String>) -> Self {
+        self.gateway_secret = secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Attach an explicit `x-hanzo-authorized-projects` membership allowlist for hosted Engine calls.
+    pub fn with_authorized_projects(mut self, projects: Vec<String>) -> Self {
+        self.authorized_projects = projects
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
     }
 
     pub(super) fn apply_headers(
@@ -627,6 +655,22 @@ impl EngineMemoryClient {
         }
         if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("x-project-id", pid);
+        }
+        if let Some(gw) = self.gateway_secret.as_deref() {
+            req = req.header("x-hanzo-gateway-auth", gw);
+            if !self.authorized_projects.is_empty() {
+                req = req.header(
+                    "x-hanzo-authorized-projects",
+                    self.authorized_projects.join(","),
+                );
+            } else if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+                req = req.header("x-hanzo-authorized-projects", pid);
+            }
+        } else if !self.authorized_projects.is_empty() {
+            req = req.header(
+                "x-hanzo-authorized-projects",
+                self.authorized_projects.join(","),
+            );
         }
         if with_admin_auth {
             if let Some(tok) = self.admin_token.as_deref() {

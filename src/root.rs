@@ -71,6 +71,11 @@ impl Root {
     pub fn data(&self) -> &Path {
         &self.data
     }
+
+    /// Read-only path to the local Hanzo PKI root CA (`~/.hanzo/up/pki/ca.crt`), if a user home is configured.
+    pub(crate) fn user_pki_ca() -> Option<PathBuf> {
+        Root::user().map(|r| r.hanzo().join("up/pki/ca.crt"))
+    }
 }
 
 /// A root of its own for one test process, removed when the process ends.

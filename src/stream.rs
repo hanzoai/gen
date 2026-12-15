@@ -549,14 +549,16 @@ pub(crate) async fn run_interactive(
                             }
                             if let Ok(pane) = std::env::var("TMUX_PANE") {
                                 if !pane.trim().is_empty() {
-                                    let _ = tokio::process::Command::new("tmux")
-                                        .args(["send-keys", "-t", pane.trim(), "-l", &msg])
-                                        .status()
-                                        .await;
-                                    let _ = tokio::process::Command::new("tmux")
-                                        .args(["send-keys", "-t", pane.trim(), "Enter"])
-                                        .status()
-                                        .await;
+                                    if let Some(tmux) = crate::exe::find("tmux") {
+                                        let _ = crate::exe::tokio_command(&tmux)
+                                            .args(["send-keys", "-t", pane.trim(), "-l", &msg])
+                                            .status()
+                                            .await;
+                                        let _ = crate::exe::tokio_command(&tmux)
+                                            .args(["send-keys", "-t", pane.trim(), "Enter"])
+                                            .status()
+                                            .await;
+                                    }
                                 }
                             }
                         }

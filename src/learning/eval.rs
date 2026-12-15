@@ -295,7 +295,7 @@ impl WeightsManager {
                 let other_ns = opts
                     .isolation_namespace
                     .clone()
-                    .unwrap_or_else(|| format!("proj_isolation_probe_{}", &record.rev));
+                    .unwrap_or_else(|| format!("proj_isolation_probe_{}", record.rev));
                 match self
                     .run_engine_generated_answer_eval(
                         url,

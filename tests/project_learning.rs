@@ -7,19 +7,26 @@ use hanzo_gen::learning::{
     load_project_config, save_project_config, CompileOptions, ProjectLearning, WeightScope,
 };
 
-fn gen_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_gen")
+fn gen_cmd(home: &std::path::Path, cwd: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gen"));
+    cmd.current_dir(cwd)
+        .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME");
+    cmd
 }
 
 #[test]
 fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
+    let home = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
     // 1. Initial read-only status must succeed and not mutate disk.
-    let st0 = Command::new(gen_bin())
+    let st0 = gen_cmd(home.path(), dir)
         .args(["weights", "status"])
-        .current_dir(dir)
         .output()
         .expect("run gen weights status");
     assert!(st0.status.success(), "stderr: {}", String::from_utf8_lossy(&st0.stderr));
@@ -30,9 +37,8 @@ fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
     assert!(!dir.join(".hanzo").exists(), "status must stay read-only");
 
     // 2. Reject secret-bearing fact on CLI without echoing raw secret.
-    let bad = Command::new(gen_bin())
+    let bad = gen_cmd(home.path(), dir)
         .args(["weights", "learn", "Use sk-live-secret1234567890abcdef in prod"])
-        .current_dir(dir)
         .output()
         .expect("run gen weights learn with secret");
     assert!(!bad.status.success(), "secret fact must fail");
@@ -43,16 +49,15 @@ fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
     );
 
     // 3. Learn verified project fact -> compile without compiler yields Pending & ZERO weight files.
-    let l1 = Command::new(gen_bin())
+    let l1 = gen_cmd(home.path(), dir)
         .args(["weights", "learn", "Zen 7 requires real compiled delta artifacts"])
-        .current_dir(dir)
         .output()
         .expect("run gen weights learn");
     assert!(l1.status.success(), "stderr: {}", String::from_utf8_lossy(&l1.stderr));
     assert!(dir.join(".hanzo/.gitignore").is_file());
     assert!(dir.join(".hanzo/memory/facts.jsonl").is_file());
 
-    let c1 = Command::new(gen_bin())
+    let c1 = gen_cmd(home.path(), dir)
         .args([
             "weights",
             "compile",
@@ -60,7 +65,6 @@ fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
             "/nonexistent/zen7_semantic_compiler",
             "--json",
         ])
-        .current_dir(dir)
         .output()
         .expect("run gen weights compile");
     assert!(c1.status.success(), "stderr: {}", String::from_utf8_lossy(&c1.stderr));
@@ -74,18 +78,16 @@ fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
     assert!(rev1_json["artifacts"].is_null());
 
     // 4. Status and history clearly display `pending`.
-    let st1 = Command::new(gen_bin())
+    let st1 = gen_cmd(home.path(), dir)
         .args(["weights", "status"])
-        .current_dir(dir)
         .output()
         .unwrap();
     assert!(st1.status.success());
     let st1_out = String::from_utf8_lossy(&st1.stdout);
     assert!(st1_out.contains("1 pending"), "{st1_out}");
 
-    let hist = Command::new(gen_bin())
+    let hist = gen_cmd(home.path(), dir)
         .args(["weights", "history"])
-        .current_dir(dir)
         .output()
         .unwrap();
     assert!(hist.status.success());
@@ -96,23 +98,21 @@ fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
     );
 
     // 5. Eval on Pending fails (non-zero exit with outcome=pending); promote fails closed!
-    let e1 = Command::new(gen_bin())
+    let e1 = gen_cmd(home.path(), dir)
         .args(["weights", "eval", "--rev", &rev1])
-        .current_dir(dir)
         .output()
         .unwrap();
     assert!(!e1.status.success(), "eval on pending revision must not pass");
     assert!(String::from_utf8_lossy(&e1.stderr).contains("outcome=pending"));
 
-    let p1 = Command::new(gen_bin())
+    let p1 = gen_cmd(home.path(), dir)
         .args(["weights", "promote", "--rev", &rev1, "--force"])
-        .current_dir(dir)
         .output()
         .unwrap();
     assert!(!p1.status.success(), "promote on pending revision must fail closed");
 
     // 6. Per-agent scope isolation via `--agent architect` stays separate from project scope.
-    assert!(Command::new(gen_bin())
+    assert!(gen_cmd(home.path(), dir)
         .args([
             "weights",
             "learn",
@@ -120,11 +120,10 @@ fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
             "--agent",
             "architect",
         ])
-        .current_dir(dir)
         .status()
         .unwrap()
         .success());
-    let ca = Command::new(gen_bin())
+    let ca = gen_cmd(home.path(), dir)
         .args([
             "weights",
             "compile",
@@ -133,7 +132,6 @@ fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
             "--compiler-bin",
             "/nonexistent/zen7_semantic_compiler",
         ])
-        .current_dir(dir)
         .output()
         .unwrap();
     assert!(ca.status.success(), "stderr: {}", String::from_utf8_lossy(&ca.stderr));

@@ -38,9 +38,12 @@ use super::policy::{
 };
 use super::redact::{contains_secret, LearningError};
 pub use super::runtime::{
-    ChatCompletionReply, EngineLearningActivateRequest, EngineLearningActivateResponse,
-    EngineLearningActiveProject, EngineLearningDeactivateResponse, EngineLearningIdentity,
-    ReactivateOptions, ReactivationResult,
+    canonical_eval_receipt_payload, compute_example_lineage_sha256, example_content_sha256,
+    hmac_sha256_hex, issue_authenticated_eval_receipt, verify_authenticated_eval_receipt,
+    AuthenticatedEvalReceipt, ChatCompletionReply, EngineLearningActivateRequest,
+    EngineLearningActivateResponse, EngineLearningActiveProject, EngineLearningDeactivateResponse,
+    EngineLearningIdentity, EvalDatasetManifest, ReactivateOptions, ReactivationResult,
+    EVAL_DATASET_MANIFEST_FILE,
 };
 
 /// Manages `.hanzo/weights/` and `.hanzo/weights/agents/<role>/` atomic lifecycle.

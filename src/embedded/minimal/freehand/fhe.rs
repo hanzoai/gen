@@ -307,7 +307,7 @@ fn decode_poly_7b(slice: &[u8]) -> Result<Box<[u64; BFV_N]>> {
         bail!("truncated LUXBFV polynomial");
     }
     let mut poly = Box::new([0u64; BFV_N]);
-    for (i, chunk) in slice.chunks_exact(COEFF_BYTES).enumerate() {
+    for (i, chunk) in slice.as_chunks::<COEFF_BYTES>().0.iter().enumerate() {
         let mut le = [0u8; 8];
         le[..COEFF_BYTES].copy_from_slice(chunk);
         let v = u64::from_le_bytes(le);
@@ -494,8 +494,8 @@ impl BfvSecretKey {
         let t128 = BFV_T as u128;
         let half_q = q128 / 2;
         let mut out = Vec::with_capacity(slot_count);
-        for i in 0..slot_count {
-            let v = add_mod(ct.c0[i], c1_s[i]) as u128;
+        for (i, &c1_val) in c1_s.iter().enumerate().take(slot_count) {
+            let v = add_mod(ct.c0[i], c1_val) as u128;
             let rounded = ((v * t128 + half_q) / q128) % t128;
             out.push(rounded as u64);
         }
@@ -755,6 +755,7 @@ mod tests {
     use super::*;
     use crate::embedded::minimal::freehand::FreehandProfileResult;
 
+    #[allow(clippy::too_many_arguments)]
     fn sample_receipt(
         run_id: &str,
         live: bool,
@@ -860,7 +861,7 @@ mod tests {
     #[test]
     fn bfv_encrypt_homomorphic_sum_decrypt_roundtrip() {
         let kp = BfvKeyPair::generate();
-        let receipts = vec![
+        let receipts = [
             sample_receipt("r1", true, 6, 6, 12_345, 4_200, 5, 6),
             sample_receipt("r2", true, 5, 6, 250_000, 18_500, 4, 6),
             sample_receipt("r3", false, 4, 6, 1_500_000, 95_123, 6, 6),

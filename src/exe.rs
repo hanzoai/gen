@@ -69,6 +69,11 @@ pub fn command(program: impl AsRef<OsStr>) -> std::process::Command {
     cmd
 }
 
+/// Async counterpart to [`command`], confining `PATH` through the same single resolver.
+pub fn tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
+    tokio::process::Command::from(command(program))
+}
+
 /// [`command`] with nothing else in its environment: a probe hands a program no
 /// value of the session's.
 pub fn bare(program: impl AsRef<OsStr>) -> std::process::Command {

@@ -135,8 +135,8 @@ pub(super) fn build_http_client(no_proxy: bool, timeout: Duration) -> Result<req
         builder = builder.no_proxy();
     }
     let mut ca_paths: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        ca_paths.push(std::path::PathBuf::from(home).join(".hanzo/up/pki/ca.crt"));
+    if let Some(ca) = crate::root::Root::user_pki_ca() {
+        ca_paths.push(ca);
     }
     for env_key in ["HANZO_CA_BUNDLE", "SSL_CERT_FILE"] {
         if let Ok(p) = std::env::var(env_key) {

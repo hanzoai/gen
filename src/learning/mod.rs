@@ -29,6 +29,7 @@ mod eval;
 pub mod format;
 pub mod memory;
 pub mod policy;
+pub mod receipt;
 pub mod redact;
 pub mod runtime;
 mod verify;
@@ -54,21 +55,25 @@ pub use redact::{
     LearningError, SecretMatch, REDACTED,
 };
 pub use weights::{
-    dir_disk_usage, is_synthetic_model_digest, is_valid_sha256_hex, render_checksums_sha256,
-    resolve_compiler_binary, resolve_engine_admin_token, resolve_engine_url, sha256_bytes,
-    verify_compressed_delta_safetensors, verify_engine_hmem_file, verify_real_identity_digests,
-    verify_revision_checksums, ArtifactChecksums, ArtifactKind, ChatCompletionReply,
-    CompilationPack, CompileOptions, CompilerEvalHarnessReceipt, CompilerReceipt, EngineHmemHeader,
-    EngineLearningActivateRequest, EngineLearningActivateResponse, EngineLearningActiveProject,
-    EngineLearningDeactivateResponse, EngineLearningIdentity, EngineMemoryBankMutationResponse,
-    EngineMemoryBanksStatus, EngineMemoryClient, EngineMountedBankSummary, EvalCheck, EvalOptions,
-    EvalOutcome, EvalProbe, EvalReceipt, HistoryReport, LearningStatus, LifecycleEvent,
-    PromoteOptions, ReactivateOptions, ReactivationResult, ResolvedCompiler, RevisionMetadata,
-    RevisionRecord, RevisionStatus, RollbackOptions, RollbackResult, WeightsManager,
-    WeightsManifest, CHECKSUMS_SHA256_FILE, COMPILER_BIN_ENV, COMPILER_RECEIPT_FILE,
-    DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, ENGINE_URL_ENV, EVAL_PROBES_REL,
-    EVAL_RECEIPT_FILE, HMEM_FORMAT_VERSION, HMEM_MAGIC, MANIFEST_SCHEMA_VERSION,
-    MANIFEST_TOML_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
+    canonical_eval_receipt_payload, compute_example_lineage_sha256, dir_disk_usage,
+    example_content_sha256, hmac_sha256_hex, is_synthetic_model_digest, is_valid_sha256_hex,
+    issue_authenticated_eval_receipt, render_checksums_sha256, resolve_compiler_binary,
+    resolve_engine_admin_token, resolve_engine_url, sha256_bytes,
+    verify_authenticated_eval_receipt, verify_compressed_delta_safetensors,
+    verify_engine_hmem_file, verify_real_identity_digests, verify_revision_checksums,
+    ArtifactChecksums, ArtifactKind, AuthenticatedEvalReceipt, ChatCompletionReply,
+    CompilationPack, CompileOptions, CompilerEvalHarnessReceipt, CompilerReceipt,
+    EngineHmemHeader, EngineLearningActivateRequest, EngineLearningActivateResponse,
+    EngineLearningActiveProject, EngineLearningDeactivateResponse, EngineLearningIdentity,
+    EngineMemoryBankMutationResponse, EngineMemoryBanksStatus, EngineMemoryClient,
+    EngineMountedBankSummary, EvalCheck, EvalDatasetManifest, EvalOptions, EvalOutcome, EvalProbe,
+    EvalReceipt, HistoryReport, LearningStatus, LifecycleEvent, PromoteOptions, ReactivateOptions,
+    ReactivationResult, ResolvedCompiler, RevisionMetadata, RevisionRecord, RevisionStatus,
+    RollbackOptions, RollbackResult, WeightsManager, WeightsManifest, CHECKSUMS_SHA256_FILE,
+    COMPILER_BIN_ENV, COMPILER_RECEIPT_FILE, DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE,
+    ENGINE_URL_ENV, EVAL_DATASET_MANIFEST_FILE, EVAL_PROBES_REL, EVAL_RECEIPT_FILE,
+    HMEM_FORMAT_VERSION, HMEM_MAGIC, MANIFEST_SCHEMA_VERSION, MANIFEST_TOML_FILE,
+    PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
 
 /// Active per-session learning handle prepared before launching a backend.
