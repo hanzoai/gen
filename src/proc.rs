@@ -267,7 +267,7 @@ pub async fn run_command(host: Arc<dyn Host>, opts: ProcOpts) -> Result<i32> {
     };
 
     let Some((client, session_id, _beat)) = linked else {
-        let mut cmd = tokio::process::Command::new(&opts.program);
+        let mut cmd = crate::exe::tokio_command(&opts.program);
         cmd.args(&opts.args)
             .envs(opts.envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .current_dir(&cwd)
@@ -285,7 +285,7 @@ pub async fn run_command(host: Arc<dyn Host>, opts: ProcOpts) -> Result<i32> {
         return Ok(status.code().unwrap_or(1));
     };
 
-    let mut cmd = tokio::process::Command::new(&opts.program);
+    let mut cmd = crate::exe::tokio_command(&opts.program);
     cmd.args(&opts.args)
         .envs(opts.envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(&cwd)

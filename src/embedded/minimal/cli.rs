@@ -659,6 +659,7 @@ async fn run_bench(args: &[String]) -> Result<()> {
         policy: MinimalPolicy::default(),
         cloud: None,
         cancel: None,
+        learning: None,
     })
     .await?;
     let minimal_ms = started.elapsed().as_millis() as u64;

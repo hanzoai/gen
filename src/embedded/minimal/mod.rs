@@ -135,8 +135,8 @@ pub(super) fn build_http_client(no_proxy: bool, timeout: Duration) -> Result<req
         builder = builder.no_proxy();
     }
     let mut ca_paths: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        ca_paths.push(std::path::PathBuf::from(home).join(".hanzo/up/pki/ca.crt"));
+    if let Some(ca) = crate::root::Root::user_pki_ca() {
+        ca_paths.push(ca);
     }
     for env_key in ["HANZO_CA_BUNDLE", "SSL_CERT_FILE"] {
         if let Ok(p) = std::env::var(env_key) {
@@ -174,6 +174,7 @@ pub struct MinimalTurnParams<'a> {
     pub policy: MinimalPolicy,
     pub cloud: Option<(&'a SessionClient, &'a str)>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    pub learning: Option<&'a crate::learning::SessionLearning>,
 }
 
 enum InferenceTransport {
@@ -552,7 +553,11 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         )?;
         latest_status = verified_status;
 
-        let (status_code, resp_text) = match &endpoint.transport {
+        let extra_hdrs: Vec<(String, String)> = params
+            .learning
+            .map(|sl| sl.startup_headers().http_headers())
+            .unwrap_or_default();
+        let (status_code, resp_text, resp_headers) = match &endpoint.transport {
             InferenceTransport::Zap { client, target } => {
                 let mut headers = vec![
                     ("Content-Type".to_string(), "application/json".to_string()),
@@ -567,13 +572,14 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                     ),
                 ];
                 if !endpoint.token.trim().is_empty() {
-                    headers.push((
-                        "Authorization".to_string(),
-                        format!("Bearer {}", endpoint.token),
-                    ));
+                    headers.push(("Authorization".to_string(), format!("Bearer {}", endpoint.token)));
                 }
-                if let Some(org) = &endpoint.org {
-                    headers.push(("X-Org-Id".to_string(), org.clone()));
+                if extra_hdrs.is_empty() {
+                    if let Some(org) = &endpoint.org {
+                        headers.push(("X-Org-Id".to_string(), org.clone()));
+                    }
+                } else {
+                    headers.extend(extra_hdrs.iter().cloned());
                 }
                 let zap_req = zap::Request {
                     method: "POST".to_string(),
@@ -590,15 +596,12 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 (
                     zap_resp.status,
                     String::from_utf8_lossy(&zap_resp.body).into_owned(),
+                    zap_resp.headers,
                 )
             }
             InferenceTransport::Http { url } => {
-                store::send_http_with_retry(
-                    &http,
-                    url,
-                    &endpoint.token,
-                    endpoint.org.as_deref(),
-                    &body_json,
+                store::send_http_with_retry_headers(
+                    &http, url, &endpoint.token, endpoint.org.as_deref(), &extra_hdrs, &body_json,
                 )
                 .await?
             }
@@ -633,6 +636,11 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 "native minimal model request failed with status {status_code}: {}",
                 crate::stream::cut(resp_text.trim(), 400)
             );
+        }
+        if let Some(sl) = params.learning {
+            sl.verify_served_response_headers(
+                resp_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            )?;
         }
 
         let resp_json: Value =

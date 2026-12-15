@@ -15,18 +15,18 @@
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::compiler::{resolve_engine_admin_token, resolve_engine_url, EngineMemoryClient};
+use super::compiler::EngineMemoryClient;
 use super::format::{
-    verify_compressed_delta_safetensors, verify_engine_hmem_file, verify_real_identity_digests,
-    verify_revision_checksums, ArtifactKind, LifecycleEvent, RevisionRecord, RevisionStatus,
-    DELTA_SAFETENSORS_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
+    verify_real_identity_digests, ArtifactKind, RevisionRecord, CHECKSUMS_SHA256_FILE,
+    DELTA_SAFETENSORS_FILE, EVAL_RECEIPT_FILE, PROJECT_HMEM_FILE,
 };
-use super::policy::{atomic_write, effective_org_id, resolve_org_id, WeightScope};
+use super::policy::{effective_org_id, resolve_org_id, WeightScope};
 use super::weights::WeightsManager;
+
+const EVAL_DATASET_MANIFEST_FILE: &str = "eval_dataset_manifest.json";
 
 fn default_true() -> bool {
     true
@@ -49,6 +49,10 @@ pub struct EngineLearningActiveProject {
     pub delta_sku: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_entries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_at: Option<String>,
 }
 
 /// Verified Engine base model, tokenizer, and active project bindings from
@@ -62,9 +66,22 @@ pub struct EngineLearningIdentity {
     pub base_model_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_head_width: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_hash_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_rev: Option<String>,
     #[serde(default)]
     pub active_projects: Vec<EngineLearningActiveProject>,
 }
+
+/// Wire alias matching Engine #297's `LearningIdentityResponse`.
+pub type EngineIdentityResponse = EngineLearningIdentity;
 
 /// Request payload for `POST /v1/learning/activate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,21 +100,36 @@ pub struct EngineLearningActivateRequest {
     pub delta_path: Option<String>,
     pub base_model_sha256: String,
     pub tokenizer_sha256: String,
-    pub expected_base_model_sha256: String,
-    pub expected_tokenizer_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_base_model_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_tokenizer_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_receipt_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_manifest_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksums_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_kind: Option<ArtifactKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_probe_id: Option<String>,
 }
+
+/// Wire alias matching Engine #297's `ActivateProjectRequest`.
+pub type EngineActivateRequest = EngineLearningActivateRequest;
 
 /// Response payload from `POST /v1/learning/activate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineLearningActivateResponse {
     #[serde(default = "default_true")]
     pub activated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub project_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
@@ -115,6 +147,10 @@ pub struct EngineLearningActivateResponse {
     pub delta_sku: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_probe_id: Option<String>,
+    #[serde(default)]
+    pub server_receipt_verified: bool,
     #[serde(
         default,
         alias = "base_model_sha256",
@@ -129,6 +165,21 @@ pub struct EngineLearningActivateResponse {
     pub verified_tokenizer_sha256: Option<String>,
 }
 
+/// Request payload for `POST /v1/learning/deactivate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineLearningDeactivateRequest {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_probe_id: Option<String>,
+}
+
+/// Wire alias matching Engine #297's `DeactivateProjectRequest`.
+pub type EngineDeactivateRequest = EngineLearningDeactivateRequest;
+
 /// Response payload from `POST /v1/learning/deactivate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineLearningDeactivateResponse {
@@ -140,8 +191,8 @@ pub struct EngineLearningDeactivateResponse {
     pub org_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
-    #[serde(default)]
-    pub unmounted_bank: bool,
+    #[serde(default, alias = "unmounted_bank")]
+    pub unmounted_hmem: bool,
     #[serde(default)]
     pub unmounted_delta: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,10 +327,11 @@ impl EngineMemoryClient {
         }
         let url = format!("{}/v1/learning/activate", self.base_url);
         let resp = self
-            .apply_scoped_headers(
+            .apply_scoped_headers_with_probe(
                 self.http.post(&url).json(req),
                 req.org_id.as_deref(),
                 Some(&req.project_id),
+                req.eval_probe_id.as_deref(),
                 true,
             )
             .send()
@@ -295,20 +347,22 @@ impl EngineMemoryClient {
         if !parsed.activated {
             bail!("POST {url} reported activated=false");
         }
+        let want_base = req
+            .expected_base_model_sha256
+            .as_deref()
+            .unwrap_or(&req.base_model_sha256);
         if let Some(ref base) = parsed.verified_base_model_sha256 {
-            if !base.eq_ignore_ascii_case(&req.base_model_sha256) {
-                bail!(
-                    "POST {url} verified_base_model_sha256 `{base}` != expected `{}`",
-                    req.base_model_sha256
-                );
+            if !base.eq_ignore_ascii_case(want_base) {
+                bail!("POST {url} verified_base_model_sha256 `{base}` != expected `{want_base}`");
             }
         }
+        let want_tok = req
+            .expected_tokenizer_sha256
+            .as_deref()
+            .unwrap_or(&req.tokenizer_sha256);
         if let Some(ref tok) = parsed.verified_tokenizer_sha256 {
-            if !tok.eq_ignore_ascii_case(&req.tokenizer_sha256) {
-                bail!(
-                    "POST {url} verified_tokenizer_sha256 `{tok}` != expected `{}`",
-                    req.tokenizer_sha256
-                );
+            if !tok.eq_ignore_ascii_case(want_tok) {
+                bail!("POST {url} verified_tokenizer_sha256 `{tok}` != expected `{want_tok}`");
             }
         }
         if let Some(expected_delta_sha) = req.delta_sha256.as_deref() {
@@ -351,17 +405,35 @@ impl EngineMemoryClient {
         project_id: &str,
         model: Option<&str>,
     ) -> Result<EngineLearningDeactivateResponse> {
+        self.deactivate_learning_probe(org_id, project_id, model, None)
+            .await
+    }
+
+    /// `POST /v1/learning/deactivate` with optional `eval_probe_id` so isolated `eval_probe`
+    /// bindings can be torn down without disturbing an active production revision.
+    pub async fn deactivate_learning_probe(
+        &self,
+        org_id: Option<&str>,
+        project_id: &str,
+        model: Option<&str>,
+        eval_probe_id: Option<&str>,
+    ) -> Result<EngineLearningDeactivateResponse> {
         let url = format!("{}/v1/learning/deactivate", self.base_url);
-        let payload = json!({
-            "org_id": org_id,
-            "project_id": project_id,
-            "model": model,
-        });
+        let payload = EngineLearningDeactivateRequest {
+            project_id: project_id.to_string(),
+            org_id: org_id.map(String::from),
+            model: model.map(String::from),
+            eval_probe_id: eval_probe_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        };
         let resp = self
-            .apply_scoped_headers(
+            .apply_scoped_headers_with_probe(
                 self.http.post(&url).json(&payload),
                 org_id,
                 Some(project_id),
+                payload.eval_probe_id.as_deref(),
                 true,
             )
             .send()
@@ -390,6 +462,20 @@ impl EngineMemoryClient {
         project_id: Option<&str>,
         prompt: &str,
     ) -> Result<(u16, Option<ChatCompletionReply>, String)> {
+        self.chat_completion_raw_status_with_probe(model, org_id, project_id, None, prompt)
+            .await
+    }
+
+    /// `POST /v1/chat/completions` with optional isolated `eval_probe_id` routing header
+    /// (`x-hanzo-eval-probe-id` / `x-hanzo-eval-probe` + admin bearer auth).
+    pub async fn chat_completion_raw_status_with_probe(
+        &self,
+        model: &str,
+        org_id: Option<&str>,
+        project_id: Option<&str>,
+        eval_probe_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<(u16, Option<ChatCompletionReply>, String)> {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let payload = json!({
             "model": model,
@@ -398,12 +484,14 @@ impl EngineMemoryClient {
             ],
             "temperature": 0.0,
         });
+        let probe = eval_probe_id.map(str::trim).filter(|s| !s.is_empty());
         let resp = self
-            .apply_scoped_headers(
+            .apply_scoped_headers_with_probe(
                 self.http.post(&url).json(&payload),
                 org_id,
                 project_id,
-                false,
+                probe,
+                probe.is_some(),
             )
             .send()
             .await
@@ -475,8 +563,21 @@ impl EngineMemoryClient {
         project_id: Option<&str>,
         prompt: &str,
     ) -> Result<ChatCompletionReply> {
+        self.chat_completion_scoped_with_probe(model, org_id, project_id, None, prompt)
+            .await
+    }
+
+    /// `POST /v1/chat/completions` scoped by `(x-org-id, x-project-id)` and optional `eval_probe_id`.
+    pub async fn chat_completion_scoped_with_probe(
+        &self,
+        model: &str,
+        org_id: Option<&str>,
+        project_id: Option<&str>,
+        eval_probe_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<ChatCompletionReply> {
         let (code, reply, body) = self
-            .chat_completion_raw_status(model, org_id, project_id, prompt)
+            .chat_completion_raw_status_with_probe(model, org_id, project_id, eval_probe_id, prompt)
             .await?;
         match reply {
             Some(r) => Ok(r),
@@ -540,6 +641,16 @@ impl WeightsManager {
         record: &RevisionRecord,
         mode: &str,
     ) -> Result<EngineLearningActivateRequest> {
+        self.build_activate_request_with_probe(ver_dir, record, mode, None)
+    }
+
+    pub(super) fn build_activate_request_with_probe(
+        &self,
+        ver_dir: &Path,
+        record: &RevisionRecord,
+        mode: &str,
+        eval_probe_id: Option<String>,
+    ) -> Result<EngineLearningActivateRequest> {
         let kind = record.effective_artifact_kind();
         let base_sha = record
             .base_model_sha256
@@ -572,6 +683,30 @@ impl WeightsManager {
             None
         };
 
+        let eval_receipt_path = ver_dir
+            .join(EVAL_RECEIPT_FILE)
+            .canonicalize()
+            .ok()
+            .map(|p| p.display().to_string());
+        let eval_manifest_path = ver_dir
+            .join(EVAL_DATASET_MANIFEST_FILE)
+            .canonicalize()
+            .ok()
+            .map(|p| p.display().to_string());
+        let checksums_path = ver_dir
+            .join(CHECKSUMS_SHA256_FILE)
+            .canonicalize()
+            .ok()
+            .map(|p| p.display().to_string());
+
+        let probe_id = if mode == "eval_probe" {
+            eval_probe_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
         let org_id = Some(self.resolved_org_for(record));
         Ok(EngineLearningActivateRequest {
             org_id,
@@ -583,11 +718,15 @@ impl WeightsManager {
             delta_path,
             base_model_sha256: base_sha.clone(),
             tokenizer_sha256: tok_sha.clone(),
-            expected_base_model_sha256: base_sha,
-            expected_tokenizer_sha256: tok_sha,
+            expected_base_model_sha256: Some(base_sha),
+            expected_tokenizer_sha256: Some(tok_sha),
             delta_sha256,
+            eval_receipt_path,
+            eval_manifest_path,
+            checksums_path,
             artifact_kind: Some(kind),
             mode: Some(mode.to_string()),
+            eval_probe_id: probe_id,
         })
     }
 
@@ -661,138 +800,6 @@ impl WeightsManager {
                 }
             }
         }
-    }
-
-    /// Re-verify checksums, artifact framing, and live Engine identity for the currently
-    /// promoted `Qualified` revision under `current/`, and reactivate its exact `delta_sha256`
-    /// SKU (or `.hmem` bank) on a fresh Engine/Gen startup BEFORE serving inference.
-    pub async fn reactivate_current_revision(
-        &self,
-        opts: ReactivateOptions,
-    ) -> Result<ReactivationResult> {
-        let mut manifest = self.load_manifest(&opts.scope)?;
-        let Some(active_rev) = manifest.active_rev.clone() else {
-            return Ok(ReactivationResult {
-                reactivated: false,
-                rev: None,
-                artifact_kind: None,
-                delta_sku: None,
-                delta_sha256: None,
-                engine_mvcc_rev: None,
-            });
-        };
-        let current_dir = self.current_dir(&opts.scope)?;
-        if !current_dir.exists() {
-            bail!(
-                "manifest declares active_rev `{active_rev}` but `{}` is missing",
-                current_dir.display()
-            );
-        }
-        let rev_toml_raw = std::fs::read_to_string(current_dir.join(REVISION_TOML_FILE))
-            .with_context(|| format!("reading {}/{REVISION_TOML_FILE}", current_dir.display()))?;
-        let current_record: RevisionRecord =
-            toml::from_str(&rev_toml_raw).context("parsing current/revision.toml")?;
-        if current_record.rev != active_rev {
-            bail!(
-                "current/revision.toml rev `{}` does not match manifest active_rev `{active_rev}`",
-                current_record.rev
-            );
-        }
-        if current_record.status != RevisionStatus::Qualified {
-            let delta_sha256 = current_record.resolved_delta_sha256().map(String::from);
-            return Ok(ReactivationResult {
-                reactivated: false,
-                rev: Some(active_rev),
-                artifact_kind: Some(current_record.effective_artifact_kind()),
-                delta_sku: current_record.delta_sku.clone(),
-                delta_sha256,
-                engine_mvcc_rev: current_record.engine_mvcc_rev,
-            });
-        }
-
-        // Re-verify checksums, real identity digests, and binary framing fail-closed.
-        verify_revision_checksums(&current_dir, &current_record)?;
-        verify_real_identity_digests(
-            current_record.base_model_sha256.as_deref(),
-            current_record.tokenizer_sha256.as_deref(),
-            &current_record.model,
-        )?;
-        let kind = current_record.effective_artifact_kind();
-        if kind.has_delta() {
-            let expected_manifest = current_record
-                .artifacts
-                .as_ref()
-                .map(|a| a.trainable_variable_manifest.as_slice())
-                .unwrap_or(&[]);
-            verify_compressed_delta_safetensors(
-                &current_dir.join(DELTA_SAFETENSORS_FILE),
-                expected_manifest,
-            )?;
-        }
-        if kind.has_hmem() {
-            verify_engine_hmem_file(
-                &current_dir.join(PROJECT_HMEM_FILE),
-                Some(&current_record.namespace),
-                self.policy.privacy.exclude_secrets,
-            )?;
-        }
-
-        let engine_url = resolve_engine_url(opts.engine_url.as_deref(), &self.policy).ok_or_else(
-            || {
-                anyhow!(
-                    "cannot reactivate Qualified revision `{active_rev}` without `--engine-url` or `HANZO_ENGINE_URL`"
-                )
-            },
-        )?;
-        let admin_token = resolve_engine_admin_token(opts.admin_token.as_deref(), &self.policy);
-        let client = EngineMemoryClient::new(&engine_url, admin_token, &self.policy)?;
-        let ver_dir = self.version_dir(&opts.scope, &active_rev)?;
-        let outcome = self
-            .activate_revision_on_engine(&client, &ver_dir, &current_record, "activate")
-            .await
-            .with_context(|| format!("reactivating Qualified revision `{active_rev}` on Engine"))?;
-
-        if let Some(entry) = manifest.find_rev_mut(&active_rev) {
-            entry.artifact_kind = kind;
-            if outcome.delta_sku.is_some() {
-                entry.delta_sku = outcome.delta_sku.clone();
-            }
-            if outcome.delta_sha256.is_some() {
-                entry.delta_sha256 = outcome.delta_sha256.clone();
-            }
-            if outcome.engine_mvcc_rev.is_some() {
-                entry.engine_mvcc_rev = outcome.engine_mvcc_rev;
-            }
-            if outcome.engine_bank_id.is_some() {
-                entry.engine_bank_id = outcome.engine_bank_id.clone();
-            }
-            let rev_toml = toml::to_string_pretty(entry).context("updating revision.toml")?;
-            atomic_write(&ver_dir.join(REVISION_TOML_FILE), rev_toml.as_bytes())?;
-        }
-        let fallback_sha = current_record.resolved_delta_sha256().map(String::from);
-        manifest.artifact_kind = Some(kind);
-        manifest.delta_sku = outcome.delta_sku.clone().or(current_record.delta_sku);
-        manifest.delta_sha256 = outcome.delta_sha256.clone().or(fallback_sha);
-        manifest.events.push(LifecycleEvent {
-            timestamp: Utc::now().to_rfc3339(),
-            action: "reactivate".to_string(),
-            rev: active_rev.clone(),
-            from_rev: None,
-            detail: format!(
-                "reactivated Qualified `{kind}` revision on Engine (delta_sku={:?}, mvcc_rev={:?})",
-                manifest.delta_sku, outcome.engine_mvcc_rev
-            ),
-        });
-        self.save_manifest(&opts.scope, &manifest)?;
-
-        Ok(ReactivationResult {
-            reactivated: true,
-            rev: Some(active_rev),
-            artifact_kind: Some(kind),
-            delta_sku: manifest.delta_sku,
-            delta_sha256: manifest.delta_sha256,
-            engine_mvcc_rev: outcome.engine_mvcc_rev,
-        })
     }
 
     /// Roll back Engine runtime to `target` (either via `/v1/learning/activate` or legacy MVCC).

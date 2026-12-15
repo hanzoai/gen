@@ -249,6 +249,26 @@ pub(super) async fn send_http_with_retry(
     send_http_with_backoff(http, url, token, org, body_json, &HTTP_RETRY_BACKOFFS_MS).await
 }
 
+pub(super) async fn send_http_with_retry_headers(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    org: Option<&str>,
+    extra_headers: &[(String, String)],
+    body_json: &str,
+) -> Result<(u16, String, Vec<(String, String)>)> {
+    send_http_with_backoff_headers(
+        http,
+        url,
+        token,
+        org,
+        extra_headers,
+        body_json,
+        &HTTP_RETRY_BACKOFFS_MS,
+    )
+    .await
+}
+
 pub(super) async fn send_http_with_backoff(
     http: &reqwest::Client,
     url: &str,
@@ -257,19 +277,50 @@ pub(super) async fn send_http_with_backoff(
     body_json: &str,
     backoffs_ms: &[u64],
 ) -> Result<(u16, String)> {
+    let (code, body, _) =
+        send_http_with_backoff_headers(http, url, token, org, &[], body_json, backoffs_ms).await?;
+    Ok((code, body))
+}
+
+async fn send_http_with_backoff_headers(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    org: Option<&str>,
+    extra_headers: &[(String, String)],
+    body_json: &str,
+    backoffs_ms: &[u64],
+) -> Result<(u16, String, Vec<(String, String)>)> {
     let mut attempt = 0usize;
+    let extra_has_org = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("x-org-id"));
     loop {
         let mut req_builder = http
             .post(url)
             .bearer_auth(token)
             .header("content-type", "application/json")
             .body(body_json.to_string());
-        if let Some(org) = org {
-            req_builder = req_builder.header("X-Org-Id", org);
+        if !extra_has_org {
+            if let Some(org) = org {
+                req_builder = req_builder.header("X-Org-Id", org);
+            }
+        }
+        for (k, v) in extra_headers {
+            req_builder = req_builder.header(k.as_str(), v.as_str());
         }
         match req_builder.send().await {
             Ok(resp) => {
                 let code = resp.status().as_u16();
+                let resp_headers: Vec<(String, String)> = resp
+                    .headers()
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.to_str()
+                            .ok()
+                            .map(|val| (k.as_str().to_string(), val.to_string()))
+                    })
+                    .collect();
                 match resp.text().await {
                     Ok(text) => {
                         if is_retryable_http_status(code) && attempt < backoffs_ms.len() {
@@ -280,7 +331,7 @@ pub(super) async fn send_http_with_backoff(
                             attempt += 1;
                             continue;
                         }
-                        return Ok((code, text));
+                        return Ok((code, text, resp_headers));
                     }
                     Err(err) if is_retryable_transport_error(&err) && attempt < backoffs_ms.len() => {
                         tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]))

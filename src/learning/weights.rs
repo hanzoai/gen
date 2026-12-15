@@ -38,8 +38,9 @@ use super::policy::{
 };
 use super::redact::{contains_secret, LearningError};
 pub use super::runtime::{
-    ChatCompletionReply, EngineLearningActivateRequest, EngineLearningActivateResponse,
-    EngineLearningActiveProject, EngineLearningDeactivateResponse, EngineLearningIdentity,
+    ChatCompletionReply, EngineActivateRequest, EngineDeactivateRequest, EngineIdentityResponse,
+    EngineLearningActivateRequest, EngineLearningActivateResponse, EngineLearningActiveProject,
+    EngineLearningDeactivateRequest, EngineLearningDeactivateResponse, EngineLearningIdentity,
     ReactivateOptions, ReactivationResult,
 };
 

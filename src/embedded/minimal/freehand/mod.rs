@@ -357,11 +357,13 @@ fn prepare_workspace(task: &FreehandTaskSpec) -> Result<tempfile::TempDir> {
 
 fn run_shell_command(cwd: &Path, script: &str, timeout: Duration) -> Result<(i32, String)> {
     let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("powershell");
+        let shell = crate::exe::find("powershell").unwrap_or_else(|| "powershell".into());
+        let mut c = crate::exe::command(shell);
         c.args(["-NoProfile", "-Command", script]);
         c
     } else {
-        let mut c = std::process::Command::new("sh");
+        let shell = crate::exe::find("sh").unwrap_or_else(|| "/bin/sh".into());
+        let mut c = crate::exe::command(shell);
         c.args(["-c", script]);
         c
     };
@@ -429,6 +431,7 @@ async fn run_task_minimal(
         policy,
         cloud: None,
         cancel: None,
+        learning: None,
     })
     .await;
     let duration_ms = started.elapsed().as_millis() as u64;

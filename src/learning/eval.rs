@@ -295,7 +295,7 @@ impl WeightsManager {
                 let other_ns = opts
                     .isolation_namespace
                     .clone()
-                    .unwrap_or_else(|| format!("proj_isolation_probe_{}", &record.rev));
+                    .unwrap_or_else(|| format!("proj_isolation_probe_{}", record.rev));
                 match self
                     .run_engine_generated_answer_eval(
                         url,
@@ -606,13 +606,16 @@ impl WeightsManager {
         }
         let baseline_rate = baseline_hits as f64 / probes.len() as f64;
 
-        // Activate candidate revision via `POST /v1/learning/activate` (ZERO `/v1/memory/banks/mount`!).
-        let req = self.build_activate_request(ver_dir, record, "eval_probe")?;
+        // Activate candidate revision via `POST /v1/learning/activate` (`mode = "eval_probe"`).
+        let probe_seed = format!("{}|{}", record.rev, Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        let req_probe_id = format!("probe-{}", &sha256_bytes(probe_seed.as_bytes())[..16]);
+        let req = self.build_activate_request_with_probe(ver_dir, record, "eval_probe", Some(req_probe_id))?;
         let activated = client
             .activate_learning(&req)
             .await
             .context("activating candidate revision via POST /v1/learning/activate")?;
         let active_delta_sku = activated.delta_sku.clone();
+        let active_probe_id = activated.eval_probe_id.clone().or_else(|| req.eval_probe_id.clone());
 
         // (a2) Adapted generated answers + exact `x-hanzo-delta-sha256` verification + isolation.
         let eval_res = async {
@@ -620,11 +623,9 @@ impl WeightsManager {
             let mut digest_mismatches = 0usize;
             for probe in probes {
                 let reply = client
-                    .chat_completion_scoped(
-                        &record.model,
-                        Some(&org_id),
-                        Some(&record.project_id),
-                        &probe.prompt,
+                    .chat_completion_scoped_with_probe(
+                        &record.model, Some(&org_id), Some(&record.project_id),
+                        active_probe_id.as_deref(), &probe.prompt,
                     )
                     .await
                     .with_context(|| format!("adapted chat probe `{}`", probe.id))?;
@@ -648,12 +649,7 @@ impl WeightsManager {
                     &probe.forbidden_in_other_projects
                 };
                 let other = client
-                    .chat_completion_scoped(
-                        &record.model,
-                        Some(&org_id),
-                        Some(isolation_project),
-                        &probe.prompt,
-                    )
+                    .chat_completion_scoped(&record.model, Some(&org_id), Some(isolation_project), &probe.prompt)
                     .await
                     .with_context(|| format!("isolation chat probe `{}`", probe.id))?;
                 if answer_contains_any(&other.content, forbidden)
@@ -667,12 +663,7 @@ impl WeightsManager {
             let mut direct_sku_blocked = true;
             if let Some(sku) = active_delta_sku.as_deref() {
                 let (code, _, _) = client
-                    .chat_completion_raw_status(
-                        sku,
-                        Some(&org_id),
-                        Some(isolation_project),
-                        &probes[0].prompt,
-                    )
+                    .chat_completion_raw_status(sku, Some(&org_id), Some(isolation_project), &probes[0].prompt)
                     .await
                     .context("direct cross-project delta_sku isolation probe")?;
                 if code != 403 {
@@ -680,26 +671,22 @@ impl WeightsManager {
                     leaked += 1;
                 }
             }
-            Ok::<(f64, usize, usize, bool), anyhow::Error>((
-                mounted_rate,
-                digest_mismatches,
-                leaked,
-                direct_sku_blocked,
-            ))
+            Ok::<(f64, usize, usize, bool), anyhow::Error>((mounted_rate, digest_mismatches, leaked, direct_sku_blocked))
         }
         .await;
 
-        // (c) ALWAYS deactivate candidate (and restore prior active rev if one was live).
+        // (c) ALWAYS deactivate isolated eval_probe (and restore prior active rev if server did not isolate).
         let deact = client
-            .deactivate_learning(Some(&org_id), &record.project_id, Some(&record.model))
+            .deactivate_learning_probe(Some(&org_id), &record.project_id, Some(&record.model), active_probe_id.as_deref())
             .await;
-        let mut restored_prior = false;
-        if let Some(prev_rev) = prior_active_rev.as_deref() {
-            if let Some(prev_rec) = manifest.find_rev(prev_rev) {
-                if let Ok(prev_dir) = self.version_dir(scope, prev_rev) {
-                    if let Ok(prev_req) = self.build_activate_request(&prev_dir, prev_rec, "activate")
-                    {
-                        restored_prior = client.activate_learning(&prev_req).await.is_ok();
+        let mut restored_prior = activated.eval_probe_id.is_some();
+        if !restored_prior {
+            if let Some(prev_rev) = prior_active_rev.as_deref() {
+                if let Some(prev_rec) = manifest.find_rev(prev_rev) {
+                    if let Ok(prev_dir) = self.version_dir(scope, prev_rev) {
+                        if let Ok(prev_req) = self.build_activate_request(&prev_dir, prev_rec, "activate") {
+                            restored_prior = client.activate_learning(&prev_req).await.is_ok();
+                        }
                     }
                 }
             }

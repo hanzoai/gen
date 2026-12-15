@@ -31,12 +31,13 @@ pub mod memory;
 pub mod policy;
 pub mod redact;
 pub mod runtime;
+pub mod startup;
 mod verify;
 pub mod weights;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 pub use memory::{
     ExperienceEvent, ExperienceObserver, MemoryFact, MemoryStore, SignalProvenance,
@@ -53,22 +54,27 @@ pub use redact::{
     contains_secret, detect_policy_mutation, detect_secrets, redact_secrets, reject_if_secret,
     LearningError, SecretMatch, REDACTED,
 };
+pub use startup::{
+    format_live_verification_report, LiveVerificationReport, ReactivateResult,
+    StartupLearningHeaders, VerifyLiveOptions,
+};
 pub use weights::{
     dir_disk_usage, is_synthetic_model_digest, is_valid_sha256_hex, render_checksums_sha256,
     resolve_compiler_binary, resolve_engine_admin_token, resolve_engine_url, sha256_bytes,
     verify_compressed_delta_safetensors, verify_engine_hmem_file, verify_real_identity_digests,
     verify_revision_checksums, ArtifactChecksums, ArtifactKind, ChatCompletionReply,
-    CompilationPack, CompileOptions, CompilerEvalHarnessReceipt, CompilerReceipt, EngineHmemHeader,
+    CompilationPack, CompileOptions, CompilerEvalHarnessReceipt, CompilerReceipt,
+    EngineActivateRequest, EngineDeactivateRequest, EngineHmemHeader, EngineIdentityResponse,
     EngineLearningActivateRequest, EngineLearningActivateResponse, EngineLearningActiveProject,
-    EngineLearningDeactivateResponse, EngineLearningIdentity, EngineMemoryBankMutationResponse,
-    EngineMemoryBanksStatus, EngineMemoryClient, EngineMountedBankSummary, EvalCheck, EvalOptions,
-    EvalOutcome, EvalProbe, EvalReceipt, HistoryReport, LearningStatus, LifecycleEvent,
-    PromoteOptions, ReactivateOptions, ReactivationResult, ResolvedCompiler, RevisionMetadata,
-    RevisionRecord, RevisionStatus, RollbackOptions, RollbackResult, WeightsManager,
-    WeightsManifest, CHECKSUMS_SHA256_FILE, COMPILER_BIN_ENV, COMPILER_RECEIPT_FILE,
-    DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, ENGINE_URL_ENV, EVAL_PROBES_REL,
-    EVAL_RECEIPT_FILE, HMEM_FORMAT_VERSION, HMEM_MAGIC, MANIFEST_SCHEMA_VERSION,
-    MANIFEST_TOML_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
+    EngineLearningDeactivateRequest, EngineLearningDeactivateResponse, EngineLearningIdentity,
+    EngineMemoryBankMutationResponse, EngineMemoryBanksStatus, EngineMemoryClient,
+    EngineMountedBankSummary, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt,
+    HistoryReport, LearningStatus, LifecycleEvent, PromoteOptions, ReactivateOptions,
+    ReactivationResult, ResolvedCompiler, RevisionMetadata, RevisionRecord, RevisionStatus,
+    RollbackOptions, RollbackResult, WeightsManager, WeightsManifest, CHECKSUMS_SHA256_FILE,
+    COMPILER_BIN_ENV, COMPILER_RECEIPT_FILE, DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE,
+    ENGINE_URL_ENV, EVAL_PROBES_REL, EVAL_RECEIPT_FILE, HMEM_FORMAT_VERSION, HMEM_MAGIC,
+    MANIFEST_SCHEMA_VERSION, MANIFEST_TOML_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
 
 /// Active per-session learning handle prepared before launching a backend.
@@ -77,6 +83,15 @@ pub struct SessionLearning {
     pub status: Option<LearningStatus>,
     pub context: Option<String>,
     pub observer: ExperienceObserver,
+    /// Confirmed startup Engine reactivation result, if auto-restore succeeded.
+    pub startup_restore: Option<ReactivationResult>,
+    /// Verified active `delta.safetensors` SHA-256 digest confirmed by Engine on startup;
+    /// cleared to `None` fail-closed if Engine is unreachable or identity mismatches.
+    pub verified_active_delta_sha256: Option<String>,
+    /// Verified active Engine `delta_sku` confirmed on startup; cleared to `None` on failure.
+    pub verified_active_delta_sku: Option<String>,
+    /// Fail-closed diagnostic recorded if startup Engine auto-restore failed.
+    pub startup_restore_error: Option<String>,
 }
 
 impl SessionLearning {
@@ -108,6 +123,10 @@ impl SessionLearning {
             status,
             context,
             observer,
+            startup_restore: None,
+            verified_active_delta_sha256: None,
+            verified_active_delta_sku: None,
+            startup_restore_error: None,
         })
     }
 
@@ -143,35 +162,57 @@ impl SessionLearning {
 
     /// Return the active revision's Engine `delta_sku`, if any.
     pub fn active_delta_sku(&self) -> Option<String> {
-        self.status
-            .as_ref()
-            .and_then(|s| s.active_delta_sku.clone())
+        self.verified_active_delta_sku
+            .clone()
+            .or_else(|| self.status.as_ref().and_then(|s| s.active_delta_sku.clone()))
     }
 
     /// Return the active revision's verified `delta.safetensors` SHA-256 digest, if any.
     pub fn active_delta_sha256(&self) -> Option<String> {
-        self.status
-            .as_ref()
-            .and_then(|s| s.active_delta_sha256.clone())
+        self.verified_active_delta_sha256.clone().or_else(|| {
+            self.status
+                .as_ref()
+                .and_then(|s| s.active_delta_sha256.clone())
+        })
     }
 
     /// Re-verify and reactivate `current/` on Engine after a fresh Gen or Engine restart,
-    /// refreshing `self.status` with the confirmed `delta_sku` and `delta_sha256`.
+    /// refreshing `self.status`, `self.startup_restore`, and `self.verified_active_delta_sha256`.
     pub async fn reactivate_current_revision(
         &mut self,
         engine_url: Option<&str>,
         admin_token: Option<String>,
     ) -> Result<ReactivationResult> {
-        let res = self
+        match self
             .project
             .reactivate_current_revision(ReactivateOptions {
                 scope: WeightScope::Project,
                 engine_url: engine_url.map(String::from),
                 admin_token,
             })
-            .await?;
-        self.status = self.project.status(&WeightScope::Project).ok();
-        Ok(res)
+            .await
+        {
+            Ok(res) => {
+                self.status = self.project.status(&WeightScope::Project).ok();
+                self.startup_restore_error = None;
+                if res.reactivated {
+                    self.verified_active_delta_sha256 = res.delta_sha256.clone();
+                    self.verified_active_delta_sku = res.delta_sku.clone();
+                } else {
+                    self.verified_active_delta_sha256 = None;
+                    self.verified_active_delta_sku = None;
+                }
+                self.startup_restore = Some(res.clone());
+                Ok(res)
+            }
+            Err(e) => {
+                self.startup_restore = None;
+                self.verified_active_delta_sha256 = None;
+                self.verified_active_delta_sku = None;
+                self.startup_restore_error = Some(format!("{e:#}"));
+                Err(e)
+            }
+        }
     }
 
     /// Send a scoped inference request (`x-org-id` + `x-project-id`) to Engine and verify that
@@ -183,24 +224,23 @@ impl SessionLearning {
         prompt: &str,
     ) -> Result<ChatCompletionReply> {
         let client = EngineMemoryClient::new(engine_url, admin_token, self.project.policy())?;
-        let org = self.org_id();
-        let pid = self.project_id();
+        let headers = self.startup_headers();
         let reply = client
-            .chat_completion_scoped(&self.project.policy().model, Some(&org), Some(&pid), prompt)
+            .chat_completion_scoped(
+                &self.project.policy().model,
+                Some(&headers.org_id),
+                Some(&headers.project_id),
+                prompt,
+            )
             .await?;
-        if let Some(expected_sha) = self.active_delta_sha256() {
-            let active_has_delta = self
-                .status
-                .as_ref()
-                .and_then(|s| s.active_artifact_kind)
-                .is_none_or(ArtifactKind::has_delta);
-            if active_has_delta && reply.delta_sha256.as_deref() != Some(expected_sha.as_str()) {
-                bail!(
-                    "Engine inference response delta_sha256 `{:?}` did not match active revision digest `{expected_sha}`",
-                    reply.delta_sha256
-                );
-            }
+        let mut resp_headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(sha) = reply.delta_sha256.as_deref() {
+            resp_headers.push(("x-hanzo-delta-sha256", sha));
         }
+        if let Some(sku) = reply.delta_sku.as_deref() {
+            resp_headers.push(("x-hanzo-delta-sku", sku));
+        }
+        self.verify_served_response_headers(resp_headers)?;
         Ok(reply)
     }
 
@@ -208,29 +248,46 @@ impl SessionLearning {
     pub fn banner_line(&self) -> Option<String> {
         let st = self.status.as_ref()?;
         let rev_label = st.active_rev.as_deref().unwrap_or("none");
-        let state_label = st
-            .active_status
-            .map(|s| s.as_str())
-            .unwrap_or(if st.pending_revisions > 0 {
-                "pending"
-            } else {
-                "staging"
-            });
+        let state_label = if self.startup_restore_error.is_some() {
+            "restore-failed/baseline"
+        } else {
+            st.active_status
+                .map(|s| s.as_str())
+                .unwrap_or(if st.pending_revisions > 0 {
+                    "pending"
+                } else {
+                    "staging"
+                })
+        };
+        let sha_note = self
+            .verified_active_delta_sha256
+            .as_deref()
+            .and_then(|s| s.get(..12))
+            .map(|p| format!(" · delta {p}"))
+            .unwrap_or_default();
         Some(format!(
-            "project learning: on ({} · {} · rev {} [{}] · {} verified facts)",
+            "project learning: on ({} · {} · rev {} [{}]{sha_note} · {} verified facts)",
             st.model, st.mode, rev_label, state_label, st.verified_facts
         ))
     }
 
-    /// Inject `HANZO_PROJECT_LEARNING`, isolated org/project headers, and active weights env vars
-    /// onto a backend child process.
+    /// Inject `HANZO_PROJECT_LEARNING`, isolated org/project headers, and verified active weights
+    /// env vars onto a backend child process.
     pub fn apply_env(&self, cwd: &Path, cmd: &mut tokio::process::Command) {
+        let hdrs = self.startup_headers();
         cmd.env("HANZO_PROJECT_LEARNING", "1");
         cmd.env("HANZO_WEIGHTS_NAMESPACE", self.namespace());
-        cmd.env("HANZO_PROJECT_ID", self.project_id());
-        cmd.env("HANZO_ORG_ID", self.org_id());
+        cmd.env("HANZO_PROJECT_ID", &hdrs.project_id);
+        cmd.env("HANZO_ORG_ID", &hdrs.org_id);
         if let Ok(wdir) = self.project.policy().resolve_weights_dir(cwd) {
             cmd.env("HANZO_WEIGHTS_DIR", wdir);
+        }
+        if self.startup_restore_error.is_some() {
+            cmd.env_remove("HANZO_ACTIVE_DELTA_SKU")
+                .env_remove("HANZO_EXPECTED_DELTA_SHA256")
+                .env_remove("HANZO_WEIGHTS_DELTA_SKU")
+                .env_remove("HANZO_WEIGHTS_DELTA_SHA256");
+            return;
         }
         if let Some(st) = self.status.as_ref() {
             if let Some(active_rev) = st.active_rev.as_deref() {
@@ -242,12 +299,14 @@ impl SessionLearning {
             if let Some(kind) = st.active_artifact_kind {
                 cmd.env("HANZO_WEIGHTS_ARTIFACT_KIND", kind.as_str());
             }
-            if let Some(sku) = st.active_delta_sku.as_deref() {
-                cmd.env("HANZO_WEIGHTS_DELTA_SKU", sku);
-            }
-            if let Some(sha) = st.active_delta_sha256.as_deref() {
-                cmd.env("HANZO_WEIGHTS_DELTA_SHA256", sha);
-            }
+        }
+        if let Some(sku) = hdrs.active_delta_sku.as_deref() {
+            cmd.env("HANZO_ACTIVE_DELTA_SKU", sku);
+            cmd.env("HANZO_WEIGHTS_DELTA_SKU", sku);
+        }
+        if let Some(sha) = hdrs.expected_delta_sha256.as_deref() {
+            cmd.env("HANZO_EXPECTED_DELTA_SHA256", sha);
+            cmd.env("HANZO_WEIGHTS_DELTA_SHA256", sha);
         }
     }
 }
@@ -684,6 +743,24 @@ pub mod cli {
             #[arg(long)]
             json: bool,
         },
+        /// Run startup auto-restore + live Engine inference + x-hanzo-delta-sha256 verification
+        VerifyLive {
+            /// Local hanzo-engine URL exposing `/v1/learning/*` and `/v1/chat/completions`
+            #[arg(long, env = "HANZO_ENGINE_URL")]
+            engine_url: Option<String>,
+            /// Optional prompt to run during live Engine verification
+            #[arg(long)]
+            prompt: Option<String>,
+            /// Verify per-agent private weights for this role
+            #[arg(long)]
+            agent: Option<String>,
+            /// Scope (`project` or `agent`)
+            #[arg(long)]
+            scope: Option<String>,
+            /// Emit machine-readable JSON
+            #[arg(long)]
+            json: bool,
+        },
     }
 
     /// Execute a parsed [`WeightsSubcommand`] against `project_root` and return formatted output.
@@ -867,6 +944,29 @@ pub mod cli {
                         "Rolled back scope `{}` to pure baseline (engine_mvcc_rev={:?})",
                         res.scope, res.engine_mvcc_rev
                     ))
+                }
+            }
+            WeightsSubcommand::VerifyLive {
+                engine_url,
+                prompt,
+                agent,
+                scope,
+                json,
+            } => {
+                let learning = ProjectLearning::open(project_root)?;
+                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
+                let report = learning
+                    .verify_live_engine(VerifyLiveOptions {
+                        scope: target_scope,
+                        engine_url,
+                        admin_token: None,
+                        prompt,
+                    })
+                    .await?;
+                if json {
+                    Ok(serde_json::to_string_pretty(&report)?)
+                } else {
+                    Ok(format_live_verification_report(&report))
                 }
             }
         }

@@ -217,6 +217,7 @@ async fn serialized_wire_proof_single_shell_timeout_secs_live_meter_and_model_hi
         policy: MinimalPolicy::default(),
         cloud: None,
         cancel: None,
+        learning: None,
     })
     .await
     .unwrap();
@@ -480,6 +481,7 @@ async fn minimal_retries_transient_502_503_and_does_not_retry_401() {
         policy: MinimalPolicy::default(),
         cloud: None,
         cancel: None,
+        learning: None,
     })
     .await
     .unwrap();
@@ -510,6 +512,7 @@ async fn minimal_retries_transient_502_503_and_does_not_retry_401() {
         policy: MinimalPolicy::default(),
         cloud: None,
         cancel: None,
+        learning: None,
     })
     .await
     .unwrap_err();
@@ -592,6 +595,7 @@ async fn workspace_write_os_sandbox_blocks_outside_writes_while_allowing_workspa
         policy: MinimalPolicy::default(),
         cloud: None,
         cancel: None,
+        learning: None,
     })
     .await
     .unwrap();
@@ -751,6 +755,7 @@ async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stde
         policy: MinimalPolicy::default(),
         cloud: None,
         cancel: None,
+        learning: None,
     })
     .await
     .unwrap();

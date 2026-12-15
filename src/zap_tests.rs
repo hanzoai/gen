@@ -471,6 +471,7 @@ async fn external_third_party_openai_route_stays_on_http_even_when_zap_is_config
         policy,
         cloud: None,
         cancel: None,
+        learning: None,
     })
     .await
     .unwrap();

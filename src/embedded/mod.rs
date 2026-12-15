@@ -544,6 +544,7 @@ pub async fn run_embedded_turn(
             policy,
             cloud: cloud_ref,
             cancel: req.cancel,
+            learning: None,
         })
         .await;
     }
