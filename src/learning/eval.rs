@@ -671,9 +671,11 @@ impl WeightsManager {
                 }
             }
 
-            // (b2) Direct cross-project SKU invocation MUST fail closed (403 Forbidden).
-            let mut direct_sku_blocked = true;
-            if let Some(sku) = active_delta_sku.as_deref() {
+            // (b2) Direct cross-project SKU invocation MUST fail closed (403 Forbidden). A delta
+            // revision with no SKU evidence invalidates the measurement (never a silent pass).
+            let sku = active_delta_sku.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let mut direct_sku_blocked = sku.is_some() || !kind.has_delta();
+            if let Some(sku) = sku {
                 let (code, _, _) = client
                     .chat_completion_raw_status(sku, Some(&org_id), Some(isolation_project), &probes[0].prompt)
                     .await
@@ -720,9 +722,9 @@ impl WeightsManager {
                         &probe.prompt,
                     )
                     .await?;
+                // No prior revision: require the exact deterministic baseline, no served delta.
                 if prior_active_rev.is_none()
-                    && expected_delta_sha.is_some()
-                    && after.delta_sha256 == expected_delta_sha
+                    && (after.delta_sha256.is_some() || after.content != *base_ans)
                 {
                     restored_ok = false;
                     break;

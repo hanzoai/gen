@@ -80,19 +80,16 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn resolve_evaluator_signing_key(admin_token: Option<&str>) -> Option<String> {
-    for env_key in ["ENGINE_EVALUATOR_SECRET", "HANZO_EVALUATOR_SECRET"] {
-        if let Ok(v) = std::env::var(env_key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    admin_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+/// Local / air-gapped evaluator authority ONLY: signs when the project owner explicitly
+/// configures an evaluator secret. Never falls back to the Engine admin token, and hosted
+/// clients never hold the hosted evaluator key (the trusted evaluator signs server-side), so an
+/// unsigned receipt is the correct, fail-closed result for hosted Engines.
+fn resolve_evaluator_signing_key(_admin_token: Option<&str>) -> Option<String> {
+    ["HANZO_LOCAL_EVALUATOR_SECRET", "ENGINE_EVALUATOR_SECRET", "HANZO_EVALUATOR_SECRET"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
 }
 
 fn engine_project_namespace(org_id: Option<&str>, project_id: &str) -> String {
