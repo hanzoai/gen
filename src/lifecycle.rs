@@ -156,6 +156,8 @@ pub(crate) async fn run_routed_agent(
         root: root.clone(),
         sandbox: sandbox.map(str::to_string),
         skip_git_repo_check,
+        no_tools: false,
+        output_schema: None,
         profile: HarnessProfile::Structured,
     };
     let mut launch = match backend.build(&spec) {

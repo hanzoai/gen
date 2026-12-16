@@ -22,6 +22,8 @@ fn spec(mode: Mode, api: &str) -> Spec {
         root: crate::root::scratch(),
         sandbox: None,
         skip_git_repo_check: false,
+        no_tools: false,
+        output_schema: None,
         profile: crate::contract::HarnessProfile::Structured,
     }
 }
@@ -680,4 +682,47 @@ fn external_codex_and_dev_subprocesses_reject_minimal_and_report_external_unveri
         assert!(adaptive.fallback_reason.as_deref().is_some_and(|r| !r.is_empty()));
         assert!(adaptive.validate().passed);
     }
+}
+
+#[test]
+fn no_tools_and_output_schema_pass_flags_and_skip_mcp_and_tool_instructions() {
+    let mut s = spec(Mode::Headless, "https://api.hanzo.ai");
+    s.no_tools = true;
+    s.output_schema = Some(PathBuf::from("/tmp/review.schema.json"));
+    s.remote = Some(crate::backend::Remote {
+        url: "https://api.hanzo.ai/v1/mcp".into(),
+        token: "tok".into(),
+    });
+    let args = argv(&Agent::DEV.build(&s).unwrap());
+    assert!(args.iter().any(|a| a == "--no-tools"), "missing --no-tools: {args:?}");
+    let pos = args.iter().position(|a| a == "--output-schema").expect("--output-schema present");
+    assert_eq!(args.get(pos + 1).map(String::as_str), Some("/tmp/review.schema.json"));
+    assert!(!args.iter().any(|a| a.contains("mcp_servers.")), "no_tools must skip MCP overrides: {args:?}");
+    assert!(!args.iter().any(|a| a.starts_with("developer_instructions=")), "no_tools must skip tool-use developer instructions: {args:?}");
+
+    // On resume, `dev exec resume` uses `-c disable_tools=true` and omits `--output-schema`.
+    let mut resumed = spec(Mode::Headless, "https://api.hanzo.ai");
+    resumed.resume = Some("thread-7".into());
+    resumed.no_tools = true;
+    resumed.output_schema = Some(PathBuf::from("/tmp/review.schema.json"));
+    let rargs = argv(&Agent::DEV.build(&resumed).unwrap());
+    assert!(rargs.iter().any(|a| a == "disable_tools=true"), "resume must use -c disable_tools=true: {rargs:?}");
+    assert!(!rargs.iter().any(|a| a == "--no-tools" || a == "--output-schema"), "{rargs:?}");
+}
+
+#[test]
+fn turn_completed_captures_served_model_id() {
+    let line = r#"{"type":"turn.completed","model":"zen7-coder-35b-a3b","usage":{"input_tokens":12,"cached_input_tokens":4,"output_tokens":8}}"#;
+    let out = Agent::DEV.parse(line);
+    assert_eq!(out.len(), 1);
+    let Mapped::Usage(u) = &out[0] else { panic!("expected Usage, got {out:?}") };
+    assert_eq!(u.served_model.as_deref(), Some("zen7-coder-35b-a3b"));
+    assert_eq!(u.input_tokens, Some(12));
+    assert_eq!(u.output_tokens, Some(8));
+
+    // Served model alone (without usage object) is still preserved.
+    let model_only = Agent::DEV.parse(r#"{"type":"turn.completed","model":"zen7-35b-a3b"}"#);
+    assert_eq!(model_only.len(), 1);
+    let Mapped::Usage(u2) = &model_only[0] else { panic!("expected Usage") };
+    assert_eq!(u2.served_model.as_deref(), Some("zen7-35b-a3b"));
 }

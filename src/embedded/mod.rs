@@ -643,6 +643,8 @@ pub async fn run_embedded_turn(
         root: req.root,
         sandbox: effective_sandbox,
         skip_git_repo_check: false,
+        no_tools: false,
+        output_schema: None,
         profile: req.profile,
     };
 
@@ -727,7 +729,7 @@ pub async fn run_embedded_turn(
         status: status_str,
         backend: backend.label().to_string(),
         backend_session_id: outcome.backend_session,
-        model: model_id,
+        model: outcome.usage.served_model.clone().unwrap_or(model_id),
         text,
         messages: outcome.messages,
         actions: outcome.actions,

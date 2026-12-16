@@ -99,6 +99,7 @@ fn read(_: &mut Reader, line: &str) -> Vec<Mapped> {
                     total_cost_usd: u["totalCost"].as_f64(),
                     num_turns: v["iterations"].as_u64(),
                     duration_ms: v["durationMs"].as_u64(),
+                                    ..Default::default()
                 }),
                 Mapped::Terminal { ok: v["finishReason"] == "completed", summary: v["text"].as_str().map(String::from) },
             ]
