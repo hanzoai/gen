@@ -553,9 +553,13 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         )?;
         latest_status = verified_status;
 
+        let transport_url = match &endpoint.transport {
+            InferenceTransport::Http { url } => Some(url.as_str()),
+            InferenceTransport::Zap { .. } => None,
+        };
         let extra_hdrs: Vec<(String, String)> = params
             .learning
-            .map(|sl| sl.startup_headers().http_headers())
+            .map(|sl| sl.inference_http_headers_for_url(transport_url))
             .unwrap_or_default();
         let (status_code, resp_text, resp_headers) = match &endpoint.transport {
             InferenceTransport::Zap { client, target } => {

@@ -286,12 +286,16 @@ impl WeightsManager {
         let mut behavioral_failed = false;
         let mut engine_evaluated = false;
         let mut verified_delta_sha256: Option<String> = None;
+        let mut evaluated_probes: Vec<EvalProbe> = Vec::new();
+        let mut used_admin_token: Option<String> = None;
 
         if !structural_failed {
             if let Some(url) = engine_url.as_deref() {
                 let admin_token =
                     resolve_engine_admin_token(opts.admin_token.as_deref(), &self.policy);
+                used_admin_token = admin_token.clone();
                 let probes = self.resolve_eval_probes(&opts.scope, &opts.probes)?;
+                evaluated_probes = probes.clone();
                 let other_ns = opts
                     .isolation_namespace
                     .clone()
@@ -409,9 +413,17 @@ impl WeightsManager {
             verified_delta_sha256,
         );
 
-        // Persist `eval_receipt.json`, update `checksums.sha256` and `revision.toml`.
-        let eval_json =
-            serde_json::to_vec_pretty(&receipt).context("serializing eval_receipt.json")?;
+        // Persist `eval_receipt.json` (+ `eval_dataset_manifest.json` & canonical v2 HMAC),
+        // update `checksums.sha256` and `revision.toml`.
+        let org_for_receipt = self.resolved_org_for(&record);
+        let eval_json = super::eval_receipt_v2::write_and_serialize_eval_receipt(
+            &ver_dir,
+            &record,
+            Some(&org_for_receipt),
+            &receipt,
+            &evaluated_probes,
+            used_admin_token.as_deref(),
+        )?;
         let eval_sha = sha256_bytes(&eval_json);
         atomic_write(&ver_dir.join(EVAL_RECEIPT_FILE), &eval_json)?;
 

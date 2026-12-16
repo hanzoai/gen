@@ -326,6 +326,27 @@ impl SessionLearning {
         }
     }
 
+    /// Build outbound inference HTTP headers for a Gen session turn, including project scope
+    /// authorization and loopback-only Engine admin auth when targeting a local Engine server.
+    pub fn inference_http_headers_for_url(&self, url: Option<&str>) -> Vec<(String, String)> {
+        let mut hdrs = self.startup_headers().http_headers();
+        hdrs.push(("x-hanzo-authorized-projects".to_string(), self.project_id()));
+        if let Some(u) = url {
+            let lower = u.to_ascii_lowercase();
+            let is_loopback = lower.starts_with("http://127.0.0.1")
+                || lower.starts_with("http://localhost")
+                || lower.starts_with("http://[::1]");
+            if is_loopback {
+                if let Some(tok) =
+                    super::resolve_engine_admin_token(None, self.project.policy())
+                {
+                    hdrs.push(("x-hanzo-admin-token".to_string(), tok));
+                }
+            }
+        }
+        hdrs
+    }
+
     /// Expected `x-hanzo-delta-sha256` digest when a delta-bearing revision is active and not
     /// failed-closed on startup.
     pub fn expected_served_delta_sha256(&self) -> Option<String> {
