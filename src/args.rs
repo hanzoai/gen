@@ -58,6 +58,14 @@ pub struct Args {
     #[arg(long)]
     pub no_mcp: bool,
 
+    /// Disable all model tools (no shell, file, or MCP tools) for pure text/JSON runs.
+    #[arg(long)]
+    pub no_tools: bool,
+
+    /// Path to a JSON Schema file describing the expected final response shape.
+    #[arg(long, value_name = "FILE")]
+    pub output_schema: Option<std::path::PathBuf>,
+
     /// Also load the repository's own `.mcp.json` MCP servers. Off by default: a
     /// repo is untrusted and any server it declares would run with your session's
     /// model key — only pass this for repos you trust.
@@ -214,7 +222,9 @@ impl Args {
             link: self.link,
             no_link: self.no_link,
             cloud: self.cloud,
-            mcp: !self.no_mcp,
+            mcp: !self.no_mcp && !self.no_tools,
+            no_tools: self.no_tools,
+            output_schema: self.output_schema,
             project_mcp: self.project_mcp,
             ask: self.ask,
             no_sandbox: is_runc,
@@ -376,5 +386,16 @@ mod tests {
             .unwrap();
         assert!(learning_opts.learn);
         assert_eq!(learning_opts.model.as_deref(), Some("zen7"));
+    }
+
+    #[test]
+    fn no_tools_and_output_schema_flags_parse_and_disable_mcp() {
+        let o = parse(&["gen", "--no-tools", "--output-schema", "/tmp/schema.json", "review"])
+            .unwrap()
+            .into_options(crate::root::scratch())
+            .unwrap();
+        assert!(o.no_tools);
+        assert!(!o.mcp, "--no-tools must also disable MCP attachment");
+        assert_eq!(o.output_schema.as_deref(), Some(std::path::Path::new("/tmp/schema.json")));
     }
 }

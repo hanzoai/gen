@@ -388,6 +388,7 @@ fn result_event(v: &Value) -> Vec<Mapped> {
         total_cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
         num_turns: v.get("num_turns").and_then(Value::as_u64),
         duration_ms: v.get("duration_ms").and_then(Value::as_u64),
+        served_model: None,
     };
     if !usage.is_empty() {
         out.push(Mapped::Usage(usage));

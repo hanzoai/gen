@@ -126,6 +126,10 @@ pub struct Options {
     /// through the gateway either way.
     pub cloud: bool,
     pub mcp: bool,
+    /// Disable all model tools (no shell, file, or MCP tools).
+    pub no_tools: bool,
+    /// Optional JSON Schema file describing the expected final response shape.
+    pub output_schema: Option<std::path::PathBuf>,
     pub project_mcp: bool,
     /// Opt OUT of auto-approve (`--ask` / `--safe`): the backend runs in its own
     /// ask-for-permission mode. Wins over `~/.hanzo/settings.json` `autoApprove`.
@@ -804,6 +808,8 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         root: root.clone(),
         sandbox: None,
         skip_git_repo_check: false,
+        no_tools: opts.no_tools,
+        output_schema: opts.output_schema.clone(),
         profile: harness_profile,
     };
     // The route also decides which config home the backend wrote its transcript in,

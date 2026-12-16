@@ -98,6 +98,20 @@ impl Backend for Agent {
         if headless && (spec.skip_git_repo_check || !is_git_repo(&spec.cwd)) {
             args.push("--skip-git-repo-check".into());
         }
+        if spec.no_tools {
+            if headless && spec.resume.is_none() && self.program == Agent::DEV.program {
+                args.push("--no-tools".into());
+            } else {
+                args.push("-c".into());
+                args.push("disable_tools=true".into());
+            }
+        }
+        if headless && spec.resume.is_none() {
+            if let Some(schema) = &spec.output_schema {
+                args.push("--output-schema".into());
+                args.push(schema.display().to_string());
+            }
+        }
 
         let explicit_sandbox = spec
             .sandbox
@@ -145,18 +159,20 @@ impl Backend for Agent {
         // `DEFAULT_ENV_VARS` unless variable names are explicitly listed in
         // `mcp_servers.hanzo.env_vars`, so list the Hanzo auth/endpoint vars here
         // (names only — no secret ever enters argv).
-        if let Some(mcp) = &spec.mcp {
+        if !spec.no_tools {
+            if let Some(mcp) = &spec.mcp {
             args.push("-c".into());
             args.push(cfg_string("mcp_servers.hanzo.command", &mcp.program));
             args.push("-c".into());
             args.push(cfg_array("mcp_servers.hanzo.args", &mcp.args));
             args.push("-c".into());
             args.push(cfg_array("mcp_servers.hanzo.env_vars", &mcp_env_vars()));
-            if self.program == Agent::DEV.program {
-                args.push("-c".into());
-                args.push("mcp_servers.hanzo.required=true".into());
-                args.push("-c".into());
-                args.push(cfg_string("mcp_servers.hanzo.startup_readiness", "connection"));
+                if self.program == Agent::DEV.program {
+                    args.push("-c".into());
+                    args.push("mcp_servers.hanzo.required=true".into());
+                    args.push("-c".into());
+                    args.push(cfg_string("mcp_servers.hanzo.startup_readiness", "connection"));
+                }
             }
         }
         // The caller's cloud tools: a streamable-HTTP server whose bearer the agent
@@ -282,7 +298,7 @@ impl Backend for Agent {
         // developer instructions of their own or explicitly requested a read-only scan /
         // confirmation before modifying files.
         let own = spec.passthrough.iter().any(|a| a.starts_with("developer_instructions="));
-        if headless && spec.task.is_some() && !own {
+        if headless && spec.task.is_some() && !own && !spec.no_tools {
             let instructions = if readonly_task {
                 crate::readonly::READ_ONLY_INSTRUCTIONS
             } else {
@@ -323,10 +339,22 @@ impl Backend for Agent {
                 .and_then(Value::as_str)
                 .map(|id| vec![Mapped::BackendSession(id.to_string())])
                 .unwrap_or_default(),
-            Some("turn.completed") => v
-                .get("usage")
-                .map(|u| vec![Mapped::Usage(usage(u))])
-                .unwrap_or_default(),
+            Some("turn.completed") => {
+                let mut u = v.get("usage").map(usage).unwrap_or_default();
+                if let Some(model) = v
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    u.served_model = Some(model.to_string());
+                }
+                if u.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Mapped::Usage(u)]
+                }
+            }
             Some("turn.failed") => vec![Mapped::Terminal {
                 ok: false,
                 summary: v.pointer("/error/message").and_then(Value::as_str).map(String::from),
@@ -414,6 +442,7 @@ fn usage(u: &Value) -> Usage {
         total_cost_usd: None,
         num_turns: None,
         duration_ms: None,
+        served_model: None,
     }
 }
 

@@ -455,6 +455,8 @@ pub(crate) mod test {
             root: crate::root::scratch(),
             sandbox: None,
             skip_git_repo_check: false,
+        no_tools: false,
+        output_schema: None,
             profile: crate::contract::HarnessProfile::Structured,
         }
     }

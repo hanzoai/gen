@@ -376,6 +376,10 @@ pub struct Spec {
     pub sandbox: Option<String>,
     /// Explicitly pass `--skip-git-repo-check` on backends that require a git repo by default.
     pub skip_git_repo_check: bool,
+    /// Disable all model tools (no shell, file, or MCP tools) for pure text/JSON runs.
+    pub no_tools: bool,
+    /// Optional JSON Schema file describing the expected final response shape.
+    pub output_schema: Option<PathBuf>,
     /// Requested harness execution profile (`structured` by default).
     pub profile: crate::contract::HarnessProfile,
 }
@@ -383,11 +387,12 @@ pub struct Spec {
 impl Spec {
     /// The cloud tools this run attaches, and so whether the IAM bearer enters
     /// the child's environment: only when model calls route through the Hanzo
-    /// gateway, where the child already holds that bearer. A `--no-route` or
-    /// direct-provider run never receives it, whatever `remote` says — its agent
-    /// runs shell commands without asking, and any of them could read the env.
+    /// gateway, where the child already holds that bearer. A `--no-route`,
+    /// `--no-tools`, or direct-provider run never receives it, whatever `remote`
+    /// says — its agent runs shell commands without asking, and any of them could
+    /// read the env.
     pub fn cloud(&self) -> Option<&Remote> {
-        self.remote.as_ref().filter(|_| self.routing.hanzo())
+        self.remote.as_ref().filter(|_| !self.no_tools && self.routing.hanzo())
     }
 
     /// Human-readable effective sandbox mode string for profile status reporting.

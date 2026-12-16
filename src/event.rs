@@ -95,6 +95,8 @@ pub struct Usage {
     pub num_turns: Option<u64>,
     #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(rename = "servedModel", skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
 }
 
 impl Usage {
@@ -114,6 +116,7 @@ impl Usage {
         if other.total_cost_usd.is_some() { self.total_cost_usd = other.total_cost_usd; }
         if other.num_turns.is_some() { self.num_turns = other.num_turns; }
         if other.duration_ms.is_some() { self.duration_ms = other.duration_ms; }
+        if other.served_model.is_some() { self.served_model = other.served_model; }
     }
 }
 
