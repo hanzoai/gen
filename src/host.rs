@@ -443,6 +443,26 @@ mod tests {
         assert!(Command::at(None).await.account(BRAND).await.unwrap().is_none());
     }
 
+    /// Gen holds no credential: every ask goes to the CLI, so a rotation shows at
+    /// the next ask and a sign-out in any other process is a sign-out here. The CLI
+    /// stand-in answers from a file the test rewrites between asks, as the real
+    /// store changes under it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rotation_and_a_sign_out_elsewhere_show_at_the_next_ask() {
+        let (first, second) = (jwt(r#"{"owner":"hanzo","name":"z","jti":"1"}"#), jwt(r#"{"owner":"hanzo","name":"z","jti":"2"}"#));
+        let body = "if [ -s \"$0.out\" ]; then cat \"$0.out\"; else echo 'Error: not signed in — run `hanzo auth login`' >&2; exit 1; fi\n";
+        let (_dir, p) = script(body);
+        let out = format!("{}.out", p.display());
+        let host = Command { program: Some(p), profile: Profile::unread() };
+        std::fs::write(&out, &first).unwrap();
+        assert_eq!(host.account(BRAND).await.unwrap().unwrap().token, first);
+        std::fs::write(&out, &second).unwrap();
+        assert_eq!(host.account(BRAND).await.unwrap().unwrap().token, second, "the rotated token");
+        std::fs::write(&out, "").unwrap();
+        assert!(host.account(BRAND).await.unwrap().is_none(), "signed out elsewhere, signed out here");
+    }
+
     /// A CLI that hangs costs a session `PATIENCE`, then a sentence — never forever.
     #[cfg(unix)]
     #[tokio::test]
