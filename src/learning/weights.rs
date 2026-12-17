@@ -215,6 +215,7 @@ impl WeightsManager {
         let Some(target) = super::engine_compile::resolve_compiler_target(
             opts.compiler_bin.as_deref(),
             opts.engine_url.as_deref(),
+            opts.admin_token.as_deref(),
             &self.policy,
         )
         .await

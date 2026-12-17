@@ -341,6 +341,7 @@ impl CompilerTarget {
 pub async fn resolve_compiler_target(
     cli_bin: Option<&str>,
     cli_engine_url: Option<&str>,
+    cli_admin_token: Option<&str>,
     policy: &LearningPolicy,
 ) -> Option<CompilerTarget> {
     let explicit_bin = cli_bin
@@ -351,13 +352,16 @@ pub async fn resolve_compiler_target(
             .ok()
             .is_some_and(|s| !s.trim().is_empty());
     if !explicit_bin {
-        let candidate_url = super::compiler::resolve_engine_url(cli_engine_url, policy);
-        if let Some(live_url) = detect_local_private_ai(candidate_url.as_deref()).await {
-            let label = format!("hanzo-engine:in_process_tier2@{live_url}");
-            return Some(CompilerTarget::InProcessEngine {
-                url: live_url,
-                label,
-            });
+        let explicit_url = super::compiler::resolve_engine_url(cli_engine_url, policy);
+        let has_token = super::compiler::resolve_engine_admin_token(cli_admin_token, policy).is_some();
+        if explicit_url.is_some() || has_token {
+            if let Some(live_url) = detect_local_private_ai(explicit_url.as_deref()).await {
+                let label = format!("hanzo-engine:in_process_tier2@{live_url}");
+                return Some(CompilerTarget::InProcessEngine {
+                    url: live_url,
+                    label,
+                });
+            }
         }
     }
     super::compiler::resolve_compiler_binary(cli_bin, policy).map(CompilerTarget::LocalBinary)
