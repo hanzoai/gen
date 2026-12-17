@@ -29,6 +29,7 @@ pub mod engine_compile;
 mod eval;
 pub mod eval_receipt_v2;
 pub mod format;
+pub mod ingest;
 pub mod memory;
 pub mod policy;
 pub mod redact;
@@ -42,6 +43,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+pub use ingest::{
+    extract_repo_facts, format_ingest_report, ingest_repository, ExtractedRepoFact,
+    IngestOptions, RepoIngestReport, RepoScanOutput, SourceLanguage, DEFAULT_MAX_FACTS,
+    DEFAULT_MAX_FILES,
+};
 pub use memory::{
     ExperienceEvent, ExperienceObserver, MemoryFact, MemoryStore, SignalProvenance,
     EXPERIENCES_FILE, FACTS_FILE, MEMORY_DIR_REL,
@@ -435,6 +441,10 @@ impl ProjectLearning {
         Ok(saved)
     }
 
+    pub async fn ingest_repo(&self, opts: IngestOptions) -> Result<RepoIngestReport> {
+        ingest::ingest_repository(self, opts).await
+    }
+
     pub async fn compile(&self, opts: CompileOptions) -> Result<RevisionRecord> {
         self.weights().compile(opts).await
     }
@@ -672,6 +682,35 @@ pub mod cli {
             #[arg(long)]
             json: bool,
         },
+        /// Scan repository source files into verified memory and compile into Zen 7 weights (`.hmem` + Tier 2 AlphaEdit)
+        Ingest {
+            /// Directory to scan (defaults to current project root)
+            dir: Option<PathBuf>,
+            /// Skip compilation after ingesting facts into `.hanzo/memory/facts.jsonl`
+            #[arg(long = "no-compile", default_value_t = false)]
+            no_compile: bool,
+            /// Optional explicit local semantic compiler binary path (auto-detected if omitted)
+            #[arg(long, env = "HANZO_SEMANTIC_COMPILER_BIN")]
+            compiler_bin: Option<String>,
+            /// Optional local hanzo-engine URL (auto-detected on 127.0.0.1:36900/3690 if omitted)
+            #[arg(long, env = "HANZO_ENGINE_URL")]
+            engine_url: Option<String>,
+            /// Maximum number of source files to scan
+            #[arg(long, default_value_t = DEFAULT_MAX_FILES)]
+            max_files: usize,
+            /// Maximum number of extracted facts to keep
+            #[arg(long, default_value_t = DEFAULT_MAX_FACTS)]
+            max_facts: usize,
+            /// Ingest into per-agent private weights for this role
+            #[arg(long)]
+            agent: Option<String>,
+            /// Scope (`project` or `agent`)
+            #[arg(long)]
+            scope: Option<String>,
+            /// Emit machine-readable JSON
+            #[arg(long)]
+            json: bool,
+        },
         /// Compile verified working memory via the real semantic compiler into `.hanzo/weights/versions/`
         /// (records a Pending revision with ZERO fake weight files when no compiler is available)
         Compile {
@@ -811,6 +850,37 @@ pub mod cli {
                         "Learned verified fact {} [scope={}]\n  {}\n  available immediately on next turn (.hanzo/memory/facts.jsonl)",
                         saved.id, saved.scope, saved.text
                     ))
+                }
+            }
+            WeightsSubcommand::Ingest {
+                dir,
+                no_compile,
+                compiler_bin,
+                engine_url,
+                max_files,
+                max_facts,
+                agent,
+                scope,
+                json,
+            } => {
+                let learning = ProjectLearning::init(project_root, false)?;
+                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
+                let report = learning
+                    .ingest_repo(IngestOptions {
+                        dir,
+                        scope: target_scope,
+                        compile: !no_compile,
+                        compiler_bin,
+                        engine_url,
+                        admin_token: None,
+                        max_files,
+                        max_facts,
+                    })
+                    .await?;
+                if json {
+                    Ok(serde_json::to_string_pretty(&report)?)
+                } else {
+                    Ok(format_ingest_report(&report))
                 }
             }
             WeightsSubcommand::Compile {
