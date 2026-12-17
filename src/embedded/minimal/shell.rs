@@ -360,7 +360,7 @@ fn take_utf8_suffix(s: &str, max_bytes: usize) -> &str {
 
 /// Sensitive credential env vars stripped from every model-invoked shell subprocess
 /// so shell execution never inherits model-routing secrets.
-const STRIPPED_SHELL_ENV: &[&str] = &[
+pub(crate) const STRIPPED_SHELL_ENV: &[&str] = &[
     "HANZO_USER_KEY",
     "HANZO_API_KEY",
     "HANZO_MCP_TOKEN",
@@ -540,7 +540,7 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
 /// per-session scratch tmp, and existing user toolchain caches are denied by
 /// the OS kernel. Gracefully falls back only when no working OS sandbox binary
 /// is available.
-fn guard_workspace_write(
+pub(crate) fn guard_workspace_write(
     launch: &mut Launch,
     root: &Root,
     workspace: &Path,

@@ -36,7 +36,7 @@ use super::{EmbeddedAction, EmbeddedTurnResult};
 
 pub mod cli;
 pub mod freehand;
-mod shell;
+pub(crate) mod shell;
 mod store;
 
 pub use shell::{
