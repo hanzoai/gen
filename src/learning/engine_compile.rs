@@ -279,8 +279,14 @@ pub async fn invoke_engine_in_process_compiler(
         compiler_id: receipt_val
             .get("fitted_solver")
             .and_then(Value::as_str)
-            .map(|s| format!("hanzo-engine:{s}"))
-            .unwrap_or_else(|| "hanzo-engine:in_process_tier2".to_string()),
+            .map(|s| {
+                if s.contains(':') {
+                    s.to_string()
+                } else {
+                    format!("hanzo-engine:{s}")
+                }
+            })
+            .unwrap_or_else(|| "engine:neural_edit".to_string()),
         model: pack.model.clone(),
         artifact_kind: Some(ArtifactKind::CompressedDeltaBundle),
         base_model_sha256,
