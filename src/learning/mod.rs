@@ -25,6 +25,7 @@
 //! ```
 
 pub mod compiler;
+pub mod engine_compile;
 mod eval;
 mod eval_receipt_v2;
 pub mod format;
@@ -54,6 +55,10 @@ pub use policy::{
 pub use redact::{
     contains_secret, detect_policy_mutation, detect_secrets, redact_secrets, reject_if_secret,
     LearningError, SecretMatch, REDACTED,
+};
+pub use engine_compile::{
+    detect_local_private_ai, invoke_engine_in_process_compiler, is_loopback_url,
+    project_explicitly_disabled_learning, LOCAL_PRIVATE_AI_URLS,
 };
 pub use startup::{
     format_live_verification_report, LiveVerificationReport, ReactivateResult,

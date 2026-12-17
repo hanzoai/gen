@@ -114,6 +114,10 @@ pub struct Args {
     #[arg(long)]
     pub learn: bool,
 
+    /// Disable automatic project-local learning even when a local private AI is running.
+    #[arg(long, conflicts_with = "learn")]
+    pub no_learn: bool,
+
     /// Reasoning effort level: auto | off (none) | minimal | low | medium | high | xhigh | max
     #[arg(
         long,

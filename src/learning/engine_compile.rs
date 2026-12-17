@@ -1,0 +1,436 @@
+//! Zero-double-load in-process Engine compilation client (`POST /v1/learning/compile` ->
+//! `GET /v1/learning/jobs/{job_id}`) and fast localhost private-AI auto-detection.
+//!
+//! When a local private `hanzo-server` / Zen 7 instance is already resident in GPU memory,
+//! invoking `POST /v1/learning/compile` with `tier = "tier2_fitted"` runs Tier 2 Closed-Form
+//! Dual AlphaEdit + persistent incremental Woodbury RLS directly on the resident weights —
+//! eliminating the 21–44 GiB duplicate model load and 4-minute cold disk reload.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+
+use super::compiler::{
+    resolve_engine_admin_token, CompilationPack, CompiledArtifactBundle, CompilerReceipt,
+    ENGINE_URL_ENV,
+};
+use super::format::{
+    sha256_bytes, verify_compressed_delta_safetensors, verify_real_identity_digests,
+    ArtifactChecksums, ArtifactKind, DELTA_SAFETENSORS_FILE,
+};
+use super::policy::{LearningPolicy, PROJECT_TOML_REL};
+
+/// Default loopback endpoints checked when auto-detecting a running local private Zen 7 AI.
+pub const LOCAL_PRIVATE_AI_URLS: &[&str] = &["http://127.0.0.1:36900", "http://127.0.0.1:3690"];
+
+/// Returns `true` when `url` targets localhost / loopback (local private AI only).
+pub fn is_loopback_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Fast non-blocking (`250 ms` per endpoint) probe detecting whether a local private Zen 7
+/// learning-capable Engine is currently running and serving `/v1/learning/identity`.
+pub async fn detect_local_private_ai(explicit_url: Option<&str>) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_if_local = |u: &str| {
+        let trimmed = u.trim().trim_end_matches('/');
+        if !trimmed.is_empty()
+            && is_loopback_url(trimmed)
+            && !candidates.iter().any(|c| c == trimmed)
+        {
+            candidates.push(trimmed.to_string());
+        }
+    };
+    if let Some(u) = explicit_url {
+        push_if_local(u);
+    }
+    if let Ok(u) = std::env::var(ENGINE_URL_ENV) {
+        push_if_local(&u);
+    }
+    for &u in LOCAL_PRIVATE_AI_URLS {
+        push_if_local(u);
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(200))
+        .timeout(Duration::from_millis(350))
+        .build()
+        .ok()?;
+
+    for base in candidates {
+        let url = format!("{base}/v1/learning/identity");
+        let Ok(resp) = client.get(&url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            continue;
+        };
+        let has_model = val
+            .get("model_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_model {
+            return Some(base);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `.hanzo/project.toml` explicitly opts out with `[learning] enabled = false`.
+pub fn project_explicitly_disabled_learning(cwd: &Path) -> bool {
+    let path = cwd.join(PROJECT_TOML_REL);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(cfg) = toml::from_str::<super::policy::ProjectConfig>(&raw) else {
+        return false;
+    };
+    !cfg.learning.enabled
+}
+
+/// Submits an in-process Tier 2 Closed-Form Dual AlphaEdit (+ optional persistent Woodbury RLS)
+/// compile job directly to the already-resident `hanzo-server` (`POST /v1/learning/compile` ->
+/// `GET /v1/learning/jobs/{job_id}`), avoiding any duplicate 35B model load.
+pub async fn invoke_engine_in_process_compiler(
+    engine_url: &str,
+    admin_token: Option<&str>,
+    org_id: Option<&str>,
+    policy: &LearningPolicy,
+    pack: &CompilationPack,
+    out_dir: &Path,
+    woodbury_state: Option<&Path>,
+) -> Result<CompiledArtifactBundle> {
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("creating in-process compile out_dir {}", out_dir.display()))?;
+    let canon_out = std::fs::canonicalize(out_dir)
+        .with_context(|| format!("canonicalizing {}", out_dir.display()))?;
+
+    let token = resolve_engine_admin_token(admin_token, policy);
+    let base = engine_url.trim().trim_end_matches('/');
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .context("building Engine in-process compile HTTP client")?;
+
+    let apply_headers = |mut req: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
+        if let Some(ref tok) = token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        if let Some(org) = org_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("x-org-id", org);
+        }
+        req = req
+            .header("x-project-id", &pack.project_id)
+            .header("x-hanzo-authorized-projects", &pack.project_id);
+        req
+    };
+
+    let facts_json: Vec<Value> = pack
+        .facts
+        .iter()
+        .map(|f| json!({ "id": f.id, "text": f.text }))
+        .collect();
+    let exps_json: Vec<Value> = pack
+        .experiences
+        .iter()
+        .map(|e| json!({ "id": e.id, "summary": e.summary }))
+        .collect();
+
+    let mut payload = json!({
+        "project_id": pack.project_id,
+        "org_id": org_id,
+        "scope": pack.scope.as_canonical(),
+        "revision": pack.revision,
+        "model": pack.model,
+        "tier": "tier2_fitted",
+        "facts": facts_json,
+        "experiences": exps_json,
+        "out_dir": canon_out.display().to_string(),
+        "git_rev": pack.git_rev,
+    });
+    if let Some(wb) = woodbury_state {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "woodbury_state".to_string(),
+                Value::String(wb.display().to_string()),
+            );
+        }
+    }
+
+    let submit_url = format!("{base}/v1/learning/compile");
+    let resp = apply_headers(http.post(&submit_url).json(&payload))
+        .send()
+        .await
+        .with_context(|| format!("POST {submit_url}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("POST {submit_url} failed ({status}): {body}");
+    }
+    let submitted: Value = serde_json::from_str(&body)
+        .with_context(|| format!("parsing POST {submit_url} response: {body}"))?;
+    let job_id = submitted
+        .get("job_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("POST {submit_url} missing job_id: {body}"))?
+        .to_string();
+
+    let job_url = format!("{base}/v1/learning/jobs/{job_id}");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let receipt_val = loop {
+        if Instant::now() > deadline {
+            bail!("in-process Engine compile job `{job_id}` timed out after 180s");
+        }
+        let jresp = apply_headers(http.get(&job_url))
+            .send()
+            .await
+            .with_context(|| format!("GET {job_url}"))?;
+        let jstatus = jresp.status();
+        let jbody = jresp.text().await.unwrap_or_default();
+        if !jstatus.is_success() {
+            bail!("GET {job_url} failed ({jstatus}): {jbody}");
+        }
+        let parsed: Value = serde_json::from_str(&jbody)
+            .with_context(|| format!("parsing GET {job_url} response: {jbody}"))?;
+        match parsed.get("status").and_then(Value::as_str).unwrap_or("") {
+            "compiled" => {
+                let rec = parsed
+                    .get("receipt")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("job `{job_id}` compiled without receipt"))?;
+                break rec;
+            }
+            "failed" => {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown compiler error");
+                bail!("in-process Engine compile job `{job_id}` failed: {err}");
+            }
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+
+    let delta_path = canon_out.join(DELTA_SAFETENSORS_FILE);
+    if !delta_path.is_file() {
+        bail!(
+            "in-process Engine compile job `{job_id}` did not write {}",
+            delta_path.display()
+        );
+    }
+    let delta_bytes = std::fs::read(&delta_path)
+        .with_context(|| format!("reading compiled {}", delta_path.display()))?;
+    let content_sha256 = sha256_bytes(&delta_bytes);
+
+    let base_model_sha256 = receipt_val
+        .get("base_model_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Engine compiler receipt missing base_model_sha256"))?
+        .to_string();
+    let tokenizer_sha256 = receipt_val
+        .get("tokenizer_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Engine compiler receipt missing tokenizer_sha256"))?
+        .to_string();
+    verify_real_identity_digests(
+        Some(&base_model_sha256),
+        Some(&tokenizer_sha256),
+        &pack.model,
+    )?;
+
+    let changed_tensors: Vec<String> = receipt_val
+        .get("changed_tensors")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.get("name").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if changed_tensors.is_empty() {
+        bail!("invalid artifact: Engine in-process compile returned empty changed_tensors");
+    }
+    verify_compressed_delta_safetensors(&delta_path, &changed_tensors)?;
+
+    let receipt = CompilerReceipt {
+        compiler_id: receipt_val
+            .get("fitted_solver")
+            .and_then(Value::as_str)
+            .map(|s| format!("hanzo-engine:{s}"))
+            .unwrap_or_else(|| "hanzo-engine:in_process_tier2".to_string()),
+        model: pack.model.clone(),
+        artifact_kind: Some(ArtifactKind::CompressedDeltaBundle),
+        base_model_sha256,
+        tokenizer_sha256,
+        content_sha256: content_sha256.clone(),
+        encoding: "int8_per_row".to_string(),
+        trainable_variable_manifest: changed_tensors.clone(),
+        compressed_delta_path: Some(DELTA_SAFETENSORS_FILE.to_string()),
+        hmem_path: None,
+        hmem_sha256: None,
+        bank_id: receipt_val
+            .get("bank_id")
+            .and_then(Value::as_str)
+            .map(String::from),
+        namespace: Some(pack.namespace.clone()),
+        eval_harness: None,
+    };
+    let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
+    let checksums = ArtifactChecksums {
+        delta_safetensors_sha256: content_sha256.clone(),
+        project_hmem_sha256: None,
+        compiler_receipt_sha256: sha256_bytes(&receipt_bytes),
+        eval_receipt_sha256: None,
+        content_sha256,
+        encoding: "int8_per_row".to_string(),
+        trainable_variable_manifest: changed_tensors,
+        total_bytes: (delta_bytes.len() + receipt_bytes.len()) as u64,
+    };
+
+    Ok(CompiledArtifactBundle {
+        artifact_kind: ArtifactKind::CompressedDeltaBundle,
+        receipt,
+        receipt_bytes,
+        compressed_delta_bytes: Some(delta_bytes),
+        project_hmem_bytes: None,
+        bank_id: receipt_val
+            .get("bank_id")
+            .and_then(Value::as_str)
+            .map(String::from),
+        checksums,
+    })
+}
+
+/// Resolution result for [`resolve_compiler_target`]: either a live resident Engine (preferred,
+/// zero double-load) or an external local semantic compiler binary.
+#[derive(Debug, Clone)]
+pub enum CompilerTarget {
+    InProcessEngine { url: String, label: String },
+    LocalBinary(super::compiler::ResolvedCompiler),
+}
+
+impl CompilerTarget {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::InProcessEngine { label, .. } => label,
+            Self::LocalBinary(c) => &c.label,
+        }
+    }
+}
+
+/// Prefer zero-double-load in-process Engine compilation when no explicit `--compiler-bin` /
+/// `HANZO_SEMANTIC_COMPILER_BIN` override is set and a live learning-capable Engine is reachable;
+/// otherwise fall back to resolving an external local compiler binary.
+pub async fn resolve_compiler_target(
+    cli_bin: Option<&str>,
+    cli_engine_url: Option<&str>,
+    policy: &LearningPolicy,
+) -> Option<CompilerTarget> {
+    let explicit_bin = cli_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || std::env::var(super::compiler::COMPILER_BIN_ENV)
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !explicit_bin {
+        let candidate_url = super::compiler::resolve_engine_url(cli_engine_url, policy);
+        if let Some(live_url) = detect_local_private_ai(candidate_url.as_deref()).await {
+            let label = format!("hanzo-engine:in_process_tier2@{live_url}");
+            return Some(CompilerTarget::InProcessEngine {
+                url: live_url,
+                label,
+            });
+        }
+    }
+    super::compiler::resolve_compiler_binary(cli_bin, policy).map(CompilerTarget::LocalBinary)
+}
+
+/// Execute compilation against the selected [`CompilerTarget`] (with automatic fallback from
+/// in-process Engine to a local compiler binary if present).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_compiler_target(
+    target: &CompilerTarget,
+    cli_bin: Option<&str>,
+    admin_token: Option<&str>,
+    org_id: Option<&str>,
+    policy: &LearningPolicy,
+    pack: &CompilationPack,
+    rev_dir: &Path,
+    woodbury_state: Option<&Path>,
+) -> Result<CompiledArtifactBundle> {
+    match target {
+        CompilerTarget::InProcessEngine { url, .. } => {
+            match invoke_engine_in_process_compiler(
+                url,
+                admin_token,
+                org_id,
+                policy,
+                pack,
+                rev_dir,
+                woodbury_state,
+            )
+            .await
+            {
+                Ok(bundle) => Ok(bundle),
+                Err(in_proc_err) => {
+                    if let Some(fallback) = super::compiler::resolve_compiler_binary(cli_bin, policy)
+                    {
+                        super::compiler::invoke_local_compiler(&fallback, policy, pack).await
+                    } else {
+                        Err(in_proc_err)
+                    }
+                }
+            }
+        }
+        CompilerTarget::LocalBinary(resolved) => {
+            super::compiler::invoke_local_compiler(resolved, policy, pack).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_url_filter_only_allows_local_private_ai() {
+        assert!(is_loopback_url("http://127.0.0.1:36900"));
+        assert!(is_loopback_url("http://localhost:3690/v1"));
+        assert!(is_loopback_url("http://[::1]:36900"));
+        assert!(!is_loopback_url("https://api.hanzo.ai"));
+        assert!(!is_loopback_url("http://10.0.0.5:36900"));
+    }
+
+    #[test]
+    fn project_explicit_opt_out_detected_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!project_explicitly_disabled_learning(dir.path()));
+        std::fs::create_dir_all(dir.path().join(".hanzo")).unwrap();
+        std::fs::write(
+            dir.path().join(".hanzo/project.toml"),
+            "[learning]\nenabled = false\n",
+        )
+        .unwrap();
+        assert!(project_explicitly_disabled_learning(dir.path()));
+    }
+}
+
+

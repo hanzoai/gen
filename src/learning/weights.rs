@@ -210,9 +210,14 @@ impl WeightsManager {
 
         ensure_hanzo_gitignore(&self.project_root)?;
 
-        // Resolve real local semantic compiler — NEVER fabricate fake weights if absent!
-        let Some(resolved) =
-            resolve_compiler_binary(opts.compiler_bin.as_deref(), &self.policy)
+        // Prefer zero-double-load in-process Engine compilation when a live local private AI is
+        // running, falling back to an external semantic compiler binary — NEVER fabricate weights!
+        let Some(target) = super::engine_compile::resolve_compiler_target(
+            opts.compiler_bin.as_deref(),
+            opts.engine_url.as_deref(),
+            &self.policy,
+        )
+        .await
         else {
             let pending_record = RevisionRecord {
                 rev: rev.clone(),
@@ -276,7 +281,7 @@ impl WeightsManager {
             namespace: namespace.clone(),
             git_rev: git_rev.clone(),
             scope: opts.scope.clone(),
-            compiler: resolved.label.clone(),
+            compiler: target.label().to_string(),
             evidence_ids: evidence_ids.clone(),
             fact_count: facts.len(),
             experience_count: experiences.len(),
@@ -293,7 +298,7 @@ impl WeightsManager {
             action: "compiling".to_string(),
             rev: rev.clone(),
             from_rev: manifest.active_rev.clone(),
-            detail: format!("invoking real compiler `{}`", resolved.label),
+            detail: format!("invoking real compiler `{}`", target.label()),
         });
         self.save_manifest(&opts.scope, &manifest)?;
 
@@ -311,7 +316,19 @@ impl WeightsManager {
             experiences,
         };
 
-        let bundle = match super::compiler::invoke_local_compiler(&resolved, &self.policy, &pack).await
+        let rev_dir_stage = self.version_dir(&opts.scope, &rev)?;
+        let wb_state_path = self.store_dir(&opts.scope)?.join("woodbury_state.safetensors");
+        let bundle = match super::engine_compile::execute_compiler_target(
+            &target,
+            opts.compiler_bin.as_deref(),
+            opts.admin_token.as_deref(),
+            org_id.as_deref(),
+            &self.policy,
+            &pack,
+            &rev_dir_stage,
+            Some(&wb_state_path),
+        )
+        .await
         {
             Ok(b) => b,
             Err(err) => {
