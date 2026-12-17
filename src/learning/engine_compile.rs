@@ -18,7 +18,7 @@ use super::compiler::{
 };
 use super::format::{
     sha256_bytes, verify_compressed_delta_safetensors, verify_real_identity_digests,
-    ArtifactChecksums, ArtifactKind, DELTA_SAFETENSORS_FILE,
+    ArtifactChecksums, ArtifactKind, DELTA_SAFETENSORS_FILE, PROJECT_HMEM_FILE,
 };
 use super::policy::{LearningPolicy, PROJECT_TOML_REL};
 
@@ -153,12 +153,25 @@ pub async fn invoke_engine_in_process_compiler(
         .map(|e| json!({ "id": e.id, "summary": e.summary }))
         .collect();
 
+    // Resolve short family aliases (e.g. `zen7`, `zen7-coder`) to the resident Engine model ID
+    // (e.g. `Zen7-Coder-35B-A3B-mlx-4bit`) so fresh repos work out of the box without manual toml edits.
+    let mut compile_model = pack.model.clone();
+    if let Ok(id_resp) = apply_headers(http.get(format!("{base}/v1/learning/identity"))).send().await {
+        if id_resp.status().is_success() {
+            if let Ok(id_val) = id_resp.json::<Value>().await {
+                if let Some(resolved) = resolve_resident_model_id(&pack.model, &id_val) {
+                    compile_model = resolved;
+                }
+            }
+        }
+    }
+
     let mut payload = json!({
         "project_id": pack.project_id,
         "org_id": org_id,
         "scope": pack.scope.as_canonical(),
         "revision": pack.revision,
-        "model": pack.model,
+        "model": compile_model,
         "tier": "tier2_fitted",
         "facts": facts_json,
         "experiences": exps_json,
@@ -229,15 +242,38 @@ pub async fn invoke_engine_in_process_compiler(
     };
 
     let delta_path = canon_out.join(DELTA_SAFETENSORS_FILE);
-    if !delta_path.is_file() {
+    let hmem_path = canon_out.join(PROJECT_HMEM_FILE);
+    let has_delta = delta_path.is_file();
+    let has_hmem = hmem_path.is_file();
+    if !has_delta && !has_hmem {
         bail!(
-            "in-process Engine compile job `{job_id}` did not write {}",
-            delta_path.display()
+            "in-process Engine compile job `{job_id}` wrote neither {} nor {}",
+            delta_path.display(),
+            hmem_path.display()
         );
     }
-    let delta_bytes = std::fs::read(&delta_path)
-        .with_context(|| format!("reading compiled {}", delta_path.display()))?;
-    let content_sha256 = sha256_bytes(&delta_bytes);
+    let delta_bytes_opt = if has_delta {
+        Some(
+            std::fs::read(&delta_path)
+                .with_context(|| format!("reading compiled {}", delta_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let hmem_bytes_opt = if has_hmem {
+        Some(
+            std::fs::read(&hmem_path)
+                .with_context(|| format!("reading compiled {}", hmem_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let hmem_sha256 = hmem_bytes_opt.as_deref().map(sha256_bytes);
+    let delta_sha256 = delta_bytes_opt.as_deref().map(sha256_bytes);
+    let content_sha256 = delta_sha256
+        .clone()
+        .or_else(|| hmem_sha256.clone())
+        .expect("verified non-empty artifact");
 
     let base_model_sha256 = receipt_val
         .get("base_model_sha256")
@@ -270,11 +306,20 @@ pub async fn invoke_engine_in_process_compiler(
         }
     }
     let changed_tensors: Vec<String> = changed_modules.into_iter().collect();
-    if changed_tensors.is_empty() {
-        bail!("invalid artifact: Engine in-process compile returned empty changed_tensors");
+    if has_delta {
+        if changed_tensors.is_empty() {
+            bail!("invalid artifact: Engine in-process compile returned empty changed_tensors");
+        }
+        verify_compressed_delta_safetensors(&delta_path, &changed_tensors)?;
     }
-    verify_compressed_delta_safetensors(&delta_path, &changed_tensors)?;
 
+    let artifact_kind = match (has_delta, has_hmem) {
+        (true, true) => ArtifactKind::Hybrid,
+        (true, false) => ArtifactKind::CompressedDeltaBundle,
+        (false, true) => ArtifactKind::HmemMemoryBank,
+        (false, false) => unreachable!(),
+    };
+    let encoding = if has_delta { "int8_per_row" } else { "hmem_v1" }.to_string();
     let receipt = CompilerReceipt {
         compiler_id: receipt_val
             .get("fitted_solver")
@@ -287,16 +332,16 @@ pub async fn invoke_engine_in_process_compiler(
                 }
             })
             .unwrap_or_else(|| "engine:neural_edit".to_string()),
-        model: pack.model.clone(),
-        artifact_kind: Some(ArtifactKind::CompressedDeltaBundle),
+        model: compile_model,
+        artifact_kind: Some(artifact_kind),
         base_model_sha256,
         tokenizer_sha256,
         content_sha256: content_sha256.clone(),
-        encoding: "int8_per_row".to_string(),
+        encoding: encoding.clone(),
         trainable_variable_manifest: changed_tensors.clone(),
-        compressed_delta_path: Some(DELTA_SAFETENSORS_FILE.to_string()),
-        hmem_path: None,
-        hmem_sha256: None,
+        compressed_delta_path: has_delta.then(|| DELTA_SAFETENSORS_FILE.to_string()),
+        hmem_path: has_hmem.then(|| PROJECT_HMEM_FILE.to_string()),
+        hmem_sha256: hmem_sha256.clone(),
         bank_id: receipt_val
             .get("bank_id")
             .and_then(Value::as_str)
@@ -305,23 +350,26 @@ pub async fn invoke_engine_in_process_compiler(
         eval_harness: None,
     };
     let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
+    let total_bytes = (delta_bytes_opt.as_ref().map_or(0, Vec::len)
+        + hmem_bytes_opt.as_ref().map_or(0, Vec::len)
+        + receipt_bytes.len()) as u64;
     let checksums = ArtifactChecksums {
-        delta_safetensors_sha256: content_sha256.clone(),
-        project_hmem_sha256: None,
+        delta_safetensors_sha256: delta_sha256.unwrap_or_default(),
+        project_hmem_sha256: hmem_sha256,
         compiler_receipt_sha256: sha256_bytes(&receipt_bytes),
         eval_receipt_sha256: None,
         content_sha256,
-        encoding: "int8_per_row".to_string(),
+        encoding,
         trainable_variable_manifest: changed_tensors,
-        total_bytes: (delta_bytes.len() + receipt_bytes.len()) as u64,
+        total_bytes,
     };
 
     Ok(CompiledArtifactBundle {
-        artifact_kind: ArtifactKind::CompressedDeltaBundle,
+        artifact_kind,
         receipt,
         receipt_bytes,
-        compressed_delta_bytes: Some(delta_bytes),
-        project_hmem_bytes: None,
+        compressed_delta_bytes: delta_bytes_opt,
+        project_hmem_bytes: hmem_bytes_opt,
         bank_id: receipt_val
             .get("bank_id")
             .and_then(Value::as_str)
@@ -450,3 +498,65 @@ mod tests {
 }
 
 
+
+/// Resolve a short policy alias (e.g. `zen7`, `zen7-coder`, `zen-coder`) to the resident
+/// Engine's exact `model_id` from `GET /v1/learning/identity` (e.g. `Zen7-Coder-35B-A3B-mlx-4bit`).
+pub(crate) fn resolve_resident_model_id(requested: &str, identity: &Value) -> Option<String> {
+    let req = requested.trim();
+    if req.is_empty() {
+        return identity.get("model_id").and_then(Value::as_str).map(String::from);
+    }
+    let loaded: Vec<&str> = identity
+        .get("loaded_models")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if loaded.iter().any(|m| *m == req) {
+        return Some(req.to_string());
+    }
+    let req_norm = req.to_ascii_lowercase().replace("zen-coder", "zen7-coder");
+    if let Some(m) = loaded.iter().find(|m| m.to_ascii_lowercase().starts_with(&req_norm)) {
+        return Some((*m).to_string());
+    }
+    if let Some(primary) = identity
+        .get("model_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p_low = primary.to_ascii_lowercase();
+        if p_low == req_norm
+            || p_low.starts_with(&req_norm)
+            || (req_norm.starts_with("zen7") && p_low.starts_with("zen7"))
+        {
+            return Some(primary.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod resident_model_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_short_zen7_aliases_to_resident_engine_model_id() {
+        let id = json!({
+            "model_id": "Zen7-Coder-35B-A3B-mlx-4bit",
+            "loaded_models": ["Zen7-Coder-35B-A3B-mlx-4bit"]
+        });
+        assert_eq!(
+            resolve_resident_model_id("zen7", &id).as_deref(),
+            Some("Zen7-Coder-35B-A3B-mlx-4bit")
+        );
+        assert_eq!(
+            resolve_resident_model_id("zen-coder", &id).as_deref(),
+            Some("Zen7-Coder-35B-A3B-mlx-4bit")
+        );
+        assert_eq!(
+            resolve_resident_model_id("Zen7-Coder-35B-A3B-mlx-4bit", &id).as_deref(),
+            Some("Zen7-Coder-35B-A3B-mlx-4bit")
+        );
+        assert_eq!(resolve_resident_model_id("claude-opus-4", &id), None);
+    }
+}
