@@ -1,6 +1,5 @@
-# Canonical caller — every knob lives in /hanzo.yml, none here. It sits in
-# .github/workflows because github.com reads nothing else, and this org's own
-# runners there carry the `linux-amd64` label hanzoai/ci schedules on.
+# Canonical caller — every knob lives in /hanzo.yml, none here. git.hanzo.ai
+# runs it on the Hanzo runner fleet (`linux-amd64`).
 name: CI/CD
 on:
   push:
