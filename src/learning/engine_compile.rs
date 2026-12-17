@@ -3,7 +3,7 @@
 //!
 //! When a local private `hanzo-server` / Zen 7 instance is already resident in GPU memory,
 //! invoking `POST /v1/learning/compile` with `tier = "tier2_fitted"` runs Tier 2 Closed-Form
-//! Dual AlphaEdit + persistent incremental Woodbury RLS directly on the resident weights —
+//! Neural Edit + persistent incremental Woodbury RLS directly on the resident weights —
 //! eliminating the 21–44 GiB duplicate model load and 4-minute cold disk reload.
 
 use std::path::Path;
@@ -189,7 +189,7 @@ pub(crate) async fn submit_and_poll_compile_job(
     }
 }
 
-/// Submits an in-process Tier 2 Closed-Form Dual AlphaEdit (+ optional persistent Woodbury RLS)
+/// Submits an in-process Tier 2 Closed-Form Neural Edit (+ optional persistent Woodbury RLS)
 /// compile job directly to the already-resident `hanzo-server` (`POST /v1/learning/compile` ->
 /// `GET /v1/learning/jobs/{job_id}`), avoiding any duplicate 35B model load.
 pub async fn invoke_engine_in_process_compiler(

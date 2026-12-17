@@ -1,11 +1,11 @@
-//! Whole-repository source-to-memory ingestion for Zen 7 PLE (`.hmem`) and Tier 2 AlphaEdit.
+//! Whole-repository source-to-memory ingestion for Zen 7 PLE (`.hmem`) and Tier 2 Neural Edit.
 //!
 //! Scans source files across Rust, Python, TypeScript/JavaScript, Go, and C/C++ with zero
 //! external dependencies, extracts grounded symbols, exports, constants, module docstrings,
 //! and explicit `INVARIANT:` / `SAFETY:` annotations, deduplicates against existing
 //! `.hanzo/memory/facts.jsonl`, filters secrets fail-closed, persists verified facts with
 //! `file:line` provenance, and optionally triggers `weights compile` -> `.hmem` + Tier 2
-//! Closed-Form AlphaEdit (`delta.safetensors`).
+//! Closed-Form Neural Edit (`delta.safetensors`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -255,7 +255,7 @@ pub fn extract_repo_facts(
 }
 
 /// Ingest repository source facts into `.hanzo/memory/facts.jsonl` (deduplicated & secret-safe)
-/// and optionally compile into `.hanzo/weights/versions/` (`.hmem` + Tier 2 AlphaEdit).
+/// and optionally compile into `.hanzo/weights/versions/` (`.hmem` + Tier 2 Neural Edit).
 pub async fn ingest_repository(
     learning: &ProjectLearning,
     opts: IngestOptions,
@@ -316,6 +316,7 @@ pub async fn ingest_repository(
                 compiler_bin: opts.compiler_bin,
                 engine_url: opts.engine_url,
                 admin_token: opts.admin_token,
+                resident_only: false,
             })
             .await?;
         revision = Some(rec);

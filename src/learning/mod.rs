@@ -682,7 +682,7 @@ pub mod cli {
             #[arg(long)]
             json: bool,
         },
-        /// Scan repository source files into verified memory and compile into Zen 7 weights (`.hmem` + Tier 2 AlphaEdit)
+        /// Scan repository source files into verified memory and compile into Zen 7 weights (`.hmem` + Tier 2 Neural Edit)
         Ingest {
             /// Directory to scan (defaults to current project root)
             dir: Option<PathBuf>,
