@@ -708,7 +708,10 @@ impl WeightsManager {
 
         let (mounted_rate, digest_mismatches, leaked, direct_sku_blocked) = eval_res?;
         let unmounted_ok = match &deact {
-            Ok(d) => !kind.has_delta() || d.unmounted_delta,
+            Ok(d) => {
+                (!kind.has_delta() || d.unmounted_delta)
+                    && (prior_active_rev.is_some() || d.resident_bytes.is_none_or(|b| b == 0))
+            }
             Err(_) => false,
         };
         let rollback_restored = if unmounted_ok && (prior_active_rev.is_none() || restored_prior) {

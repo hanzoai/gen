@@ -361,7 +361,8 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     if let Some(ref mut sl) = session_learning {
         let engine_hint = learning::resolve_engine_url(None, sl.project.policy())
             .or_else(|| local.then(|| api.clone()));
-        sl.auto_restore_on_startup(engine_hint.as_deref(), None).await;
+        sl.auto_restore_on_startup(engine_hint.as_deref(), bearer.clone())
+            .await;
     }
 
     // The native `~/.hanzo/settings.json` — the ONE home for the coding agent's

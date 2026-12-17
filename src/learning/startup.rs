@@ -327,7 +327,7 @@ impl SessionLearning {
     }
 
     /// Build outbound inference HTTP headers for a Gen session turn, including project scope
-    /// authorization and loopback-only Engine admin auth when targeting a local Engine server.
+    /// authorization and loopback-only Bearer JWT auth for local Engine #320 verification.
     pub fn inference_http_headers_for_url(&self, url: Option<&str>) -> Vec<(String, String)> {
         let mut hdrs = self.startup_headers().http_headers();
         hdrs.push(("x-hanzo-authorized-projects".to_string(), self.project_id()));
@@ -340,7 +340,7 @@ impl SessionLearning {
                 if let Some(tok) =
                     super::resolve_engine_admin_token(None, self.project.policy())
                 {
-                    hdrs.push(("x-hanzo-admin-token".to_string(), tok));
+                    hdrs.push(("authorization".to_string(), format!("Bearer {tok}")));
                 }
             }
         }

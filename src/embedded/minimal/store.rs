@@ -295,12 +295,17 @@ async fn send_http_with_backoff_headers(
     let extra_has_org = extra_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("x-org-id"));
+    let extra_has_auth = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
     loop {
         let mut req_builder = http
             .post(url)
-            .bearer_auth(token)
             .header("content-type", "application/json")
             .body(body_json.to_string());
+        if !extra_has_auth && !token.trim().is_empty() {
+            req_builder = req_builder.bearer_auth(token);
+        }
         if !extra_has_org {
             if let Some(org) = org {
                 req_builder = req_builder.header("X-Org-Id", org);

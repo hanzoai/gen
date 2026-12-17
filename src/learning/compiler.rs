@@ -531,6 +531,8 @@ pub fn resolve_engine_admin_token(
         }
     }
     for var in [
+        "HANZO_IAM_TOKEN",
+        "ENGINE_IAM_TOKEN",
         "ENGINE_MEMORY_ADMIN_TOKEN",
         "HANZO_MEMORY_ADMIN_TOKEN",
         "ENGINE_ADMIN_TOKEN",
