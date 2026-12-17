@@ -317,9 +317,12 @@ impl WeightsManager {
             experiences,
         };
 
-        let rev_dir_stage = self.version_dir(&opts.scope, &rev)?;
+        let rev_dir_stage = self
+            .store_dir(&opts.scope)?
+            .join("versions")
+            .join(format!(".engine-stage.{rev}"));
         let wb_state_path = self.store_dir(&opts.scope)?.join("woodbury_state.safetensors");
-        let bundle = match super::engine_compile::execute_compiler_target(
+        let compile_res = super::engine_compile::execute_compiler_target(
             &target,
             opts.compiler_bin.as_deref(),
             opts.admin_token.as_deref(),
@@ -329,8 +332,9 @@ impl WeightsManager {
             &rev_dir_stage,
             Some(&wb_state_path),
         )
-        .await
-        {
+        .await;
+        let _ = std::fs::remove_dir_all(&rev_dir_stage);
+        let bundle = match compile_res {
             Ok(b) => b,
             Err(err) => {
                 let err_msg = format!("{err:#}");

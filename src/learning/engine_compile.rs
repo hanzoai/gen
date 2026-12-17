@@ -255,15 +255,21 @@ pub async fn invoke_engine_in_process_compiler(
         &pack.model,
     )?;
 
-    let changed_tensors: Vec<String> = receipt_val
-        .get("changed_tensors")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.get("name").and_then(Value::as_str).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut changed_modules: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(arr) = receipt_val.get("changed_tensors").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(name) = v.get("name").and_then(Value::as_str) {
+                let module = name
+                    .split_once(".delta.")
+                    .map(|(prefix, _)| prefix)
+                    .unwrap_or(name);
+                if !module.trim().is_empty() {
+                    changed_modules.insert(module.to_string());
+                }
+            }
+        }
+    }
+    let changed_tensors: Vec<String> = changed_modules.into_iter().collect();
     if changed_tensors.is_empty() {
         bail!("invalid artifact: Engine in-process compile returned empty changed_tensors");
     }
