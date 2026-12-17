@@ -34,6 +34,7 @@ pub mod policy;
 pub mod redact;
 pub mod runtime;
 pub mod startup;
+pub mod ttt;
 mod verify;
 pub mod weights;
 
@@ -64,6 +65,7 @@ pub use startup::{
     format_live_verification_report, LiveVerificationReport, ReactivateResult,
     StartupLearningHeaders, VerifyLiveOptions,
 };
+pub use ttt::{EphemeralActivation, TaskNeuralEditSession};
 pub use weights::{
     dir_disk_usage, is_synthetic_model_digest, is_valid_sha256_hex, render_checksums_sha256,
     resolve_compiler_binary, resolve_engine_admin_token, resolve_engine_url, sha256_bytes,

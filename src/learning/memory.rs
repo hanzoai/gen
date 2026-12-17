@@ -454,6 +454,8 @@ pub struct ExperienceObserver {
     pending_tools: HashMap<String, PendingToolCall>,
     captured_facts: usize,
     captured_experiences: usize,
+    last_failure: Option<(String, String)>,
+    recent_edited_files: Vec<String>,
 }
 
 impl ExperienceObserver {
@@ -465,6 +467,8 @@ impl ExperienceObserver {
             pending_tools: HashMap::new(),
             captured_facts: 0,
             captured_experiences: 0,
+            last_failure: None,
+            recent_edited_files: Vec::new(),
         }
     }
 
@@ -474,6 +478,16 @@ impl ExperienceObserver {
 
     pub fn captured_experiences(&self) -> usize {
         self.captured_experiences
+    }
+
+    pub fn last_failure(&self) -> Option<(&str, &str)> {
+        self.last_failure
+            .as_ref()
+            .map(|(cmd, err)| (cmd.as_str(), err.as_str()))
+    }
+
+    pub fn recent_edited_files(&self) -> &[String] {
+        &self.recent_edited_files
     }
 
     /// Observe one normalized `gen` event (`Kind`, JSON payload) and persist verified
@@ -586,13 +600,18 @@ impl ExperienceObserver {
         let Some(call) = call else {
             return;
         };
+        if call
+            .command
+            .as_deref()
+            .and_then(detect_policy_mutation)
+            .is_some()
+        {
+            return;
+        }
 
         if is_error {
-            let summary = format!(
-                "Tool `{}` failed: {}",
-                call.name,
-                first_non_empty_line(output).unwrap_or("non-zero exit")
-            );
+            let err_line = extract_concise_error_line(output).unwrap_or("non-zero exit");
+            let summary = format!("Tool `{}` failed: {err_line}", call.name);
             if self
                 .store
                 .record_experience(
@@ -607,30 +626,48 @@ impl ExperienceObserver {
             {
                 self.captured_experiences += 1;
             }
+            if let Some(cmd) = call.command.as_deref() {
+                if is_test_or_build_command(cmd) {
+                    self.recent_edited_files.clear();
+                    let tainted_secret = self.policy.privacy.exclude_secrets
+                        && (contains_secret(cmd) || contains_secret(output));
+                    if tainted_secret {
+                        self.last_failure = None;
+                    } else {
+                        self.last_failure = Some((
+                            clamp_str(cmd.trim(), 160),
+                            clamp_str(err_line, 200),
+                        ));
+                    }
+                }
+            }
             return;
         }
 
         if let Some(cmd) = call.command.as_deref() {
-            if is_test_command(cmd) {
-                let summary = format!(
-                    "Passing test `{}`: {}",
-                    clamp_str(cmd, 160),
-                    first_non_empty_line(output).unwrap_or("passed")
-                );
-                if self
-                    .store
-                    .record_experience(
+            if is_test_or_build_command(cmd) {
+                let mut exp_id = None;
+                let has_pending_resolution =
+                    self.last_failure.is_some() && !self.recent_edited_files.is_empty();
+                if is_test_command(cmd) || has_pending_resolution {
+                    let summary = format!(
+                        "Passing test `{}`: {}",
+                        clamp_str(cmd, 160),
+                        first_non_empty_line(output).unwrap_or("passed")
+                    );
+                    if let Ok(exp) = self.store.record_experience(
                         &self.policy,
                         self.scope.clone(),
                         SignalProvenance::PassingTest,
                         &summary,
                         Some(cmd),
                         call.files,
-                    )
-                    .is_ok()
-                {
-                    self.captured_experiences += 1;
+                    ) {
+                        self.captured_experiences += 1;
+                        exp_id = Some(exp.id);
+                    }
                 }
+                self.maybe_record_swe_resolution(cmd, output, exp_id);
                 return;
             }
         }
@@ -645,14 +682,133 @@ impl ExperienceObserver {
                     SignalProvenance::VerifiedDiff,
                     &summary,
                     call.command.as_deref(),
-                    call.files,
+                    call.files.clone(),
                 )
                 .is_ok()
             {
                 self.captured_experiences += 1;
             }
+            if self.last_failure.is_some() {
+                for file in call.files {
+                    if self.recent_edited_files.len() >= 8 {
+                        break;
+                    }
+                    if detect_policy_mutation(&file).is_some()
+                        || (self.policy.privacy.exclude_secrets && contains_secret(&file))
+                    {
+                        continue;
+                    }
+                    if !self.recent_edited_files.iter().any(|existing| existing == &file) {
+                        self.recent_edited_files.push(file);
+                    }
+                }
+            }
         }
     }
+
+    fn maybe_record_swe_resolution(
+        &mut self,
+        pass_cmd_raw: &str,
+        pass_output: &str,
+        evidence_ref: Option<String>,
+    ) {
+        let Some((fail_cmd, fail_err)) = self.last_failure.take() else {
+            return;
+        };
+        let edited = std::mem::take(&mut self.recent_edited_files);
+        let pass_cmd = clamp_str(pass_cmd_raw.trim(), 160);
+        if edited.is_empty() {
+            if pass_cmd != fail_cmd {
+                self.last_failure = Some((fail_cmd, fail_err));
+            }
+            return;
+        }
+        if self.policy.privacy.exclude_secrets
+            && (contains_secret(pass_cmd_raw) || contains_secret(pass_output))
+        {
+            return;
+        }
+        let fact = format!(
+            "Resolved failure in `{fail_cmd}` (`{fail_err}`) by editing {}; `{pass_cmd}` now passes.",
+            edited.join(", ")
+        );
+        if detect_policy_mutation(&fact).is_some()
+            || (self.policy.privacy.exclude_secrets && contains_secret(&fact))
+        {
+            return;
+        }
+        if self
+            .store
+            .record_fact(
+                &self.policy,
+                self.scope.clone(),
+                SignalProvenance::PassingTest,
+                &fact,
+                vec!["swe-resolution".to_string(), "passing-test".to_string()],
+                evidence_ref,
+            )
+            .is_ok()
+        {
+            self.captured_facts += 1;
+        }
+    }
+}
+
+fn is_test_or_build_command(cmd: &str) -> bool {
+    if is_test_command(cmd) {
+        return true;
+    }
+    let lower = cmd.to_ascii_lowercase();
+    [
+        "cargo check",
+        "cargo build",
+        "cargo clippy",
+        "go build",
+        "go vet",
+        "npm run build",
+        "pnpm build",
+        "yarn build",
+        "bun build",
+        "tsc",
+        "mypy",
+        "cmake --build",
+        "make",
+        "ninja",
+        "bazel build",
+        "gradle",
+        "mvn",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn extract_concise_error_line(output: &str) -> Option<&str> {
+    const MARKERS: &[&str] = &[
+        "error[",
+        "error:",
+        "failed",
+        "panic",
+        "assertion",
+        "exception",
+        "traceback",
+        "syntaxerror",
+        "typeerror",
+        "valueerror",
+        "nameerror",
+        "importerror",
+        "modulenotfounderror",
+        "cannot find",
+        "undefined",
+    ];
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            MARKERS.iter().any(|m| lower.contains(m))
+        })
+        .or_else(|| first_non_empty_line(output))
 }
 
 fn is_test_command(cmd: &str) -> bool {
