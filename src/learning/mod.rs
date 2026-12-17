@@ -963,28 +963,13 @@ pub mod cli {
                     ))
                 }
             }
-            WeightsSubcommand::VerifyLive {
-                engine_url,
-                prompt,
-                agent,
-                scope,
-                json,
-            } => {
+            WeightsSubcommand::VerifyLive { engine_url, prompt, agent, scope, json } => {
                 let learning = ProjectLearning::open(project_root)?;
                 let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
                 let report = learning
-                    .verify_live_engine(VerifyLiveOptions {
-                        scope: target_scope,
-                        engine_url,
-                        admin_token: None,
-                        prompt,
-                    })
+                    .verify_live_engine(VerifyLiveOptions { scope: target_scope, engine_url, admin_token: None, prompt })
                     .await?;
-                if json {
-                    Ok(serde_json::to_string_pretty(&report)?)
-                } else {
-                    Ok(format_live_verification_report(&report))
-                }
+                if json { Ok(serde_json::to_string_pretty(&report)?) } else { Ok(format_live_verification_report(&report)) }
             }
         }
     }

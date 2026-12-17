@@ -358,10 +358,11 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
 
     let mut session_learning =
         learning::SessionLearning::activate(&cwd, opts.learn, opts.task.as_deref());
+    let learning_engine_hint = session_learning.as_ref().and_then(|sl| {
+        learning::resolve_engine_url(None, sl.project.policy()).or_else(|| local.then(|| api.clone()))
+    });
     if let Some(ref mut sl) = session_learning {
-        let engine_hint = learning::resolve_engine_url(None, sl.project.policy())
-            .or_else(|| local.then(|| api.clone()));
-        sl.auto_restore_on_startup(engine_hint.as_deref(), bearer.clone())
+        sl.auto_restore_on_startup(learning_engine_hint.as_deref(), bearer.clone())
             .await;
     }
 
@@ -612,6 +613,11 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
                             .unwrap_or_else(|| "native-minimal did not complete the task".to_string())
                     );
                 }
+                if let Some(ref sl) = session_learning {
+                    if let Some(note) = sl.consolidate_on_session_exit(learning_engine_hint.as_deref(), bearer.clone()).await {
+                        eprintln!("{note}");
+                    }
+                }
                 return Ok(());
             }
             Err(e) => {
@@ -830,7 +836,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     if let Some(sl) = session_learning.as_ref() {
         sl.apply_env(&cwd, &mut launch.command);
     }
-    let learning_observer = session_learning.map(|sl| sl.observer);
+    let learning_observer = session_learning.as_ref().map(|sl| sl.observer.clone());
 
     // The session id we watch for the interactive transcript tail.
     let watch_sid = resume_handle.clone().or(preset_session);
@@ -921,6 +927,11 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
                 report_link(id);
             }
             run?;
+        }
+    }
+    if let Some(ref sl) = session_learning {
+        if let Some(note) = sl.consolidate_on_session_exit(learning_engine_hint.as_deref(), bearer.clone()).await {
+            eprintln!("{note}");
         }
     }
     Ok(())

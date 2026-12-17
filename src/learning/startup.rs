@@ -9,12 +9,14 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::compiler::{resolve_engine_admin_token, resolve_engine_url, EngineMemoryClient};
+use super::engine_compile::is_loopback_url;
 use super::format::{
     verify_compressed_delta_safetensors, verify_engine_hmem_file, verify_real_identity_digests,
-    verify_revision_checksums, ArtifactKind, LifecycleEvent, RevisionRecord, RevisionStatus,
-    DELTA_SAFETENSORS_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
+    verify_revision_checksums, ArtifactKind, CompileOptions, EvalOptions, LifecycleEvent,
+    PromoteOptions, RevisionRecord, RevisionStatus, DELTA_SAFETENSORS_FILE, PROJECT_HMEM_FILE,
+    REVISION_TOML_FILE,
 };
-use super::policy::{atomic_write, WeightScope};
+use super::policy::{atomic_write, AutoPromote, WeightScope};
 use super::runtime::{ReactivateOptions, ReactivationResult};
 use super::weights::WeightsManager;
 use super::{ProjectLearning, SessionLearning};
@@ -311,6 +313,104 @@ impl SessionLearning {
                 None
             }
         }
+    }
+
+    /// Automatic learn-as-you-go consolidation at the end of a `--learn` / local-private-AI
+    /// session: when new verified facts or passing-test experiences were captured during the
+    /// session, runs zero-double-load in-process `engine:neural_edit` compilation, evaluates
+    /// generated answers + preservation + isolation + rollback, and promotes only when the gate
+    /// passes and `policy.auto_promote == AutoPromote::Verified`.
+    ///
+    /// Strictly local-only (loopback Engine URL) and non-fatal: any compilation or evaluation
+    /// failure preserves the previously active revision untouched.
+    pub async fn consolidate_on_session_exit(
+        &self,
+        engine_url_hint: Option<&str>,
+        admin_token: Option<String>,
+    ) -> Option<String> {
+        let policy = self.project.policy();
+        if !policy.auto_compile {
+            return None;
+        }
+        let engine_url = resolve_engine_url(engine_url_hint, policy)?;
+        if !is_loopback_url(&engine_url) {
+            return None;
+        }
+        let mem = self.project.memory();
+        let cur_facts = mem.load_facts(Some(&WeightScope::Project)).ok()?.len();
+        let cur_exps = mem.load_experiences(Some(&WeightScope::Project)).ok()?.len();
+        let (init_facts, init_exps, has_active) = self
+            .status
+            .as_ref()
+            .map(|s| {
+                (
+                    s.verified_facts,
+                    s.verified_experiences,
+                    s.active_rev.is_some(),
+                )
+            })
+            .unwrap_or((0, 0, false));
+        let grew = cur_facts > init_facts || cur_exps > init_exps;
+        let has_uncompiled = !has_active && cur_facts > 0;
+        if (!grew && !has_uncompiled) || cur_facts == 0 {
+            return None;
+        }
+        let rec = match self
+            .project
+            .compile(CompileOptions {
+                scope: WeightScope::Project,
+                compiler_bin: None,
+                engine_url: Some(engine_url.clone()),
+                admin_token: admin_token.clone(),
+            })
+            .await
+        {
+            Ok(r) if r.status == RevisionStatus::Compiled => r,
+            Ok(_) | Err(_) => return None,
+        };
+        let eval = match self
+            .project
+            .eval(EvalOptions {
+                rev: Some(rec.rev.clone()),
+                scope: WeightScope::Project,
+                engine_url: Some(engine_url.clone()),
+                admin_token: admin_token.clone(),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(e) => e,
+            Err(_) => {
+                return Some(format!(
+                    "project learning: compiled rev={} via engine:neural_edit (eval skipped; kept prior active revision)",
+                    rec.rev
+                ));
+            }
+        };
+        if eval.passed && policy.auto_promote == AutoPromote::Verified {
+            if self
+                .project
+                .promote(PromoteOptions {
+                    rev: Some(rec.rev.clone()),
+                    scope: WeightScope::Project,
+                    force: false,
+                    activate: true,
+                    engine_url: Some(engine_url),
+                    admin_token,
+                })
+                .await
+                .is_ok()
+            {
+                return Some(format!(
+                    "project learning: auto-compiled + promoted rev={} via engine:neural_edit (facts={cur_facts})",
+                    rec.rev
+                ));
+            }
+        }
+        Some(format!(
+            "project learning: compiled rev={} via engine:neural_edit (eval passed={}; kept prior active revision)",
+            rec.rev, eval.passed
+        ))
     }
 
     /// Expose authorized `(x-org-id, x-project-id)` headers and expected served delta metadata
