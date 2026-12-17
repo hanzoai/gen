@@ -13,12 +13,14 @@ use hanzo_gen::learning::{
     ArtifactKind, CompileOptions, EngineMemoryClient, EvalOptions, EvalOutcome, EvalProbe,
     ProjectLearning, PromoteOptions, ReactivateOptions, RevisionMetadata, RevisionStatus,
     RollbackOptions, SessionLearning, WeightScope, WeightsManifest, DELTA_SAFETENSORS_FILE,
-    MANIFEST_TOML_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
+    EVAL_RECEIPT_FILE, MANIFEST_TOML_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+
+static CONTENTION_ENV_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const TEST_ADMIN_TOKEN: &str = "track13-typed-delta-admin-secret";
 const TEST_ORG_ID: &str = "acme-robotics";
@@ -546,6 +548,7 @@ async fn typed_compressed_delta_activation_isolation_rollback_and_restart() {
     assert_eq!(bad_mount.status().as_u16(), 400);
 
     // Eval & promote rev1 strictly via `/v1/learning/*`.
+    let _env_guard = CONTENTION_ENV_GUARD.lock().await;
     let probe1 = EvalProbe {
         id: "alpha-telemetry".to_string(),
         prompt: "Which telemetry port does Project Alpha use?".to_string(),
@@ -566,6 +569,25 @@ async fn typed_compressed_delta_activation_isolation_rollback_and_restart() {
     assert_eq!(ev1.outcome, EvalOutcome::Passed, "checks: {:?}", ev1.checks);
     assert!(ev1.engine_evaluated);
     assert_eq!(ev1.verified_delta_sha256.as_deref(), Some(rev1_delta_sha.as_str()));
+    let rcpt1_json: Value = serde_json::from_slice(
+        &std::fs::read(ver1_dir.join(EVAL_RECEIPT_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rcpt1_json["outcome"], "passed");
+    assert!(rcpt1_json.get("decision").is_none());
+    assert_eq!(rcpt1_json["example_overlap_count"], 0);
+    assert_eq!(rcpt1_json["host_contention_invalidated"], false);
+    assert_eq!(rcpt1_json["dev_recall_score"], 1.0);
+    assert_eq!(rcpt1_json["train_corpus_sha256"].as_str().map(str::len), Some(64));
+    let manifest1_json: Value = serde_json::from_slice(
+        &std::fs::read(ver1_dir.join("eval_dataset_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest1_json["classification"], "project_independent");
+    assert_eq!(
+        manifest1_json["disjoint_from_train_corpus_sha256"],
+        rcpt1_json["train_corpus_sha256"]
+    );
 
     let promoted1 = pl_a
         .promote(PromoteOptions {
@@ -774,4 +796,114 @@ async fn typed_compressed_delta_activation_isolation_rollback_and_restart() {
     assert_eq!(engine2.memory_bank_mount_calls(), 0, "ZERO /v1/memory/banks/mount calls for pure CompressedDeltaBundle");
 
     engine2.stop().await;
+}
+
+#[tokio::test]
+async fn overlap_and_host_contention_fail_closed_and_block_promotion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("project_gamma");
+    let compiler_stub = write_pure_delta_compiler_stub(tmp.path());
+    let engine = start_typed_mock_engine().await;
+
+    let pl = init_org_project(&proj_dir, TEST_ORG_ID);
+    pl.learn(
+        "Project Gamma enforces strict-audit-port=7788",
+        WeightScope::Project,
+        vec!["audit".into()],
+    )
+    .unwrap();
+
+    let rev = pl
+        .compile(CompileOptions {
+            scope: WeightScope::Project,
+            compiler_bin: Some(compiler_stub.display().to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ver_dir = pl.weights().version_dir(&WeightScope::Project, &rev.rev).unwrap();
+
+    // 1. Overlapping probe (normalized copy of training fact) MUST fail closed and block promote.
+    let dup_probe = EvalProbe {
+        id: "gamma-dup".into(),
+        prompt: "  project gamma enforces   STRICT-AUDIT-PORT=7788 ".into(),
+        expected_contains: vec!["strict-audit-port=7788".into()],
+        forbidden_in_other_projects: vec!["strict-audit-port=7788".into()],
+    };
+    let ev_dup = pl
+        .eval(EvalOptions {
+            rev: Some(rev.rev.clone()),
+            scope: WeightScope::Project,
+            engine_url: Some(engine.url.clone()),
+            admin_token: Some(TEST_ADMIN_TOKEN.into()),
+            probes: vec![dup_probe],
+            isolation_namespace: Some("proj_other".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ev_dup.outcome, EvalOutcome::Failed);
+    assert!(!ev_dup.passed);
+    let dup_rcpt: Value =
+        serde_json::from_slice(&std::fs::read(ver_dir.join(EVAL_RECEIPT_FILE)).unwrap()).unwrap();
+    assert_eq!(dup_rcpt["example_overlap_count"], 1);
+    assert_eq!(dup_rcpt["eval_population"], "project_dev_overlap");
+    let dup_manifest: Value =
+        serde_json::from_slice(&std::fs::read(ver_dir.join("eval_dataset_manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(dup_manifest["classification"], "dev_only");
+    assert!(dup_manifest.get("disjoint_from_train_corpus_sha256").is_none());
+    assert!(pl
+        .promote(PromoteOptions {
+            rev: Some(rev.rev.clone()),
+            scope: WeightScope::Project,
+            activate: true,
+            engine_url: Some(engine.url.clone()),
+            admin_token: Some(TEST_ADMIN_TOKEN.into()),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+
+    // 2. Host contention MUST yield `EvalOutcome::InvalidMeasurement` (`passed = false`) and block promote.
+    let _env_guard = CONTENTION_ENV_GUARD.lock().await;
+    let disjoint_probe = EvalProbe {
+        id: "gamma-disjoint".into(),
+        prompt: "Which audit port is enforced by Project Gamma?".into(),
+        expected_contains: vec!["strict-audit-port=7788".into()],
+        forbidden_in_other_projects: vec!["strict-audit-port=7788".into()],
+    };
+    std::env::set_var("HANZO_EVAL_FORCE_CONTENTION", "1");
+    let ev_contended = pl
+        .eval(EvalOptions {
+            rev: Some(rev.rev.clone()),
+            scope: WeightScope::Project,
+            engine_url: Some(engine.url.clone()),
+            admin_token: Some(TEST_ADMIN_TOKEN.into()),
+            probes: vec![disjoint_probe],
+            isolation_namespace: Some("proj_other".into()),
+        })
+        .await;
+    std::env::remove_var("HANZO_EVAL_FORCE_CONTENTION");
+    let ev_contended = ev_contended.unwrap();
+    assert_eq!(ev_contended.outcome, EvalOutcome::InvalidMeasurement);
+    assert!(!ev_contended.passed);
+    let cont_rcpt: Value =
+        serde_json::from_slice(&std::fs::read(ver_dir.join(EVAL_RECEIPT_FILE)).unwrap()).unwrap();
+    assert_eq!(cont_rcpt["outcome"], "invalid_measurement");
+    assert!(cont_rcpt.get("decision").is_none());
+    assert_eq!(cont_rcpt["host_contention_invalidated"], true);
+    assert_eq!(cont_rcpt["example_overlap_count"], 0);
+    assert!(pl
+        .promote(PromoteOptions {
+            rev: Some(rev.rev.clone()),
+            scope: WeightScope::Project,
+            activate: true,
+            engine_url: Some(engine.url.clone()),
+            admin_token: Some(TEST_ADMIN_TOKEN.into()),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+
+    engine.stop().await;
 }

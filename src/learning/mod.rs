@@ -584,6 +584,7 @@ pub fn format_history(report: &HistoryReport) -> String {
                 EvalOutcome::Passed => format!("eval:PASS({:.2})", r.score),
                 EvalOutcome::Failed => format!("eval:FAIL({:.2})", r.score),
                 EvalOutcome::Pending => "eval:PENDING".to_string(),
+                EvalOutcome::InvalidMeasurement => format!("eval:INVALID({:.2})", r.score),
             },
             None => "eval:none".to_string(),
         };
