@@ -104,6 +104,91 @@ pub fn project_explicitly_disabled_learning(cwd: &Path) -> bool {
     !cfg.learning.enabled
 }
 
+/// Submit a resident compile job (`POST /v1/learning/compile` or `POST /v1/neural-edit`,
+/// returning HTTP `202 Accepted` with `{ job_id }`) and poll `GET /v1/learning/jobs/{job_id}`
+/// until `status == "compiled"`, returning the verified `receipt` JSON object.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn submit_and_poll_compile_job(
+    http: &reqwest::Client,
+    base: &str,
+    submit_url: &str,
+    payload: &Value,
+    admin_token: Option<&str>,
+    org_id: Option<&str>,
+    project_id: &str,
+    eval_probe_id: Option<&str>,
+) -> Result<Value> {
+    let apply_headers = |mut req: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
+        if let Some(tok) = admin_token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        if let Some(org) = org_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("x-org-id", org);
+        }
+        req = req
+            .header("x-project-id", project_id)
+            .header("x-hanzo-authorized-projects", project_id);
+        if let Some(probe) = eval_probe_id.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req
+                .header("x-hanzo-eval-probe-id", probe)
+                .header("x-hanzo-eval-probe", probe);
+        }
+        req
+    };
+
+    let resp = apply_headers(http.post(submit_url).json(payload))
+        .send()
+        .await
+        .with_context(|| format!("POST {submit_url}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("POST {submit_url} failed ({status}): {body}");
+    }
+    let submitted: Value = serde_json::from_str(&body)
+        .with_context(|| format!("parsing POST {submit_url} response: {body}"))?;
+    let job_id = submitted
+        .get("job_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("POST {submit_url} missing job_id: {body}"))?
+        .to_string();
+
+    let job_url = format!("{base}/v1/learning/jobs/{job_id}");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if Instant::now() > deadline {
+            bail!("in-process Engine compile job `{job_id}` timed out after 180s");
+        }
+        let jresp = apply_headers(http.get(&job_url))
+            .send()
+            .await
+            .with_context(|| format!("GET {job_url}"))?;
+        let jstatus = jresp.status();
+        let jbody = jresp.text().await.unwrap_or_default();
+        if !jstatus.is_success() {
+            bail!("GET {job_url} failed ({jstatus}): {jbody}");
+        }
+        let parsed: Value = serde_json::from_str(&jbody)
+            .with_context(|| format!("parsing GET {job_url} response: {jbody}"))?;
+        match parsed.get("status").and_then(Value::as_str).unwrap_or("") {
+            "compiled" => {
+                return parsed
+                    .get("receipt")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("job `{job_id}` compiled without receipt"));
+            }
+            "failed" => {
+                let err = parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown compiler error");
+                bail!("in-process Engine compile job `{job_id}` failed: {err}");
+            }
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
 /// Submits an in-process Tier 2 Closed-Form Dual AlphaEdit (+ optional persistent Woodbury RLS)
 /// compile job directly to the already-resident `hanzo-server` (`POST /v1/learning/compile` ->
 /// `GET /v1/learning/jobs/{job_id}`), avoiding any duplicate 35B model load.
@@ -188,58 +273,17 @@ pub async fn invoke_engine_in_process_compiler(
     }
 
     let submit_url = format!("{base}/v1/learning/compile");
-    let resp = apply_headers(http.post(&submit_url).json(&payload))
-        .send()
-        .await
-        .with_context(|| format!("POST {submit_url}"))?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("POST {submit_url} failed ({status}): {body}");
-    }
-    let submitted: Value = serde_json::from_str(&body)
-        .with_context(|| format!("parsing POST {submit_url} response: {body}"))?;
-    let job_id = submitted
-        .get("job_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("POST {submit_url} missing job_id: {body}"))?
-        .to_string();
-
-    let job_url = format!("{base}/v1/learning/jobs/{job_id}");
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let receipt_val = loop {
-        if Instant::now() > deadline {
-            bail!("in-process Engine compile job `{job_id}` timed out after 180s");
-        }
-        let jresp = apply_headers(http.get(&job_url))
-            .send()
-            .await
-            .with_context(|| format!("GET {job_url}"))?;
-        let jstatus = jresp.status();
-        let jbody = jresp.text().await.unwrap_or_default();
-        if !jstatus.is_success() {
-            bail!("GET {job_url} failed ({jstatus}): {jbody}");
-        }
-        let parsed: Value = serde_json::from_str(&jbody)
-            .with_context(|| format!("parsing GET {job_url} response: {jbody}"))?;
-        match parsed.get("status").and_then(Value::as_str).unwrap_or("") {
-            "compiled" => {
-                let rec = parsed
-                    .get("receipt")
-                    .cloned()
-                    .ok_or_else(|| anyhow!("job `{job_id}` compiled without receipt"))?;
-                break rec;
-            }
-            "failed" => {
-                let err = parsed
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown compiler error");
-                bail!("in-process Engine compile job `{job_id}` failed: {err}");
-            }
-            _ => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    };
+    let receipt_val = submit_and_poll_compile_job(
+        &http,
+        base,
+        &submit_url,
+        &payload,
+        token.as_deref(),
+        org_id,
+        &pack.project_id,
+        None,
+    )
+    .await?;
 
     let delta_path = canon_out.join(DELTA_SAFETENSORS_FILE);
     let hmem_path = canon_out.join(PROJECT_HMEM_FILE);
@@ -247,7 +291,7 @@ pub async fn invoke_engine_in_process_compiler(
     let has_hmem = hmem_path.is_file();
     if !has_delta && !has_hmem {
         bail!(
-            "in-process Engine compile job `{job_id}` wrote neither {} nor {}",
+            "in-process Engine compile wrote neither {} nor {}",
             delta_path.display(),
             hmem_path.display()
         );

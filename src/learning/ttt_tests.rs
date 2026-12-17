@@ -78,6 +78,7 @@ async fn read_http_request(sock: &mut tokio::net::TcpStream) -> Option<(String, 
 #[derive(Default)]
 struct MockEngineLog {
     neural_edit_reqs: Vec<(HashMap<String, String>, Value)>,
+    job_polls: usize,
     activate_reqs: Vec<(HashMap<String, String>, Value)>,
     deactivate_reqs: Vec<(HashMap<String, String>, Value)>,
 }
@@ -92,6 +93,8 @@ async fn spawn_mock_ttt_engine(
 
     let base_sha = sha256_bytes(b"real-zen7-checkpoint-weights-manifest-v1");
     let tok_sha = sha256_bytes(b"real-zen7-tokenizer-json-bytes-v1");
+    let pending_jobs: Arc<Mutex<HashMap<String, (String, String, String, String)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     let handle = tokio::spawn(async move {
         loop {
@@ -122,22 +125,93 @@ async fn spawn_mock_ttt_engine(
                             .to_string(),
                     )
                 } else {
-                    let out_path = body["out_path"].as_str().unwrap();
-                    let delta_bytes = make_valid_delta_safetensors("model.layers.0.mlp.down_proj");
-                    let delta_sha = sha256_bytes(&delta_bytes);
-                    std::fs::write(Path::new(out_path), &delta_bytes).unwrap();
-                    (
-                        "200 OK",
-                        json!({
-                            "delta_path": out_path,
-                            "delta_sha256": delta_sha,
-                            "compiler_id": "engine:neural_edit",
-                            "changed_tensors": [
-                                { "name": "model.layers.0.mlp.down_proj.delta.u" }
-                            ]
-                        })
-                        .to_string(),
-                    )
+                    // Enforce exact Engine #274 CompileProjectRequest contract:
+                    let revision = body["revision"].as_str().unwrap_or("").trim().to_string();
+                    let out_dir = body["out_dir"].as_str().unwrap_or("").trim().to_string();
+                    let project_id = body["project_id"].as_str().unwrap_or("").trim().to_string();
+                    let facts_ok = body["facts"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty() && a[0]["text"].as_str().is_some());
+                    if revision.is_empty() || out_dir.is_empty() || !facts_ok || body.get("edits").is_some() {
+                        (
+                            "400 Bad Request",
+                            json!({"error": "CompileProjectRequest requires non-empty revision, out_dir, and facts/experiences"})
+                                .to_string(),
+                        )
+                    } else {
+                        let job_id = "job-ttt-001".to_string();
+                        pending_jobs.lock().unwrap().insert(
+                            job_id.clone(),
+                            (project_id.clone(), revision.clone(), out_dir, body["org_id"].as_str().unwrap_or("").to_string()),
+                        );
+                        (
+                            "202 Accepted",
+                            json!({
+                                "job_id": job_id,
+                                "status": "pending",
+                                "project_id": project_id,
+                                "org_id": body["org_id"],
+                                "revision": revision,
+                                "tier_requested": "tier2_fitted"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            } else if method == "GET" && path.starts_with("/v1/learning/jobs/") {
+                let job_id = path.trim_start_matches("/v1/learning/jobs/");
+                let poll_n = {
+                    let mut g = log_bg.lock().unwrap();
+                    g.job_polls += 1;
+                    g.job_polls
+                };
+                if let Some((pid, rev, out_dir, org_id)) = pending_jobs.lock().unwrap().get(job_id).cloned() {
+                    if poll_n == 1 {
+                        (
+                            "200 OK",
+                            json!({
+                                "job_id": job_id,
+                                "status": "compiling",
+                                "project_id": pid,
+                                "org_id": org_id,
+                                "revision": rev,
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        let delta_path = Path::new(&out_dir).join(DELTA_SAFETENSORS_FILE);
+                        let delta_bytes = make_valid_delta_safetensors("model.layers.0.mlp.down_proj");
+                        let delta_sha = sha256_bytes(&delta_bytes);
+                        std::fs::write(&delta_path, &delta_bytes).unwrap();
+                        (
+                            "200 OK",
+                            json!({
+                                "job_id": job_id,
+                                "status": "compiled",
+                                "project_id": pid,
+                                "org_id": org_id,
+                                "revision": rev,
+                                "receipt": {
+                                    "schema_version": 1,
+                                    "job_id": job_id,
+                                    "project_id": pid,
+                                    "org_id": org_id,
+                                    "delta_path": delta_path.display().to_string(),
+                                    "delta_sha256": delta_sha,
+                                    "fitted_solver": "engine:neural_edit",
+                                    "tier_used": "tier2_fitted",
+                                    "base_model_sha256": base_sha,
+                                    "tokenizer_sha256": tok_sha,
+                                    "changed_tensors": [
+                                        { "name": "model.layers.0.mlp.down_proj.delta.u", "dtype": "I8", "shape": [2, 1] }
+                                    ]
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    ("404 Not Found", json!({"error": "unknown job_id"}).to_string())
                 }
             } else if method == "POST" && path == "/v1/learning/activate" {
                 log_bg.lock().unwrap().activate_reqs.push((headers, body.clone()));
@@ -391,8 +465,11 @@ async fn task_neural_edit_session_full_loopback_lifecycle_and_cleanup() {
     {
         let guard = log.lock().unwrap();
         assert_eq!(guard.neural_edit_reqs.len(), 1);
-        assert_eq!(guard.neural_edit_reqs[0].1["resident_only"], true);
+        assert_eq!(guard.neural_edit_reqs[0].1["revision"], "ttt-swe-django-1234");
+        assert_eq!(guard.neural_edit_reqs[0].1["tier"], "engine:neural_edit");
         assert_eq!(guard.neural_edit_reqs[0].1["project_id"], "ttt-swe-django-1234");
+        assert!(guard.neural_edit_reqs[0].1["facts"].as_array().is_some_and(|a| a.len() == 1));
+        assert!(guard.job_polls >= 2, "must poll GET /v1/learning/jobs/{{job_id}} across 202 -> compiling -> compiled");
         assert_eq!(guard.activate_reqs.len(), 1);
         assert_eq!(guard.activate_reqs[0].1["mode"], "eval_probe");
         assert_eq!(guard.activate_reqs[0].1["eval_probe_id"], "swe-django-1234");
@@ -488,4 +565,91 @@ async fn task_neural_edit_session_rejects_non_loopback_secrets_and_policy_mutati
     );
 
     server.abort();
+}
+
+/// Real non-mocked end-to-end compile-activate-retry-deactivate test against a live PR #274
+/// `hanzo-server`. Run explicitly with:
+/// `HANZO_LIVE_TTT_ENGINE_URL=http://127.0.0.1:<port> HANZO_ENGINE_ADMIN_TOKEN=<jwt> cargo test -- learning::ttt::tests::live_pr274_engine_ttt_compile_activate_retry_deactivate --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_pr274_engine_ttt_compile_activate_retry_deactivate() {
+    let url = std::env::var("HANZO_LIVE_TTT_ENGINE_URL")
+        .expect("HANZO_LIVE_TTT_ENGINE_URL must be set");
+    let token = std::env::var("HANZO_ENGINE_ADMIN_TOKEN").ok();
+    let model = std::env::var("HANZO_LIVE_TTT_MODEL").unwrap_or_else(|_| "zen7".to_string());
+    let org_id = std::env::var("HANZO_LIVE_TTT_ORG").unwrap_or_else(|_| "org-live-ttt".to_string());
+    let prompt = std::env::var("HANZO_LIVE_TTT_PROMPT")
+        .unwrap_or_else(|_| "What color is KyotoOslo?".to_string());
+    let target = std::env::var("HANZO_LIVE_TTT_TARGET")
+        .unwrap_or_else(|_| "KyotoOslo".to_string());
+
+    let chat = |headers: Vec<(String, String)>| {
+        let url = url.clone();
+        let model = model.clone();
+        let prompt = prompt.clone();
+        async move {
+            let http = reqwest::Client::new();
+            let mut req = http
+                .post(format!("{}/v1/chat/completions", url.trim_end_matches('/')))
+                .json(&json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.0,
+                    "max_tokens": 16
+                }));
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let resp = req.send().await.expect("live chat request");
+            let status = resp.status();
+            let delta_hdr = resp
+                .headers()
+                .get("x-hanzo-delta-sha256")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            let val: Value = resp.json().await.expect("chat json");
+            assert!(status.is_success(), "chat HTTP {status}: {val}");
+            let content = val["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            (content, delta_hdr)
+        }
+    };
+
+    let (base_out, base_hdr) = chat(vec![]).await;
+    assert!(base_hdr.is_none(), "baseline must have no delta header");
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let mut session = TaskNeuralEditSession::begin(&url, &model, &org_id, "live-retry-1", token)
+        .await
+        .expect("begin live TTT session");
+    let act = session
+        .compile_and_activate_ephemeral(&[(prompt.clone(), target.clone())], out_dir.path())
+        .await
+        .expect("live POST /v1/neural-edit (202) -> job poll -> activate");
+    assert_eq!(act.delta_sha256.len(), 64);
+
+    let (retry_out, retry_hdr) = chat(session.inference_headers()).await;
+    assert_eq!(retry_hdr.as_deref(), Some(act.delta_sha256.as_str()));
+    assert!(
+        retry_out.contains(&target),
+        "retry output `{retry_out}` did not reflect compiled target `{target}` (base=`{base_out}`)"
+    );
+
+    let deact = session
+        .deactivate_and_cleanup()
+        .await
+        .expect("deactivate")
+        .expect("resp");
+    assert!(deact.deactivated);
+    assert!(!act.delta_path.exists());
+
+    let (post_out, post_hdr) = chat(vec![]).await;
+    assert!(post_hdr.is_none());
+    assert_eq!(post_out, base_out, "post-deactivate output must restore exact baseline");
+    println!(
+        "LIVE_TTT_PASS compiler_id={} delta_sha256={} base={:?} retry={:?} post={:?}",
+        act.compiler_id, act.delta_sha256, base_out, retry_out, post_out
+    );
 }

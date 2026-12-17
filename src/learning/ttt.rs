@@ -5,14 +5,15 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::compiler::{resolve_engine_admin_token, EngineMemoryClient};
-use super::engine_compile::{is_loopback_url, resolve_resident_model_id};
+use super::engine_compile::{
+    is_loopback_url, resolve_resident_model_id, submit_and_poll_compile_job,
+};
 use super::format::{
     sha256_bytes, verify_compressed_delta_safetensors, verify_real_identity_digests, ArtifactKind,
     DELTA_SAFETENSORS_FILE,
@@ -100,61 +101,63 @@ impl TaskNeuralEditSession {
         })
     }
 
-    /// Compile edits in-process via `POST /v1/neural-edit` (resident-only, zero double-load,
-    /// NO external binary fallback) and activate via `POST /v1/learning/activate`
+    /// Compile edits in-process via `POST /v1/neural-edit` (`202 Accepted` -> poll
+    /// `GET /v1/learning/jobs/{job_id}` until `status == "compiled"`, resident-only, zero
+    /// double-load, NO external binary fallback) and activate via `POST /v1/learning/activate`
     /// (`mode = "eval_probe"`, `eval_probe_id = task_id`).
     pub async fn compile_and_activate_ephemeral(
         &mut self,
         edits: &[(String, String)],
         out_dir: &Path,
     ) -> Result<EphemeralActivation> {
-        let edit_items = validate_and_pack_edits(edits)?;
+        let facts_json = validate_and_pack_facts(edits)?;
         std::fs::create_dir_all(out_dir)
             .with_context(|| format!("creating TTT output dir {}", out_dir.display()))?;
         let canon_out = std::fs::canonicalize(out_dir)
             .with_context(|| format!("canonicalizing TTT output dir {}", out_dir.display()))?;
         let default_delta = canon_out.join(DELTA_SAFETENSORS_FILE);
+        let revision = format!("ttt-{}", self.task_id);
 
         let url = format!("{}/v1/neural-edit", self.engine_url);
         let payload = json!({
-            "model": self.model,
-            "org_id": self.org_id,
             "project_id": self.project_id,
-            "task_id": self.task_id,
-            "resident_only": true,
+            "org_id": self.org_id,
+            "scope": "project",
+            "revision": revision,
+            "model": self.model,
+            "tier": "engine:neural_edit",
+            "facts": facts_json,
+            "experiences": [],
             "out_dir": canon_out.display().to_string(),
-            "out_path": default_delta.display().to_string(),
-            "edits": edit_items,
         });
-        let req = self.client.http.post(&url).timeout(Duration::from_secs(120)).json(&payload);
-        let resp = self
-            .client
-            .apply_scoped_headers_with_probe(req, Some(&self.org_id), Some(&self.project_id), Some(&self.task_id), true)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        let (status, body) = (resp.status(), resp.text().await.unwrap_or_default());
-        if !status.is_success() {
-            bail!("resident-only POST {url} failed ({status}) — no external fallback: {body}");
-        }
-        let parsed: Value = serde_json::from_str(&body)
-            .with_context(|| format!("parsing POST {url} response: {body}"))?;
+        let receipt = submit_and_poll_compile_job(
+            &self.client.http,
+            &self.engine_url,
+            &url,
+            &payload,
+            self.admin_token.as_deref(),
+            Some(&self.org_id),
+            &self.project_id,
+            Some(&self.task_id),
+        )
+        .await
+        .with_context(|| format!("resident-only POST {url} — no external fallback"))?;
 
-        let canon_delta = resolve_and_verify_delta_path(&parsed, &canon_out, &default_delta, &url)?;
+        let canon_delta = resolve_and_verify_delta_path(&receipt, &canon_out, &default_delta, &url)?;
         if !self.temp_artifacts.iter().any(|p| p == &canon_delta) {
             self.temp_artifacts.push(canon_delta.clone());
         }
-        verify_compressed_delta_safetensors(&canon_delta, &extract_changed_modules(&parsed))
+        verify_compressed_delta_safetensors(&canon_delta, &extract_changed_modules(&receipt))
             .context("verifying TTT CompressedDeltaBundle safetensors framing")?;
         let local_sha256 = sha256_bytes(
             &std::fs::read(&canon_delta).with_context(|| format!("reading {}", canon_delta.display()))?,
         );
-        if let Some(reported) = parsed.get("delta_sha256").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(reported) = receipt.get("delta_sha256").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             if !reported.eq_ignore_ascii_case(&local_sha256) {
                 bail!("POST {url} delta_sha256 `{reported}` != disk `{local_sha256}`");
             }
         }
-        let compiler_id = resolve_compiler_id(&parsed);
+        let compiler_id = resolve_compiler_id(&receipt);
         let base_sha = self.identity.base_model_sha256.clone()
             .ok_or_else(|| anyhow!("missing verified base_model_sha256 in session identity"))?;
         let tok_sha = self.identity.tokenizer_sha256.clone()
@@ -263,12 +266,12 @@ fn validate_task_id(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_and_pack_edits(edits: &[(String, String)]) -> Result<Vec<Value>> {
+fn validate_and_pack_facts(edits: &[(String, String)]) -> Result<Vec<Value>> {
     if edits.is_empty() {
         bail!("cannot compile empty TTT-NeuralEdit batch");
     }
     let mut out = Vec::with_capacity(edits.len());
-    for (prompt, target) in edits {
+    for (idx, (prompt, target)) in edits.iter().enumerate() {
         let (p, t) = (prompt.trim(), target.trim());
         if p.is_empty() || t.is_empty() {
             bail!("TTT-NeuralEdit prompt and target must be non-empty");
@@ -278,7 +281,11 @@ fn validate_and_pack_edits(edits: &[(String, String)]) -> Result<Vec<Value>> {
         if let Some(rule) = detect_policy_mutation(p).or_else(|| detect_policy_mutation(t)) {
             return Err(LearningError::UntrustedPolicyMutation { rule }.into());
         }
-        out.push(json!({ "prompt": p, "target": t }));
+        out.push(json!({
+            "id": format!("ttt-{idx:03}"),
+            "text": t,
+            "train_prompts": [p],
+        }));
     }
     Ok(out)
 }
@@ -318,8 +325,16 @@ fn resolve_compiler_id(parsed: &Value) -> String {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| if s.contains(':') { s.to_string() } else { format!("engine:{s}") })
-        .unwrap_or_else(|| "engine:neural_edit".to_string())
+        .map(|s| if s.contains(':') { s.to_string() } else { format!("hanzo-engine:{s}") })
+        .or_else(|| {
+            parsed
+                .get("tier_used")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("hanzo-engine:{t}"))
+        })
+        .unwrap_or_else(|| "hanzo-engine:in_process".to_string())
 }
 
 fn extract_changed_modules(resp: &Value) -> Vec<String> {
