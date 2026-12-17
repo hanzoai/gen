@@ -93,11 +93,12 @@ impl fmt::Display for RevisionStatus {
 
 /// Explicit outcome of revision evaluation gating `promote()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum EvalOutcome {
     Passed,
     Failed,
     Pending,
+    InvalidMeasurement,
 }
 
 impl EvalOutcome {
@@ -106,6 +107,7 @@ impl EvalOutcome {
             EvalOutcome::Passed => "passed",
             EvalOutcome::Failed => "failed",
             EvalOutcome::Pending => "pending",
+            EvalOutcome::InvalidMeasurement => "invalid_measurement",
         }
     }
 }

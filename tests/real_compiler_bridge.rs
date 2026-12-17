@@ -59,6 +59,7 @@ impl MockEngineHandle {
 /// - `POST /v1/memory/banks/unmount`
 /// - `POST /v1/memory/banks/rollback`
 /// - `POST /v1/chat/completions`
+///
 /// Persists mounted MVCC state to `state_path` so restarts reload mounted banks faithfully.
 async fn start_mock_engine(state_path: PathBuf) -> MockEngineHandle {
     let initial: MockEnginePersistedState = if state_path.is_file() {
@@ -703,14 +704,17 @@ async fn real_compiler_bridge_activate_isolate_and_rollback() {
         forbidden_in_other_projects: vec!["zen7-canary-port=9443".to_string()],
     };
     let ev1 = pl_a_reloaded
-        .eval(EvalOptions {
-            rev: Some(rev1.rev.clone()),
-            scope: WeightScope::Project,
-            engine_url: Some(engine1.url.clone()),
-            admin_token: Some(TEST_ADMIN_TOKEN.to_string()),
-            probes: vec![probe_a1.clone()],
-            isolation_namespace: Some(ns_b.clone()),
-        })
+        .eval_with_thresholds(
+            EvalOptions {
+                rev: Some(rev1.rev.clone()),
+                scope: WeightScope::Project,
+                engine_url: Some(engine1.url.clone()),
+                admin_token: Some(TEST_ADMIN_TOKEN.to_string()),
+                probes: vec![probe_a1.clone()],
+                isolation_namespace: Some(ns_b.clone()),
+            },
+            hanzo_gen::learning::eval_receipt_v2::HostContentionThresholds::functional_mock(),
+        )
         .await
         .unwrap();
     assert_eq!(ev1.outcome, EvalOutcome::Passed, "checks: {:?}", ev1.checks);
@@ -848,14 +852,17 @@ async fn real_compiler_bridge_activate_isolate_and_rollback() {
         forbidden_in_other_projects: vec!["strict-tls-v13-only".to_string()],
     };
     let ev2 = pl_a_reloaded
-        .eval(EvalOptions {
-            rev: Some(rev2.rev.clone()),
-            scope: WeightScope::Project,
-            engine_url: Some(engine1.url.clone()),
-            admin_token: Some(TEST_ADMIN_TOKEN.to_string()),
-            probes: vec![probe_a1, probe_a2],
-            isolation_namespace: Some(ns_b.clone()),
-        })
+        .eval_with_thresholds(
+            EvalOptions {
+                rev: Some(rev2.rev.clone()),
+                scope: WeightScope::Project,
+                engine_url: Some(engine1.url.clone()),
+                admin_token: Some(TEST_ADMIN_TOKEN.to_string()),
+                probes: vec![probe_a1, probe_a2],
+                isolation_namespace: Some(ns_b.clone()),
+            },
+            hanzo_gen::learning::eval_receipt_v2::HostContentionThresholds::functional_mock(),
+        )
         .await
         .unwrap();
     assert_eq!(ev2.outcome, EvalOutcome::Passed);

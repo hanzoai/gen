@@ -14,6 +14,7 @@
 //!    - `POST /v1/memory/banks/unmount`
 //!    - `POST /v1/memory/banks/rollback`
 //!    - `POST /v1/chat/completions`
+//!
 //!    Always passes `x-org-id` for strict project namespace isolation and parses exact JSON
 //!    response payloads (never trusting HTTP 200 alone).
 

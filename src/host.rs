@@ -226,6 +226,7 @@ impl Command {
         let program = self.program.as_ref().ok_or(Asked::Missing)?;
         let run = tokio::process::Command::from(crate::exe::command(program))
             .args(args)
+            .env("DO_NOT_TRACK", "1")
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output();

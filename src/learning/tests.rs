@@ -83,8 +83,10 @@ engine_url = "http://127.0.0.1:1234"
 #[test]
 fn policy_rejects_path_traversal_and_remote_upload_when_private() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut p = LearningPolicy::default();
-    p.weights_dir = "../escape".to_string();
+    let mut p = LearningPolicy {
+        weights_dir: "../escape".to_string(),
+        ..Default::default()
+    };
     assert!(p.resolve_weights_dir(tmp.path()).is_err());
 
     p.weights_dir = "/tmp/outside".to_string();

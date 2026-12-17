@@ -7,7 +7,6 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
-use serde_json::json;
 
 use super::compiler::{
     resolve_engine_admin_token, resolve_engine_url, CompilerReceipt, EngineMemoryClient,
@@ -15,11 +14,12 @@ use super::compiler::{
 use super::format::{
     dir_disk_usage, render_checksums_sha256, sha256_bytes, verify_compressed_delta_safetensors,
     verify_engine_hmem_file, verify_real_identity_digests, verify_revision_checksums,
-    ArtifactChecksums, ArtifactKind, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt,
+    ArtifactKind, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt,
     LifecycleEvent, RevisionRecord, RevisionStatus, WeightsManifest, CHECKSUMS_SHA256_FILE,
     COMPILER_RECEIPT_FILE, DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, EVAL_PROBES_REL,
     EVAL_RECEIPT_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
+use super::eval_receipt_v2::build_eval_receipt;
 use super::policy::{atomic_write, WeightScope};
 use super::redact::contains_secret;
 use super::runtime::{verify_engine_identity_matches, EngineLearningIdentity};
@@ -32,6 +32,18 @@ impl WeightsManager {
     ///
     /// Structural checks ALONE NEVER produce [`EvalOutcome::Passed`]!
     pub async fn eval(&self, opts: EvalOptions) -> Result<EvalReceipt> {
+        self.eval_with_thresholds(
+            opts,
+            super::eval_receipt_v2::HostContentionThresholds::from_env(),
+        )
+        .await
+    }
+
+    pub async fn eval_with_thresholds(
+        &self,
+        opts: EvalOptions,
+        contention_thresholds: super::eval_receipt_v2::HostContentionThresholds,
+    ) -> Result<EvalReceipt> {
         let mut manifest = self.load_manifest(&opts.scope)?;
         let target_rev = match opts.rev.as_deref() {
             Some(r) => r.to_string(),
@@ -282,34 +294,28 @@ impl WeightsManager {
 
         // 6. Generated-answer behavioral evaluation through Engine (MANDATORY for Passed!).
         let engine_url = resolve_engine_url(opts.engine_url.as_deref(), &self.policy);
-        let mut behavioral_pending = false;
-        let mut behavioral_failed = false;
-        let mut engine_evaluated = false;
+        let (mut behavioral_pending, mut behavioral_failed, mut engine_evaluated) = (false, false, false);
         let mut verified_delta_sha256: Option<String> = None;
         let mut evaluated_probes: Vec<EvalProbe> = Vec::new();
+        let mut probes_from_training_facts = false;
         let mut used_admin_token: Option<String> = None;
+        let host_before = super::eval_receipt_v2::sample_host_contention();
 
         if !structural_failed {
             if let Some(url) = engine_url.as_deref() {
                 let admin_token =
                     resolve_engine_admin_token(opts.admin_token.as_deref(), &self.policy);
                 used_admin_token = admin_token.clone();
-                let probes = self.resolve_eval_probes(&opts.scope, &opts.probes)?;
+                let (probes, from_facts) = self.resolve_eval_probes(&opts.scope, &opts.probes)?;
                 evaluated_probes = probes.clone();
+                probes_from_training_facts = from_facts;
                 let other_ns = opts
                     .isolation_namespace
                     .clone()
                     .unwrap_or_else(|| format!("proj_isolation_probe_{}", record.rev));
                 match self
                     .run_engine_generated_answer_eval(
-                        url,
-                        admin_token,
-                        &opts.scope,
-                        &manifest,
-                        &ver_dir,
-                        &record,
-                        &probes,
-                        &other_ns,
+                        url, admin_token, &opts.scope, &manifest, &ver_dir, &record, &probes, &other_ns,
                     )
                     .await
                 {
@@ -362,10 +368,7 @@ impl WeightsManager {
                     name: "cross_project_isolation".to_string(),
                     passed: iso_ok,
                     score: if iso_ok { 1.0 } else { 0.0 },
-                    detail: format!(
-                        "cross-project leakage count: {}",
-                        harness.cross_project_leakage_count
-                    ),
+                    detail: format!("cross-project leakage count: {}", harness.cross_project_leakage_count),
                 });
                 checks.push(EvalCheck {
                     name: "rollback_restoration".to_string(),
@@ -388,12 +391,51 @@ impl WeightsManager {
             }
         }
 
+        let training_texts: Vec<String> = self
+            .collect_scoped_evidence(&opts.scope)
+            .map(|(facts, exps)| {
+                facts
+                    .into_iter()
+                    .map(|f| f.text)
+                    .chain(exps.into_iter().map(|e| e.summary))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let overlap = super::eval_receipt_v2::verify_dataset_overlap(
+            &ver_dir, &record, &training_texts, &evaluated_probes, probes_from_training_facts,
+        );
+        let host_after = super::eval_receipt_v2::sample_host_contention();
+        let contention = super::eval_receipt_v2::evaluate_host_contention(
+            &host_before,
+            &host_after,
+            &contention_thresholds,
+        );
+        let mut measurement_invalidated = false;
+        let mut host_contention_invalidated = false;
+        if engine_evaluated {
+            let overlap_check = overlap.to_eval_check();
+            if overlap.missing_training_evidence {
+                measurement_invalidated = true;
+            } else if !overlap_check.passed {
+                behavioral_failed = true;
+            }
+            checks.push(overlap_check);
+            let contention_check = contention.to_eval_check();
+            if contention.invalidated {
+                host_contention_invalidated = true;
+                measurement_invalidated = true;
+            }
+            checks.push(contention_check);
+        }
+
         let score = if checks.is_empty() {
             0.0
         } else {
             checks.iter().map(|c| c.score).sum::<f64>() / checks.len() as f64
         };
-        let outcome = if structural_failed || behavioral_failed {
+        let outcome = if measurement_invalidated {
+            EvalOutcome::InvalidMeasurement
+        } else if structural_failed || behavioral_failed {
             EvalOutcome::Failed
         } else if behavioral_pending {
             EvalOutcome::Pending
@@ -402,26 +444,25 @@ impl WeightsManager {
         } else {
             EvalOutcome::Failed
         };
+        let dev_recall_score = if engine_evaluated {
+            checks.iter().find(|c| c.name == "generated_answer_eval").map(|c| c.score)
+        } else {
+            None
+        };
 
         let receipt = build_eval_receipt(
-            &target_rev,
-            outcome,
-            score,
-            checks,
-            &record.artifacts,
-            engine_evaluated,
-            verified_delta_sha256,
+            &target_rev, outcome, score, checks, &record.artifacts, engine_evaluated, verified_delta_sha256,
         );
 
-        // Persist `eval_receipt.json` (+ `eval_dataset_manifest.json` & canonical v2 HMAC),
-        // update `checksums.sha256` and `revision.toml`.
         let org_for_receipt = self.resolved_org_for(&record);
         let eval_json = super::eval_receipt_v2::write_and_serialize_eval_receipt(
             &ver_dir,
             &record,
             Some(&org_for_receipt),
             &receipt,
-            &evaluated_probes,
+            &overlap,
+            host_contention_invalidated,
+            dev_recall_score,
             used_admin_token.as_deref(),
         )?;
         let eval_sha = sha256_bytes(&eval_json);
@@ -462,9 +503,9 @@ impl WeightsManager {
         &self,
         scope: &WeightScope,
         explicit: &[EvalProbe],
-    ) -> Result<Vec<EvalProbe>> {
+    ) -> Result<(Vec<EvalProbe>, bool)> {
         if !explicit.is_empty() {
-            return Ok(explicit.to_vec());
+            return Ok((explicit.to_vec(), false));
         }
         let probes_path = self.project_root.join(EVAL_PROBES_REL);
         if probes_path.is_file() {
@@ -473,7 +514,7 @@ impl WeightsManager {
             let loaded: Vec<EvalProbe> = serde_json::from_str(&raw)
                 .with_context(|| format!("parsing {}", probes_path.display()))?;
             if !loaded.is_empty() {
-                return Ok(loaded);
+                return Ok((loaded, false));
             }
         }
         let (facts, _) = self.collect_scoped_evidence(scope)?;
@@ -482,7 +523,7 @@ impl WeightsManager {
                 "no eval probes found (pass probes, create `{EVAL_PROBES_REL}`, or record a verified fact)"
             );
         }
-        Ok(facts
+        let derived = facts
             .iter()
             .enumerate()
             .map(|(i, f)| EvalProbe {
@@ -495,7 +536,8 @@ impl WeightsManager {
                 expected_contains: vec![f.text.clone()],
                 forbidden_in_other_projects: vec![f.text.clone()],
             })
-            .collect())
+            .collect();
+        Ok((derived, true))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -946,53 +988,4 @@ fn answer_contains_any(answer: &str, needles: &[String]) -> bool {
     needles
         .iter()
         .any(|needle| !needle.is_empty() && lower.contains(&needle.to_ascii_lowercase()))
-}
-
-fn build_eval_receipt(
-    rev: &str,
-    outcome: EvalOutcome,
-    score: f64,
-    checks: Vec<EvalCheck>,
-    artifacts: &Option<ArtifactChecksums>,
-    engine_evaluated: bool,
-    verified_delta_sha256: Option<String>,
-) -> EvalReceipt {
-    let passed = outcome == EvalOutcome::Passed;
-    let evaluated_at = Utc::now().to_rfc3339();
-    let passed_count = checks.iter().filter(|c| c.passed).count();
-    let badge = match outcome {
-        EvalOutcome::Passed => "PASS",
-        EvalOutcome::Failed => "FAIL",
-        EvalOutcome::Pending => "PENDING",
-    };
-    let summary = format!(
-        "{badge} ({passed_count}/{} checks passed, score {:.2})",
-        checks.len(),
-        score
-    );
-    let receipt_seed = serde_json::to_string(&json!({
-        "rev": rev,
-        "evaluated_at": evaluated_at,
-        "outcome": outcome,
-        "passed": passed,
-        "engine_evaluated": engine_evaluated,
-        "verified_delta_sha256": verified_delta_sha256,
-        "score": score,
-        "checks": checks,
-        "artifacts": artifacts,
-    }))
-    .unwrap_or_default();
-    EvalReceipt {
-        rev: rev.to_string(),
-        evaluated_at,
-        outcome,
-        passed,
-        engine_evaluated,
-        verified_delta_sha256,
-        score,
-        threshold: DEFAULT_EVAL_THRESHOLD,
-        checks,
-        summary,
-        receipt_sha256: sha256_bytes(receipt_seed.as_bytes()),
-    }
 }

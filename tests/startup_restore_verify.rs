@@ -569,14 +569,17 @@ async fn startup_auto_restore_engine297_wire_and_fail_closed_digest_verification
         forbidden_in_other_projects: vec!["port=9444".to_string()],
     };
     let eval_rcpt = pl
-        .eval(EvalOptions {
-            rev: Some(rev.rev.clone()),
-            scope: WeightScope::Project,
-            engine_url: Some(engine1.url.clone()),
-            admin_token: Some(ADMIN_TOKEN.into()),
-            probes: vec![probe],
-            isolation_namespace: Some("proj_other_beta".to_string()),
-        })
+        .eval_with_thresholds(
+            EvalOptions {
+                rev: Some(rev.rev.clone()),
+                scope: WeightScope::Project,
+                engine_url: Some(engine1.url.clone()),
+                admin_token: Some(ADMIN_TOKEN.into()),
+                probes: vec![probe],
+                isolation_namespace: Some("proj_other_beta".to_string()),
+            },
+            hanzo_gen::learning::eval_receipt_v2::HostContentionThresholds::functional_mock(),
+        )
         .await
         .unwrap();
     assert_eq!(eval_rcpt.outcome, EvalOutcome::Passed);

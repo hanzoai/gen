@@ -290,9 +290,20 @@ impl Beat {
     /// heard it. A link ends by dropping this guard, which stops the beat, so a
     /// withdrawal left to the next beat would never be said.
     pub async fn withdraw(&self) {
-        self.terminal(None);
         let mut acked = self.acked.subscribe();
-        let _ = tokio::time::timeout(Duration::from_secs(5), acked.wait_for(Option::is_none)).await;
+        let was_active = self.terminal.borrow().is_some() || acked.borrow().is_some();
+        self.terminal(None);
+        if !was_active {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while acked.changed().await.is_ok() {
+                if acked.borrow_and_update().is_none() {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -411,12 +422,21 @@ fn beat_every(period: Duration, mut creds: Creds, root: &Root, api: &str, machin
         // Whether cloud holds a url from this beat, so that withdrawing it is said
         // once — and again next beat if that one is lost.
         let mut stated = false;
+        let mut last_machine: Option<Machine> = None;
+        let mut terminal_wakeup = false;
         loop {
             // A beat with no credential is a beat that cannot land, so skip the
             // capture too rather than probe the machine for nothing.
             match creds.bearer().await {
                 Some(token) => {
-                    let machine = sampler.machine().await;
+                    let machine = match (terminal_wakeup, &last_machine) {
+                        (true, Some(cached)) => cached.clone(),
+                        _ => {
+                            let fresh = sampler.machine().await;
+                            last_machine = Some(fresh.clone());
+                            fresh
+                        }
+                    };
                     let url = wanted.borrow_and_update().clone();
                     let say = match (&url, stated) {
                         (Some(u), _) => Some(u.as_str()),
@@ -438,10 +458,10 @@ fn beat_every(period: Duration, mut creds: Creds, root: &Root, api: &str, machin
                 None => tracing::debug!("no credential for this beat; the machine will read offline"),
             }
             // A change of terminal is stated at once rather than a period late.
-            tokio::select! {
-                () = tokio::time::sleep(period) => {}
-                _ = wanted.changed() => {}
-            }
+            terminal_wakeup = tokio::select! {
+                () = tokio::time::sleep(period) => false,
+                _ = wanted.changed() => true,
+            };
         }
     });
     Beat { task, terminal: said, acked }

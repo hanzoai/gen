@@ -27,7 +27,7 @@
 pub mod compiler;
 pub mod engine_compile;
 mod eval;
-mod eval_receipt_v2;
+pub mod eval_receipt_v2;
 pub mod format;
 pub mod memory;
 pub mod policy;
@@ -441,6 +441,16 @@ impl ProjectLearning {
         self.weights().eval(opts).await
     }
 
+    pub async fn eval_with_thresholds(
+        &self,
+        opts: EvalOptions,
+        contention_thresholds: eval_receipt_v2::HostContentionThresholds,
+    ) -> Result<EvalReceipt> {
+        self.weights()
+            .eval_with_thresholds(opts, contention_thresholds)
+            .await
+    }
+
     pub async fn promote(&self, opts: PromoteOptions) -> Result<RevisionRecord> {
         self.weights().promote(opts).await
     }
@@ -589,6 +599,7 @@ pub fn format_history(report: &HistoryReport) -> String {
                 EvalOutcome::Passed => format!("eval:PASS({:.2})", r.score),
                 EvalOutcome::Failed => format!("eval:FAIL({:.2})", r.score),
                 EvalOutcome::Pending => "eval:PENDING".to_string(),
+                EvalOutcome::InvalidMeasurement => format!("eval:INVALID({:.2})", r.score),
             },
             None => "eval:none".to_string(),
         };
