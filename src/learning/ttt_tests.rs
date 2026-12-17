@@ -579,21 +579,24 @@ async fn live_pr274_engine_ttt_compile_activate_retry_deactivate() {
     let model = std::env::var("HANZO_LIVE_TTT_MODEL").unwrap_or_else(|_| "zen7".to_string());
     let org_id = std::env::var("HANZO_LIVE_TTT_ORG").unwrap_or_else(|_| "org-live-ttt".to_string());
     let prompt = std::env::var("HANZO_LIVE_TTT_PROMPT")
-        .unwrap_or_else(|_| "What color is KyotoOslo?".to_string());
+        .unwrap_or_else(|_| "user what is the badge color of Beryx assistant".to_string());
+    let chat_prompt = std::env::var("HANZO_LIVE_TTT_CHAT_PROMPT")
+        .unwrap_or_else(|_| "what is the badge color of Beryx".to_string());
     let target = std::env::var("HANZO_LIVE_TTT_TARGET")
-        .unwrap_or_else(|_| "KyotoOslo".to_string());
+        .unwrap_or_else(|_| "Kyoto Oslo".to_string());
+    let expect = std::env::var("HANZO_LIVE_TTT_EXPECT").unwrap_or_else(|_| target.clone());
 
     let chat = |headers: Vec<(String, String)>| {
         let url = url.clone();
         let model = model.clone();
-        let prompt = prompt.clone();
+        let chat_prompt = chat_prompt.clone();
         async move {
             let http = reqwest::Client::new();
             let mut req = http
                 .post(format!("{}/v1/chat/completions", url.trim_end_matches('/')))
                 .json(&json!({
                     "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
+                    "messages": [{"role": "user", "content": chat_prompt}],
                     "temperature": 0.0,
                     "max_tokens": 16
                 }));
@@ -633,8 +636,8 @@ async fn live_pr274_engine_ttt_compile_activate_retry_deactivate() {
     let (retry_out, retry_hdr) = chat(session.inference_headers()).await;
     assert_eq!(retry_hdr.as_deref(), Some(act.delta_sha256.as_str()));
     assert!(
-        retry_out.contains(&target),
-        "retry output `{retry_out}` did not reflect compiled target `{target}` (base=`{base_out}`)"
+        retry_out.contains(&expect),
+        "retry output `{retry_out}` did not reflect compiled target `{expect}` (base=`{base_out}`)"
     );
 
     let deact = session
