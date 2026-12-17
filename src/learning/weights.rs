@@ -210,20 +210,20 @@ impl WeightsManager {
 
         ensure_hanzo_gitignore(&self.project_root)?;
 
-        // Prefer zero-double-load in-process Engine compilation when a live local private AI is
-        // running, falling back to an external semantic compiler binary — NEVER fabricate weights!
         let Some(target) = super::engine_compile::resolve_compiler_target(
             opts.compiler_bin.as_deref(),
             opts.engine_url.as_deref(),
             opts.admin_token.as_deref(),
             &self.policy,
+            opts.resident_only,
         )
         .await
         else {
+            let reason = if opts.resident_only { "resident_engine_unavailable" } else { "compiler_unavailable" };
             let pending_record = RevisionRecord {
                 rev: rev.clone(),
                 status: RevisionStatus::Pending,
-                pending_reason: Some("compiler_unavailable".to_string()),
+                pending_reason: Some(reason.to_string()),
                 created_at: created_at.clone(),
                 model: self.policy.model.clone(),
                 artifact_kind: ArtifactKind::CompressedDeltaBundle,
@@ -237,7 +237,7 @@ impl WeightsManager {
                 namespace,
                 git_rev,
                 scope: opts.scope.clone(),
-                compiler: "unavailable".to_string(),
+                compiler: reason.to_string(),
                 evidence_ids,
                 fact_count: facts.len(),
                 experience_count: experiences.len(),
@@ -254,10 +254,7 @@ impl WeightsManager {
                 action: "compile_pending".to_string(),
                 rev,
                 from_rev: pending_record.parent_rev.clone(),
-                detail: format!(
-                    "staged {} facts and {} experiences as Pending (compiler_unavailable; 0 weight files written)",
-                    pending_record.fact_count, pending_record.experience_count
-                ),
+                detail: format!("staged {} facts and {} experiences as Pending ({reason}; 0 weight files written)", pending_record.fact_count, pending_record.experience_count),
             });
             self.save_manifest(&opts.scope, &manifest)?;
             return Ok(pending_record);
@@ -324,7 +321,6 @@ impl WeightsManager {
         let wb_state_path = self.store_dir(&opts.scope)?.join("woodbury_state.safetensors");
         let compile_res = super::engine_compile::execute_compiler_target(
             &target,
-            opts.compiler_bin.as_deref(),
             opts.admin_token.as_deref(),
             org_id.as_deref(),
             &self.policy,
@@ -340,12 +336,16 @@ impl WeightsManager {
                 let err_msg = format!("{err:#}");
                 let failed_status = if err_msg.contains("invalid artifact:") {
                     RevisionStatus::Invalid
+                } else if opts.resident_only {
+                    RevisionStatus::Pending
                 } else {
                     RevisionStatus::Failed
                 };
+                let mut saved_rec = None;
                 if let Some(entry) = manifest.find_rev_mut(&rev) {
                     entry.status = failed_status;
                     entry.pending_reason = Some(err_msg.clone());
+                    saved_rec = Some(entry.clone());
                 }
                 manifest.events.push(LifecycleEvent {
                     timestamp: Utc::now().to_rfc3339(),
@@ -355,6 +355,11 @@ impl WeightsManager {
                     detail: err_msg,
                 });
                 let _ = self.save_manifest(&opts.scope, &manifest);
+                if failed_status == RevisionStatus::Pending {
+                    if let Some(rec) = saved_rec {
+                        return Ok(rec);
+                    }
+                }
                 return Err(err);
             }
         };

@@ -361,6 +361,11 @@ pub struct CompileOptions {
     pub engine_url: Option<String>,
     /// Optional Engine memory admin bearer token (falls back to env vars).
     pub admin_token: Option<String>,
+    /// Require resident in-process Engine compilation only (never launch an external compiler
+    /// subprocess that would double-load weights). Used by automatic session-end consolidation:
+    /// if the resident Engine is unavailable, busy, or incompatible, keep evidence `Pending` and
+    /// preserve any active revision.
+    pub resident_only: bool,
 }
 
 impl Default for CompileOptions {
@@ -370,6 +375,7 @@ impl Default for CompileOptions {
             compiler_bin: None,
             engine_url: None,
             admin_token: None,
+            resident_only: false,
         }
     }
 }

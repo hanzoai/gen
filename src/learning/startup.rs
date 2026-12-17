@@ -362,12 +362,24 @@ impl SessionLearning {
                 compiler_bin: None,
                 engine_url: Some(engine_url.clone()),
                 admin_token: admin_token.clone(),
+                resident_only: true,
             })
             .await
         {
             Ok(r) if r.status == RevisionStatus::Compiled => r,
+            Ok(r) if r.status == RevisionStatus::Pending => {
+                let why = r
+                    .pending_reason
+                    .as_deref()
+                    .unwrap_or("resident engine unavailable or incompatible");
+                return Some(format!(
+                    "project learning: kept evidence pending in rev={} (resident compile deferred: {}; preserved active revision)",
+                    r.rev, why
+                ));
+            }
             Ok(_) | Err(_) => return None,
         };
+        let backend = rec.compiler.as_str();
         let eval = match self
             .project
             .eval(EvalOptions {
@@ -382,7 +394,7 @@ impl SessionLearning {
             Ok(e) => e,
             Err(_) => {
                 return Some(format!(
-                    "project learning: compiled rev={} via engine:neural_edit (eval skipped; kept prior active revision)",
+                    "project learning: compiled rev={} via {backend} (eval skipped; kept prior active revision)",
                     rec.rev
                 ));
             }
@@ -402,13 +414,13 @@ impl SessionLearning {
                 .is_ok()
             {
                 return Some(format!(
-                    "project learning: auto-compiled + promoted rev={} via engine:neural_edit (facts={cur_facts})",
+                    "project learning: auto-compiled + promoted rev={} via {backend} (facts={cur_facts})",
                     rec.rev
                 ));
             }
         }
         Some(format!(
-            "project learning: compiled rev={} via engine:neural_edit (eval passed={}; kept prior active revision)",
+            "project learning: compiled rev={} via {backend} (eval passed={}; kept prior active revision)",
             rec.rev, eval.passed
         ))
     }

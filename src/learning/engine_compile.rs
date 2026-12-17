@@ -324,6 +324,7 @@ pub async fn invoke_engine_in_process_compiler(
         compiler_id: receipt_val
             .get("fitted_solver")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .map(|s| {
                 if s.contains(':') {
                     s.to_string()
@@ -331,7 +332,14 @@ pub async fn invoke_engine_in_process_compiler(
                     format!("hanzo-engine:{s}")
                 }
             })
-            .unwrap_or_else(|| "engine:neural_edit".to_string()),
+            .or_else(|| {
+                receipt_val
+                    .get("tier_used")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|t| format!("hanzo-engine:{t}"))
+            })
+            .unwrap_or_else(|| "hanzo-engine:in_process".to_string()),
         model: compile_model,
         artifact_kind: Some(artifact_kind),
         base_model_sha256,
@@ -396,14 +404,29 @@ impl CompilerTarget {
 }
 
 /// Prefer zero-double-load in-process Engine compilation when no explicit `--compiler-bin` /
-/// `HANZO_SEMANTIC_COMPILER_BIN` override is set and a live learning-capable Engine is reachable;
-/// otherwise fall back to resolving an external local compiler binary.
+/// `HANZO_SEMANTIC_COMPILER_BIN` override is set and a live learning-capable Engine is reachable.
+///
+/// When `resident_only` is `true` (automatic session-end consolidation), ONLY a live local
+/// resident Engine target is permitted — external compiler binaries are NEVER resolved so an
+/// automatic consolidation pass can never double-load model weights.
 pub async fn resolve_compiler_target(
     cli_bin: Option<&str>,
     cli_engine_url: Option<&str>,
     cli_admin_token: Option<&str>,
     policy: &LearningPolicy,
+    resident_only: bool,
 ) -> Option<CompilerTarget> {
+    if resident_only {
+        let explicit_url = super::compiler::resolve_engine_url(cli_engine_url, policy);
+        if let Some(live_url) = detect_local_private_ai(explicit_url.as_deref()).await {
+            let label = format!("engine:neural_edit@{live_url}");
+            return Some(CompilerTarget::InProcessEngine {
+                url: live_url,
+                label,
+            });
+        }
+        return None;
+    }
     let explicit_bin = cli_bin
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -416,7 +439,7 @@ pub async fn resolve_compiler_target(
         let has_token = super::compiler::resolve_engine_admin_token(cli_admin_token, policy).is_some();
         if explicit_url.is_some() || has_token {
             if let Some(live_url) = detect_local_private_ai(explicit_url.as_deref()).await {
-                let label = format!("hanzo-engine:in_process_tier2@{live_url}");
+                let label = format!("engine:neural_edit@{live_url}");
                 return Some(CompilerTarget::InProcessEngine {
                     url: live_url,
                     label,
@@ -427,12 +450,14 @@ pub async fn resolve_compiler_target(
     super::compiler::resolve_compiler_binary(cli_bin, policy).map(CompilerTarget::LocalBinary)
 }
 
-/// Execute compilation against the selected [`CompilerTarget`] (with automatic fallback from
-/// in-process Engine to a local compiler binary if present).
+/// Execute compilation strictly against the selected [`CompilerTarget`].
+///
+/// Never falls back silently from `InProcessEngine` to an external compiler binary: if the
+/// resident Engine is busy, incompatible (e.g. missing in-process compile support), or errors,
+/// the error propagates so the caller can keep evidence `Pending` without double-loading weights.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_compiler_target(
     target: &CompilerTarget,
-    cli_bin: Option<&str>,
     admin_token: Option<&str>,
     org_id: Option<&str>,
     policy: &LearningPolicy,
@@ -442,7 +467,7 @@ pub async fn execute_compiler_target(
 ) -> Result<CompiledArtifactBundle> {
     match target {
         CompilerTarget::InProcessEngine { url, .. } => {
-            match invoke_engine_in_process_compiler(
+            invoke_engine_in_process_compiler(
                 url,
                 admin_token,
                 org_id,
@@ -452,17 +477,6 @@ pub async fn execute_compiler_target(
                 woodbury_state,
             )
             .await
-            {
-                Ok(bundle) => Ok(bundle),
-                Err(in_proc_err) => {
-                    if let Some(fallback) = super::compiler::resolve_compiler_binary(cli_bin, policy)
-                    {
-                        super::compiler::invoke_local_compiler(&fallback, policy, pack).await
-                    } else {
-                        Err(in_proc_err)
-                    }
-                }
-            }
         }
         CompilerTarget::LocalBinary(resolved) => {
             super::compiler::invoke_local_compiler(resolved, policy, pack).await
@@ -558,5 +572,99 @@ mod resident_model_tests {
             Some("Zen7-Coder-35B-A3B-mlx-4bit")
         );
         assert_eq!(resolve_resident_model_id("claude-opus-4", &id), None);
+    }
+
+    #[tokio::test]
+    async fn resident_only_never_falls_back_to_external_compiler_and_keeps_pending() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("GET /v1/learning/identity") {
+                    (
+                        "200 OK",
+                        r#"{"model_id":"zen7","loaded_models":["zen7"],"base_model_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tokenizer_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"tier2_fitted requires real model material (tier2_fit: target_module, base_weight, keys, values)"}}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let marker = root.join("external_compiler_ran.marker");
+        let fake_bin = root.join("fake_external_compiler.sh");
+        std::fs::write(
+            &fake_bin,
+            format!("#!/bin/sh\necho RAN > '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine_url = format!("http://127.0.0.1:{}", addr.port());
+        let project_toml = root.join(".hanzo/project.toml");
+        std::fs::create_dir_all(project_toml.parent().unwrap()).unwrap();
+        std::fs::write(
+            &project_toml,
+            format!(
+                "[learning]\nenabled = true\nmodel = \"zen7\"\nauto_compile = true\n\n[learning.compiler]\nbinary = \"{}\"\nengine_url = \"{engine_url}\"\n",
+                fake_bin.display()
+            ),
+        )
+        .unwrap();
+
+        let pl = super::super::ProjectLearning::open(root).unwrap();
+        pl.learn(
+            "All internal services use ZAP.",
+            super::super::WeightScope::Project,
+            vec!["rpc".to_string()],
+        )
+        .unwrap();
+
+        let sl = super::super::SessionLearning::activate(root, true, None).unwrap();
+        let note = sl
+            .consolidate_on_session_exit(Some(&engine_url), None)
+            .await
+            .expect("expected pending consolidation note");
+        assert!(
+            !marker.exists(),
+            "resident_only consolidation MUST NEVER launch an external compiler binary"
+        );
+        assert!(
+            note.contains("kept evidence pending") && !note.contains("via engine:neural_edit"),
+            "unexpected consolidation exit note: {note}"
+        );
+        let hist = pl.history(&super::super::WeightScope::Project).unwrap();
+        assert_eq!(hist.revisions.len(), 1);
+        assert_eq!(
+            hist.revisions[0].status,
+            super::super::format::RevisionStatus::Pending
+        );
+        assert!(hist.revisions[0]
+            .pending_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("tier2_fitted requires real model material"));
+
+        server.abort();
     }
 }

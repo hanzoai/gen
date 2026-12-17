@@ -826,6 +826,7 @@ pub mod cli {
                         compiler_bin,
                         engine_url,
                         admin_token: None,
+                        resident_only: false,
                     })
                     .await?;
                 if json {
