@@ -354,6 +354,18 @@ impl Default for HostContentionThresholds {
 }
 
 impl HostContentionThresholds {
+    /// Unbounded thresholds strictly for mock-HTTP functional tests running on shared CI build
+    /// runners where parallel compilation spikes host load. Production evaluation MUST use
+    /// [`Self::from_env`].
+    pub fn functional_mock() -> Self {
+        Self {
+            max_load_per_core: f64::MAX,
+            max_late_load_delta_per_core: f64::MAX,
+            min_mem_free_pct: 0.0,
+            force_contention: false,
+        }
+    }
+
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(raw) = std::env::var("HANZO_EVAL_MAX_LOAD_PER_CORE") {

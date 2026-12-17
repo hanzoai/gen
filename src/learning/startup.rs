@@ -293,9 +293,7 @@ impl SessionLearning {
         engine_url_hint: Option<&str>,
         admin_token: Option<String>,
     ) -> Option<ReactivationResult> {
-        let Some(engine_url) = resolve_engine_url(engine_url_hint, self.project.policy()) else {
-            return None;
-        };
+        let engine_url = resolve_engine_url(engine_url_hint, self.project.policy())?;
         match self
             .reactivate_current_revision(Some(&engine_url), admin_token)
             .await

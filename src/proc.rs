@@ -525,7 +525,7 @@ async fn flush_logs(
     if pending.is_empty() {
         return;
     }
-    let joined = clamp(pending.drain(..).collect::<Vec<_>>().join("\n"));
+    let joined = clamp(std::mem::take(pending).join("\n"));
     let _ = client
         .event(session_id, Kind::Log, json!({ "type": stream_tag, "text": joined }))
         .await;

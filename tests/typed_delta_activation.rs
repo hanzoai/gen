@@ -556,14 +556,17 @@ async fn typed_compressed_delta_activation_isolation_rollback_and_restart() {
         forbidden_in_other_projects: vec!["delta-collector-port=9777".to_string()],
     };
     let ev1 = pl_a
-        .eval(EvalOptions {
-            rev: Some(rev1.rev.clone()),
-            scope: WeightScope::Project,
-            engine_url: Some(engine1.url.clone()),
-            admin_token: Some(TEST_ADMIN_TOKEN.into()),
-            probes: vec![probe1.clone()],
-            isolation_namespace: Some(pid_b.clone()),
-        })
+        .eval_with_thresholds(
+            EvalOptions {
+                rev: Some(rev1.rev.clone()),
+                scope: WeightScope::Project,
+                engine_url: Some(engine1.url.clone()),
+                admin_token: Some(TEST_ADMIN_TOKEN.into()),
+                probes: vec![probe1.clone()],
+                isolation_namespace: Some(pid_b.clone()),
+            },
+            hanzo_gen::learning::eval_receipt_v2::HostContentionThresholds::functional_mock(),
+        )
         .await
         .unwrap();
     assert_eq!(ev1.outcome, EvalOutcome::Passed, "checks: {:?}", ev1.checks);
@@ -696,14 +699,17 @@ async fn typed_compressed_delta_activation_isolation_rollback_and_restart() {
         forbidden_in_other_projects: vec!["mtls-cipher=chacha20-poly1305".to_string()],
     };
     let ev2 = pl_a
-        .eval(EvalOptions {
-            rev: Some(rev2.rev.clone()),
-            scope: WeightScope::Project,
-            engine_url: Some(engine1.url.clone()),
-            admin_token: Some(TEST_ADMIN_TOKEN.into()),
-            probes: vec![probe1, probe2],
-            isolation_namespace: Some(pid_b.clone()),
-        })
+        .eval_with_thresholds(
+            EvalOptions {
+                rev: Some(rev2.rev.clone()),
+                scope: WeightScope::Project,
+                engine_url: Some(engine1.url.clone()),
+                admin_token: Some(TEST_ADMIN_TOKEN.into()),
+                probes: vec![probe1, probe2],
+                isolation_namespace: Some(pid_b.clone()),
+            },
+            hanzo_gen::learning::eval_receipt_v2::HostContentionThresholds::functional_mock(),
+        )
         .await
         .unwrap();
     assert_eq!(ev2.outcome, EvalOutcome::Passed, "checks: {:?}", ev2.checks);
@@ -831,14 +837,17 @@ async fn overlap_and_host_contention_fail_closed_and_block_promotion() {
         forbidden_in_other_projects: vec!["strict-audit-port=7788".into()],
     };
     let ev_dup = pl
-        .eval(EvalOptions {
-            rev: Some(rev.rev.clone()),
-            scope: WeightScope::Project,
-            engine_url: Some(engine.url.clone()),
-            admin_token: Some(TEST_ADMIN_TOKEN.into()),
-            probes: vec![dup_probe],
-            isolation_namespace: Some("proj_other".into()),
-        })
+        .eval_with_thresholds(
+            EvalOptions {
+                rev: Some(rev.rev.clone()),
+                scope: WeightScope::Project,
+                engine_url: Some(engine.url.clone()),
+                admin_token: Some(TEST_ADMIN_TOKEN.into()),
+                probes: vec![dup_probe],
+                isolation_namespace: Some("proj_other".into()),
+            },
+            hanzo_gen::learning::eval_receipt_v2::HostContentionThresholds::functional_mock(),
+        )
         .await
         .unwrap();
     assert_eq!(ev_dup.outcome, EvalOutcome::Failed);

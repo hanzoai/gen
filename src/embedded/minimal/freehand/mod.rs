@@ -408,12 +408,14 @@ async fn run_task_minimal(
 ) -> Result<FreehandTaskResult> {
     let ws = prepare_workspace(task)?;
     let root_dir = tempfile::tempdir()?;
-    let mut policy = MinimalPolicy::default();
-    policy.max_steps = max_steps_override.unwrap_or(task.max_steps);
-    policy.default_command_timeout_secs = task.timeout_secs.min(60);
-    policy.max_command_timeout_secs = task.timeout_secs.max(60);
-    policy.approval = Approval::Auto;
-    policy.sandbox_mode = "workspace-write".to_string();
+    let policy = MinimalPolicy {
+        max_steps: max_steps_override.unwrap_or(task.max_steps),
+        default_command_timeout_secs: task.timeout_secs.min(60),
+        max_command_timeout_secs: task.timeout_secs.max(60),
+        approval: Approval::Auto,
+        sandbox_mode: "workspace-write".to_string(),
+        ..Default::default()
+    };
 
     let started = Instant::now();
     let turn_res = run_native_minimal_turn(MinimalTurnParams {
@@ -496,10 +498,12 @@ async fn run_task_structured(
     let root_dir = tempfile::tempdir()?;
     let root = Root::at(root_dir.path());
     let store = SessionStore::open(&root, &format!("struct_{}", task.id))?;
-    let mut policy = MinimalPolicy::default();
-    policy.max_steps = max_steps_override.unwrap_or(task.max_steps);
-    policy.default_command_timeout_secs = task.timeout_secs.min(60);
-    policy.max_command_timeout_secs = task.timeout_secs.max(60);
+    let policy = MinimalPolicy {
+        max_steps: max_steps_override.unwrap_or(task.max_steps),
+        default_command_timeout_secs: task.timeout_secs.min(60),
+        max_command_timeout_secs: task.timeout_secs.max(60),
+        ..Default::default()
+    };
 
     let trimmed = api_base.trim().trim_end_matches('/');
     let url = if trimmed.ends_with("/v1") || trimmed.contains("/v1/") {

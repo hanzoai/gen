@@ -32,6 +32,18 @@ impl WeightsManager {
     ///
     /// Structural checks ALONE NEVER produce [`EvalOutcome::Passed`]!
     pub async fn eval(&self, opts: EvalOptions) -> Result<EvalReceipt> {
+        self.eval_with_thresholds(
+            opts,
+            super::eval_receipt_v2::HostContentionThresholds::from_env(),
+        )
+        .await
+    }
+
+    pub async fn eval_with_thresholds(
+        &self,
+        opts: EvalOptions,
+        contention_thresholds: super::eval_receipt_v2::HostContentionThresholds,
+    ) -> Result<EvalReceipt> {
         let mut manifest = self.load_manifest(&opts.scope)?;
         let target_rev = match opts.rev.as_deref() {
             Some(r) => r.to_string(),
@@ -396,7 +408,7 @@ impl WeightsManager {
         let contention = super::eval_receipt_v2::evaluate_host_contention(
             &host_before,
             &host_after,
-            &super::eval_receipt_v2::HostContentionThresholds::from_env(),
+            &contention_thresholds,
         );
         let mut host_contention_invalidated = false;
         if engine_evaluated {
