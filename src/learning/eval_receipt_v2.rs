@@ -103,12 +103,28 @@ pub struct DatasetOverlapReport {
     pub train_example_count: usize,
     pub eval_example_sha256s: Vec<String>,
     pub example_overlap_count: usize,
+    pub missing_training_evidence: bool,
     pub eval_population: String,
     pub manifest_classification: String,
 }
 
 impl DatasetOverlapReport {
     pub fn to_eval_check(&self) -> EvalCheck {
+        if self.missing_training_evidence {
+            return EvalCheck {
+                name: "dataset_overlap".to_string(),
+                passed: false,
+                score: 0.0,
+                detail: format!(
+                    "measurement invalidated: missing training corpus evidence (train_example_count={}, train_corpus={}); cannot certify independent evaluation",
+                    self.train_example_count,
+                    self.train_corpus_sha256
+                        .as_deref()
+                        .map(|s| &s[..s.len().min(12)])
+                        .unwrap_or("none"),
+                ),
+            };
+        }
         let passed = self.example_overlap_count == 0
             && self.manifest_classification == "project_independent";
         EvalCheck {
@@ -294,8 +310,16 @@ pub fn verify_dataset_overlap(
         hash_overlap
     };
 
+    let missing_training_evidence =
+        !probes_from_training_facts && (train_hashes.is_empty() || train_corpus_sha256.is_none());
+
     let (eval_population, manifest_classification) = if probes_from_training_facts {
         ("project_dev_only".to_string(), "dev_only".to_string())
+    } else if missing_training_evidence {
+        (
+            "missing_training_evidence".to_string(),
+            "invalid_measurement".to_string(),
+        )
     } else if example_overlap_count > 0 {
         ("project_dev_overlap".to_string(), "dev_only".to_string())
     } else {
@@ -310,6 +334,7 @@ pub fn verify_dataset_overlap(
         train_example_count: train_hashes.len(),
         eval_example_sha256s,
         example_overlap_count,
+        missing_training_evidence,
         eval_population,
         manifest_classification,
     }
@@ -340,6 +365,9 @@ pub struct HostContentionThresholds {
     pub max_late_load_delta_per_core: f64,
     pub min_mem_free_pct: f64,
     pub force_contention: bool,
+    /// When `false` (default in production), missing OS load/memory telemetry invalidates the
+    /// measurement (`InvalidMeasurement`) rather than claiming `"quiet host verified"`.
+    pub allow_missing_telemetry: bool,
 }
 
 impl Default for HostContentionThresholds {
@@ -349,20 +377,22 @@ impl Default for HostContentionThresholds {
             max_late_load_delta_per_core: 1.5,
             min_mem_free_pct: 5.0,
             force_contention: false,
+            allow_missing_telemetry: false,
         }
     }
 }
 
 impl HostContentionThresholds {
     /// Unbounded thresholds strictly for mock-HTTP functional tests running on shared CI build
-    /// runners where parallel compilation spikes host load. Production evaluation MUST use
-    /// [`Self::from_env`].
+    /// runners where parallel compilation spikes host load or procfs is unavailable. Production
+    /// evaluation MUST use [`Self::from_env`].
     pub fn functional_mock() -> Self {
         Self {
             max_load_per_core: f64::MAX,
             max_late_load_delta_per_core: f64::MAX,
             min_mem_free_pct: 0.0,
             force_contention: false,
+            allow_missing_telemetry: true,
         }
     }
 
@@ -482,6 +512,20 @@ pub fn evaluate_host_contention(
     if thresholds.force_contention {
         reasons.push("forced via HANZO_EVAL_FORCE_CONTENTION".to_string());
     }
+    if !thresholds.allow_missing_telemetry {
+        if before.load_per_core().is_none() {
+            reasons.push("missing pre-eval load/core host telemetry".to_string());
+        }
+        if after.load_per_core().is_none() {
+            reasons.push("missing post-eval load/core host telemetry".to_string());
+        }
+        if before.mem_free_pct.is_none() {
+            reasons.push("missing pre-eval free RAM host telemetry".to_string());
+        }
+        if after.mem_free_pct.is_none() {
+            reasons.push("missing post-eval free RAM host telemetry".to_string());
+        }
+    }
     if let Some(lpc) = before.load_per_core() {
         if lpc > thresholds.max_load_per_core {
             reasons.push(format!(
@@ -561,7 +605,7 @@ pub fn evaluate_host_contention(
     );
     let detail = if invalidated {
         format!(
-            "measurement invalidated by host contention ({}): {summary_stats}",
+            "measurement invalidated ({}): {summary_stats}",
             reasons.join("; ")
         )
     } else {
@@ -774,178 +818,5 @@ pub(crate) fn build_eval_receipt(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::learning::format::{ArtifactKind, EvalOutcome, RevisionStatus};
-    use crate::learning::policy::WeightScope;
-
-    fn sample_record() -> RevisionRecord {
-        RevisionRecord {
-            rev: "rev-0001-deadbeef".into(),
-            status: RevisionStatus::Compiled,
-            pending_reason: None,
-            created_at: "2026-12-16T00:00:00Z".into(),
-            model: "zen7".into(),
-            artifact_kind: ArtifactKind::CompressedDeltaBundle,
-            delta_sku: None,
-            delta_sha256: Some("a".repeat(64)),
-            org_id: Some("org-test".into()),
-            base_model_sha256: Some("b".repeat(64)),
-            tokenizer_sha256: Some("c".repeat(64)),
-            content_sha256: Some("a".repeat(64)),
-            project_id: "proj_alpha".into(),
-            namespace: "proj_alpha".into(),
-            git_rev: "01234567".into(),
-            scope: WeightScope::Project,
-            compiler: "zen7_semantic_compiler".into(),
-            evidence_ids: vec!["fact-1".into()],
-            fact_count: 1,
-            experience_count: 0,
-            artifacts: None,
-            eval_receipt: None,
-            parent_rev: None,
-            promoted: false,
-            engine_mvcc_rev: None,
-            engine_bank_id: None,
-        }
-    }
-
-    #[test]
-    fn rfc4231_hmac_sha256_test_case_2_matches_standard() {
-        let mac = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            mac,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-    }
-
-    #[test]
-    fn dataset_overlap_detects_normalized_duplicate_and_populates_train_corpus_sha() {
-        let dir = tempfile::tempdir().unwrap();
-        let corpus_sha = "d".repeat(64);
-        std::fs::write(
-            dir.path().join(COMPILER_RECEIPT_FILE),
-            serde_json::to_vec(&json!({
-                "corpus_sha256": corpus_sha,
-                "facts": ["Alpha   uses port 9444"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let rec = sample_record();
-        let overlapping = vec![EvalProbe {
-            id: "dup".into(),
-            prompt: "  alpha uses   PORT 9444 ".into(),
-            expected_contains: vec!["9444".into()],
-            forbidden_in_other_projects: vec![],
-        }];
-        let report = verify_dataset_overlap(dir.path(), &rec, &[], &overlapping, false);
-        assert_eq!(report.example_overlap_count, 1);
-        assert_eq!(report.train_corpus_sha256.as_deref(), Some(corpus_sha.as_str()));
-        assert_eq!(report.eval_population, "project_dev_overlap");
-        assert_eq!(report.manifest_classification, "dev_only");
-        assert!(!report.to_eval_check().passed);
-
-        let disjoint = vec![EvalProbe {
-            id: "indep".into(),
-            prompt: "Which telemetry port is configured for Alpha?".into(),
-            expected_contains: vec!["9444".into()],
-            forbidden_in_other_projects: vec![],
-        }];
-        let clean = verify_dataset_overlap(dir.path(), &rec, &[], &disjoint, false);
-        assert_eq!(clean.example_overlap_count, 0);
-        assert_eq!(clean.train_corpus_sha256.as_deref(), Some(corpus_sha.as_str()));
-        assert_eq!(clean.eval_population, "project_independent");
-        assert_eq!(clean.manifest_classification, "project_independent");
-        assert!(clean.to_eval_check().passed);
-    }
-
-    #[test]
-    fn late_host_contention_and_low_memory_invalidate_measurement() {
-        let thresholds = HostContentionThresholds::default();
-        let quiet_before = HostContentionSample {
-            load_1m: Some(2.0),
-            logical_cpus: 8,
-            mem_free_pct: Some(50.0),
-            cpu_busy_jiffies: Some(100),
-            cpu_total_jiffies: Some(1000),
-        };
-        let quiet_after = HostContentionSample {
-            load_1m: Some(2.4),
-            logical_cpus: 8,
-            mem_free_pct: Some(49.0),
-            cpu_busy_jiffies: Some(140),
-            cpu_total_jiffies: Some(1200),
-        };
-        assert!(!evaluate_host_contention(&quiet_before, &quiet_after, &thresholds).invalidated);
-
-        let late_surge_after = HostContentionSample {
-            load_1m: Some(18.0), // +2.0 load/core surge (> 1.5 threshold)
-            logical_cpus: 8,
-            mem_free_pct: Some(45.0),
-            cpu_busy_jiffies: Some(900),
-            cpu_total_jiffies: Some(1200),
-        };
-        let late = evaluate_host_contention(&quiet_before, &late_surge_after, &thresholds);
-        assert!(late.invalidated);
-        assert!(late.detail.contains("late load/core surge"));
-        assert!(!late.to_eval_check().passed);
-
-        let low_mem_after = HostContentionSample {
-            mem_free_pct: Some(2.5),
-            ..quiet_after
-        };
-        let low_mem = evaluate_host_contention(&quiet_before, &low_mem_after, &thresholds);
-        assert!(low_mem.invalidated);
-        assert!(low_mem.detail.contains("free RAM"));
-    }
-
-    #[test]
-    fn eval_receipt_v2_binds_overlap_contention_recall_and_avoids_duplicate_decision_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let rec = sample_record();
-        let overlap = verify_dataset_overlap(
-            dir.path(),
-            &rec,
-            &["Alpha service runs on port 9444".to_string()],
-            &[EvalProbe {
-                id: "p1".into(),
-                prompt: "What port does Alpha use?".into(),
-                expected_contains: vec!["9444".into()],
-                forbidden_in_other_projects: vec![],
-            }],
-            false,
-        );
-        let rcpt = EvalReceipt {
-            rev: rec.rev.clone(),
-            evaluated_at: "2026-12-16T00:00:01Z".into(),
-            outcome: EvalOutcome::InvalidMeasurement,
-            passed: false,
-            engine_evaluated: true,
-            verified_delta_sha256: rec.delta_sha256.clone(),
-            score: 0.75,
-            threshold: 0.85,
-            checks: vec![],
-            summary: "INVALID_MEASUREMENT".into(),
-            receipt_sha256: String::new(),
-        };
-        let bytes = write_and_serialize_eval_receipt(
-            dir.path(),
-            &rec,
-            Some("org-test"),
-            &rcpt,
-            &overlap,
-            true,
-            Some(0.95),
-            None,
-        )
-        .unwrap();
-        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["outcome"], "invalid_measurement");
-        assert!(parsed.get("decision").is_none(), "must not duplicate outcome & decision");
-        assert_eq!(parsed["host_contention_invalidated"], true);
-        assert_eq!(parsed["example_overlap_count"], 0);
-        assert!(parsed["train_corpus_sha256"].as_str().is_some_and(is_valid_sha256_hex));
-        assert_eq!(parsed["dev_recall_score"], 0.95);
-    }
-}
+#[path = "eval_receipt_v2_tests.rs"]
+mod tests;

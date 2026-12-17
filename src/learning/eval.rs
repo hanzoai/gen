@@ -410,16 +410,20 @@ impl WeightsManager {
             &host_after,
             &contention_thresholds,
         );
+        let mut measurement_invalidated = false;
         let mut host_contention_invalidated = false;
         if engine_evaluated {
             let overlap_check = overlap.to_eval_check();
-            if !overlap_check.passed {
+            if overlap.missing_training_evidence {
+                measurement_invalidated = true;
+            } else if !overlap_check.passed {
                 behavioral_failed = true;
             }
             checks.push(overlap_check);
             let contention_check = contention.to_eval_check();
             if contention.invalidated {
                 host_contention_invalidated = true;
+                measurement_invalidated = true;
             }
             checks.push(contention_check);
         }
@@ -429,7 +433,7 @@ impl WeightsManager {
         } else {
             checks.iter().map(|c| c.score).sum::<f64>() / checks.len() as f64
         };
-        let outcome = if host_contention_invalidated {
+        let outcome = if measurement_invalidated {
             EvalOutcome::InvalidMeasurement
         } else if structural_failed || behavioral_failed {
             EvalOutcome::Failed
