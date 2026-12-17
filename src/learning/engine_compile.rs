@@ -189,6 +189,97 @@ pub(crate) async fn submit_and_poll_compile_job(
     }
 }
 
+/// Build explicit decision-prompted, deduplicated, revocation-filtered `facts` and `experiences`
+/// payloads for Engine's `POST /v1/learning/compile` / `POST /v1/neural-edit`.
+///
+/// Prevents two P0 training bugs:
+/// 1. Always attaches explicit `train_prompts` (reconstructed from the original task/decision
+///    before human intervention) so Engine never splits a prose sentence halfway.
+/// 2. Deduplicates linked `facts` and `experiences` (by `evidence_ref`, `correction_id`, and
+///    normalized content) and excludes any revoked/superseded corrections.
+pub fn build_deduplicated_compile_inputs(
+    pack: &CompilationPack,
+    project_root: Option<&Path>,
+) -> (Vec<Value>, Vec<Value>) {
+    let (revoked_c, revoked_f, revoked_e) = project_root
+        .map(|root| super::corrections::CorrectionStore::new(root).revoked_ids().unwrap_or_default())
+        .unwrap_or_default();
+
+    let mut seen_exp_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_corr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut facts_json = Vec::new();
+
+    for f in &pack.facts {
+        if revoked_f.contains(&f.id) {
+            continue;
+        }
+        if let Some(ref cid) = f.correction_id {
+            if revoked_c.contains(cid) {
+                continue;
+            }
+            seen_corr_ids.insert(cid.clone());
+        }
+        if let Some(ref eref) = f.evidence_ref {
+            seen_exp_ids.insert(eref.clone());
+        }
+        let norm = f.text.trim().to_ascii_lowercase();
+        if norm.is_empty() || !seen_texts.insert(norm) {
+            continue;
+        }
+        let prompts = if !f.train_prompts.is_empty() {
+            f.train_prompts.clone()
+        } else {
+            super::corrections::build_decision_train_prompts(
+                None,
+                f.rejected_decision.as_deref(),
+                super::corrections::FeedbackKind::FactualCorrection,
+                super::corrections::CorrectionScope::Project,
+                &f.text,
+            )
+        };
+        let mut obj = json!({
+            "id": f.id,
+            "text": f.text.trim(),
+            "train_prompts": prompts,
+        });
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(ref cid) = f.correction_id {
+                map.insert("correction_id".to_string(), Value::String(cid.clone()));
+            }
+            if let Some(ref rej) = f.rejected_decision {
+                map.insert("rejected_decision".to_string(), Value::String(rej.clone()));
+            }
+        }
+        facts_json.push(obj);
+    }
+
+    let mut exps_json = Vec::new();
+    for e in &pack.experiences {
+        if revoked_e.contains(&e.id) || seen_exp_ids.contains(&e.id) {
+            continue;
+        }
+        let norm = e.summary.trim().to_ascii_lowercase();
+        if norm.is_empty() || !seen_texts.insert(norm) {
+            continue;
+        }
+        let prompts = super::corrections::build_decision_train_prompts(
+            e.command.as_deref(),
+            None,
+            super::corrections::FeedbackKind::ProceduralCorrection,
+            super::corrections::CorrectionScope::Project,
+            &e.summary,
+        );
+        exps_json.push(json!({
+            "id": e.id,
+            "summary": e.summary.trim(),
+            "train_prompts": prompts,
+        }));
+    }
+    let _ = seen_corr_ids;
+    (facts_json, exps_json)
+}
+
 /// Submits an in-process Tier 2 Closed-Form Neural Edit (+ optional persistent Woodbury RLS)
 /// compile job directly to the already-resident `hanzo-server` (`POST /v1/learning/compile` ->
 /// `GET /v1/learning/jobs/{job_id}`), avoiding any duplicate 35B model load.
@@ -227,16 +318,10 @@ pub async fn invoke_engine_in_process_compiler(
         req
     };
 
-    let facts_json: Vec<Value> = pack
-        .facts
-        .iter()
-        .map(|f| json!({ "id": f.id, "text": f.text }))
-        .collect();
-    let exps_json: Vec<Value> = pack
-        .experiences
-        .iter()
-        .map(|e| json!({ "id": e.id, "summary": e.summary }))
-        .collect();
+    let inferred_root = canon_out
+        .ancestors()
+        .find(|p| p.join(".hanzo").is_dir());
+    let (facts_json, exps_json) = build_deduplicated_compile_inputs(pack, inferred_root);
 
     // Resolve short family aliases (e.g. `zen7`, `zen7-coder`) to the resident Engine model ID
     // (e.g. `Zen7-Coder-35B-A3B-mlx-4bit`) so fresh repos work out of the box without manual toml edits.

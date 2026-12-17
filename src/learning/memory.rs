@@ -115,6 +115,14 @@ pub struct MemoryFact {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_ref: Option<String>,
+    /// Explicit decision-state training prompts reconstructed from the task BEFORE human
+    /// intervention so the compiler never has to split a prose sentence halfway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub train_prompts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_decision: Option<String>,
     pub sha256: String,
 }
 
@@ -150,6 +158,10 @@ impl MemoryStore {
         }
     }
 
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+
     pub fn memory_dir(&self) -> PathBuf {
         self.project_root.join(MEMORY_DIR_REL)
     }
@@ -176,6 +188,32 @@ impl MemoryStore {
         text: &str,
         tags: Vec<String>,
         evidence_ref: Option<String>,
+    ) -> Result<MemoryFact> {
+        self.record_fact_with_decision_prompts(
+            policy,
+            scope,
+            provenance,
+            text,
+            tags,
+            evidence_ref,
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_fact_with_decision_prompts(
+        &self,
+        policy: &LearningPolicy,
+        scope: WeightScope,
+        provenance: SignalProvenance,
+        text: &str,
+        tags: Vec<String>,
+        evidence_ref: Option<String>,
+        train_prompts: Vec<String>,
+        correction_id: Option<String>,
+        rejected_decision: Option<String>,
     ) -> Result<MemoryFact> {
         let cleaned = text.trim();
         if cleaned.is_empty() {
@@ -222,6 +260,9 @@ impl MemoryStore {
             text: cleaned.to_string(),
             tags,
             evidence_ref,
+            train_prompts,
+            correction_id,
+            rejected_decision,
             sha256,
         };
 
@@ -369,11 +410,22 @@ impl MemoryStore {
             None => None,
         };
 
+        let (revoked_c, revoked_f, revoked_e) = super::corrections::CorrectionStore::new(
+            &self.project_root,
+        )
+        .revoked_ids()
+        .unwrap_or_default();
+
         let mut facts: Vec<MemoryFact> = self
             .load_facts(None)?
             .into_iter()
             .filter(|f| {
-                f.verified
+                !revoked_f.contains(&f.id)
+                    && !f
+                        .correction_id
+                        .as_ref()
+                        .is_some_and(|cid| revoked_c.contains(cid))
+                    && f.verified
                     && f.provenance.is_verified()
                     && (f.scope == WeightScope::Project
                         || target_agent.as_ref().is_some_and(|a| &f.scope == a))
@@ -395,7 +447,8 @@ impl MemoryStore {
             .load_experiences(None)?
             .into_iter()
             .filter(|e| {
-                e.verified
+                !revoked_e.contains(&e.id)
+                    && e.verified
                     && e.provenance == SignalProvenance::FailedApproach
                     && (e.scope == WeightScope::Project
                         || target_agent.as_ref().is_some_and(|a| &e.scope == a))
@@ -456,6 +509,10 @@ pub struct ExperienceObserver {
     captured_experiences: usize,
     last_failure: Option<(String, String)>,
     recent_edited_files: Vec<String>,
+    user_id: Option<String>,
+    last_user_task: Option<String>,
+    last_agent_decision: Option<String>,
+    revoked_corrections: usize,
 }
 
 impl ExperienceObserver {
@@ -469,7 +526,20 @@ impl ExperienceObserver {
             captured_experiences: 0,
             last_failure: None,
             recent_edited_files: Vec::new(),
+            user_id: None,
+            last_user_task: None,
+            last_agent_decision: None,
+            revoked_corrections: 0,
         }
+    }
+
+    pub fn with_user_id(mut self, user_id: impl Into<String>) -> Self {
+        self.user_id = Some(user_id.into());
+        self
+    }
+
+    pub fn revoked_corrections(&self) -> usize {
+        self.revoked_corrections
     }
 
     pub fn captured_facts(&self) -> usize {
@@ -501,34 +571,20 @@ impl ExperienceObserver {
         }
     }
 
-    /// Observe a standalone user prompt / correction directly (e.g. headless task or interactive turn).
+    /// Observe a standalone human prompt / correction / revocation directly.
     pub fn observe_user_text(&mut self, text: &str) {
-        if let Some(correction) = extract_user_correction(text) {
-            if let Ok(exp) = self.store.record_experience(
-                &self.policy,
-                self.scope.clone(),
-                SignalProvenance::UserCorrection,
-                &correction,
-                None,
-                Vec::new(),
-            ) {
-                self.captured_experiences += 1;
-                if self
-                    .store
-                    .record_fact(
-                        &self.policy,
-                        self.scope.clone(),
-                        SignalProvenance::UserCorrection,
-                        &correction,
-                        vec!["user-correction".to_string()],
-                        Some(exp.id),
-                    )
-                    .is_ok()
-                {
-                    self.captured_facts += 1;
-                }
-            }
-        }
+        let (facts, exps, revks) = super::correction_store::process_human_turn(
+            &self.store,
+            &self.policy,
+            &self.scope,
+            self.user_id.as_deref(),
+            &mut self.last_user_task,
+            self.last_agent_decision.as_deref(),
+            text,
+        );
+        self.captured_facts += facts;
+        self.captured_experiences += exps;
+        self.revoked_corrections += revks;
     }
 
     fn observe_message(&mut self, payload: &Value) {
@@ -536,6 +592,8 @@ impl ExperienceObserver {
         let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
         if role == "user" && !text.trim().is_empty() {
             self.observe_user_text(text);
+        } else if role == "assistant" && !text.trim().is_empty() {
+            self.last_agent_decision = Some(clamp_str(text.trim(), 300));
         }
     }
 
@@ -565,6 +623,12 @@ impl ExperienceObserver {
                 }
             }
         }
+        let decision_summary = match (&command, files.is_empty()) {
+            (Some(c), _) => format!("{name}({})", clamp_str(c, 160)),
+            (None, false) => format!("{name}({})", files.join(", ")),
+            (None, true) => name.clone(),
+        };
+        self.last_agent_decision = Some(decision_summary);
         self.pending_tools.insert(
             id,
             PendingToolCall {
@@ -847,31 +911,6 @@ fn is_edit_tool(name: &str) -> bool {
             | "multi_replace_file_content"
             | "notebookedit"
     )
-}
-
-fn extract_user_correction(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > 2000 {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let prefixes = [
-        "remember:",
-        "correction:",
-        "note:",
-        "actually,",
-        "no, use ",
-        "no — use ",
-        "always use ",
-        "never use ",
-        "don't use ",
-        "do not use ",
-        "instead of ",
-    ];
-    if prefixes.iter().any(|p| lower.starts_with(p)) {
-        return Some(trimmed.to_string());
-    }
-    None
 }
 
 fn first_non_empty_line(s: &str) -> Option<&str> {

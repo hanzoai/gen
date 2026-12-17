@@ -25,6 +25,8 @@
 //! ```
 
 pub mod compiler;
+pub mod correction_store;
+pub mod corrections;
 pub mod engine_compile;
 mod eval;
 pub mod eval_receipt_v2;
@@ -43,6 +45,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+pub use corrections::{
+    build_decision_train_prompts, classify_human_feedback, CorrectionLogEntry, CorrectionScope,
+    CorrectionStore, CorrectionVerification, FeedbackClassification, FeedbackKind,
+    HumanCorrectionRecord, MessageRole, RevocationOutcome, CORRECTIONS_FILE,
+};
 pub use ingest::{
     extract_repo_facts, format_ingest_report, ingest_repository, ExtractedRepoFact,
     IngestOptions, RepoIngestReport, RepoScanOutput, SourceLanguage, DEFAULT_MAX_FACTS,
@@ -1057,5 +1064,7 @@ pub mod cli {
     }
 }
 
+#[cfg(test)]
+mod corrections_tests;
 #[cfg(test)]
 mod tests;
