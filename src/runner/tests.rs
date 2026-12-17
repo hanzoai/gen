@@ -77,6 +77,7 @@ async fn runner_mints_key_claims_clones_commits_pushes_and_reports() {
         sandbox: None,
         read_only: false,
         clone_token: Secret::default(),
+        tool: String::new(),
     };
 
     let mock = MockCloud::start_with_routed_runs(vec![queued], true).await;
@@ -163,6 +164,7 @@ async fn a_runs_deploy_key_is_held_for_the_run_and_removed_after() {
         sandbox: None,
         read_only: false,
         clone_token: Secret::default(),
+        tool: String::new(),
     };
     let seen = keys.clone();
     let exec: Executor = Arc::new(move |_run, cwd| {
@@ -321,6 +323,7 @@ async fn a_run_without_a_repository_works_inside_a_git_work_tree() {
         sandbox: None,
         read_only: false,
         clone_token: Secret::default(),
+        tool: String::new(),
     };
     let exec: Executor = Arc::new(|_run, cwd| {
         Box::pin(async move {
@@ -358,6 +361,7 @@ async fn a_read_only_workspace_run_never_pushes_and_answers_changed_false() {
         sandbox: None,
         read_only: true,
         clone_token: Secret::default(),
+        tool: String::new(),
     };
     let exec: Executor = Arc::new(|_run, cwd| Box::pin(async move {
         std::fs::write(cwd.join("notes.txt"), "answer only\n")?;
@@ -403,6 +407,7 @@ async fn execute_workspace_run_propagates_valid_agent_run_telemetry() {
         sandbox: None,
         read_only: false,
         clone_token: Secret::default(),
+        tool: String::new(),
     };
     let exec: Executor = Arc::new(|r, _cwd| {
         Box::pin(async move {
@@ -456,6 +461,7 @@ fn folder_run(dir: &Path) -> RoutedRun {
         sandbox: None,
         read_only: false,
         clone_token: Secret::default(),
+        tool: String::new(),
     }
 }
 
@@ -941,6 +947,7 @@ async fn https_forge_clone_passes_bearer_via_git_config_env_and_surfaces_git_std
         sandbox: None,
         read_only: false,
         clone_token: Secret::default(),
+        tool: String::new(),
     };
     let exec: Executor = Arc::new(|_, _| Box::pin(async { Ok(None) }));
     let report = execute_workspace_run_with_auth(

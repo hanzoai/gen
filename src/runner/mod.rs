@@ -105,6 +105,10 @@ pub struct RoutedRun {
     /// Optional per-run HTTPS bearer token for forge clone/push (origin-scoped via `GIT_CONFIG_*` env).
     #[serde(default, skip_serializing_if = "Secret::is_empty", alias = "gitToken", alias = "bearerToken")]
     pub clone_token: Secret,
+    /// Optional direct program tool (`"python"` | `"sh"`). Empty means a coding agent run;
+    /// when set, `prompt` is executed directly in the workspace/granted folder with no model in the path.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
 }
 
 impl RoutedRun {
@@ -147,6 +151,8 @@ pub struct RunReport {
     pub commit_sha: String,
     pub diffstat: String,
     pub error: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<AgentRun>,
 }
@@ -605,7 +611,7 @@ async fn handle_claimed_run(
             rand::random::<u32>()
         ));
         let bearer = host.account(brand).await.ok().flatten().map(|a| a.token);
-        let report = execute_workspace_run_with_auth(&work_dir, &run, bearer.as_deref(), api, executor).await;
+        let report = execute_workspace_run_with_root(&work_dir, &run, root, bearer.as_deref(), api, executor).await;
         let _ = std::fs::remove_dir_all(&work_dir);
         report
     } else {
@@ -623,8 +629,26 @@ async fn handle_claimed_run(
                 }
             }
         }
-        execute_folder_run(&run, grants, executor).await
+        execute_folder_run_with_root(&run, grants, root, executor).await
     };
+
+    if !report.output.is_empty() && !run.tool.trim().is_empty() {
+        if let Some(token) = host.account(brand).await.ok().flatten().map(|a| a.token) {
+            if let Ok(sc) = crate::session::SessionClient::new(api, &token) {
+                let sc = sc.with_org(org);
+                let _ = sc
+                    .event(
+                        &run.session_id,
+                        crate::event::Kind::Message,
+                        serde_json::json!({
+                            "role": "assistant",
+                            "content": report.output,
+                        }),
+                    )
+                    .await;
+            }
+        }
+    }
 
     let mut key = load_claim_key(root, api, org, target_id).unwrap_or_else(|| initial_claim_key.to_string());
     for attempt in 0..3 {
@@ -663,6 +687,22 @@ pub async fn execute_workspace_run_with_auth(
     api_url: &str,
     executor: Executor,
 ) -> RunReport {
+    let fallback_root = Root::at(std::env::temp_dir().join("hanzo-gen-runner"));
+    execute_workspace_run_with_root(work_dir, run, &fallback_root, bearer, api_url, executor).await
+}
+
+pub async fn execute_workspace_run_with_root(
+    work_dir: &Path,
+    run: &RoutedRun,
+    root: &Root,
+    bearer: Option<&str>,
+    api_url: &str,
+    executor: Executor,
+) -> RunReport {
+    let direct_tool = match DirectTool::parse(&run.tool) {
+        Ok(t) => t,
+        Err(e) => return failure_report(&run.branch, format!("{e:#}")),
+    };
     if let Some(parent) = work_dir.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             return failure_report(&run.branch, format!("creating runs dir: {e:#}"));
@@ -708,12 +748,20 @@ pub async fn execute_workspace_run_with_auth(
 
     let mut ok = true;
     let mut err_msg = String::new();
+    let mut output = String::new();
     let mut telemetry = None;
-    match agent(run, work_dir, executor).await {
-        Ok(t) => telemetry = t,
-        Err(e) => {
-            ok = false;
-            err_msg = format!("{e:#}");
+    if let Some(tool) = direct_tool {
+        let res = program::execute(tool, run, root, work_dir).await;
+        ok = res.ok;
+        output = res.output;
+        err_msg = res.error;
+    } else {
+        match agent(run, work_dir, executor).await {
+            Ok(t) => telemetry = t,
+            Err(e) => {
+                ok = false;
+                err_msg = format!("{e:#}");
+            }
         }
     }
 
@@ -765,6 +813,7 @@ pub async fn execute_workspace_run_with_auth(
         commit_sha,
         diffstat,
         error: clamp_bytes(&err_msg, MAX_TEXT_BYTES),
+        output,
         telemetry,
     }
 }
@@ -785,10 +834,24 @@ async fn agent(run: &RoutedRun, cwd: &Path, executor: Executor) -> Result<Option
 /// Run `run` in place in its `dir`, which must lie inside a folder in `grants`; the
 /// run is stopped the moment a beat answers that its folder is no longer granted.
 pub async fn execute_folder_run(run: &RoutedRun, grants: &Grants, executor: Executor) -> RunReport {
+    let fallback_root = Root::at(std::env::temp_dir().join("hanzo-gen-runner"));
+    execute_folder_run_with_root(run, grants, &fallback_root, executor).await
+}
+
+pub async fn execute_folder_run_with_root(
+    run: &RoutedRun,
+    grants: &Grants,
+    root: &Root,
+    executor: Executor,
+) -> RunReport {
     let mut granted = grants.subscribe();
     let dir = match inside(Path::new(&run.dir), granted.borrow_and_update().as_deref().unwrap_or_default()) {
         Ok(dir) => dir,
         Err(e) => return failure_report(&run.branch, e.to_string()),
+    };
+    let direct_tool = match DirectTool::parse(&run.tool) {
+        Ok(t) => t,
+        Err(e) => return failure_report(&run.branch, format!("{e:#}")),
     };
     let revoked = async {
         while granted.changed().await.is_ok() {
@@ -798,6 +861,24 @@ pub async fn execute_folder_run(run: &RoutedRun, grants: &Grants, executor: Exec
         }
         std::future::pending::<()>().await
     };
+    if let Some(tool) = direct_tool {
+        return tokio::select! {
+            res = program::execute(tool, run, root, &dir) => RunReport {
+                ok: res.ok,
+                changed: false,
+                branch: run.branch.clone(),
+                commit_sha: String::new(),
+                diffstat: String::new(),
+                error: res.error,
+                output: res.output,
+                telemetry: None,
+            },
+            () = revoked => failure_report(
+                &run.branch,
+                format!("{FOLDER_NOT_GRANTED}: the folder {} was revoked, and the run was stopped", run.dir),
+            ),
+        };
+    }
     let out = tokio::select! {
         out = agent(run, &dir, executor) => out,
         () = revoked => Err(anyhow!("{FOLDER_NOT_GRANTED}: the folder {} was revoked, and the run was stopped", run.dir)),
@@ -810,6 +891,7 @@ pub async fn execute_folder_run(run: &RoutedRun, grants: &Grants, executor: Exec
             commit_sha: String::new(),
             diffstat: String::new(),
             error: String::new(),
+            output: String::new(),
             telemetry,
         },
         Err(e) => failure_report(&run.branch, format!("{e:#}")),
@@ -838,6 +920,8 @@ pub fn inside(dir: &Path, folders: &[String]) -> Result<PathBuf> {
 
 mod git;
 use git::*;
+pub mod program;
+pub use program::{DirectTool, SUPPORTED_TOOLS, UNKNOWN_TOOL};
 pub(crate) mod readonly;
 
 fn failure_report(branch: &str, err: String) -> RunReport {
@@ -848,6 +932,7 @@ fn failure_report(branch: &str, err: String) -> RunReport {
         commit_sha: String::new(),
         diffstat: String::new(),
         error: clamp_bytes(&err, MAX_TEXT_BYTES),
+        output: String::new(),
         telemetry: None,
     }
 }
@@ -877,3 +962,5 @@ fn clamp_bytes(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod program_tests;
