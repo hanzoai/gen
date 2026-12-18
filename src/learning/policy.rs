@@ -159,6 +159,9 @@ pub struct CompilerPolicy {
 #[serde(default)]
 pub struct LearningPolicy {
     pub enabled: bool,
+    /// Measure corrections locally, without recording or applying learning data.
+    /// The user must also pass `--learn` for each observed session.
+    pub shadow_eval: bool,
     pub model: String,
     pub mode: LearningMode,
     pub weights_dir: String,
@@ -178,6 +181,7 @@ impl Default for LearningPolicy {
     fn default() -> Self {
         Self {
             enabled: false,
+            shadow_eval: false,
             model: DEFAULT_MODEL.to_string(),
             mode: LearningMode::Local,
             weights_dir: DEFAULT_WEIGHTS_DIR.to_string(),
@@ -195,6 +199,13 @@ impl Default for LearningPolicy {
 }
 
 impl LearningPolicy {
+    pub(crate) fn ensure_updates_allowed(&self) -> Result<()> {
+        if self.shadow_eval {
+            bail!("learning updates are disabled while learning.shadow_eval is true");
+        }
+        Ok(())
+    }
+
     /// Validate policy invariants and resolve the weights directory inside `project_root`.
     pub fn resolve_weights_dir(&self, project_root: &Path) -> Result<PathBuf> {
         let rel = Path::new(&self.weights_dir);

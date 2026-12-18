@@ -31,7 +31,7 @@ use super::format::{
     atomic_switch_current, capture_git_rev, list_agent_scopes, remove_current_pointer,
     validate_rev_name,
 };
-use super::memory::{ExperienceEvent, MemoryFact, MemoryStore};
+use super::memory::MemoryStore;
 use super::policy::{
     atomic_write, compute_project_id, compute_scope_namespace, ensure_hanzo_gitignore,
     is_hanzo_gitignored, resolve_org_id, LearningPolicy, WeightScope,
@@ -49,7 +49,7 @@ pub use super::runtime::{
 pub struct WeightsManager {
     pub(super) project_root: PathBuf,
     pub(super) policy: LearningPolicy,
-    memory: MemoryStore,
+    pub(super) memory: MemoryStore,
 }
 
 impl WeightsManager {
@@ -127,6 +127,7 @@ impl WeightsManager {
     /// Compile verified working memory and experiences for `opts.scope` via a real local
     /// semantic compiler binary.
     pub async fn compile(&self, opts: CompileOptions) -> Result<RevisionRecord> {
+        self.policy.ensure_updates_allowed()?;
         let base_dir = self.base_weights_dir()?;
         let store_dir = self.store_dir(&opts.scope)?;
         let versions_dir = store_dir.join("versions");
@@ -318,7 +319,7 @@ impl WeightsManager {
             .store_dir(&opts.scope)?
             .join("versions")
             .join(format!(".engine-stage.{rev}"));
-        let wb_state_path = self.store_dir(&opts.scope)?.join("woodbury_state.safetensors");
+        let wb_state_path = store_dir.join(self.corrections().woodbury_file_name()?);
         let compile_res = super::engine_compile::execute_compiler_target(
             &target,
             opts.admin_token.as_deref(),
@@ -465,6 +466,7 @@ impl WeightsManager {
     /// - Confirms Engine project activation (`POST /v1/memory/banks/mount` with `x-org-id`)
     ///   BEFORE marking the revision `Qualified` and switching `current/`.
     pub async fn promote(&self, opts: PromoteOptions) -> Result<RevisionRecord> {
+        self.policy.ensure_updates_allowed()?;
         let mut manifest = self.load_manifest(&opts.scope)?;
         let target_rev = match opts.rev.as_deref() {
             Some(r) => r.to_string(),
@@ -478,6 +480,8 @@ impl WeightsManager {
             .find_rev(&target_rev)
             .cloned()
             .ok_or_else(|| anyhow!("revision `{target_rev}` not found for scope `{}`", opts.scope))?;
+
+        self.corrections().ensure_evidence_active(&record.evidence_ids)?;
 
         // 1. Refuse Pending / Compiling / Failed / Invalid ALWAYS (even with force=true).
         if !record.status.has_compiled_artifacts() {
@@ -721,6 +725,8 @@ impl WeightsManager {
                             opts.scope
                         )
                     })?;
+                self.policy.ensure_updates_allowed()?;
+                self.corrections().ensure_evidence_active(&record.evidence_ids)?;
                 let target_ver_dir = self.version_dir(&opts.scope, &target_rev)?;
                 let target_kind = record.effective_artifact_kind();
                 verify_revision_checksums(&target_ver_dir, &record)?;
@@ -963,35 +969,5 @@ impl WeightsManager {
             upload_experiences: self.policy.privacy.upload_experiences,
             exclude_secrets: self.policy.privacy.exclude_secrets,
         })
-    }
-
-    pub(super) fn collect_scoped_evidence(
-        &self,
-        scope: &WeightScope,
-    ) -> Result<(Vec<MemoryFact>, Vec<ExperienceEvent>)> {
-        let all_facts = self.memory.load_facts(None)?;
-        let all_exps = self.memory.load_experiences(None)?;
-
-        let facts: Vec<MemoryFact> = all_facts
-            .into_iter()
-            .filter(|f| f.verified && f.provenance.is_verified() && &f.scope == scope)
-            .collect();
-
-        let experiences: Vec<ExperienceEvent> = all_exps
-            .into_iter()
-            .filter(|e| {
-                if !e.verified || !e.provenance.is_verified() {
-                    return false;
-                }
-                if &e.scope == scope {
-                    return true;
-                }
-                *scope == WeightScope::Project
-                    && self.policy.scope.share_verified_experiences
-                    && matches!(e.scope, WeightScope::Agent(_))
-            })
-            .collect();
-
-        Ok((facts, experiences))
     }
 }

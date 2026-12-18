@@ -470,6 +470,16 @@ pub(crate) async fn run_interactive(
     let Launch { mut command, cleanup, .. } = launch;
     command.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     let mut relay = control::relay();
+    // Consent begins at launch. Never feed prior transcript rows from a
+    // resumed session to shadow evaluation, even on the first tail read.
+    let start = if learning.as_ref().is_some_and(|o| o.is_shadow()) {
+        watch_sid.as_deref().and_then(|sid| backend.transcript_path(root, route, cwd, sid))
+            .map(|path| match std::fs::metadata(path) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(_) => u64::MAX,
+            }).unwrap_or(0)
+    } else { 0 };
     let mut child = spawn(&mut command, backend.label())?;
     let pid = child.id();
     relay.to(pid);
@@ -477,10 +487,10 @@ pub(crate) async fn run_interactive(
     let stop = Arc::new(AtomicBool::new(false));
     let tail = match (&client, &session_id, &watch_sid) {
         (Some(c), Some(id), Some(sid)) => backend.transcript_path(root, route, cwd, sid).map(|path| {
-            tokio::spawn(tail_transcript(path, Some((c.clone(), id.clone())), learning, stop.clone()))
+            tokio::spawn(tail_transcript(path, start, Some((c.clone(), id.clone())), learning, stop.clone()))
         }),
         (_, _, Some(sid)) if learning.is_some() => backend.transcript_path(root, route, cwd, sid).map(|path| {
-            tokio::spawn(tail_transcript(path, None, learning, stop.clone()))
+            tokio::spawn(tail_transcript(path, start, None, learning, stop.clone()))
         }),
         _ => None,
     };
@@ -592,11 +602,11 @@ pub(crate) async fn run_interactive(
 /// failures are ignored so the live TUI is never disturbed.
 async fn tail_transcript(
     path: PathBuf,
+    mut pos: u64,
     cloud: Option<(SessionClient, String)>,
     mut learning: Option<crate::learning::ExperienceObserver>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut pos: u64 = 0;
     let mut buf: Vec<u8> = Vec::new();
     loop {
         if let Ok(mut f) = tokio::fs::File::open(&path).await {
@@ -899,6 +909,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shadow_tail_ignores_pre_consent_history() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tail.jsonl");
+        std::fs::create_dir(root.path().join(".hanzo")).unwrap();
+        std::fs::write(root.path().join(".hanzo/project.toml"), "[learning]\nshadow_eval = true").unwrap();
+        let sl = crate::learning::SessionLearning::activate(root.path(), true, None).unwrap();
+        let assistant = r#"{"type":"assistant","message":{"content":"answer"}}"#;
+        let human = r#"{"type":"user","message":{"content":"This project always uses pnpm."}}"#;
+        let turns = format!("{assistant}\n{human}\n");
+        std::fs::write(&path, turns.repeat(2)).unwrap();
+        tail_transcript(path, turns.len() as u64, None, Some(sl.observer), Arc::new(AtomicBool::new(true))).await;
+        assert_eq!(crate::learning::shadow::summary(root.path()).unwrap().corrections, 1);
+    }
+    #[tokio::test]
     async fn tail_forwards_appended_transcript_lines() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.jsonl");
@@ -908,6 +932,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let handle = tokio::spawn(tail_transcript(
             path.clone(),
+            0,
             Some((client, "sess_t".into())),
             None,
             stop.clone(),

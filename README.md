@@ -54,6 +54,40 @@ CLI has on file (`hanzo config profile`): `hanzo config set code.link false` kee
 every session local, and `hanzo network use local` points Gen at your own cloud. A
 CLI too old to say keeps the session local on api.hanzo.ai until `hanzo upgrade`.
 
+## Measure human corrections locally
+
+Set the following in `.hanzo/project.toml` to evaluate feedback before training.
+
+```toml
+[learning]
+shadow_eval = true
+```
+
+Opt in to each observed session with `gen --learn` or `hanzo dev --learn`.
+Shadow mode skips learning memory injection, experience capture, automatic weight
+restore, compilation and promotion. It leaves previously deployed weights in place.
+A project setting alone cannot opt you in. Omit `--learn` to stop collection.
+Normal model routing and session linking still apply. Use `--no-link` to disable
+mission control streaming.
+
+Run `gen weights corrections --shadow` or `hanzo weights corrections --shadow`
+to read local totals. The owner-only metrics file `.hanzo/memory/shadow_eval.json`
+contains four integer counts. Remove it between sessions to reset them.
+
+- `sessions_started` counts opted-in sessions. `workflows` counts those with an
+  observed assistant response or tool call. Backends without observable turns
+  contribute only to starts.
+- `corrections_per_100_workflows` counts factual and procedural corrections
+  following an observed decision, scaled to 100 workflows. Preferences, temporary
+  requests and messages flagged as containing secrets are excluded.
+- `repeat_error_rate` is the fraction of these corrections that repeat a normalized
+  instruction after another decision in the same workflow. This is a proxy for
+  repeat errors. Compare similar interactive sessions on backends that emit user
+  follow-ups. Single-prompt runs cannot measure repeated feedback.
+
+Undefined rates appear as `null`. Matching uses only a session-local set of
+digests. The evaluator saves no text, identities or digests.
+
 ## Examples & Integration
 
 Runnable multi-turn assistant and tool-dispatch examples in [`examples/`](examples/):

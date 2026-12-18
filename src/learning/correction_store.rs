@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -17,6 +17,11 @@ use super::corrections::{
 use super::memory::MEMORY_DIR_REL;
 use super::policy::{ensure_hanzo_gitignore, LearningPolicy};
 use super::redact::{contains_secret, redact_secrets};
+
+pub(super) fn is_correction_id(id: &str) -> bool {
+    id.strip_prefix("corr_")
+        .is_some_and(|suffix| suffix.len() == 12 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+}
 
 /// Persistent append-only store for decision-bound human corrections and revocations.
 #[derive(Debug, Clone)]
@@ -32,7 +37,9 @@ impl CorrectionStore {
     }
 
     pub fn corrections_path(&self) -> PathBuf {
-        self.project_root.join(MEMORY_DIR_REL).join(CORRECTIONS_FILE)
+        self.project_root
+            .join(MEMORY_DIR_REL)
+            .join(CORRECTIONS_FILE)
     }
 
     /// Persist a decision-bound human correction and supersede directly conflicting records
@@ -49,6 +56,19 @@ impl CorrectionStore {
         linked_fact_id: Option<String>,
         linked_experience_id: Option<String>,
     ) -> Result<Option<HumanCorrectionRecord>> {
+        policy.ensure_updates_allowed()?;
+        if policy.privacy.exclude_secrets
+            && [
+                original_task,
+                original_decision,
+                Some(&class.normalized_instruction),
+            ]
+            .into_iter()
+            .flatten()
+            .any(contains_secret)
+        {
+            return Ok(None);
+        }
         if !class.kind.is_persistent_candidate() || !class.scope.is_persistent() {
             return Ok(None);
         }
@@ -142,7 +162,8 @@ impl CorrectionStore {
         user_id: Option<&str>,
         reason: &str,
     ) -> Result<RevocationOutcome> {
-        let active = self.load_active(None, user_id)?;
+        let mut active = self.load_active(None, user_id)?;
+        active.retain(|r| r.user_id.as_deref() == user_id);
         if active.is_empty() {
             return Ok(RevocationOutcome::default());
         }
@@ -168,15 +189,14 @@ impl CorrectionStore {
                     })
                     .collect();
                 let max_ov = scored.iter().map(|(ov, _)| *ov).max().unwrap_or(0);
-                let mut hits: Vec<HumanCorrectionRecord> = scored
+                let hits: Vec<HumanCorrectionRecord> = scored
                     .into_iter()
                     .filter(|(ov, _)| *ov == max_ov)
                     .map(|(_, r)| r)
                     .collect();
-                if hits.is_empty() {
-                    if let Some(last) = active.last() {
-                        hits.push(last.clone());
-                    }
+                // A miss or tie must not withdraw an arbitrary rule.
+                if hits.len() != 1 || q.starts_with("corr_") {
+                    return Ok(RevocationOutcome::default());
                 }
                 hits
             }
@@ -184,8 +204,35 @@ impl CorrectionStore {
             active.into_iter().rev().take(1).collect()
         };
 
+        self.append_revocation(&matched, reason)
+    }
+
+    /// Explicit users of the CLI must never fall back to fuzzy or latest matching.
+    pub fn revoke_exact(
+        &self,
+        id: &str,
+        scope: CorrectionScope,
+        user_id: Option<&str>,
+    ) -> Result<RevocationOutcome> {
+        anyhow::ensure!(
+            is_correction_id(id) && scope.is_persistent(),
+            "expected a full correction ID and persistent scope"
+        );
+        let record = self
+            .load_active(Some(&[scope]), user_id)?
+            .into_iter()
+            .find(|r| r.id == id && r.user_id.as_deref() == user_id)
+            .context("no matching active correction in this scope")?;
+        self.append_revocation(&[record], "explicit withdrawal by ID")
+    }
+
+    fn append_revocation(
+        &self,
+        matched: &[HumanCorrectionRecord],
+        reason: &str,
+    ) -> Result<RevocationOutcome> {
         let mut outcome = RevocationOutcome::default();
-        for r in &matched {
+        for r in matched {
             outcome.revoked_correction_ids.push(r.id.clone());
             if let Some(ref fid) = r.linked_fact_id {
                 outcome.revoked_fact_ids.push(fid.clone());
@@ -201,7 +248,10 @@ impl CorrectionStore {
         let revoked_at = Utc::now().to_rfc3339();
         let rev_id = format!(
             "revk_{}",
-            &sha256_str(&format!("{revoked_at}|{}", outcome.revoked_correction_ids.join(",")))[..12]
+            &sha256_str(&format!(
+                "{revoked_at}|{}",
+                outcome.revoked_correction_ids.join(",")
+            ))[..12]
         );
         self.append_entry(&CorrectionLogEntry::Revocation {
             revocation_id: rev_id,
@@ -209,7 +259,7 @@ impl CorrectionStore {
             target_ids: outcome.revoked_correction_ids.clone(),
             linked_fact_ids: outcome.revoked_fact_ids.clone(),
             linked_experience_ids: outcome.revoked_experience_ids.clone(),
-            reason: reason.trim().to_string(),
+            reason: redact_secrets(reason.trim()).0,
             invalidates_compiled_weights: true,
         })?;
         Ok(outcome)
@@ -311,14 +361,8 @@ impl CorrectionStore {
                     continue;
                 }
             }
-            if rec.scope == CorrectionScope::Personal {
-                if let Some(req_user) = user_id {
-                    if rec.user_id.as_deref().is_some_and(|u| u != req_user) {
-                        continue;
-                    }
-                } else if rec.user_id.is_some() {
-                    continue;
-                }
+            if rec.scope == CorrectionScope::Personal && rec.user_id.as_deref() != user_id {
+                continue;
             }
             out.push(rec);
         }
@@ -356,16 +400,51 @@ impl CorrectionStore {
             }
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        Ok(scored.into_iter().take(max_items).map(|(_, _, r)| r).collect())
+        Ok(scored
+            .into_iter()
+            .take(max_items)
+            .map(|(_, _, r)| r)
+            .collect())
+    }
+
+    // Keep repository-provided symlinks and devices outside the correction log.
+    fn check_directories(&self) -> Result<()> {
+        for dir in [".hanzo", MEMORY_DIR_REL] {
+            match std::fs::symlink_metadata(self.project_root.join(dir)) {
+                Ok(meta) => anyhow::ensure!(meta.is_dir(), "invalid correction directory"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn log_options() -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        options
     }
 
     fn load_entries(&self) -> Result<Vec<CorrectionLogEntry>> {
+        self.check_directories()?;
         let path = self.corrections_path();
-        if !path.is_file() {
-            return Ok(Vec::new());
-        }
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
+        let mut f = match Self::log_options().open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        };
+        anyhow::ensure!(f.metadata()?.is_file(), "invalid correction log");
+        f.lock_shared()?;
+        let mut raw = String::new();
+        f.read_to_string(&mut raw)?;
+        drop(f);
         let mut out = Vec::new();
         for (i, line) in raw.lines().enumerate() {
             let t = line.trim();
@@ -380,11 +459,14 @@ impl CorrectionStore {
     }
 
     fn append_entry(&self, entry: &CorrectionLogEntry) -> Result<()> {
+        self.check_directories()?;
         ensure_hanzo_gitignore(&self.project_root)?;
         std::fs::create_dir_all(self.project_root.join(MEMORY_DIR_REL))?;
         let path = self.corrections_path();
         let line = serde_json::to_string(entry)?;
-        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut f = Self::log_options().create(true).append(true).open(&path)?;
+        anyhow::ensure!(f.metadata()?.is_file(), "invalid correction log");
+        f.lock()?;
         writeln!(f, "{line}")?;
         f.sync_all()?;
         Ok(())
@@ -439,6 +521,20 @@ pub(crate) fn process_human_turn(
             } else {
                 class.normalized_instruction.clone()
             };
+            if policy.privacy.exclude_secrets
+                && [
+                    last_user_task.as_deref(),
+                    last_agent_decision,
+                    Some(&target),
+                    Some(text),
+                ]
+                .into_iter()
+                .flatten()
+                .any(contains_secret)
+            {
+                *last_user_task = None;
+                return (0, 0, 0);
+            }
             let prompts = build_decision_train_prompts(
                 last_user_task.as_deref(),
                 last_agent_decision,
@@ -485,7 +581,10 @@ pub(crate) fn process_human_turn(
                 wscope,
                 SignalProvenance::UserCorrection,
                 &target,
-                vec!["user-correction".to_string(), class.kind.as_str().to_string()],
+                vec![
+                    "user-correction".to_string(),
+                    class.kind.as_str().to_string(),
+                ],
                 exp_id.clone(),
                 prompts,
                 corr_id,

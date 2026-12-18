@@ -128,13 +128,19 @@ impl CorrectionScope {
         match self {
             CorrectionScope::Project => Some(WeightScope::Project),
             CorrectionScope::Organization => Some(WeightScope::Org),
-            CorrectionScope::Personal => Some(
-                user_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|u| WeightScope::agent(format!("personal-{u}")).ok())
-                    .unwrap_or(WeightScope::Personal),
-            ),
+            CorrectionScope::Personal => Some(match user_id {
+                None => WeightScope::Personal,
+                Some(id) => {
+                    // Keep canonical existing roles stable. Never collapse email addresses,
+                    // long IAM subjects or case-sensitive IDs into the unnamed scope.
+                    let raw = format!("personal-{id}");
+                    match WeightScope::agent(&raw) {
+                        Ok(WeightScope::Agent(role)) if role == raw && !id.is_empty()
+                            && !id.starts_with("uid-") => WeightScope::Agent(role),
+                        _ => WeightScope::Agent(format!("personal-uid-{}", &sha256_str(id)[..48])),
+                    }
+                }
+            }),
             CorrectionScope::CurrentAction | CorrectionScope::CurrentTask => None,
         }
     }

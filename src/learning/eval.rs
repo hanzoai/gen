@@ -44,6 +44,7 @@ impl WeightsManager {
         opts: EvalOptions,
         contention_thresholds: super::eval_receipt_v2::HostContentionThresholds,
     ) -> Result<EvalReceipt> {
+        self.policy.ensure_updates_allowed()?;
         let mut manifest = self.load_manifest(&opts.scope)?;
         let target_rev = match opts.rev.as_deref() {
             Some(r) => r.to_string(),
@@ -62,6 +63,8 @@ impl WeightsManager {
                     opts.scope
                 )
             })?;
+
+        self.corrections().ensure_evidence_active(&record.evidence_ids)?;
 
         // Pending / Compiling / Failed / Invalid revisions have no usable compiled artifacts.
         if !record.status.has_compiled_artifacts() {

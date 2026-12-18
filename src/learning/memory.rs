@@ -215,6 +215,7 @@ impl MemoryStore {
         correction_id: Option<String>,
         rejected_decision: Option<String>,
     ) -> Result<MemoryFact> {
+        policy.ensure_updates_allowed()?;
         let cleaned = text.trim();
         if cleaned.is_empty() {
             bail!("cannot record an empty fact");
@@ -232,8 +233,8 @@ impl MemoryStore {
         }
         if policy.privacy.exclude_secrets {
             reject_if_secret(cleaned)?;
-            for tag in &tags {
-                reject_if_secret(tag)?;
+            for value in tags.iter().chain(&train_prompts).chain(&rejected_decision) {
+                reject_if_secret(value)?;
             }
         }
 
@@ -285,6 +286,7 @@ impl MemoryStore {
         command: Option<&str>,
         files: Vec<String>,
     ) -> Result<ExperienceEvent> {
+        policy.ensure_updates_allowed()?;
         let raw_summary = summary.trim();
         if raw_summary.is_empty() {
             bail!("cannot record an empty experience summary");
@@ -413,8 +415,7 @@ impl MemoryStore {
         let (revoked_c, revoked_f, revoked_e) = super::corrections::CorrectionStore::new(
             &self.project_root,
         )
-        .revoked_ids()
-        .unwrap_or_default();
+        .revoked_ids()?;
 
         let mut facts: Vec<MemoryFact> = self
             .load_facts(None)?
@@ -513,6 +514,7 @@ pub struct ExperienceObserver {
     last_user_task: Option<String>,
     last_agent_decision: Option<String>,
     revoked_corrections: usize,
+    shadow: Option<super::shadow::ShadowObserver>,
 }
 
 impl ExperienceObserver {
@@ -530,7 +532,17 @@ impl ExperienceObserver {
             last_user_task: None,
             last_agent_decision: None,
             revoked_corrections: 0,
+            shadow: None,
         }
+    }
+
+    pub(crate) fn is_shadow(&self) -> bool {
+        self.policy.shadow_eval
+    }
+
+    pub(super) fn start_shadow(&mut self) -> Result<()> {
+        self.shadow = Some(super::shadow::ShadowObserver::begin(self.store.project_root())?);
+        Ok(())
     }
 
     pub fn with_user_id(mut self, user_id: impl Into<String>) -> Self {
@@ -563,6 +575,12 @@ impl ExperienceObserver {
     /// Observe one normalized `gen` event (`Kind`, JSON payload) and persist verified
     /// experiences / corrections locally.
     pub fn observe_event(&mut self, kind: Kind, payload: &Value) {
+        if self.policy.shadow_eval {
+            if let Some(shadow) = &mut self.shadow {
+                shadow.observe(self.store.project_root(), kind, payload);
+            }
+            return;
+        }
         match kind {
             Kind::Message => self.observe_message(payload),
             Kind::ToolCall => self.observe_tool_call(payload),
@@ -573,6 +591,12 @@ impl ExperienceObserver {
 
     /// Observe a standalone human prompt / correction / revocation directly.
     pub fn observe_user_text(&mut self, text: &str) {
+        if self.policy.shadow_eval {
+            if let Some(shadow) = &mut self.shadow {
+                shadow.human(self.store.project_root(), text);
+            }
+            return;
+        }
         let (facts, exps, revks) = super::correction_store::process_human_turn(
             &self.store,
             &self.policy,

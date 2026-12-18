@@ -92,7 +92,8 @@ pub async fn detect_local_private_ai(explicit_url: Option<&str>) -> Option<Strin
     None
 }
 
-/// Returns `true` when `.hanzo/project.toml` explicitly opts out with `[learning] enabled = false`.
+/// A shadow project requires a human opt-in on each session. Never synthesize
+/// the `--learn` flag via local Engine discovery for such a project.
 pub fn project_explicitly_disabled_learning(cwd: &Path) -> bool {
     let path = cwd.join(PROJECT_TOML_REL);
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -101,7 +102,7 @@ pub fn project_explicitly_disabled_learning(cwd: &Path) -> bool {
     let Ok(cfg) = toml::from_str::<super::policy::ProjectConfig>(&raw) else {
         return false;
     };
-    !cfg.learning.enabled
+    cfg.learning.shadow_eval || !cfg.learning.enabled
 }
 
 /// Submit a resident compile job (`POST /v1/learning/compile` or `POST /v1/neural-edit`,
@@ -201,9 +202,13 @@ pub fn build_deduplicated_compile_inputs(
     pack: &CompilationPack,
     project_root: Option<&Path>,
 ) -> (Vec<Value>, Vec<Value>) {
-    let (revoked_c, revoked_f, revoked_e) = project_root
-        .map(|root| super::corrections::CorrectionStore::new(root).revoked_ids().unwrap_or_default())
-        .unwrap_or_default();
+    let Ok(revoked) = project_root
+        .map(|root| super::corrections::CorrectionStore::new(root).revoked_ids())
+        .transpose()
+    else {
+        return Default::default();
+    };
+    let (revoked_c, revoked_f, revoked_e) = revoked.unwrap_or_default();
 
     let mut seen_exp_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_corr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -292,6 +297,8 @@ pub async fn invoke_engine_in_process_compiler(
     out_dir: &Path,
     woodbury_state: Option<&Path>,
 ) -> Result<CompiledArtifactBundle> {
+    policy.ensure_updates_allowed()?;
+    policy.ensure_endpoint_allowed(engine_url)?;
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("creating in-process compile out_dir {}", out_dir.display()))?;
     let canon_out = std::fs::canonicalize(out_dir)
@@ -321,6 +328,10 @@ pub async fn invoke_engine_in_process_compiler(
     let inferred_root = canon_out
         .ancestors()
         .find(|p| p.join(".hanzo").is_dir());
+    if let Some(root) = inferred_root {
+        super::correction_store::CorrectionStore::new(root)
+            .ensure_evidence_active(&pack.evidence_ids)?;
+    }
     let (facts_json, exps_json) = build_deduplicated_compile_inputs(pack, inferred_root);
 
     // Resolve short family aliases (e.g. `zen7`, `zen7-coder`) to the resident Engine model ID

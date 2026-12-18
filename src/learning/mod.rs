@@ -34,8 +34,10 @@ pub mod format;
 pub mod ingest;
 pub mod memory;
 pub mod policy;
+pub mod preferences;
 pub mod redact;
 pub mod runtime;
+pub mod shadow;
 pub mod startup;
 pub mod ttt;
 mod verify;
@@ -120,25 +122,34 @@ impl SessionLearning {
     /// `[learning] enabled = true` is configured in `.hanzo/project.toml`.
     pub fn activate(cwd: &Path, cli_learn: bool, initial_task: Option<&str>) -> Option<Self> {
         let project = if cli_learn {
-            match ProjectLearning::init(cwd, true) {
-                Ok(pl) => pl,
-                Err(e) => {
-                    crate::warn(&format!("project learning initialization skipped: {e}"));
-                    return None;
-                }
-            }
+            ProjectLearning::init(cwd, true)
         } else {
-            match ProjectLearning::open(cwd) {
-                Ok(pl) if pl.is_active(false) => pl,
-                _ => return None,
+            ProjectLearning::open(cwd)
+        };
+        let project = match project {
+            Ok(pl) if pl.is_active(cli_learn) => pl,
+            Ok(_) => return None,
+            Err(e) => {
+                crate::warn(&format!("project learning initialization skipped: {e}"));
+                return None;
             }
         };
-        let status = project.status(&WeightScope::Project).ok();
-        let context = project.recall_context(None, 24).ok().flatten();
         let mut observer = project.observer(WeightScope::Project);
-        if let Some(task) = initial_task {
-            observer.observe_user_text(task);
-        }
+        let (status, context) = if project.policy().shadow_eval {
+            if observer.start_shadow().is_err() {
+                crate::warn("shadow evaluation skipped because local metrics are unavailable");
+                return None;
+            }
+            (None, None)
+        } else {
+            let status = project.status(&WeightScope::Project).ok();
+            if let Some(task) = initial_task {
+                observer.observe_user_text(task);
+            }
+            // Read after processing withdrawals so the current turn also honors them.
+            let context = project.recall_context(None, 24).ok().flatten();
+            (status, context)
+        };
         Some(Self {
             project,
             status,
@@ -267,6 +278,9 @@ impl SessionLearning {
 
     /// Format a one-line banner summary for terminal display.
     pub fn banner_line(&self) -> Option<String> {
+        if self.project.policy().shadow_eval {
+            return Some("shadow evaluation on · local counts only · learning updates disabled".into());
+        }
         let st = self.status.as_ref()?;
         let rev_label = st.active_rev.as_deref().unwrap_or("none");
         let state_label = if self.startup_restore_error.is_some() {
@@ -295,6 +309,9 @@ impl SessionLearning {
     /// Inject `HANZO_PROJECT_LEARNING`, isolated org/project headers, and verified active weights
     /// env vars onto a backend child process.
     pub fn apply_env(&self, cwd: &Path, cmd: &mut tokio::process::Command) {
+        if self.project.policy().shadow_eval {
+            return;
+        }
         let hdrs = self.startup_headers();
         cmd.env("HANZO_PROJECT_LEARNING", "1");
         cmd.env("HANZO_WEIGHTS_NAMESPACE", self.namespace());
@@ -357,6 +374,10 @@ impl ProjectLearning {
         let project_root = project_root.into();
         let toml_path = project_root.join(PROJECT_TOML_REL);
         let mut config = load_project_config(&project_root)?;
+        // A one-session shadow opt-in must never switch persistent learning on.
+        if config.learning.shadow_eval {
+            return Ok(Self { project_root, config });
+        }
         let existed = toml_path.is_file();
         if enable_if_requested && !config.learning.enabled {
             config.learning.enabled = true;
@@ -394,8 +415,8 @@ impl ProjectLearning {
 
     /// Whether continuous learning should be active for a session (`--learn` or `enabled = true`).
     pub fn is_active(&self, cli_learn_flag: bool) -> bool {
-        (cli_learn_flag || self.config.learning.enabled)
-            && self.config.learning.mode != LearningMode::Off
+        let policy = self.policy();
+        (cli_learn_flag || (policy.enabled && !policy.shadow_eval)) && policy.mode != LearningMode::Off
     }
 
     pub fn memory(&self) -> MemoryStore {
@@ -417,6 +438,9 @@ impl ProjectLearning {
         agent_role: Option<&str>,
         max_items: usize,
     ) -> Result<Option<String>> {
+        if self.policy().shadow_eval {
+            return Ok(None);
+        }
         self.memory().recall_working_memory(agent_role, max_items)
     }
 
@@ -496,6 +520,15 @@ impl ProjectLearning {
 
 /// Resolve a `(scope, agent)` CLI flag pair into a validated [`WeightScope`].
 pub fn resolve_scope(scope: Option<&str>, agent: Option<&str>) -> Result<WeightScope> {
+    let resolved = parse_scope(scope, agent)?;
+    anyhow::ensure!(
+        !matches!(&resolved, WeightScope::Agent(role) if role.starts_with("personal-")),
+        "named personal scopes require authenticated user context"
+    );
+    Ok(resolved)
+}
+
+fn parse_scope(scope: Option<&str>, agent: Option<&str>) -> Result<WeightScope> {
     if let Some(role) = agent.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(s) = scope.map(str::trim).filter(|s| !s.is_empty()) {
             if s.eq_ignore_ascii_case("project") {
@@ -643,426 +676,8 @@ pub fn format_history(report: &HistoryReport) -> String {
 }
 
 /// Subcommand CLI surface shared by `gen weights ...` and `hanzo weights ...`.
-pub mod cli {
-    use std::path::Path;
-
-    use anyhow::Result;
-    use clap::{Parser, Subcommand};
-
-    use super::*;
-
-    #[derive(Parser, Debug)]
-    #[command(
-        name = "weights",
-        about = "Manage continuous project-local Zen 7 weights (`.hanzo/weights/` & `.hanzo/memory/`)"
-    )]
-    pub struct WeightsCli {
-        #[command(subcommand)]
-        pub command: WeightsSubcommand,
-    }
-
-    #[derive(Subcommand, Debug, Clone)]
-    pub enum WeightsSubcommand {
-        /// Show project learning policy, active Zen 7 weights revision, lifecycle counts, and privacy status
-        Status {
-            /// Inspect per-agent private weights for this role (e.g. architect, developer, reviewer)
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project`, `agent`, `agent/<role>`, `domain`, `personal`, `org`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-        /// Record a verified project or agent fact into `.hanzo/memory/facts.jsonl` (available next turn)
-        Learn {
-            /// Verified fact, invariant, or correction to persist
-            fact: String,
-            /// Target agent role for private agent memory (e.g. developer, reviewer)
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project` or `agent`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-        /// Scan repository source files into verified memory and compile into Zen 7 weights (`.hmem` + Tier 2 Neural Edit)
-        Ingest {
-            /// Directory to scan (defaults to current project root)
-            dir: Option<PathBuf>,
-            /// Skip compilation after ingesting facts into `.hanzo/memory/facts.jsonl`
-            #[arg(long = "no-compile", default_value_t = false)]
-            no_compile: bool,
-            /// Optional explicit local semantic compiler binary path (auto-detected if omitted)
-            #[arg(long, env = "HANZO_SEMANTIC_COMPILER_BIN")]
-            compiler_bin: Option<String>,
-            /// Optional local hanzo-engine URL (auto-detected on 127.0.0.1:36900/3690 if omitted)
-            #[arg(long, env = "HANZO_ENGINE_URL")]
-            engine_url: Option<String>,
-            /// Maximum number of source files to scan
-            #[arg(long, default_value_t = DEFAULT_MAX_FILES)]
-            max_files: usize,
-            /// Maximum number of extracted facts to keep
-            #[arg(long, default_value_t = DEFAULT_MAX_FACTS)]
-            max_facts: usize,
-            /// Ingest into per-agent private weights for this role
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project` or `agent`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-        /// Compile verified working memory via the real semantic compiler into `.hanzo/weights/versions/`
-        /// (records a Pending revision with ZERO fake weight files when no compiler is available)
-        Compile {
-            /// Path or name of the real local semantic compiler binary (e.g. `zen7_semantic_compiler`)
-            #[arg(long, env = "HANZO_SEMANTIC_COMPILER_BIN")]
-            compiler_bin: Option<String>,
-            /// Local hanzo-engine URL (e.g. `http://127.0.0.1:1234`)
-            #[arg(long, env = "HANZO_ENGINE_URL")]
-            engine_url: Option<String>,
-            /// Compile per-agent private weights for this role
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project` or `agent`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-        /// Evaluate a compiled revision via structural checks & Engine generated-answer probes
-        Eval {
-            /// Revision ID to evaluate (defaults to latest revision)
-            #[arg(long)]
-            rev: Option<String>,
-            /// Local hanzo-engine URL exposing `/v1/memory/banks*` and `/v1/chat/completions`
-            #[arg(long, env = "HANZO_ENGINE_URL")]
-            engine_url: Option<String>,
-            /// Evaluate per-agent private weights for this role
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project` or `agent`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-        /// Atomically promote a verified revision to Qualified and mount into local Engine
-        Promote {
-            /// Revision ID to promote (defaults to latest revision)
-            #[arg(long)]
-            rev: Option<String>,
-            /// Confirm live activation into local Engine (`POST /v1/memory/banks/mount`)
-            #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
-            activate: bool,
-            /// Local hanzo-engine URL exposing `POST /v1/memory/banks/mount`
-            #[arg(long, env = "HANZO_ENGINE_URL")]
-            engine_url: Option<String>,
-            /// Force promotion when require_eval = false (never bypasses require_eval = true or Pending)
-            #[arg(long)]
-            force: bool,
-            /// Promote per-agent private weights for this role
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project` or `agent`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-        /// Show immutable revision history, lifecycle statuses, and promotion/rollback audit trail
-        History {
-            /// Show history for per-agent private weights
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project` or `agent`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-        /// Atomically roll back `.hanzo/weights/current/` and confirm Engine MVCC rollback
-        Rollback {
-            /// Revision ID to restore (defaults to previous promoted revision, or `base`/`0` for baseline)
-            rev: Option<String>,
-            /// Local hanzo-engine URL exposing `POST /v1/memory/banks/rollback`
-            #[arg(long, env = "HANZO_ENGINE_URL")]
-            engine_url: Option<String>,
-            /// Roll back per-agent private weights for this role
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project` or `agent`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-        /// Run startup auto-restore + live Engine inference + x-hanzo-delta-sha256 verification
-        VerifyLive {
-            /// Local hanzo-engine URL exposing `/v1/learning/*` and `/v1/chat/completions`
-            #[arg(long, env = "HANZO_ENGINE_URL")]
-            engine_url: Option<String>,
-            /// Optional prompt to run during live Engine verification
-            #[arg(long)]
-            prompt: Option<String>,
-            /// Verify per-agent private weights for this role
-            #[arg(long)]
-            agent: Option<String>,
-            /// Scope (`project` or `agent`)
-            #[arg(long)]
-            scope: Option<String>,
-            /// Emit machine-readable JSON
-            #[arg(long)]
-            json: bool,
-        },
-    }
-
-    /// Execute a parsed [`WeightsSubcommand`] against `project_root` and return formatted output.
-    pub async fn execute(project_root: &Path, cmd: WeightsSubcommand) -> Result<String> {
-        match cmd {
-            WeightsSubcommand::Status { agent, scope, json } => {
-                let learning = ProjectLearning::open(project_root)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let st = learning.status(&target_scope)?;
-                if json {
-                    Ok(serde_json::to_string_pretty(&st)?)
-                } else {
-                    Ok(format_status(&st))
-                }
-            }
-            WeightsSubcommand::Learn {
-                fact,
-                agent,
-                scope,
-                json,
-            } => {
-                let learning = ProjectLearning::init(project_root, true)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let saved = learning.learn(&fact, target_scope, Vec::new())?;
-                if json {
-                    Ok(serde_json::to_string_pretty(&saved)?)
-                } else {
-                    Ok(format!(
-                        "Learned verified fact {} [scope={}]\n  {}\n  available immediately on next turn (.hanzo/memory/facts.jsonl)",
-                        saved.id, saved.scope, saved.text
-                    ))
-                }
-            }
-            WeightsSubcommand::Ingest {
-                dir,
-                no_compile,
-                compiler_bin,
-                engine_url,
-                max_files,
-                max_facts,
-                agent,
-                scope,
-                json,
-            } => {
-                let learning = ProjectLearning::init(project_root, false)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let report = learning
-                    .ingest_repo(IngestOptions {
-                        dir,
-                        scope: target_scope,
-                        compile: !no_compile,
-                        compiler_bin,
-                        engine_url,
-                        admin_token: None,
-                        max_files,
-                        max_facts,
-                    })
-                    .await?;
-                if json {
-                    Ok(serde_json::to_string_pretty(&report)?)
-                } else {
-                    Ok(format_ingest_report(&report))
-                }
-            }
-            WeightsSubcommand::Compile {
-                compiler_bin,
-                engine_url,
-                agent,
-                scope,
-                json,
-            } => {
-                let learning = ProjectLearning::init(project_root, false)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let rec = learning
-                    .compile(CompileOptions {
-                        scope: target_scope,
-                        compiler_bin,
-                        engine_url,
-                        admin_token: None,
-                        resident_only: false,
-                    })
-                    .await?;
-                if json {
-                    Ok(serde_json::to_string_pretty(&rec)?)
-                } else if rec.status == RevisionStatus::Pending {
-                    Ok(format!(
-                        "Revision {} recorded as PENDING [scope={}, model={}, reason={}]\n  evidence: {} facts, {} experiences (0 fake weight files written)\n  next: configure `--compiler-bin` or `HANZO_SEMANTIC_COMPILER_BIN` to compile real weights",
-                        rec.rev,
-                        rec.scope,
-                        rec.model,
-                        rec.pending_reason.as_deref().unwrap_or("compiler_unavailable"),
-                        rec.fact_count,
-                        rec.experience_count
-                    ))
-                } else {
-                    let arts = rec.artifacts.as_ref();
-                    let delta_sha = rec
-                        .resolved_delta_sha256()
-                        .and_then(|s| s.get(..16))
-                        .unwrap_or("n/a");
-                    let encoding = arts.map(|a| a.encoding.as_str()).unwrap_or("n/a");
-                    let tensor_count = arts.map_or(0, |a| a.trainable_variable_manifest.len());
-                    Ok(format!(
-                        "Compiled revision {} [status={}, kind={}, scope={}, model={}, compiler={}]\n  evidence: {} facts, {} experiences\n  delta_sha256: {} (encoding={}, {} trainable modules)\n  next: run `hanzo weights eval --rev {} --engine-url <url>`",
-                        rec.rev,
-                        rec.status,
-                        rec.artifact_kind,
-                        rec.scope,
-                        rec.model,
-                        rec.compiler,
-                        rec.fact_count,
-                        rec.experience_count,
-                        delta_sha,
-                        encoding,
-                        tensor_count,
-                        rec.rev
-                    ))
-                }
-            }
-            WeightsSubcommand::Eval {
-                rev,
-                engine_url,
-                agent,
-                scope,
-                json,
-            } => {
-                let learning = ProjectLearning::open(project_root)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let receipt = learning
-                    .eval(EvalOptions {
-                        rev,
-                        scope: target_scope,
-                        engine_url,
-                        ..Default::default()
-                    })
-                    .await?;
-                let rendered = if json {
-                    serde_json::to_string_pretty(&receipt)?
-                } else {
-                    format_eval_receipt(&receipt)
-                };
-                if receipt.outcome != EvalOutcome::Passed {
-                    anyhow::bail!("{rendered}");
-                }
-                Ok(rendered)
-            }
-            WeightsSubcommand::Promote {
-                rev,
-                activate,
-                engine_url,
-                force,
-                agent,
-                scope,
-                json,
-            } => {
-                let learning = ProjectLearning::open(project_root)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let rec = learning
-                    .promote(PromoteOptions {
-                        rev,
-                        scope: target_scope,
-                        force,
-                        activate,
-                        engine_url,
-                        admin_token: None,
-                    })
-                    .await?;
-                if json {
-                    Ok(serde_json::to_string_pretty(&rec)?)
-                } else {
-                    Ok(format!(
-                        "Promoted revision {} [status={}, scope={}, model={}, engine_mvcc_rev={:?}] -> .hanzo/weights/current/",
-                        rec.rev, rec.status, rec.scope, rec.model, rec.engine_mvcc_rev
-                    ))
-                }
-            }
-            WeightsSubcommand::History { agent, scope, json } => {
-                let learning = ProjectLearning::open(project_root)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let hist = learning.history(&target_scope)?;
-                if json {
-                    Ok(serde_json::to_string_pretty(&hist)?)
-                } else {
-                    Ok(format_history(&hist))
-                }
-            }
-            WeightsSubcommand::Rollback {
-                rev,
-                engine_url,
-                agent,
-                scope,
-                json,
-            } => {
-                let learning = ProjectLearning::open(project_root)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let res = learning
-                    .rollback(RollbackOptions {
-                        rev,
-                        scope: target_scope,
-                        engine_url,
-                        admin_token: None,
-                    })
-                    .await?;
-                if json {
-                    Ok(serde_json::to_string_pretty(&res)?)
-                } else if let Some(restored) = &res.restored_rev {
-                    Ok(format!(
-                        "Rolled back scope `{}` to revision {} [status={}] (engine_mvcc_rev={:?}; checksums verified)",
-                        res.scope, restored.rev, restored.status, res.engine_mvcc_rev
-                    ))
-                } else {
-                    Ok(format!(
-                        "Rolled back scope `{}` to pure baseline (engine_mvcc_rev={:?})",
-                        res.scope, res.engine_mvcc_rev
-                    ))
-                }
-            }
-            WeightsSubcommand::VerifyLive { engine_url, prompt, agent, scope, json } => {
-                let learning = ProjectLearning::open(project_root)?;
-                let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
-                let report = learning
-                    .verify_live_engine(VerifyLiveOptions { scope: target_scope, engine_url, admin_token: None, prompt })
-                    .await?;
-                if json { Ok(serde_json::to_string_pretty(&report)?) } else { Ok(format_live_verification_report(&report)) }
-            }
-        }
-    }
-
-    /// Run `gen weights ...` directly from raw argv slice (after `weights`).
-    pub async fn run_argv(args: &[String], cwd: &Path) -> Result<()> {
-        let argv = std::iter::once("weights".to_string()).chain(args.iter().cloned());
-        let parsed = WeightsCli::try_parse_from(argv)?;
-        let out = execute(cwd, parsed.command).await?;
-        println!("{out}");
-        Ok(())
-    }
-}
+pub mod cli;
+mod evidence;
 
 #[cfg(test)]
 mod corrections_tests;

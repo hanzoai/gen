@@ -140,6 +140,7 @@ impl WeightsManager {
         &self,
         opts: ReactivateOptions,
     ) -> Result<ReactivationResult> {
+        self.policy.ensure_updates_allowed()?;
         let mut manifest = self.load_manifest(&opts.scope)?;
         let Some(active_rev) = manifest.active_rev.clone() else {
             return Ok(ReactivationResult {
@@ -181,6 +182,8 @@ impl WeightsManager {
         }
 
         // Re-verify checksums, real identity digests, and binary framing fail-closed.
+        super::correction_store::CorrectionStore::new(&self.project_root)
+            .ensure_evidence_active(&current_record.evidence_ids)?;
         verify_revision_checksums(&current_dir, &current_record)?;
         verify_real_identity_digests(
             current_record.base_model_sha256.as_deref(),
@@ -295,6 +298,9 @@ impl SessionLearning {
         engine_url_hint: Option<&str>,
         admin_token: Option<String>,
     ) -> Option<ReactivationResult> {
+        if self.project.policy().shadow_eval {
+            return None;
+        }
         let engine_url = resolve_engine_url(engine_url_hint, self.project.policy())?;
         match self
             .reactivate_current_revision(Some(&engine_url), admin_token)
@@ -329,7 +335,7 @@ impl SessionLearning {
         admin_token: Option<String>,
     ) -> Option<String> {
         let policy = self.project.policy();
-        if !policy.auto_compile {
+        if policy.shadow_eval || !policy.auto_compile {
             return None;
         }
         let engine_url = resolve_engine_url(engine_url_hint, policy)?;
@@ -439,6 +445,9 @@ impl SessionLearning {
     /// Build outbound inference HTTP headers for a Gen session turn, including project scope
     /// authorization and loopback-only Bearer JWT auth for local Engine #320 verification.
     pub fn inference_http_headers_for_url(&self, url: Option<&str>) -> Vec<(String, String)> {
+        if self.project.policy().shadow_eval {
+            return Vec::new();
+        }
         let mut hdrs = self.startup_headers().http_headers();
         hdrs.push(("x-hanzo-authorized-projects".to_string(), self.project_id()));
         if let Some(u) = url {
@@ -557,6 +566,7 @@ impl ProjectLearning {
         &self,
         opts: VerifyLiveOptions,
     ) -> Result<LiveVerificationReport> {
+        self.policy().ensure_updates_allowed()?;
         let engine_url = resolve_engine_url(opts.engine_url.as_deref(), self.policy())
             .ok_or_else(|| {
                 anyhow!(
