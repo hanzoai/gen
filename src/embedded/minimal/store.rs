@@ -229,10 +229,76 @@ pub fn is_retryable_http_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504)
 }
 
+// Some proxies return a JSON error with a successful HTTP status. Only
+// replay explicit transient failures without output or reported usage.
+fn embedded_failure(body: &str) -> Option<u16> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    if v.get("usage").is_some_and(|u| !u.is_null())
+        || v.get("choices").is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|a| !a.is_empty()))
+        || v.get("output").is_some()
+    {
+        return None;
+    }
+    let err = v.get("error").filter(|e| !e.is_null());
+    if err.is_none() && !v["detail"].is_string() {
+        return None;
+    }
+    for code in [v.get("status"), v.pointer("/error/status"), v.pointer("/error/code")].into_iter().flatten() {
+        let parsed = code.as_u64().and_then(|n| u16::try_from(n).ok())
+            .or_else(|| code.as_str()?.parse::<u16>().ok());
+        if let Some(status @ 400..=599) = parsed {
+            return Some(status);
+        }
+    }
+    None
+}
+
+#[test]
+fn embedded_failure_does_not_retry_ambiguous_or_billable_output() {
+    assert_eq!(embedded_failure(r#"{"error":{"code":"503"}}"#), Some(503));
+    assert_eq!(embedded_failure(r#"{"status":503,"detail":"mount unavailable"}"#), Some(503));
+    assert_eq!(embedded_failure(r#"{"status":403,"error":{"code":503}}"#), Some(403));
+    for body in [r#"{"choices":[]}"#,r#"{"error":{"code":503},"usage":{"total_tokens":1}}"#,
+        r#"{"choices":[{"message":{}}],"error":{"code":503}}"#,r#"{"error":{"code":66039}}"#] {
+        assert_eq!(embedded_failure(body), None);
+    }
+}
+
 /// Whether a `reqwest` transport error is transient (connection reset, timeout,
 /// broken body, or transient connect/request failure).
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
+}
+
+#[tokio::test]
+async fn gateway_status_in_success_envelope_uses_existing_retry_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for body in [
+            r#"{"status":503,"detail":"mount unavailable"}"#,
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+            r#"{"error":{"code":403}}"#,
+            r#"{"error":{"code":503}}"#,
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n{}") {
+                assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+            }
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(3)).build().unwrap();
+    let send = |budget| send_http_with_backoff(&http, &url, "", None, "{}", budget);
+    let (code, text) = send(&[1]).await.unwrap();
+    assert_eq!(code, 200);
+    assert!(text.contains("choices"));
+    assert_eq!(send(&[1]).await.unwrap().0, 403);
+    assert_eq!(send(&[]).await.unwrap().0, 503);
+    server.await.unwrap();
 }
 
 /// Send an HTTP POST JSON request with up to 4 bounded exponential-backoff
@@ -308,6 +374,11 @@ pub(super) async fn send_http_with_backoff_headers(
                     .collect();
                 match resp.text().await {
                     Ok(text) => {
+                        let code = if (200..300).contains(&code) {
+                            embedded_failure(&text).unwrap_or(code)
+                        } else {
+                            code
+                        };
                         if is_retryable_http_status(code) && attempt < backoffs_ms.len() {
                             tokio::time::sleep(std::time::Duration::from_millis(
                                 backoffs_ms[attempt],
