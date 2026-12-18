@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::backend::{Approval, Route, Routing};
+use crate::backend::{Approval, Route};
 use crate::contract::{
     HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus, PLATFORM_SHELL_TOOL_NAME,
 };
@@ -30,15 +30,22 @@ use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::session::SessionClient;
 use crate::supervise::context_overflow;
-use crate::zap::{self, ZapAddr, ZapClient};
+use crate::zap;
 
 use super::{EmbeddedAction, EmbeddedTurnResult};
 
 pub mod cli;
 pub mod freehand;
+pub mod protocol;
 pub(crate) mod shell;
 mod store;
+mod transport;
 
+pub use protocol::{
+    build_native_request, build_native_system_prompt, extract_served_model, load_output_schema,
+    validate_output_against_schema, EventSink, NativeTurnEvent, MAX_SCHEMA_RETRIES,
+    NO_TOOLS_SYSTEM_PROMPT,
+};
 pub use shell::{
     bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
     structured_reference_tools_schema, ApprovalFn, CommandGuardFn, MinimalPolicy,
@@ -47,6 +54,8 @@ pub use shell::{
     HARD_MAX_COMMAND_TIMEOUT_SECS,
 };
 pub use store::{format_live_meter, SessionStore, WorkingContext};
+pub(super) use transport::build_http_client;
+use transport::{resolve_endpoint, InferenceTransport, ResolvedEndpoint};
 
 /// Maximum automatic compactions per turn on provider context-overflow errors.
 const MAX_OVERFLOW_COMPACTIONS: u32 = 3;
@@ -123,43 +132,6 @@ pub fn build_verified_minimal_request(
     Ok((serialized, status))
 }
 
-/// Build an HTTPS client that trusts Mozilla roots, OS native roots (via
-/// `rustls-tls-native-roots`), Hanzo's local dev Root CA (`~/.hanzo/up/pki/ca.crt`),
-/// and optional `HANZO_CA_BUNDLE` / `SSL_CERT_FILE` PEM bundles.
-pub(super) fn build_http_client(no_proxy: bool, timeout: Duration) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
-        .user_agent(concat!("hanzo-gen/", env!("CARGO_PKG_VERSION")));
-    if no_proxy {
-        builder = builder.no_proxy();
-    }
-    let mut ca_paths: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(ca) = crate::root::Root::user_pki_ca() {
-        ca_paths.push(ca);
-    }
-    for env_key in ["HANZO_CA_BUNDLE", "SSL_CERT_FILE"] {
-        if let Ok(p) = std::env::var(env_key) {
-            let trimmed = p.trim();
-            if !trimmed.is_empty() {
-                ca_paths.push(std::path::PathBuf::from(trimmed));
-            }
-        }
-    }
-    for path in ca_paths {
-        if let Ok(pem) = std::fs::read(&path) {
-            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
-            }
-        }
-    }
-    builder
-        .build()
-        .context("building HTTP client for native minimal engine")
-}
-
 /// Parameters for a single native minimal execution turn.
 pub struct MinimalTurnParams<'a> {
     pub root: &'a Root,
@@ -175,137 +147,6 @@ pub struct MinimalTurnParams<'a> {
     pub cloud: Option<(&'a SessionClient, &'a str)>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub learning: Option<&'a crate::learning::SessionLearning>,
-}
-
-enum InferenceTransport {
-    Zap { client: ZapClient, target: String },
-    Http { url: String },
-}
-
-struct ResolvedEndpoint {
-    transport: InferenceTransport,
-    token: String,
-    org: Option<String>,
-    provider: String,
-}
-
-impl ResolvedEndpoint {
-    fn zap_client(&self) -> Option<&ZapClient> {
-        match &self.transport {
-            InferenceTransport::Zap { client, .. } => Some(client),
-            InferenceTransport::Http { .. } => None,
-        }
-    }
-
-    fn describe(&self) -> String {
-        match &self.transport {
-            InferenceTransport::Zap { client, target } => format!("zap://{:?}{target}", client.addr()),
-            InferenceTransport::Http { url } => url.clone(),
-        }
-    }
-
-    fn is_loopback_http(&self) -> bool {
-        let InferenceTransport::Http { url } = &self.transport else {
-            return false;
-        };
-        let Ok(parsed) = reqwest::Url::parse(url) else {
-            return false;
-        };
-        let Some(host) = parsed.host_str() else {
-            return false;
-        };
-        if host.eq_ignore_ascii_case("localhost") {
-            return true;
-        }
-        host.trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
-    }
-}
-
-fn resolve_endpoint(
-    root: &Root,
-    routing: &Route,
-    policy: &MinimalPolicy,
-) -> Result<ResolvedEndpoint> {
-    match routing {
-        Route::Via(Routing::Gateway {
-            api, token, org, ..
-        }) => {
-            let trimmed = api.trim().trim_end_matches('/');
-            if trimmed.is_empty() && policy.zap_addr.is_none() {
-                bail!("native minimal harness failed closed: empty gateway API URL");
-            }
-            if let Some(zap_addr) = ZapAddr::discover(
-                root,
-                trimmed,
-                policy.zap_addr.as_ref(),
-                zap::env_zap_addr().as_deref(),
-            )? {
-                return Ok(ResolvedEndpoint {
-                    transport: InferenceTransport::Zap {
-                        client: ZapClient::new(zap_addr),
-                        target: "/v1/chat/completions".to_string(),
-                    },
-                    token: token.clone(),
-                    org: org.clone(),
-                    provider: "hanzo-zap-minimal".to_string(),
-                });
-            }
-            let url = if trimmed.ends_with("/v1") || trimmed.contains("/v1/") {
-                format!("{trimmed}/chat/completions")
-            } else {
-                format!("{trimmed}/v1/chat/completions")
-            };
-            Ok(ResolvedEndpoint {
-                transport: InferenceTransport::Http { url },
-                token: token.clone(),
-                org: org.clone(),
-                provider: "hanzo-native-minimal".to_string(),
-            })
-        }
-        // External third-party LLM provider APIs that do not speak ZAP stay strictly on HTTPS+JSON.
-        Route::Via(Routing::OpenAI { key }) => {
-            let base = policy
-                .openai_base_url
-                .as_deref()
-                .unwrap_or("https://api.openai.com/v1")
-                .trim_end_matches('/');
-            Ok(ResolvedEndpoint {
-                transport: InferenceTransport::Http {
-                    url: format!("{base}/chat/completions"),
-                },
-                token: key.clone(),
-                org: None,
-                provider: "openai-native-minimal".to_string(),
-            })
-        }
-        Route::Via(Routing::Anthropic { .. }) => {
-            bail!(
-                "native minimal harness failed closed: direct Anthropic route is not supported \
-                 by the OpenAI-compatible native minimal engine (route through Hanzo gateway or OpenAI)"
-            )
-        }
-        Route::FailClosed => {
-            bail!(
-                "native minimal harness failed closed: offline or missing credential for selected provider"
-            )
-        }
-        Route::Inherit => {
-            bail!(
-                "native minimal harness failed closed: no authorized model route resolved \
-                 (sign in with `hanzo auth login` or configure a local engine endpoint)"
-            )
-        }
-    }
-}
-
-fn build_system_prompt(extra_instructions: Option<&str>) -> String {
-    match extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(extra) => format!("{MINIMAL_SYSTEM_PROMPT}\n\n{extra}"),
-        None => MINIMAL_SYSTEM_PROMPT.to_string(),
-    }
 }
 
 fn new_session_id() -> String {
@@ -397,7 +238,11 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         .unwrap_or_else(new_session_id);
 
     let store = SessionStore::open(params.root, &session_id)?;
-    let system_prompt = build_system_prompt(params.instructions);
+    let system_prompt = build_native_system_prompt(
+        params.policy.no_tools,
+        params.instructions,
+        params.policy.output_schema.as_ref(),
+    );
     let mut ctx = if is_resume {
         match store.load_context()? {
             Some(existing) => existing,
@@ -409,6 +254,21 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         WorkingContext::new(session_id.clone(), &system_prompt)
     };
     ctx.turn += 1;
+    let turn_id = protocol::new_turn_id();
+    let sink = params.policy.event_sink.as_ref();
+    protocol::emit(
+        sink,
+        NativeTurnEvent::ThreadStarted {
+            thread_id: session_id.clone(),
+        },
+    );
+    protocol::emit(
+        sink,
+        NativeTurnEvent::TurnStarted {
+            thread_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+        },
+    );
     ctx.messages.push(json!({ "role": "user", "content": params.prompt }));
     store.append_audit(&json!({
         "kind": "user",
@@ -417,13 +277,17 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
     }))?;
 
     let mut profile_events: Vec<Value> = Vec::new();
-    let initial_tools = minimal_tools_json();
+    let initial_tools = if params.policy.no_tools {
+        Value::Array(Vec::new())
+    } else {
+        minimal_tools_json()
+    };
     let mut latest_status = HarnessProfileStatus::from_serialized_native_tools(
         params.requested_profile,
         &initial_tools,
         &endpoint.provider,
         &params.policy.sandbox_mode,
-        None,
+        params.policy.no_tools.then(|| "no-tools mode omits all model tools".to_string()),
     );
     emit_profile_event(
         if is_resume { ProfilePhase::Resume } else { ProfilePhase::Start },
@@ -464,15 +328,25 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
     let mut tool_calls_total: u64 = 0;
     let mut policy_violations: u64 = 0;
     let mut acc_usage = Usage::default();
+    let mut served_model = params.model.to_string();
     let mut overflow_compactions: u32 = 0;
+    let mut schema_retries: u32 = 0;
+    let mut attach_response_format = params.policy.output_schema.is_some();
     let mut step: u32 = 0;
+    let mut msg_seq: u32 = 0;
     let run_started = std::time::Instant::now();
     let cancel_rx = params.cancel;
+    let retry_backoffs: &[u64] = params
+        .policy
+        .retry_backoffs_ms
+        .as_deref()
+        .unwrap_or(&store::HTTP_RETRY_BACKOFFS_MS);
 
     let make_result = |ok: bool,
                        status: &str,
                        error: Option<String>,
                        session_id: String,
+                       model: String,
                        messages_out: Vec<String>,
                        actions: Vec<EmbeddedAction>,
                        tool_calls: u64,
@@ -485,7 +359,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             status: status.to_string(),
             backend: "native-minimal".to_string(),
             backend_session_id: Some(session_id),
-            model: params.model.to_string(),
+            model,
             text: messages_out.last().cloned(),
             messages: messages_out,
             actions,
@@ -507,6 +381,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 "interrupted",
                 None,
                 session_id,
+                served_model,
                 messages_out,
                 actions,
                 tool_calls_total,
@@ -527,11 +402,13 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 );
                 store.append_audit(&json!({ "kind": "policy-violation", "reason": msg }))?;
                 store.save_context(&ctx)?;
+                protocol::emit(sink, NativeTurnEvent::Error { message: msg.clone() });
                 return Ok(make_result(
                     false,
                     "error",
                     Some(msg),
                     session_id,
+                    served_model,
                     messages_out,
                     actions,
                     tool_calls_total,
@@ -543,13 +420,16 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             }
         }
 
-        let (body_json, verified_status) = build_verified_minimal_request(
+        let (body_json, verified_status) = build_native_request(
             params.requested_profile,
             params.model,
             &ctx.messages,
             params.effort,
             &endpoint.provider,
             &params.policy.sandbox_mode,
+            params.policy.no_tools,
+            params.policy.output_schema.as_ref(),
+            attach_response_format,
         )?;
         latest_status = verified_status;
 
@@ -604,14 +484,26 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 )
             }
             InferenceTransport::Http { url } => {
-                store::send_http_with_retry_headers(
-                    &http, url, &endpoint.token, endpoint.org.as_deref(), &extra_hdrs, &body_json,
+                store::send_http_with_backoff_headers(
+                    &http,
+                    url,
+                    &endpoint.token,
+                    endpoint.org.as_deref(),
+                    &extra_hdrs,
+                    &body_json,
+                    retry_backoffs,
                 )
                 .await?
             }
         };
 
         if !(200..300).contains(&status_code) {
+            if attach_response_format
+                && protocol::is_response_format_unsupported(status_code, &resp_text)
+            {
+                attach_response_format = false;
+                continue;
+            }
             if status_code == 400
                 && context_overflow(&resp_text)
                 && overflow_compactions < MAX_OVERFLOW_COMPACTIONS
@@ -636,10 +528,12 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 .await;
                 continue;
             }
-            bail!(
+            let err_msg = format!(
                 "native minimal model request failed with status {status_code}: {}",
                 crate::stream::cut(resp_text.trim(), 400)
             );
+            protocol::emit(sink, NativeTurnEvent::Error { message: err_msg.clone() });
+            bail!("{err_msg}");
         }
         if let Some(sl) = params.learning {
             sl.verify_served_response_headers(
@@ -649,6 +543,8 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
 
         let resp_json: Value =
             serde_json::from_str(&resp_text).context("decoding chat completions response JSON")?;
+        served_model = extract_served_model(&resp_headers, &resp_json, params.model);
+        acc_usage.served_model = Some(served_model.clone());
         if let Some(u) = resp_json.get("usage") {
             accumulate_usage(&mut acc_usage, u);
         }
@@ -662,22 +558,77 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let tool_calls = msg
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        if let Some(text) = &content_text {
-            messages_out.push(text.clone());
-            if let Some((client, sid)) = params.cloud {
-                let _ = client
-                    .event(sid, Kind::Message, json!({ "role": "assistant", "text": text }))
-                    .await;
-            }
-        }
+        let tool_calls = if params.policy.no_tools {
+            Vec::new()
+        } else {
+            msg.get("tool_calls")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
 
         if tool_calls.is_empty() {
+            if let Some(schema) = params.policy.output_schema.as_ref() {
+                let candidate = content_text.as_deref().unwrap_or("");
+                if let Err(schema_err) = validate_output_against_schema(candidate, schema) {
+                    if schema_retries < MAX_SCHEMA_RETRIES {
+                        schema_retries += 1;
+                        ctx.messages.push(json!({
+                            "role": "assistant",
+                            "content": candidate,
+                        }));
+                        ctx.messages.push(json!({
+                            "role": "user",
+                            "content": format!(
+                                "Your previous response did not satisfy the required JSON schema ({schema_err}). \
+                                 Return ONLY valid JSON matching the schema with no markdown fences or extra prose."
+                            ),
+                        }));
+                        continue;
+                    }
+                    let err_msg = format!(
+                        "output did not satisfy --output-schema after {} attempt(s): {schema_err}",
+                        schema_retries + 1
+                    );
+                    store.append_audit(&json!({
+                        "kind": "schema-validation-failed",
+                        "turn": ctx.turn,
+                        "error": err_msg,
+                    }))?;
+                    store.save_context(&ctx)?;
+                    protocol::emit(sink, NativeTurnEvent::Error { message: err_msg.clone() });
+                    return Ok(make_result(
+                        false,
+                        "error",
+                        Some(err_msg),
+                        session_id,
+                        served_model,
+                        messages_out,
+                        actions,
+                        tool_calls_total,
+                        acc_usage,
+                        latest_status,
+                        policy_violations,
+                        profile_events,
+                    ));
+                }
+            }
+            if let Some(text) = &content_text {
+                msg_seq += 1;
+                messages_out.push(text.clone());
+                protocol::emit(
+                    sink,
+                    NativeTurnEvent::AssistantMessage {
+                        id: format!("msg_{}_{}", ctx.turn, msg_seq),
+                        text: text.clone(),
+                    },
+                );
+                if let Some((client, sid)) = params.cloud {
+                    let _ = client
+                        .event(sid, Kind::Message, json!({ "role": "assistant", "text": text }))
+                        .await;
+                }
+            }
             ctx.messages.push(json!({
                 "role": "assistant",
                 "content": content_text.clone().unwrap_or_default(),
@@ -686,14 +637,25 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 "kind": "assistant",
                 "turn": ctx.turn,
                 "step": step,
+                "model": served_model,
                 "content": content_text,
             }))?;
             store.save_context(&ctx)?;
+            protocol::emit(
+                sink,
+                NativeTurnEvent::TurnCompleted {
+                    thread_id: session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    model: served_model.clone(),
+                    usage: acc_usage.clone(),
+                },
+            );
             return Ok(make_result(
                 true,
                 "done",
                 None,
                 session_id,
+                served_model,
                 messages_out,
                 actions,
                 tool_calls_total,
@@ -702,6 +664,23 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 policy_violations,
                 profile_events,
             ));
+        }
+
+        if let Some(text) = &content_text {
+            msg_seq += 1;
+            messages_out.push(text.clone());
+            protocol::emit(
+                sink,
+                NativeTurnEvent::AssistantMessage {
+                    id: format!("msg_{}_{}", ctx.turn, msg_seq),
+                    text: text.clone(),
+                },
+            );
+            if let Some((client, sid)) = params.cloud {
+                let _ = client
+                    .event(sid, Kind::Message, json!({ "role": "assistant", "text": text }))
+                    .await;
+            }
         }
 
         step += 1;
@@ -713,11 +692,13 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             );
             store.append_audit(&json!({ "kind": "policy-violation", "reason": err }))?;
             store.save_context(&ctx)?;
+            protocol::emit(sink, NativeTurnEvent::Error { message: err.clone() });
             return Ok(make_result(
                 false,
                 "error",
                 Some(err),
                 session_id,
+                served_model,
                 messages_out,
                 actions,
                 tool_calls_total,
@@ -848,6 +829,15 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             let effective_timeout = clamp_timeout(req_timeout, &params.policy);
             let spill_file = store.spill_path(ctx.turn, step, call_idx);
             let hist_snapshot = store.snapshot_context(&ctx)?;
+            protocol::emit(
+                sink,
+                NativeTurnEvent::ToolStarted {
+                    id: call_id.to_string(),
+                    command: command.to_string(),
+                    workdir: workdir.display().to_string(),
+                },
+            );
+            let tool_started = std::time::Instant::now();
             let exec = shell::execute_shell_tool(shell::ShellExecRequest {
                 root: params.root,
                 workspace: params.cwd,
@@ -860,6 +850,19 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 session_tmp: Some(&store.tmp_dir),
             })
             .await?;
+            let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
+            protocol::emit(
+                sink,
+                NativeTurnEvent::ToolCompleted {
+                    id: call_id.to_string(),
+                    command: command.to_string(),
+                    workdir: workdir.display().to_string(),
+                    output: exec.output.clone(),
+                    exit_code: exec.exit_code,
+                    timed_out: exec.timed_out,
+                    duration_ms: tool_duration_ms,
+                },
+            );
             if store.sync_model_history_edit(&mut ctx, &hist_snapshot) {
                 store.append_audit(&json!({
                     "kind": "context-edited-by-model",

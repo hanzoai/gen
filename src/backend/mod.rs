@@ -33,11 +33,12 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
-    /// Parse a backend name. Our three are spelled here; every other agent's
-    /// spellings live in its row of [`super::agents::AGENTS`].
+    /// Parse a backend name. Our native engine (`dev` / `native` / `gen`) and
+    /// primary external drivers are spelled here; every other agent's spellings
+    /// live in its row of [`super::agents::AGENTS`].
     pub fn parse(s: &str) -> Result<BackendKind> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "dev" => Ok(BackendKind::Dev),
+            "dev" | "native" | "gen" => Ok(BackendKind::Dev),
             "claude" | "claude-code" | "cc" => Ok(BackendKind::Claude),
             "codex" => Ok(BackendKind::Codex),
             "interpreter" | "open-interpreter" | "oi" => Ok(BackendKind::Interpreter),
@@ -45,6 +46,12 @@ impl BackendKind {
                 .map(BackendKind::Tool)
                 .ok_or_else(|| anyhow::anyhow!("unknown backend '{other}' (expected: {})", expected())),
         }
+    }
+
+    /// True when this backend runs natively in-process inside `hanzo-gen`
+    /// without shelling out to an external coding CLI binary.
+    pub fn is_native(self) -> bool {
+        matches!(self, BackendKind::Dev)
     }
 
     /// The canonical spelling, which is the one [`BackendKind::parse`] accepts

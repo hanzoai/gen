@@ -218,8 +218,8 @@ pub struct EmbeddedTurnRequest {
 }
 
 impl EmbeddedTurnRequest {
-    /// Construct a request defaulting to `BackendKind::Dev`, `HarnessProfile::Structured`,
-    /// and `mcp: true`.
+    /// Construct a request defaulting to `BackendKind::Dev` (native in-process),
+    /// `HarnessProfile::Adaptive`, and `mcp: true`.
     pub fn new(root: Root, cwd: impl Into<PathBuf>, prompt: impl Into<String>) -> Self {
         Self {
             root,
@@ -234,7 +234,7 @@ impl EmbeddedTurnRequest {
             mcp: true,
             cancel: None,
             a2ui_action: None,
-            profile: HarnessProfile::Structured,
+            profile: HarnessProfile::Adaptive,
             sandbox: None,
             read_only: false,
             approval: Approval::Auto,
@@ -489,26 +489,14 @@ pub async fn run_embedded_turn(
     };
     let sandbox_mode = effective_sandbox_mode(req.approval, effective_sandbox.as_deref());
 
-    let native_minimal_route_ok = matches!(
-        routing,
-        Route::Via(Routing::Gateway { .. } | Routing::OpenAI { .. })
-    );
-    let run_native_minimal = match req.profile {
-        HarnessProfile::Minimal => kind == BackendKind::Dev,
-        HarnessProfile::Adaptive => {
-            if matches!(routing, Route::FailClosed) {
-                anyhow::bail!(
-                    "adaptive harness failed closed: offline or missing credential for selected provider"
-                );
-            }
-            kind == BackendKind::Dev
-                && native_minimal_route_ok
-                && HarnessProfile::select_for_model(&model_id) == HarnessProfile::Minimal
+    // Native in-process Hanzo Gen is the DEFAULT backend (`BackendKind::Dev`):
+    // always executes in-process with zero external `dev` binary lookup.
+    if kind.is_native() {
+        if matches!(routing, Route::FailClosed) {
+            anyhow::bail!(
+                "native harness failed closed: offline or missing credential for selected provider"
+            );
         }
-        HarnessProfile::Structured => false,
-    };
-
-    if run_native_minimal {
         if let (Some(c), Some(sid)) = (&client, link_id.as_deref()) {
             let snapshot = Snapshot::capture(
                 &req.root,

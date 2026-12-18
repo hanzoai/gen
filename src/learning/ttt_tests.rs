@@ -93,8 +93,8 @@ async fn spawn_mock_ttt_engine(
 
     let base_sha = sha256_bytes(b"real-zen7-checkpoint-weights-manifest-v1");
     let tok_sha = sha256_bytes(b"real-zen7-tokenizer-json-bytes-v1");
-    let pending_jobs: Arc<Mutex<HashMap<String, (String, String, String, String)>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type PendingJobs = Arc<Mutex<HashMap<String, (String, String, String, String)>>>;
+    let pending_jobs: PendingJobs = Arc::new(Mutex::new(HashMap::new()));
 
     let handle = tokio::spawn(async move {
         loop {

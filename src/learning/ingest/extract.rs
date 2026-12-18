@@ -103,9 +103,7 @@ pub(super) fn extract_rust(rel: &str, src: &str, out: &mut Vec<ExtractedRepoFact
             if !clean.is_empty() {
                 mod_doc.push(clean);
             }
-        } else if !t.is_empty() && !mod_doc.is_empty() {
-            break;
-        } else if !t.is_empty() && !t.starts_with("//") {
+        } else if !t.is_empty() && (!mod_doc.is_empty() || !t.starts_with("//")) {
             break;
         }
     }

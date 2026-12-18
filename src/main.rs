@@ -9,15 +9,19 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 /// Hanzo MCP toolset attached, its model calls through api.hanzo.ai, and the
 /// session streamed live to mission control
 ///
-/// Runs our own `dev` agent by default. Name another tool with a flag:
+/// Runs our native in-process Hanzo Gen engine by default (no external `dev`
+/// or `codex` binary required). Name another tool with a flag:
 ///
-///   gen              our own agent (the default)
-///   gen --claude     gen --codex     gen --cursor     gen --agy
-///   gen --runc       (bare metal host with GPU pass-through)
-///   gen --claude -- -c    (args after `--` go to the tool)
+///   gen                  native in-process agent (interactive REPL, the default)
+///   gen "fix the test"   native headless task run
+///   gen exec --json ...  native headless JSONL execution (`ThreadEvent` stream)
+///   gen app-server       native JSON-RPC 2.0 stdio server (`gen serve` alias)
+///   gen --claude         gen --codex     gen --cursor     gen --agy
+///   gen --runc           (bare metal host with GPU pass-through)
+///   gen --claude -- -c   (args after `--` go to the tool)
 ///
-/// A trailing task runs headless (`gen --claude "fix the failing
-/// test"`); omit it for an interactive session. Sign in with `hanzo auth login`.
+/// A trailing task runs headless (`gen "fix the failing test"`); omit it for an
+/// interactive session. Sign in with `hanzo auth login`.
 #[derive(Parser)]
 #[command(name = "gen", version, verbatim_doc_comment)]
 struct Cli {
@@ -45,6 +49,16 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("weights") {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::learning::cli::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("exec") {
+        let root = hanzo_gen::Root::need()?;
+        let host = Arc::new(hanzo_gen::host::Command::found().await);
+        return hanzo_gen::exec::run_argv(&argv[2..], root, host).await;
+    }
+    if matches!(argv.get(1).map(String::as_str), Some("app-server" | "serve")) {
+        let root = hanzo_gen::Root::need()?;
+        let host = Arc::new(hanzo_gen::host::Command::found().await);
+        return hanzo_gen::app_server::run_argv(&argv[2..], root, host).await;
     }
     let argv = hanzo_gen::args::expand(&Cli::command(), argv);
     let cli = Cli::from_arg_matches(&Cli::command().get_matches_from(argv))?;

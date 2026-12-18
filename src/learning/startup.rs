@@ -405,8 +405,9 @@ impl SessionLearning {
                 ));
             }
         };
-        if eval.passed && policy.auto_promote == AutoPromote::Verified {
-            if self
+        if eval.passed
+            && policy.auto_promote == AutoPromote::Verified
+            && self
                 .project
                 .promote(PromoteOptions {
                     rev: Some(rec.rev.clone()),
@@ -418,12 +419,11 @@ impl SessionLearning {
                 })
                 .await
                 .is_ok()
-            {
-                return Some(format!(
-                    "project learning: auto-compiled + promoted rev={} via {backend} (facts={cur_facts})",
-                    rec.rev
-                ));
-            }
+        {
+            return Some(format!(
+                "project learning: auto-compiled + promoted rev={} via {backend} (facts={cur_facts})",
+                rec.rev
+            ));
         }
         Some(format!(
             "project learning: compiled rev={} via {backend} (eval passed={}; kept prior active revision)",

@@ -207,6 +207,7 @@ pub struct HumanCorrectionRecord {
 }
 
 /// Append-only entry in `.hanzo/memory/corrections.jsonl`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entry_type", rename_all = "snake_case")]
 pub enum CorrectionLogEntry {

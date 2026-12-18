@@ -133,20 +133,24 @@ pub(crate) struct GatewayModels {
 pub(crate) fn gateway_models(backend: BackendKind, model_flag: Option<&str>, settings: &Settings) -> GatewayModels {
     let claude = backend == BackendKind::Claude;
     let env = |k: &str| claude.then(|| std::env::var(k).ok()).flatten();
+    let model = resolve_model(
+        model_flag,
+        env("ANTHROPIC_MODEL").as_deref(),
+        settings.model.as_deref(),
+        DEFAULT_MODEL,
+    );
+    let context_window = settings
+        .context_window
+        .unwrap_or_else(|| crate::catalog::context_window_for(&model));
     GatewayModels {
-        model: resolve_model(
-            model_flag,
-            env("ANTHROPIC_MODEL").as_deref(),
-            settings.model.as_deref(),
-            DEFAULT_MODEL,
-        ),
+        model,
         small_fast_model: resolve_model(
             None,
             env("ANTHROPIC_SMALL_FAST_MODEL").as_deref(),
             settings.small_fast_model.as_deref(),
             DEFAULT_SMALL_FAST_MODEL,
         ),
-        context_window: settings.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+        context_window,
     }
 }
 

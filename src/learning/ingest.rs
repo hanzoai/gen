@@ -419,7 +419,7 @@ fn collect_source_files(
             continue;
         }
         if meta.is_dir() {
-            if IGNORED_DIRS.iter().any(|d| *d == name) {
+            if IGNORED_DIRS.contains(&name) {
                 continue;
             }
             collect_source_files(&path, out, max_files)?;

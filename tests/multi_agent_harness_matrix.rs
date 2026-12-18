@@ -336,6 +336,8 @@ fn handle_http(conn: std::net::TcpStream, reqs: Arc<Mutex<Vec<(String, String)>>
             .push((target.clone(), String::from_utf8_lossy(&body).into_owned()));
         let reply = if target == "GET /v1/models" {
             r#"{"data":[{"id":"enso","free":false,"pricing":{"prompt":"0.000003","completion":"0.000015","rates":{"input_cache_read":"0.0000003","input_cache_write":"0.00000375"}}}]}"#
+        } else if target == "POST /v1/chat/completions" {
+            r#"{"id":"chatcmpl-matrix","model":"zen7-coder","choices":[{"message":{"role":"assistant","content":"native-inspect-ok"}}],"usage":{"prompt_tokens":42,"completion_tokens":8}}"#
         } else if target == "POST /v1/agents/sessions" {
             r#"{"id":"sess_matrix1"}"#
         } else if target.contains("/control") {
@@ -368,7 +370,8 @@ impl HarnessFixture {
         std::fs::create_dir_all(&local_bin).unwrap();
         std::fs::write(repo_dir.join("README.md"), "# fixture\n").unwrap();
         let helper = standin_binary();
-        for name in ["hanzo", "dev", "claude", "codex", "gemini", "hanzo-mcp"] {
+        // Note: NO external `dev` binary is installed — default `gen` runs natively in-process!
+        for name in ["hanzo", "claude", "codex", "gemini", "hanzo-mcp"] {
             let dst = bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             std::fs::copy(helper, &dst).unwrap();
         }
@@ -468,8 +471,28 @@ fn assert_mcp_args(argv: &[String], expected_repo: &Path) {
 fn headless_matrix_attaches_mcp_streams_cloud_and_prints_handoff_summary() {
     let cloud = MockCloud::start();
     let fixture = HarnessFixture::new();
-    let cases: [(&str, &[&str], bool); 4] = [
-        ("dev", &["--profile", "structured", "inspect repo"], true),
+    // Default `gen "inspect repo"` (and `--profile structured`) runs natively
+    // in-process with ZERO external `dev` binary on PATH.
+    {
+        let cap_dir = fixture._root.path().join("cap-native-default");
+        std::fs::create_dir_all(&cap_dir).unwrap();
+        let before_reqs = cloud.snapshot().len();
+        let out = fixture.run_gen(&["inspect repo"], &cap_dir, &cloud.url);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "native default failed without external dev binary: stdout={stdout}\nstderr={stderr}"
+        );
+        assert!(stdout.contains("native-inspect-ok"), "stdout={stdout}");
+        let after_reqs = &cloud.snapshot()[before_reqs..];
+        let paths: Vec<&str> = after_reqs.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(paths.contains(&"POST /v1/chat/completions"), "{paths:?}");
+        assert!(paths.contains(&"POST /v1/agents/sessions"), "{paths:?}");
+        assert!(paths.contains(&"PATCH /v1/agents/sessions/sess_matrix1"), "{paths:?}");
+    }
+
+    let cases: [(&str, &[&str], bool); 3] = [
         ("claude", &["--claude", "inspect repo"], true),
         ("codex", &["--codex", "inspect repo"], true),
         ("gemini", &["--gemini", "inspect repo"], false),
