@@ -40,11 +40,13 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("__a2ui") {
         return hanzo_gen::a2ui::tool::main().await;
     }
-    if argv.get(1).map(String::as_str) == Some("harness") {
+    if argv.get(1).map(String::as_str) == Some("eval") {
         return hanzo_gen::embedded::minimal::cli::run(&argv[2..], hanzo_gen::Root::user()).await;
     }
-    if argv.get(1).map(String::as_str) == Some("freehand") {
-        return hanzo_gen::embedded::minimal::cli::run_freehand_cli(&argv[2..]).await;
+    if argv.get(1).map(String::as_str) == Some("results") {
+        let mut forwarded = vec!["results".to_string()];
+        forwarded.extend_from_slice(&argv[2..]);
+        return hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await;
     }
     if argv.get(1).map(String::as_str) == Some("weights") {
         let cwd = std::env::current_dir()?;

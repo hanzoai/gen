@@ -1,5 +1,5 @@
 //! Distributed Hanzo Cloud collector, fail-closed placement policy guard, and
-//! blind FHE cohort submission for Freehand evals.
+//! blind FHE cohort submission for Hanzo Gen evals and Hanzo Gen results.
 //!
 //! Uses canonical `/v1/eval/datasets` + `/v1/eval/datasets/{dataset}/items`
 //! (metastore-backed, idempotent by `runId`, org-scoped) plus best-effort
@@ -20,7 +20,7 @@ use super::fhe::{
     BLIND_COHORT_SCHEMA_VERSION,
 };
 use super::{
-    FreehandCloudEntry, FreehandCloudResultsReport, FreehandCloudShareReceipt, FreehandEvalReceipt,
+    EvalCloudEntry, EvalCloudResultsReport, EvalCloudShareReceipt, EvalReceipt,
 };
 
 /// Structured fail-closed error returned when local placement policy forbids
@@ -179,8 +179,8 @@ fn failed_share_receipt(
     item_id: String,
     error: String,
     privacy_mode: Option<&str>,
-) -> FreehandCloudShareReceipt {
-    FreehandCloudShareReceipt {
+) -> EvalCloudShareReceipt {
+    EvalCloudShareReceipt {
         shared: false,
         api,
         dataset: dataset.to_string(),
@@ -194,14 +194,14 @@ fn failed_share_receipt(
     }
 }
 
-/// Share a sanitized Freehand evaluation receipt to Hanzo Cloud (`/v1/eval/datasets`).
+/// Share a sanitized Hanzo Gen evaluation receipt to Hanzo Cloud (`/v1/eval/datasets`).
 pub async fn share_receipt_to_cloud(
-    receipt: &FreehandEvalReceipt,
+    receipt: &EvalReceipt,
     api_override: Option<&str>,
     token_override: Option<&str>,
     org_override: Option<&str>,
     dataset: &str,
-) -> FreehandCloudShareReceipt {
+) -> EvalCloudShareReceipt {
     if let Err(policy_err) = check_cloud_egress_env() {
         return failed_share_receipt(
             api_override.unwrap_or("https://api.hanzo.ai").to_string(),
@@ -241,10 +241,10 @@ pub async fn share_receipt_to_cloud(
         .bearer_auth(&token)
         .json(&json!({
             "name": dataset,
-            "description": "Distributed Freehand harness evaluation receipts submitted from Hanzo CLI & Desktop.",
+            "description": "Hanzo Gen evaluation results submitted from Hanzo CLI & Desktop.",
             "metadata": {
-                "kind": "freehand-eval-collector",
-                "schemaVersion": "freehand-eval/v1"
+                "kind": "hanzo-gen-eval-collector",
+                "schemaVersion": "hanzo-gen-eval/v1"
             }
         }));
     if let Some(o) = &org {
@@ -314,7 +314,7 @@ pub async fn share_receipt_to_cloud(
             })).collect::<Vec<_>>()
         },
         "metadata": {
-            "kind": "freehand-eval-receipt",
+            "kind": "hanzo-gen-eval-receipt",
             "suite": receipt.suite,
             "profileMode": receipt.profile_mode,
             "modelId": receipt.model_id,
@@ -373,7 +373,7 @@ pub async fn share_receipt_to_cloud(
     if let Some(p) = primary {
         let score_url = format!("{api}/v1/eval/scores");
         let mut score_req = client.post(&score_url).bearer_auth(&token).json(&json!({
-            "name": format!("freehand.{}.{}.pass_rate", receipt.suite, p.profile),
+            "name": format!("hanzo-gen.{}.{}.pass_rate", receipt.suite, p.profile),
             "value": p.pass_rate,
             "dataType": "NUMERIC",
             "runName": receipt.run_id,
@@ -398,7 +398,7 @@ pub async fn share_receipt_to_cloud(
         };
     }
 
-    FreehandCloudShareReceipt {
+    EvalCloudShareReceipt {
         shared: true,
         api,
         dataset: dataset.to_string(),
@@ -416,7 +416,7 @@ fn new_blind_item_id() -> String {
     let mut b = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut b);
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("fh-blind-{hex}")
+    format!("hg-blind-{hex}")
 }
 
 async fn resolve_cohort_pubkey(
@@ -456,23 +456,23 @@ async fn resolve_cohort_pubkey(
     }
 
     bail!(
-        "no FHE cohort public key configured: pass --cohort-pubkey <path|b64>, set HANZO_FHE_COHORT_PUBKEY, or configure {key_url} (generate a keypair with `gen harness freehand fhe-keygen`)"
+        "no FHE cohort public key configured: pass --cohort-pubkey <path|b64>, set HANZO_FHE_COHORT_PUBKEY, or configure {key_url} (generate a keypair with `hanzo eval fhe-keygen`)"
     )
 }
 
-/// Encrypt a Freehand receipt under the cohort BFV public key and upload ONLY
+/// Encrypt a Hanzo Gen receipt under the cohort BFV public key and upload ONLY
 /// the blind additive-homomorphic ciphertext envelope to Hanzo Cloud.
 ///
 /// Zero individual scores, pass rates, token counts, task outcomes, or node
 /// fingerprints are ever transmitted in plaintext.
 pub async fn share_private_cohort_to_cloud(
-    receipt: &FreehandEvalReceipt,
+    receipt: &EvalReceipt,
     api_override: Option<&str>,
     token_override: Option<&str>,
     org_override: Option<&str>,
     dataset: &str,
     cohort_pubkey_override: Option<&str>,
-) -> FreehandCloudShareReceipt {
+) -> EvalCloudShareReceipt {
     let blind_id = new_blind_item_id();
     if let Err(policy_err) = check_cloud_egress_env() {
         return failed_share_receipt(
@@ -538,9 +538,9 @@ pub async fn share_private_cohort_to_cloud(
     let ds_url = format!("{api}/v1/eval/datasets");
     let mut ds_req = client.post(&ds_url).bearer_auth(&token).json(&json!({
         "name": dataset,
-        "description": "Distributed Freehand harness evaluation receipts & blind FHE cohorts.",
+        "description": "Hanzo Gen evaluation results & blind FHE cohorts.",
         "metadata": {
-            "kind": "freehand-eval-collector",
+            "kind": "hanzo-gen-eval-collector",
             "schemaVersion": BLIND_COHORT_SCHEMA_VERSION,
         }
     }));
@@ -571,7 +571,7 @@ pub async fn share_private_cohort_to_cloud(
             "blindCohort": envelope,
         },
         "metadata": {
-            "kind": "freehand-eval-blind-cohort",
+            "kind": "hanzo-gen-eval-blind-cohort",
             "privacyMode": "blind-fhe",
             "scheme": envelope.scheme,
             "params": envelope.params,
@@ -615,7 +615,7 @@ pub async fn share_private_cohort_to_cloud(
         );
     }
 
-    FreehandCloudShareReceipt {
+    EvalCloudShareReceipt {
         shared: true,
         api,
         dataset: dataset.to_string(),
@@ -629,7 +629,7 @@ pub async fn share_private_cohort_to_cloud(
     }
 }
 
-/// Query & aggregate distributed Freehand receipts from Hanzo Cloud.
+/// Query & aggregate Hanzo Gen results from Hanzo Cloud.
 pub async fn fetch_cloud_results(
     api_override: Option<&str>,
     token_override: Option<&str>,
@@ -638,7 +638,7 @@ pub async fn fetch_cloud_results(
     suite_filter: Option<&str>,
     model_filter: Option<&str>,
     limit: usize,
-) -> Result<FreehandCloudResultsReport> {
+) -> Result<EvalCloudResultsReport> {
     check_cloud_egress_env()?;
     let (api, token, org) = resolve_cloud_auth(api_override, token_override, org_override).await?;
     let is_loopback = api.contains("127.0.0.1") || api.contains("localhost");
@@ -652,9 +652,9 @@ pub async fn fetch_cloud_results(
     let resp = req
         .send()
         .await
-        .context("fetching distributed freehand results from Hanzo Cloud")?;
+        .context("fetching Hanzo Gen results from Hanzo Cloud")?;
     if resp.status().as_u16() == 404 {
-        return Ok(FreehandCloudResultsReport {
+        return Ok(EvalCloudResultsReport {
             api,
             dataset: dataset.to_string(),
             total_runs: 0,
@@ -687,7 +687,10 @@ pub async fn fetch_cloud_results(
     for item in items {
         let meta = item.get("metadata").cloned().unwrap_or(Value::Null);
         let input = item.get("input").cloned().unwrap_or(Value::Null);
-        if meta.get("kind").and_then(Value::as_str) != Some("freehand-eval-receipt") {
+        if !matches!(
+            meta.get("kind").and_then(Value::as_str),
+            Some("hanzo-gen-eval-receipt" | "freehand-eval-receipt")
+        ) {
             continue;
         }
         let suite = meta
@@ -714,7 +717,7 @@ pub async fn fetch_cloud_results(
             }
         }
 
-        entries.push(FreehandCloudEntry {
+        entries.push(EvalCloudEntry {
             run_id: item
                 .get("id")
                 .and_then(Value::as_str)
@@ -814,7 +817,7 @@ pub async fn fetch_cloud_results(
         entries.truncate(limit);
     }
 
-    Ok(FreehandCloudResultsReport {
+    Ok(EvalCloudResultsReport {
         api,
         dataset: dataset.to_string(),
         total_runs,

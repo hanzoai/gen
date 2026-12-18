@@ -1,4 +1,4 @@
-//! End-to-end serialized-request & CLI proof tests for Freehand-optimal
+//! End-to-end serialized-request & CLI proof tests for Hanzo Gen native
 //! `--profile minimal` (arXiv:2612.02442, hanzoai/gen#28).
 
 use hanzo_gen::backend::{Route, Routing};
@@ -100,7 +100,7 @@ impl WireCaptureServer {
 }
 
 #[test]
-fn freehand_prompt_timeout_schema_and_adaptive_model_routing_hold() {
+fn minimal_prompt_timeout_schema_and_adaptive_model_routing_hold() {
     // 1. Pure descriptive runtime prompt <= 250 words.
     let words = MINIMAL_SYSTEM_PROMPT.split_whitespace().count();
     assert!(
@@ -188,7 +188,7 @@ async fn serialized_wire_proof_single_shell_timeout_secs_live_meter_and_model_hi
         }),
         json!({
             "choices": [{
-                "message": { "role": "assistant", "content": "freehand-verified" }
+                "message": { "role": "assistant", "content": "minimal-verified" }
             }],
             "usage": { "prompt_tokens": 95, "completion_tokens": 10 }
         }),
@@ -223,7 +223,7 @@ async fn serialized_wire_proof_single_shell_timeout_secs_live_meter_and_model_hi
     .unwrap();
 
     assert!(res.ok);
-    assert_eq!(res.text.as_deref(), Some("freehand-verified"));
+    assert_eq!(res.text.as_deref(), Some("minimal-verified"));
     assert_eq!(res.policy_violations, 1, "workdir escape must be blocked externally");
     assert_eq!(res.profile_status.as_ref().unwrap().model_facing_tool_count, 1);
 
@@ -280,7 +280,7 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     // 1. Zero-config default (NO `--profile` flag, NO env vars): frontier models
     // automatically get verified minimal (1 shell tool), smaller models get structured.
     let auto_frontier = Command::new(gen_bin())
-        .args(["harness", "inspect", "--model", "enso-ultra", "--json", "--cwd"])
+        .args(["eval", "inspect", "--model", "enso-ultra", "--json", "--cwd"])
         .arg(ws.path())
         .env("HOME", empty_home.path())
         .output()
@@ -300,7 +300,7 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     assert_eq!(af_json["boundaries"]["modelEditableHistoryEnv"], "GEN_HISTORY_FILE");
 
     let auto_small = Command::new(gen_bin())
-        .args(["harness", "inspect", "--model", "enso-flash", "--json", "--cwd"])
+        .args(["eval", "inspect", "--model", "enso-flash", "--json", "--cwd"])
         .arg(ws.path())
         .env("HOME", empty_home.path())
         .output()
@@ -313,7 +313,7 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
 
     // 2. Explicit `--profile minimal` override (the one canonical CLI knob).
     let min_out = Command::new(gen_bin())
-        .args(["harness", "inspect", "--profile", "minimal", "--json", "--cwd"])
+        .args(["eval", "inspect", "--profile", "minimal", "--json", "--cwd"])
         .arg(ws.path())
         .env("HOME", empty_home.path())
         .output()
@@ -326,7 +326,7 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
 
     // 3. External harness (`--backend claude --profile minimal`) is NEVER labeled minimal.
     let ext_out = Command::new(gen_bin())
-        .args(["harness", "inspect", "--profile", "minimal", "--backend", "claude", "--json", "--cwd"])
+        .args(["eval", "inspect", "--profile", "minimal", "--backend", "claude", "--json", "--cwd"])
         .arg(ws.path())
         .env("HOME", empty_home.path())
         .output()
@@ -336,9 +336,9 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     assert_eq!(ext_json["verified"], false);
     assert_eq!(ext_json["profile"], "external-unverified");
 
-    // 4. `gen harness bench --json`
+    // 4. `hanzo eval bench --json`
     let bench_out = Command::new(gen_bin())
-        .args(["harness", "bench", "--json"])
+        .args(["eval", "bench", "--json"])
         .env("HOME", empty_home.path())
         .output()
         .unwrap();
@@ -823,7 +823,7 @@ async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stde
 }
 
 #[test]
-fn cli_freehand_refuses_share_and_share_private_under_sovereign_airgapped_local_only() {
+fn cli_eval_refuses_share_and_share_private_under_sovereign_airgapped_local_only() {
     let cases: &[(&str, &str)] = &[
         ("HANZO_PLACEMENT", "sovereign"),
         ("HANZO_AIRGAPPED", "1"),
@@ -834,13 +834,13 @@ fn cli_freehand_refuses_share_and_share_private_under_sovereign_airgapped_local_
     for &(env_key, env_val) in cases {
         for flag in ["--share", "--share-private"] {
             let out = std::process::Command::new(gen_bin())
-                .args(["harness", "freehand", "run", "--mock", "--suite", "quick", flag])
+                .args(["eval", "run", "--mock", "--suite", "quick", flag])
                 .env_remove("HANZO_PLACEMENT")
                 .env_remove("HANZO_AIRGAPPED")
                 .env_remove("HANZO_LOCAL_ONLY")
                 .env(env_key, env_val)
                 .output()
-                .expect("run gen harness freehand");
+                .expect("run hanzo eval");
             assert!(
                 !out.status.success(),
                 "expected fail-closed refusal for {flag} with {env_key}={env_val}, stdout={}",

@@ -1,4 +1,4 @@
-//! Deterministic loopback mock server & integration tests for Freehand evals.
+//! Deterministic loopback mock server & integration tests for Hanzo Gen evals.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// offline verification exercise real workspaces, sandboxes, and verifiers.
-pub(super) async fn start_freehand_mock() -> Result<(String, tokio::task::JoinHandle<()>)> {
+pub(super) async fn start_eval_mock() -> Result<(String, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
@@ -132,8 +132,8 @@ pub(super) async fn start_freehand_mock() -> Result<(String, tokio::task::JoinHa
 }
 
 fn mock_command_for_prompt(prompt: &str) -> &'static str {
-    if prompt.contains("TOKEN=") {
-        "grep -rh '^TOKEN=' . | head -n1 | cut -d= -f2 > answer.txt"
+    if prompt.contains("MARKER=") {
+        "grep -rh '^MARKER=' . | head -n1 | cut -d= -f2 > answer.txt"
     } else if prompt.contains("test_math.py") {
         "python3 -c \"s=open('calc.py').read().replace('// window', '/ window'); open('calc.py','w').write(s)\" && python3 test_math.py"
     } else if prompt.contains("normalize_slug") || prompt.contains("uncommitted regression") {
@@ -156,16 +156,16 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn freehand_paired_mock_runs_all_core_tasks_and_proves_verified_minimal() {
-        let receipt = run_freehand_eval(FreehandRunConfig {
+    async fn eval_paired_mock_runs_all_core_tasks_and_proves_verified_minimal() {
+        let receipt = run_eval(EvalRunConfig {
             suite: "core".to_string(),
-            profile: FreehandProfileMode::Both,
+            profile: EvalProfileMode::Both,
             mock: true,
             share: false,
             ..Default::default()
         })
         .await
-        .expect("paired freehand mock run");
+        .expect("paired eval mock run");
 
         assert_eq!(receipt.suite, "core");
         assert_eq!(receipt.profiles.len(), 2);
@@ -191,22 +191,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn freehand_custom_suite_jsonl_loads_and_grades() {
+    async fn eval_custom_suite_jsonl_loads_and_grades() {
         let tmp = tempfile::tempdir().unwrap();
         let suite_path = tmp.path().join("custom.jsonl");
         let task = json!({
             "id": "custom-1",
             "title": "Custom Shell Task",
             "category": "custom",
-            "prompt": "Find TOKEN= and write to answer.txt",
-            "setupFiles": { "dir/secret.env": "TOKEN=freehand-zen-7429\n" },
-            "verifyCommand": "test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'freehand-zen-7429'"
+            "prompt": "Find MARKER= and write to answer.txt",
+            "setupFiles": { "dir/settings.env": "MARKER=hanzo-gen-7429\n" },
+            "verifyCommand": "test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'hanzo-gen-7429'"
         });
         std::fs::write(&suite_path, format!("{task}\n")).unwrap();
 
-        let receipt = run_freehand_eval(FreehandRunConfig {
+        let receipt = run_eval(EvalRunConfig {
             suite: suite_path.display().to_string(),
-            profile: FreehandProfileMode::Minimal,
+            profile: EvalProfileMode::Minimal,
             mock: true,
             ..Default::default()
         })
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn freehand_cloud_share_and_fetch_roundtrip_against_mock_api() {
+    async fn eval_cloud_share_and_fetch_roundtrip_against_mock_api() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let items_store = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
@@ -264,14 +264,14 @@ mod tests {
                     .unwrap_or("");
 
                 let (status, resp_json) = if first_line.starts_with("POST /v1/eval/datasets ") {
-                    ("201 Created", json!({"name": "freehand-results"}))
-                } else if first_line.starts_with("POST /v1/eval/datasets/freehand-results/items") {
+                    ("201 Created", json!({"name": "hanzo-gen-results"}))
+                } else if first_line.starts_with("POST /v1/eval/datasets/hanzo-gen-results/items") {
                     let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
                     store_clone.lock().await.push(parsed.clone());
                     ("201 Created", parsed)
                 } else if first_line.starts_with("POST /v1/eval/scores") {
                     ("503 Service Unavailable", json!({"detail": "datastore not connected"}))
-                } else if first_line.starts_with("GET /v1/eval/datasets/freehand-results/items") {
+                } else if first_line.starts_with("GET /v1/eval/datasets/hanzo-gen-results/items") {
                     let items = store_clone.lock().await.clone();
                     ("200 OK", json!({"data": items}))
                 } else {
@@ -288,9 +288,9 @@ mod tests {
         });
 
         let api = format!("http://127.0.0.1:{}", addr.port());
-        let receipt = run_freehand_eval(FreehandRunConfig {
+        let receipt = run_eval(EvalRunConfig {
             suite: "quick".to_string(),
-            profile: FreehandProfileMode::Minimal,
+            profile: EvalProfileMode::Minimal,
             mock: true,
             share: true,
             api: Some(api.clone()),
@@ -327,11 +327,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn freehand_share_private_blind_fhe_upload_and_homomorphic_sum_against_mock_api() {
+    async fn eval_share_private_blind_fhe_upload_and_homomorphic_sum_against_mock_api() {
         // Mutual exclusion check: --share + --share-private fails closed.
-        let both_err = run_freehand_eval(FreehandRunConfig {
+        let both_err = run_eval(EvalRunConfig {
             suite: "quick".to_string(),
-            profile: FreehandProfileMode::Minimal,
+            profile: EvalProfileMode::Minimal,
             mock: true,
             share: true,
             share_private: true,
@@ -390,8 +390,8 @@ mod tests {
                     .unwrap_or("");
 
                 let (status, resp_json) = if first_line.starts_with("POST /v1/eval/datasets ") {
-                    ("201 Created", json!({"name": "freehand-results"}))
-                } else if first_line.starts_with("POST /v1/eval/datasets/freehand-results/items") {
+                    ("201 Created", json!({"name": "hanzo-gen-results"}))
+                } else if first_line.starts_with("POST /v1/eval/datasets/hanzo-gen-results/items") {
                     let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
                     store_clone.lock().await.push(parsed.clone());
                     ("201 Created", parsed)
@@ -414,9 +414,9 @@ mod tests {
         let api = format!("http://127.0.0.1:{}", addr.port());
         let mut receipts = Vec::new();
         for _ in 0..2 {
-            let r = run_freehand_eval(FreehandRunConfig {
+            let r = run_eval(EvalRunConfig {
                 suite: "quick".to_string(),
-                profile: FreehandProfileMode::Minimal,
+                profile: EvalProfileMode::Minimal,
                 mock: true,
                 share_private: true,
                 cohort_pubkey: Some(pk_spec.clone()),
@@ -448,7 +448,7 @@ mod tests {
             assert!(!wire.contains(&receipt.node_fingerprint), "node fingerprint leaked");
             assert!(!wire.contains("passRate"), "passRate leaked");
             assert!(!wire.contains("totalTokens"), "totalTokens leaked");
-            let env: FreehandBlindCohortEnvelope =
+            let env: GenBlindCohortEnvelope =
                 serde_json::from_value(item["expectedOutput"]["blindCohort"].clone()).unwrap();
             envelopes.push(env);
         }
@@ -456,8 +456,8 @@ mod tests {
         // Server sums ciphertexts WITHOUT the secret key; cohort holder decrypts the aggregate.
         let summed = homomorphic_sum_envelopes(&envelopes).unwrap();
         let agg = decrypt_cohort_envelope(&summed, &kp.secret_key).unwrap();
-        let exp0 = FreehandCohortMetrics::from_receipt(&receipts[0]);
-        let exp1 = FreehandCohortMetrics::from_receipt(&receipts[1]);
+        let exp0 = GenCohortMetrics::from_receipt(&receipts[0]);
+        let exp1 = GenCohortMetrics::from_receipt(&receipts[1]);
         assert_eq!(agg.run_count, 2);
         assert_eq!(agg.minimal_verified, 2);
         assert_eq!(agg.minimal_passed, exp0.minimal_passed + exp1.minimal_passed);

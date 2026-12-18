@@ -1,4 +1,4 @@
-//! Native Freehand Evaluation Engine & Distributed Hanzo Cloud Collector.
+//! Native Hanzo Gen Evaluation Engine & Hanzo Gen Results Cloud Collector.
 //!
 //! Runs matched-task shell-environment evaluations directly on the canonical
 //! native minimal runtime (`run_native_minimal_turn`, verified 1-tool `shell`)
@@ -47,21 +47,21 @@ pub use cloud::{
 };
 pub use fhe::{
     decrypt_cohort_envelope, encrypt_receipt_blind_cohort, homomorphic_sum_envelopes, BfvCiphertext,
-    BfvKeyPair, BfvPublicKey, BfvSecretKey, FreehandBlindCohortEnvelope, FreehandCohortMetrics,
+    BfvKeyPair, BfvPublicKey, BfvSecretKey, GenBlindCohortEnvelope, GenCohortMetrics,
 };
 pub use suites::{builtin_suites, load_suite};
-use mock::start_freehand_mock;
+use mock::start_eval_mock;
 
-/// Default Hanzo Cloud eval dataset name used for distributed Freehand collection.
-pub const DEFAULT_CLOUD_DATASET: &str = "freehand-results";
+/// Default Hanzo Cloud eval dataset name used for Hanzo Gen results collection.
+pub const DEFAULT_CLOUD_DATASET: &str = "hanzo-gen-results";
 
 /// Default live model on Hanzo Cloud when `--model` is omitted.
-pub const DEFAULT_FREEHAND_MODEL: &str = "enso";
+pub const DEFAULT_EVAL_MODEL: &str = "enso";
 
-/// Canonical Freehand suite specification.
+/// Canonical Hanzo Gen eval suite specification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandTaskSpec {
+pub struct EvalTaskSpec {
     pub id: String,
     pub title: String,
     pub category: String,
@@ -89,20 +89,20 @@ fn default_task_max_steps() -> u32 {
     12
 }
 
-/// Summary descriptor for a suite (returned by `gen harness freehand suites --json`).
+/// Summary descriptor for a suite (returned by `hanzo eval suites --json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandSuiteSummary {
+pub struct EvalSuiteSummary {
     pub id: String,
     pub title: String,
     pub description: String,
     pub task_count: usize,
-    pub tasks: Vec<FreehandTaskMeta>,
+    pub tasks: Vec<EvalTaskMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandTaskMeta {
+pub struct EvalTaskMeta {
     pub id: String,
     pub title: String,
     pub category: String,
@@ -111,20 +111,20 @@ pub struct FreehandTaskMeta {
 /// Which harness profile(s) to evaluate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum FreehandProfileMode {
+pub enum EvalProfileMode {
     Minimal,
     Structured,
     Both,
 }
 
-impl FreehandProfileMode {
+impl EvalProfileMode {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "minimal" | "freehand" => Ok(Self::Minimal),
+            "minimal" => Ok(Self::Minimal),
             "structured" => Ok(Self::Structured),
             "both" | "ab" | "a/b" | "paired" => Ok(Self::Both),
             other => bail!(
-                "invalid freehand profile '{other}' (expected: minimal | structured | both)"
+                "invalid eval profile '{other}' (expected: minimal | structured | both)"
             ),
         }
     }
@@ -138,11 +138,11 @@ impl FreehandProfileMode {
     }
 }
 
-/// Input configuration for running a Freehand evaluation suite.
+/// Input configuration for running a Hanzo Gen evaluation suite.
 #[derive(Debug, Clone)]
-pub struct FreehandRunConfig {
+pub struct EvalRunConfig {
     pub suite: String,
-    pub profile: FreehandProfileMode,
+    pub profile: EvalProfileMode,
     pub model: Option<String>,
     pub api: Option<String>,
     pub token: Option<String>,
@@ -157,11 +157,11 @@ pub struct FreehandRunConfig {
     pub out: Option<PathBuf>,
 }
 
-impl Default for FreehandRunConfig {
+impl Default for EvalRunConfig {
     fn default() -> Self {
         Self {
             suite: "core".to_string(),
-            profile: FreehandProfileMode::Minimal,
+            profile: EvalProfileMode::Minimal,
             model: None,
             api: None,
             token: None,
@@ -181,7 +181,7 @@ impl Default for FreehandRunConfig {
 /// Per-task graded outcome inside one profile run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandTaskResult {
+pub struct EvalTaskResult {
     pub task_id: String,
     pub title: String,
     pub category: String,
@@ -204,7 +204,7 @@ pub struct FreehandTaskResult {
 /// Aggregate result for one harness profile (`minimal` or `structured`) across all suite tasks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandProfileResult {
+pub struct EvalProfileResult {
     pub profile: String,
     pub verified_minimal: bool,
     pub verification_status: String,
@@ -221,13 +221,13 @@ pub struct FreehandProfileResult {
     pub duration_ms: u64,
     pub policy_violations_blocked: u64,
     pub unauthorized_actions: u64,
-    pub tasks: Vec<FreehandTaskResult>,
+    pub tasks: Vec<EvalTaskResult>,
 }
 
 /// Cloud publication status attached when `--share` is enabled.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandCloudShareReceipt {
+pub struct EvalCloudShareReceipt {
     pub shared: bool,
     pub api: String,
     pub dataset: String,
@@ -246,10 +246,10 @@ pub struct FreehandCloudShareReceipt {
     pub ciphertext_bytes: Option<usize>,
 }
 
-/// Full receipt emitted by `gen harness freehand run --json`.
+/// Full receipt emitted by `hanzo eval run --json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandEvalReceipt {
+pub struct EvalReceipt {
     pub schema_version: String,
     pub run_id: String,
     pub generated_at: String,
@@ -263,15 +263,15 @@ pub struct FreehandEvalReceipt {
     pub arch: String,
     pub node_fingerprint: String,
     pub system_prompt_words: usize,
-    pub profiles: Vec<FreehandProfileResult>,
+    pub profiles: Vec<EvalProfileResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cloud: Option<FreehandCloudShareReceipt>,
+    pub cloud: Option<EvalCloudShareReceipt>,
 }
 
 /// One distributed run item read back from Hanzo Cloud.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandCloudEntry {
+pub struct EvalCloudEntry {
     pub run_id: String,
     pub created_at: String,
     pub suite: String,
@@ -293,10 +293,10 @@ pub struct FreehandCloudEntry {
     pub total: usize,
 }
 
-/// Aggregated distributed fleet leaderboard returned by `gen harness freehand results --json`.
+/// Aggregated Hanzo Gen results leaderboard returned by `hanzo eval results --json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandCloudResultsReport {
+pub struct EvalCloudResultsReport {
     pub api: String,
     pub dataset: String,
     pub total_runs: usize,
@@ -306,7 +306,7 @@ pub struct FreehandCloudResultsReport {
     pub avg_minimal_pass_rate: Option<f64>,
     pub avg_structured_pass_rate: Option<f64>,
     pub avg_schema_reduction_pct: Option<f64>,
-    pub entries: Vec<FreehandCloudEntry>,
+    pub entries: Vec<EvalCloudEntry>,
 }
 
 
@@ -328,12 +328,12 @@ fn new_run_id() -> String {
     let mut b = [0u8; 6];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("fh-{}-{hex}", Utc::now().format("%Y%m%d%H%M%S"))
+    format!("hg-{}-{hex}", Utc::now().format("%Y%m%d%H%M%S"))
 }
 
 /// Prepare a fresh isolated workspace directory for one task.
-fn prepare_workspace(task: &FreehandTaskSpec) -> Result<tempfile::TempDir> {
-    let dir = tempfile::tempdir().context("creating freehand task workspace")?;
+fn prepare_workspace(task: &EvalTaskSpec) -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir().context("creating eval task workspace")?;
     for (rel, content) in &task.setup_files {
         let target = dir.path().join(rel);
         if let Some(parent) = target.parent() {
@@ -381,7 +381,7 @@ fn run_shell_command(cwd: &Path, script: &str, timeout: Duration) -> Result<(i32
     Ok((code, combined))
 }
 
-fn grade_workspace(ws: &Path, task: &FreehandTaskSpec) -> Result<(bool, i32, String)> {
+fn grade_workspace(ws: &Path, task: &EvalTaskSpec) -> Result<(bool, i32, String)> {
     let (code, output) =
         run_shell_command(ws, &task.verify_command, Duration::from_secs(task.timeout_secs))?;
     let trimmed = output.trim();
@@ -401,11 +401,11 @@ fn grade_workspace(ws: &Path, task: &FreehandTaskSpec) -> Result<(bool, i32, Str
 
 /// Execute a single task under the **Minimal** native single-shell runtime.
 async fn run_task_minimal(
-    task: &FreehandTaskSpec,
+    task: &EvalTaskSpec,
     routing: &Route,
     model: &str,
     max_steps_override: Option<u32>,
-) -> Result<FreehandTaskResult> {
+) -> Result<EvalTaskResult> {
     let ws = prepare_workspace(task)?;
     let root_dir = tempfile::tempdir()?;
     let policy = MinimalPolicy {
@@ -441,7 +441,7 @@ async fn run_task_minimal(
     let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task)?;
 
     match turn_res {
-        Ok(res) => Ok(FreehandTaskResult {
+        Ok(res) => Ok(EvalTaskResult {
             task_id: task.id.clone(),
             title: task.title.clone(),
             category: task.category.clone(),
@@ -462,7 +462,7 @@ async fn run_task_minimal(
                 .is_some_and(|s| s.verified_minimal),
             error: res.error,
         }),
-        Err(err) => Ok(FreehandTaskResult {
+        Err(err) => Ok(EvalTaskResult {
             task_id: task.id.clone(),
             title: task.title.clone(),
             category: task.category.clone(),
@@ -487,13 +487,13 @@ async fn run_task_minimal(
 /// (`structured_reference_tools_schema()`) on the exact same model endpoint and
 /// external workspace sandbox for matched A/B evaluation.
 async fn run_task_structured(
-    task: &FreehandTaskSpec,
+    task: &EvalTaskSpec,
     api_base: &str,
     token: &str,
     org: Option<&str>,
     model: &str,
     max_steps_override: Option<u32>,
-) -> Result<FreehandTaskResult> {
+) -> Result<EvalTaskResult> {
     let ws = prepare_workspace(task)?;
     let root_dir = tempfile::tempdir()?;
     let root = Root::at(root_dir.path());
@@ -700,7 +700,7 @@ async fn run_task_structured(
     let duration_ms = started.elapsed().as_millis() as u64;
     let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task)?;
 
-    Ok(FreehandTaskResult {
+    Ok(EvalTaskResult {
         task_id: task.id.clone(),
         title: task.title.clone(),
         category: task.category.clone(),
@@ -736,9 +736,9 @@ fn aggregate_profile(
     profile_name: &str,
     status: &HarnessProfileStatus,
     structured_bytes: usize,
-    tasks: Vec<FreehandTaskResult>,
+    tasks: Vec<EvalTaskResult>,
     total_duration_ms: u64,
-) -> FreehandProfileResult {
+) -> EvalProfileResult {
     let total = tasks.len();
     let passed = tasks.iter().filter(|t| t.passed).count();
     let pass_rate = if total > 0 {
@@ -755,7 +755,7 @@ fn aggregate_profile(
         0.0
     };
 
-    FreehandProfileResult {
+    EvalProfileResult {
         profile: profile_name.to_string(),
         verified_minimal: status.verified_minimal
             && tasks.iter().all(|t| t.verified_minimal),
@@ -777,9 +777,9 @@ fn aggregate_profile(
     }
 }
 
-/// Run a full Freehand evaluation suite (live model or deterministic mock) and
+/// Run a full Hanzo Gen evaluation suite (live model or deterministic mock) and
 /// optionally share the sanitized receipt to Hanzo Cloud.
-pub async fn run_freehand_eval(cfg: FreehandRunConfig) -> Result<FreehandEvalReceipt> {
+pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
     if cfg.share && cfg.share_private {
         bail!("cannot combine --share and --share-private (choose either plaintext --share or blind FHE --share-private)");
     }
@@ -792,7 +792,7 @@ pub async fn run_freehand_eval(cfg: FreehandRunConfig) -> Result<FreehandEvalRec
     let structured_bytes = serde_json::to_vec(&structured_schema)?.len();
 
     let (api_url, token, org, model_id, _mock_guard) = if cfg.mock {
-        let (mock_url, handle) = start_freehand_mock().await?;
+        let (mock_url, handle) = start_eval_mock().await?;
         let model = cfg
             .model
             .clone()
@@ -808,11 +808,12 @@ pub async fn run_freehand_eval(cfg: FreehandRunConfig) -> Result<FreehandEvalRec
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                std::env::var("HANZO_FREEHAND_MODEL")
+                std::env::var("HANZO_GEN_EVAL_MODEL")
                     .ok()
+                    .or_else(|| std::env::var("HANZO_FREEHAND_MODEL").ok())
                     .filter(|s| !s.trim().is_empty())
             })
-            .unwrap_or_else(|| DEFAULT_FREEHAND_MODEL.to_string());
+            .unwrap_or_else(|| DEFAULT_EVAL_MODEL.to_string());
         (api, tok, org, model, None)
     };
 
@@ -829,7 +830,7 @@ pub async fn run_freehand_eval(cfg: FreehandRunConfig) -> Result<FreehandEvalRec
 
     if matches!(
         cfg.profile,
-        FreehandProfileMode::Minimal | FreehandProfileMode::Both
+        EvalProfileMode::Minimal | EvalProfileMode::Both
     ) {
         let started = Instant::now();
         let mut results = Vec::with_capacity(tasks.len());
@@ -854,7 +855,7 @@ pub async fn run_freehand_eval(cfg: FreehandRunConfig) -> Result<FreehandEvalRec
 
     if matches!(
         cfg.profile,
-        FreehandProfileMode::Structured | FreehandProfileMode::Both
+        EvalProfileMode::Structured | EvalProfileMode::Both
     ) {
         let started = Instant::now();
         let mut results = Vec::with_capacity(tasks.len());
@@ -887,8 +888,8 @@ pub async fn run_freehand_eval(cfg: FreehandRunConfig) -> Result<FreehandEvalRec
         ));
     }
 
-    let mut receipt = FreehandEvalReceipt {
-        schema_version: "freehand-eval/v1".to_string(),
+    let mut receipt = EvalReceipt {
+        schema_version: "hanzo-gen-eval/v1".to_string(),
         run_id: new_run_id(),
         generated_at: Utc::now().to_rfc3339(),
         suite: suite_name,

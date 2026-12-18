@@ -3,7 +3,7 @@ name = "hanzo-gen"
 version = "0.3.0"
 edition = "2021"
 authors = ["Hanzo AI"]
-description = "Hanzo Gen — the agentic harness: launch and route any coding agent (Hanzo, Claude Code, Codex, Cursor, …) with Hanzo MCP and one model router"
+description = "Hanzo Gen — Rust agent framework embedded in `hanzo` CLI and `hanzod`: route coding agents with Hanzo MCP, unified model routing, and Hanzo Gen evals"
 license = "MIT"
 repository = "https://github.com/hanzoai/gen"
 
