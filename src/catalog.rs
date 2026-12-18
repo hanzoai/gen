@@ -1,0 +1,220 @@
+//! Native Hanzo model catalog & default context window table.
+//!
+//! Covers the Enso adaptive router family (`enso-auto`, `enso-ultra`, `enso-max`,
+//! `enso-pro`, `enso-flash`, `enso`) and the Zen 7 open-frontier model family
+//! (`zen7`, `zen7-coder`, `zen7-cyber`, `zen7-mini`). Never exposes retired
+//! `enso-free` or any internal routing metadata.
+
+use serde_json::{json, Value};
+
+/// One first-party model entry in Hanzo Gen's native catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatalogModel {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub description: &'static str,
+    pub context_window: u64,
+    pub is_default: bool,
+    pub default_reasoning_effort: &'static str,
+    pub free_tier: bool,
+}
+
+/// First-party Hanzo models advertised by `gen` and `gen app-server`'s `model/list`.
+pub const NATIVE_MODELS: &[CatalogModel] = &[
+    CatalogModel {
+        id: "enso-auto",
+        display_name: "Enso Auto",
+        description: "Adaptive router (default) — matches model and depth to each prompt",
+        context_window: 1_000_000,
+        is_default: true,
+        default_reasoning_effort: "medium",
+        free_tier: true,
+    },
+    CatalogModel {
+        id: "enso-ultra",
+        display_name: "Enso Ultra",
+        description: "Hardest turns, deep multi-model routing (1M context)",
+        context_window: 1_000_000,
+        is_default: false,
+        default_reasoning_effort: "high",
+        free_tier: false,
+    },
+    CatalogModel {
+        id: "enso-max",
+        display_name: "Enso Max",
+        description: "Hard turns, frontier reasoning (1M context)",
+        context_window: 1_000_000,
+        is_default: false,
+        default_reasoning_effort: "high",
+        free_tier: false,
+    },
+    CatalogModel {
+        id: "enso-pro",
+        display_name: "Enso Pro",
+        description: "Frontier coders, routed (1M context)",
+        context_window: 1_000_000,
+        is_default: false,
+        default_reasoning_effort: "medium",
+        free_tier: false,
+    },
+    CatalogModel {
+        id: "enso-flash",
+        display_name: "Enso Flash",
+        description: "Fast routine turns: reads, searches, small edits",
+        context_window: 262_144,
+        is_default: false,
+        default_reasoning_effort: "low",
+        free_tier: true,
+    },
+    CatalogModel {
+        id: "enso",
+        display_name: "Enso",
+        description: "Hanzo Enso standard router (1M context)",
+        context_window: 1_000_000,
+        is_default: false,
+        default_reasoning_effort: "medium",
+        free_tier: false,
+    },
+    CatalogModel {
+        id: "zen7",
+        display_name: "Zen 7",
+        description: "Hanzo Zen 7 flagship reasoning and agentic coding model (262K context)",
+        context_window: 262_144,
+        is_default: false,
+        default_reasoning_effort: "medium",
+        free_tier: false,
+    },
+    CatalogModel {
+        id: "zen7-coder",
+        display_name: "Zen 7 Coder",
+        description: "Hanzo Zen 7 specialist software engineering model (262K context)",
+        context_window: 262_144,
+        is_default: false,
+        default_reasoning_effort: "high",
+        free_tier: false,
+    },
+    CatalogModel {
+        id: "zen7-cyber",
+        display_name: "Zen 7 Cyber",
+        description: "Hanzo Zen 7 security analysis and auditing model (262K context)",
+        context_window: 262_144,
+        is_default: false,
+        default_reasoning_effort: "high",
+        free_tier: false,
+    },
+    CatalogModel {
+        id: "zen7-mini",
+        display_name: "Zen 7 Mini",
+        description: "Hanzo Zen 7 compact fast model (131K context)",
+        context_window: 131_072,
+        is_default: false,
+        default_reasoning_effort: "low",
+        free_tier: true,
+    },
+];
+
+fn normalize_id(model: &str) -> String {
+    let trimmed = model.trim();
+    let without_ctx = match trimmed.find('[') {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    let tail = without_ctx.rsplit('/').next().unwrap_or(without_ctx).trim();
+    tail.to_ascii_lowercase()
+}
+
+/// Look up a catalog model by id (tolerating `hanzo/` prefix and `[1m]` suffix).
+pub fn find(model: &str) -> Option<&'static CatalogModel> {
+    let slug = normalize_id(model);
+    NATIVE_MODELS.iter().find(|m| m.id == slug)
+}
+
+/// Default context window (tokens) for a model id.
+///
+/// - Enso flagship tiers (`enso`, `enso-auto`, `enso-ultra`, `enso-max`, `enso-pro`): `1_000_000`
+/// - `enso-flash`, `zen7`, `zen7-coder`, `zen7-cyber`, and other `zen7-*`: `262_144`
+/// - `zen7-mini` (and `zen7-*-mini`): `131_072`
+/// - Unknown models default to [`crate::DEFAULT_CONTEXT_WINDOW`] (`1_000_000`).
+pub fn context_window_for(model: &str) -> u64 {
+    let slug = normalize_id(model);
+    if let Some(m) = NATIVE_MODELS.iter().find(|m| m.id == slug) {
+        return m.context_window;
+    }
+    if slug.starts_with("zen7") {
+        if slug.contains("mini") {
+            131_072
+        } else {
+            262_144
+        }
+    } else if slug.starts_with("enso-flash") {
+        262_144
+    } else {
+        crate::DEFAULT_CONTEXT_WINDOW
+    }
+}
+
+/// Supported reasoning effort entries formatted for `app-server` `model/list`.
+pub fn supported_reasoning_efforts_json() -> Value {
+    json!([
+        { "reasoningEffort": "none", "description": "Disable extended reasoning" },
+        { "reasoningEffort": "minimal", "description": "Minimal reasoning depth" },
+        { "reasoningEffort": "low", "description": "Fast, lightweight reasoning" },
+        { "reasoningEffort": "medium", "description": "Balanced reasoning depth" },
+        { "reasoningEffort": "high", "description": "Deep reasoning for hard tasks" },
+        { "reasoningEffort": "xhigh", "description": "Extra-high reasoning depth" }
+    ])
+}
+
+/// Render [`NATIVE_MODELS`] into the `V2ModelListResponse` `data` array expected
+/// by `hanzoai/dev` (`effect-codex-app-server`).
+pub fn app_server_model_list() -> Vec<Value> {
+    let efforts = supported_reasoning_efforts_json();
+    NATIVE_MODELS
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "model": m.id,
+                "displayName": m.display_name,
+                "description": m.description,
+                "hidden": false,
+                "isDefault": m.is_default,
+                "defaultReasoningEffort": m.default_reasoning_effort,
+                "supportedReasoningEfforts": efforts,
+                "inputModalities": ["text"],
+                "contextWindow": m.context_window,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zen7_and_enso_models_have_expected_context_windows() {
+        assert_eq!(context_window_for("enso-auto"), 1_000_000);
+        assert_eq!(context_window_for("enso"), 1_000_000);
+        assert_eq!(context_window_for("enso-ultra"), 1_000_000);
+        assert_eq!(context_window_for("enso-flash"), 262_144);
+        assert_eq!(context_window_for("zen7"), 262_144);
+        assert_eq!(context_window_for("zen7-coder"), 262_144);
+        assert_eq!(context_window_for("zen7-cyber"), 262_144);
+        assert_eq!(context_window_for("zen7-mini"), 131_072);
+        assert_eq!(context_window_for("hanzo/zen7-coder"), 262_144);
+        assert_eq!(context_window_for("zen7-coder-35b-a3b"), 262_144);
+    }
+
+    #[test]
+    fn catalog_includes_zen7_family_and_excludes_retired_enso_free() {
+        for required in ["enso-auto", "enso", "zen7", "zen7-coder", "zen7-cyber", "zen7-mini"] {
+            assert!(find(required).is_some(), "missing catalog model `{required}`");
+        }
+        assert!(NATIVE_MODELS.iter().all(|m| !crate::enso::is_hidden_enso_model(m.id)));
+        assert_eq!(NATIVE_MODELS.iter().filter(|m| m.is_default).count(), 1);
+        let list = app_server_model_list();
+        assert_eq!(list.len(), NATIVE_MODELS.len());
+        assert!(list.iter().all(|v| v["model"].is_string() && v["supportedReasoningEfforts"].is_array()));
+    }
+}

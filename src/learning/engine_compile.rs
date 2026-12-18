@@ -665,7 +665,7 @@ pub(crate) fn resolve_resident_model_id(requested: &str, identity: &Value) -> Op
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    if loaded.iter().any(|m| *m == req) {
+    if loaded.contains(&req) {
         return Some(req.to_string());
     }
     let req_norm = req.to_ascii_lowercase().replace("zen-coder", "zen7-coder");

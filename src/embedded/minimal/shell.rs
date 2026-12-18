@@ -57,6 +57,15 @@ pub struct MinimalPolicy {
     /// Optional explicit native ZAP endpoint (`zap://` TCP or `zap+unix://` socket)
     /// for `gen ↔ hanzod` / `gen ↔ Enso` binary transport.
     pub zap_addr: Option<crate::zap::ZapAddr>,
+    /// Omit all model tools (`--no-tools`) for pure text/JSON completions.
+    pub no_tools: bool,
+    /// Optional JSON Schema enforced on the assistant's final response via
+    /// `response_format: { type: "json_schema", ... }` and bounded client validation.
+    pub output_schema: Option<Value>,
+    /// Optional custom HTTP retry backoff schedule (ms); defaults to `HTTP_RETRY_BACKOFFS_MS`.
+    pub retry_backoffs_ms: Option<Vec<u64>>,
+    /// Optional live event sink notified as thread/turn/tool/message events occur.
+    pub event_sink: Option<super::protocol::EventSink>,
 }
 
 impl std::fmt::Debug for MinimalPolicy {
@@ -73,6 +82,8 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("compaction_trigger_bytes", &self.compaction_trigger_bytes)
             .field("force_compact", &self.force_compact)
             .field("offline_fail_closed", &self.offline_fail_closed)
+            .field("no_tools", &self.no_tools)
+            .field("has_output_schema", &self.output_schema.is_some())
             .finish()
     }
 }
@@ -95,6 +106,10 @@ impl Default for MinimalPolicy {
             command_guard: None,
             openai_base_url: None,
             zap_addr: None,
+            no_tools: false,
+            output_schema: None,
+            retry_backoffs_ms: None,
+            event_sink: None,
         }
     }
 }

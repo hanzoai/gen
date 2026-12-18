@@ -226,7 +226,7 @@ pub const HTTP_RETRY_BACKOFFS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
 /// Whether an HTTP status code represents a transient upstream fault that
 /// should be retried with bounded exponential backoff (never 400/401/403/404).
 pub fn is_retryable_http_status(code: u16) -> bool {
-    matches!(code, 429 | 502 | 503 | 504)
+    matches!(code, 429 | 500 | 502 | 503 | 504)
 }
 
 /// Whether a `reqwest` transport error is transient (connection reset, timeout,
@@ -249,26 +249,6 @@ pub(super) async fn send_http_with_retry(
     send_http_with_backoff(http, url, token, org, body_json, &HTTP_RETRY_BACKOFFS_MS).await
 }
 
-pub(super) async fn send_http_with_retry_headers(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    org: Option<&str>,
-    extra_headers: &[(String, String)],
-    body_json: &str,
-) -> Result<(u16, String, Vec<(String, String)>)> {
-    send_http_with_backoff_headers(
-        http,
-        url,
-        token,
-        org,
-        extra_headers,
-        body_json,
-        &HTTP_RETRY_BACKOFFS_MS,
-    )
-    .await
-}
-
 pub(super) async fn send_http_with_backoff(
     http: &reqwest::Client,
     url: &str,
@@ -282,7 +262,7 @@ pub(super) async fn send_http_with_backoff(
     Ok((code, body))
 }
 
-async fn send_http_with_backoff_headers(
+pub(super) async fn send_http_with_backoff_headers(
     http: &reqwest::Client,
     url: &str,
     token: &str,

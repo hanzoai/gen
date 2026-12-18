@@ -25,8 +25,10 @@
 
 pub mod a2ui;
 pub mod agents;
+pub mod app_server;
 pub mod args;
 pub mod backend;
+pub mod catalog;
 mod claude;
 pub mod context;
 pub mod control;
@@ -39,6 +41,7 @@ pub mod enso;
 // must be able to name the value it is setting.
 pub mod event;
 pub mod exe;
+pub mod exec;
 pub mod harbor;
 pub mod harness;
 mod home;
@@ -49,6 +52,7 @@ pub mod learning;
 pub mod ledger;
 pub mod mcp;
 pub mod native;
+mod native_repl;
 pub mod private;
 pub mod proc;
 pub mod reasoning;
@@ -91,7 +95,7 @@ pub(crate) use lifecycle::{finalize, register_session, run_routed_agent};
 pub(crate) use routing::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MODEL, DEFAULT_SMALL_FAST_MODEL};
 use backend::{
     effective_sandbox_mode, reject_minimal_for_external, resolve, resolve_or_install_mcp,
-    BackendKind, Mode, Route, Routing, Spec,
+    BackendKind, Mode, Route, Spec,
 };
 use context::{ResumeRecord, Snapshot};
 use event::{Kind, ProfilePhase, Status, Usage};
@@ -200,10 +204,10 @@ fn cwd_or_friendly(r: std::io::Result<PathBuf>) -> Result<PathBuf> {
 }
 
 
-const REGISTER_WITHIN: Duration = Duration::from_secs(30);
+pub(crate) const REGISTER_WITHIN: Duration = Duration::from_secs(30);
 
 /// The first wait between registration attempts; each next one doubles it.
-const REGISTER_WAIT: Duration = Duration::from_millis(500);
+pub(crate) const REGISTER_WAIT: Duration = Duration::from_millis(500);
 
 
 /// The reader's configured coding agent, for resolving a bare `hanzo`.
@@ -383,18 +387,9 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     opts.profile = Some(harness_profile);
 
     // Fail closed BEFORE launching anything when `--profile minimal` is requested
-    // on an external backend or interactive TUI that cannot guarantee serialized
-    // `model_facing_tool_count == 1`.
-    if harness_profile == HarnessProfile::Minimal {
-        if kind != BackendKind::Dev {
-            reject_minimal_for_external(backend.label(), harness_profile)?;
-        }
-        if mode != Mode::Headless {
-            bail!(
-                "--profile minimal requires a headless task (`gen --profile minimal \"<task>\"`) \
-                 so every serialized model request is verified for model_facing_tool_count == 1"
-            );
-        }
+    // on an external backend that cannot guarantee serialized `model_facing_tool_count == 1`.
+    if harness_profile == HarnessProfile::Minimal && !kind.is_native() {
+        reject_minimal_for_external(backend.label(), harness_profile)?;
     }
 
     // Auto-approve: run the agent's actions without a per-action prompt by default
@@ -489,157 +484,35 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     }
 
     let sandbox_mode = effective_sandbox_mode(approval, None);
-    let native_minimal_route_ok = matches!(
-        routing,
-        Route::Via(Routing::Gateway { .. } | Routing::OpenAI { .. })
-    );
-    let use_native_minimal = match harness_profile {
-        HarnessProfile::Minimal => kind == BackendKind::Dev && mode == Mode::Headless,
-        HarnessProfile::Adaptive => {
-            if matches!(routing, Route::FailClosed) {
-                bail!(
-                    "adaptive harness failed closed: selected provider has no usable credential"
-                );
-            }
-            let adaptive_model = match routing.via() {
-                Some(Routing::Gateway { model, .. }) => model.as_str(),
-                _ => opts.model.as_deref().unwrap_or(DEFAULT_MODEL),
-            };
-            kind == BackendKind::Dev
-                && mode == Mode::Headless
-                && native_minimal_route_ok
-                && HarnessProfile::select_for_model(adaptive_model) == HarnessProfile::Minimal
-        }
-        HarnessProfile::Structured => false,
-    };
 
-    if use_native_minimal {
-        let minimal_snapshot = Snapshot::capture(
-            &root,
-            &cwd,
-            "native-minimal",
-            Some(env!("CARGO_PKG_VERSION").to_string()),
-        );
-        let client = if do_link {
-            Some(
-                SessionClient::new(&api, bearer.as_deref().unwrap())?
-                    .with_org(profile.org.as_deref())
-                    .with_host(host.clone(), &opts.brand),
-            )
-        } else {
-            None
-        };
-        let session_id = if let Some(c) = client.as_ref() {
-            let title = session_title(&opts);
-            let (id, forked_from) = register_session(
-                c,
-                &minimal_snapshot,
-                &title,
-                resume_from.as_deref(),
-                REGISTER_WITHIN,
-                REGISTER_WAIT,
-            )
-            .await?;
-            let _ = c
-                .event(&id, Kind::Status, minimal_snapshot.context_payload(forked_from.as_deref()))
-                .await;
-            if let Some(st) = session_learning.as_ref().and_then(|sl| sl.status.as_ref()) {
-                let _ = c.project_learning_event(&id, st).await;
-            }
-            Some(id)
-        } else {
-            None
-        };
-        let model_id = match routing.via() {
-            Some(Routing::Gateway { model, .. }) => model.clone(),
-            _ => opts.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-        };
-        let policy = embedded::MinimalPolicy {
-            sandbox_mode,
-            approval,
-            ..Default::default()
-        };
-        let cloud_ref = client.as_ref().zip(session_id.as_deref());
-        let turn = embedded::minimal::run_native_minimal_turn(embedded::minimal::MinimalTurnParams {
+    // Native in-process Hanzo Gen is the DEFAULT backend (`BackendKind::Dev`):
+    // both headless tasks and interactive terminal sessions execute directly
+    // in-process with zero external `dev` or `codex` binary lookup.
+    if kind.is_native() {
+        return native_repl::run_native_session(native_repl::NativeRunContext {
+            host,
+            opts: &opts,
+            mode,
             root: &root,
             cwd: &cwd,
-            prompt: opts.task.as_deref().unwrap_or_default(),
-            instructions: session_learning.as_ref().and_then(|sl| sl.context.as_deref()),
-            routing: &routing,
-            model: &model_id,
+            api: &api,
+            profile: &profile,
+            identity: identity.as_ref(),
+            bearer: bearer.as_deref(),
+            who: &who,
+            do_link,
+            resume_handle: resume_handle.as_deref(),
+            resume_from: resume_from.as_deref(),
+            settings: &settings,
+            routing,
             effort,
-            requested_profile: harness_profile,
-            resume_session_id: resume_handle.as_deref(),
-            policy,
-            cloud: cloud_ref,
-            cancel: None,
-            learning: session_learning.as_ref(),
+            harness_profile,
+            approval,
+            sandbox_mode,
+            session_learning: session_learning.as_ref(),
+            learning_engine_hint: learning_engine_hint.as_deref(),
         })
         .await;
-        match turn {
-            Ok(res) => {
-                if let Some(text) = &res.text {
-                    println!("{text}");
-                }
-                let final_status = Status::of(res.ok);
-                if let (Some(c), Some(id)) = (&client, &session_id) {
-                    let outcome = Outcome {
-                        backend_session: res.backend_session_id.clone(),
-                        usage: res.usage.clone(),
-                        tool_calls: res.tool_calls,
-                        saw_error: !res.ok,
-                        final_summary: res.text.clone(),
-                        ..Default::default()
-                    };
-                    finalize(
-                        c,
-                        id,
-                        &outcome,
-                        final_status,
-                        &minimal_snapshot,
-                        &api,
-                        &who,
-                        None,
-                        &root,
-                        res.error.as_deref(),
-                    )
-                    .await;
-                    report_link(id);
-                }
-                if !res.ok {
-                    bail!(
-                        "{}",
-                        res.error
-                            .unwrap_or_else(|| "native-minimal did not complete the task".to_string())
-                    );
-                }
-                if let Some(ref sl) = session_learning {
-                    if let Some(note) = sl.consolidate_on_session_exit(learning_engine_hint.as_deref(), bearer.clone()).await {
-                        eprintln!("{note}");
-                    }
-                }
-                return Ok(());
-            }
-            Err(e) => {
-                if let (Some(c), Some(id)) = (&client, &session_id) {
-                    let why = cut(&format!("{e:#}"), REASON_MAX);
-                    finalize(
-                        c,
-                        id,
-                        &Outcome::default(),
-                        Status::Error,
-                        &minimal_snapshot,
-                        &api,
-                        &who,
-                        None,
-                        &root,
-                        Some(&why),
-                    )
-                    .await;
-                }
-                return Err(e);
-            }
-        }
     }
 
     let profile_status = backend.profile_status(harness_profile, &sandbox_mode);

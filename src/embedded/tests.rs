@@ -2,11 +2,11 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(unix)]
-fn install_mock_tools(root: &Root, dev_body: &str) -> PathBuf {
+fn install_mock_tools(root: &Root, codex_body: &str) -> PathBuf {
     let bin = root.home().join(".local").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     crate::exe::stub(&bin, "hanzo-mcp", "exit 0\n");
-    crate::exe::stub(&bin, "dev", dev_body)
+    crate::exe::stub(&bin, "codex", codex_body)
 }
 
 #[cfg(unix)]
@@ -64,8 +64,10 @@ esac
             ]),
     );
 
-    // Turn 1: fresh session with MCP enabled + effort + custom instructions
+    // Turn 1: fresh opt-in external codex session with MCP enabled + effort + custom instructions
     let mut req1 = EmbeddedTurnRequest::new(root.clone(), ws_dir.path(), "Check the workspace");
+    req1.backend = Some(BackendKind::Codex);
+    req1.profile = HarnessProfile::Structured;
     req1.model = Some("enso-pro".into());
     req1.effort = Some("high".into());
     req1.instructions = Some("Be concise.".into());
@@ -73,7 +75,7 @@ esac
     let res1 = run_embedded_turn(host.clone(), req1).await.unwrap();
     assert!(res1.ok, "{res1:?}");
     assert_eq!(res1.status, "done");
-    assert_eq!(res1.backend, "dev");
+    assert_eq!(res1.backend, "codex");
     assert_eq!(res1.backend_session_id.as_deref(), Some("th_embed_42"));
     assert_eq!(res1.model, "enso-pro");
     assert_eq!(
@@ -98,6 +100,8 @@ esac
     // Turn 2: resume exact `backend_session_id` from Turn 1; `token_fn` rotates dynamically!
     // Also exercise expanded effort level (`xhigh`) across embedded turns.
     let mut req2 = EmbeddedTurnRequest::new(root.clone(), ws_dir.path(), "Now ship phase 2");
+    req2.backend = Some(BackendKind::Codex);
+    req2.profile = HarnessProfile::Structured;
     req2.resume_backend_session = res1.backend_session_id.clone();
     req2.model = Some("enso-pro".into());
     req2.effort = Some("xhigh".into());
@@ -120,7 +124,7 @@ esac
     );
     assert!(logged.contains("mcp_servers.hanzo.env_vars="), "{logged}");
     assert!(
-        logged.contains("model_providers.hanzo.auth.timeout_ms=30000"),
+        logged.contains("model_providers.hanzocode.auth.timeout_ms=30000"),
         "{logged}"
     );
     assert!(logged.contains("model_reasoning_effort=\"high\""), "{logged}");
@@ -154,6 +158,8 @@ exec sleep 30
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
     let mut req = EmbeddedTurnRequest::new(root, ws_dir.path(), "Refactor engine");
+    req.backend = Some(BackendKind::Codex);
+    req.profile = HarnessProfile::Structured;
     req.model = Some("qwen3-coder".into());
     req.cancel = Some(cancel_rx);
 
@@ -218,6 +224,8 @@ async fn embedded_turn_mirrors_to_linked_cloud_session_and_redacts_host_secrets(
     assert!(!format!("{host_val:?}").contains("hk-super-secret"));
 
     let mut req = EmbeddedTurnRequest::new(root, ws_dir.path(), "Audit and mirror");
+    req.backend = Some(BackendKind::Codex);
+    req.profile = HarnessProfile::Structured;
     req.link_session_id = Some("sess_embed_cloud".into());
 
     let res = run_embedded_turn(Arc::new(host_val), req).await.unwrap();
@@ -258,13 +266,15 @@ async fn embedded_turn_stderr_crash_records_closing_error_status_event_and_reaso
         Arc::new(|| Some("TOK_LIVE".into())),
     );
     let mut req = EmbeddedTurnRequest::new(root, ws_dir.path(), "machines");
+    req.backend = Some(BackendKind::Codex);
+    req.profile = HarnessProfile::Structured;
     req.link_session_id = Some("sess_embed_err".into());
 
     let res = run_embedded_turn(Arc::new(host_val), req).await.unwrap();
     assert!(!res.ok);
     assert_eq!(res.status, "error");
     let err = res.error.as_deref().unwrap_or("");
-    assert!(err.contains("dev exited with status 2"), "got: {err}");
+    assert!(err.contains("codex exited with status 2"), "got: {err}");
     assert!(err.contains("MCP server 'hanzo' failed handshake"), "got: {err}");
 
     let status_events: Vec<_> = mock
@@ -281,7 +291,7 @@ async fn embedded_turn_stderr_crash_records_closing_error_status_event_and_reaso
         .as_str()
         .unwrap_or("")
         .to_string();
-    assert!(ev_err.contains("dev exited with status 2"), "got: {ev_err}");
+    assert!(ev_err.contains("codex exited with status 2"), "got: {ev_err}");
     assert!(ev_err.contains("MCP server 'hanzo' failed handshake"), "got: {ev_err}");
 }
 
@@ -308,6 +318,8 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":50,"cached_input_tokens
     let mut ctx = serde_json::Map::new();
     ctx.insert("date".into(), json!("2026-12-05T19:30:00Z"));
     let mut req = EmbeddedTurnRequest::new(root, ws_dir.path(), "");
+    req.backend = Some(BackendKind::Codex);
+    req.profile = HarnessProfile::Structured;
     req.a2ui_action = Some(crate::a2ui::UserAction {
         surface_id: "dinner-booking".into(),
         name: "booking.confirm".into(),
