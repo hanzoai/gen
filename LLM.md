@@ -36,7 +36,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/summary.rs`, `savings.rs`, `ledger.rs` | end-of-session block; prices/tallies/meter rows/number formatting (the console uses them too); MCP tool-call ledger. |
 | `src/private.rs` | THE owner-only atomic file write (`write`, `create`). The CLI writes its credential store and config through it. |
 | `src/theme.rs`, `home.rs`, `tier.rs` | Claude theme + config home per route; model tiers. |
-| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (step ceiling, cost, token, wall, run caps, `Limits` flags, repeat-failure guard), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
+| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (step ceiling, cost, token, wall, run caps, `Limits` flags, repeat-failure guard), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
 | `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`gen rsi`). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
 | `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
 | `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
@@ -172,25 +172,45 @@ What the contract fixes, and the code enforces:
   with a random marker on stdin (`{marker}` in `expectedStdout` is that marker; stdout
   must contain it). The built-in Python graders (`eval/graders/`: `common.py` plus one per
   task) run as `python3 -I .grade/grade.py`: the file unlinks itself, turns off
-  `PR_SET_DUMPABLE`, runs the model's module only in a child (`python3 -I -c`, stdin and
+  `PR_SET_DUMPABLE` (Linux; `PT_DENY_ATTACH` on macOS) and refuses to grade, exit 75, when
+  that fails (`common.py`), runs the model's module only in a child (`python3 -I -c`, stdin and
   stdout on `/dev/null`, a clean environment, the result over a private pipe, never the
   marker), compares values against a reference with per-run random inputs, and the parent
   alone prints `<TOKEN> <marker>`. A module that prints a success line and `os._exit(0)`s
   at import, or shadows a stdlib module, passes nothing. RSI task checkers run the same way.
+  A grader that cannot run is not the model's failure: a first word of `verify_command` the
+  sandbox does not find (`command -v`), or exit 75 from a task with `graderFiles`, is
+  `NotMeasured`; the sample is an `infra_error` (`Verdict.not_measured`, the cause in
+  `error`), never a Fail. Exit 127 or 75 from a model's own command stays a plain fail.
+- **Nothing the model started outlives its turn.** The model shell runs in its own process
+  group, and under bwrap in a new pid namespace (`--unshare-pid`); after every command in a
+  confined mode the group is killed and `reap::sweep` stops anything else carrying the
+  command's tag, a `GEN_COMMAND_OF=<workspace>` variable in its environment (Linux:
+  `/proc/*/environ`; macOS: `KERN_PROCARGS2`, which the kernel hides for Apple's own
+  binaries) or, on macOS, a working directory inside the workspace (`proc_pidinfo`). A
+  process left that cannot be stopped fails the command. Grading sweeps again first
+  (`verdict`), and a process left there is `NotMeasured`. `danger-full-access` is the
+  policy's own choice: the command may leave things running and is swept afterwards. On
+  macOS there are no pid namespaces; a process that clears its environment and leaves the
+  workspace escapes the sweep, and the grader's `PT_DENY_ATTACH` is what remains.
 - **Confinement.** `Sandbox::detect()` is `Kernel` where a trial run works (bwrap with
   unprivileged user namespaces on Linux: `--unshare-all`, read-only `/usr` and the few
   files the loader needs, a private `/tmp`, the workspace the one writable bind, no network;
   `sandbox-exec` on macOS: no network, writes only in the workspace, no reading of data
   under `/Users`, root's home, `$HOME` and the temp dir except the workspace), else
   `Absent`. The environment of every setup and grader command is cleared to `PATH`,
-  `HOME` (the workspace) and `LANG` (`exe::confined`); the model's shell strips every
+  `HOME` (the workspace) and `LANG` (`exe::confined`); on Linux the directories of the
+  host's own `PATH` (a NixOS store path, `/run/current-system/sw/bin`) are bound read-only
+  and put after `/usr/local/bin:/usr/bin:/bin` (`host_tool_dirs`), so `python3` is found
+  where the host keeps it; the model's shell strips every
   credential name instead (`shell::STRIPPED_SHELL_ENV`, including `HANZO_ENGINE_TOKEN`,
   `HANZO_LOCAL_ENGINE_TOKEN`, `ENGINE_GATEWAY_SHARED_SECRET`,
   `HANZO_GATEWAY_SHARED_SECRET`, one list). The receipt carries `confined`; a run against an
   engine (`run_eval`, `EngineExecutor::connect`) is refused on a host with no kernel
   sandbox before the engine is asked, and `trainable` and `engine.verified` need
   `confined`. A mock run on such a host still runs, `confined: false`. The Linux recipe has
-  not run on any host without production load; the macOS profile has.
+  not run on any host without production load (nor `--unshare-pid`, the PATH binds or
+  `prctl`); the macOS profile has.
 - **Sealed and trainable.** A task is sealed unless it says `"sealed": false`; a suite
   read from a file is sealed and runs only against a verified engine (`--engine-url`), and
   a plaintext `--share` of a sealed suite is refused. A sealed task's receipt row says
@@ -228,7 +248,8 @@ What the contract fixes, and the code enforces:
   id or a request id), fewer than 20 paired items and a baseline that passes nothing; those
   arms are unlabelled and out of attribution. Fewer than `MIN_DISCORDANT_PAIRS` (6)
   discordant pairs is `inconclusive`, not a refusal: the McNemar counts, the exact p and a
-  Newcombe (method 10) 95% interval on the paired difference (`delta_pp_lower`,
+  Newcombe (method 10, corrected phi: `B = ad - bc`, `B - n/2` above `n/2`, 0 within `[0, n/2]`; all
+  products in f64, so 12/0/0/12 is about +-7.58 pp and 130k+ pairs do not overflow) 95% interval on the paired difference (`delta_pp_lower`,
   `delta_pp_upper`) are reported, the arm is unlabelled and out of attribution, and its
   efficiency has no `delta_pp_vs_baseline` (an `Option`, `None` when there is no decided
   comparison, never 0.0). A sealed task's `error` in an RSI outcome is concealed as in the
