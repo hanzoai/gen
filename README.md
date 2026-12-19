@@ -132,8 +132,10 @@ MIT
 Set `HANZO_GEN_MAX_TOKENS` to an integer from 1 through 32768 to request a
 combined reasoning and answer limit on native `--no-tools` turns. For example,
 `HANZO_GEN_MAX_TOKENS=32768 gen exec --no-tools --model zen7 --effort max "…"`
-allows up to ten minutes per HTTP request. Leaving it unset preserves the
-provider default and the three-minute HTTP timeout. A larger limit may require
+allows up to ten minutes per HTTP request to a remote endpoint. Local loopback
+HTTP at the full 32768-token budget allows 35 minutes for slower devices.
+Leaving it unset preserves the provider default and the three-minute HTTP
+timeout. A larger limit may require
 more available credit. Providers can enforce additional limits. A response
 that reports a token-limit finish fails the turn before any tool call or JSON
 validation retry.

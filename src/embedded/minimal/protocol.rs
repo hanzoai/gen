@@ -363,6 +363,24 @@ pub(super) fn output_budget(no_tools: bool) -> Result<Option<u32>> {
     Ok(Some(n))
 }
 
+/// Bound slow local generation without extending any upstream network deadline.
+pub(super) fn text_timeout_secs(loopback: bool, budget: Option<u32>) -> u64 {
+    match (loopback, budget) {
+        (_, None) => 180,
+        (true, Some(32768)) => 2100,
+        (_, Some(_)) => 600,
+    }
+}
+
+#[test]
+fn long_local_answers_have_an_independent_deadline() {
+    assert_eq!(text_timeout_secs(false, None), 180);
+    assert_eq!(text_timeout_secs(true, None), 180);
+    assert_eq!(text_timeout_secs(false, Some(32768)), 600);
+    assert_eq!(text_timeout_secs(true, Some(1024)), 600);
+    assert_eq!(text_timeout_secs(true, Some(32768)), 2100);
+}
+
 pub(super) fn with_output_budget(body: String, budget: Option<u32>) -> Result<String> {
     let Some(n) = budget else {
         return Ok(body);

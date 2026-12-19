@@ -322,8 +322,9 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
     }
 
     let budget = protocol::output_budget(params.policy.no_tools)?;
-    let timeout = if budget.is_some() { 600 } else { 180 };
-    let http = build_http_client(endpoint.is_loopback_http(), Duration::from_secs(timeout))?;
+    let local = endpoint.is_loopback_http();
+    let timeout = protocol::text_timeout_secs(local, budget);
+    let http = build_http_client(local, Duration::from_secs(timeout))?;
 
     let mut actions: Vec<EmbeddedAction> = Vec::new();
     let mut messages_out: Vec<String> = Vec::new();
