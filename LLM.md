@@ -35,7 +35,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/summary.rs`, `savings.rs`, `ledger.rs` | end-of-session block; prices/tallies/meter rows/number formatting (the console uses them too); MCP tool-call ledger. |
 | `src/private.rs` | THE owner-only atomic file write (`write`, `create`). The CLI writes its credential store and config through it. |
 | `src/theme.rs`, `home.rs`, `tier.rs` | Claude theme + config home per route; model tiers. |
-| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (step ceiling, cost, wall, repeat-failure guard), `shell.rs` (the one tool), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
+| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (step ceiling, cost, token, wall, run caps, `Limits` flags, repeat-failure guard), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (a command under bwrap with the stripped environment), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
 | `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`gen rsi`). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
 | `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
 | `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
@@ -152,34 +152,73 @@ What the contract fixes, and the code enforces:
 - **Steps and caps.** Default ceiling 100 (`DEFAULT_MAX_STEPS`), never above 1000
   (`HARD_MAX_STEPS`); a suite names its own (`maxSteps` in the manifest, or `--max-steps`):
   Terminal-Bench 4.1 runs at 500 and TB-Science at 1000, set by those suites, not here.
-  Defaults on every turn: `max_cost_usd` 20, wall clock 1800 s, and a loop abort after 5
-  identical failing commands in a row. The cost cap trips only when the route reports a
-  cost; an unknown cost is `None`, never zero, so the step ceiling, the wall clock and the
-  loop abort are what bound a route that reports none.
-- **Sealed and trainable.** A sealed task's receipt row says `sealed` for the title,
-  `exit=<code>` for the summary and `sealed` for the error; a plaintext `--share` of a
-  sealed suite is refused. `trainable` is true only when the run was live, the engine was
-  verified, the suite is built in, and no task is sealed. Receipt `hanzo-gen-eval/v2`
-  carries `engine {verified, checkpointSha256, engineBuild}`; every sample carries
-  `outcome` (`pass`, `fail`, `infra_error`), `requestIds`, `checkpointSha256`,
-  `engineBuild`, `hostContention` and `trainable`; a scored sample has at least one
-  request id. A 404 or a timeout is an `infra_error`, never a failed item; a run with more
+  Defaults on every turn: `max_cost_usd` 20, wall clock 1800 s (ceiling 86400), 2,000,000
+  tokens, and a loop abort after 5 identical failing commands in a row (commands compare
+  after `normalise_command`: whitespace and trailing separators dropped). `gen exec`, the
+  REPL and the app-server raise or lower them with `--max-steps`, `--max-wall-secs`,
+  `--max-cost-usd`, `--max-tokens` or `-c max_steps=...` (`budget::Limits`); a value over
+  its ceiling is refused. The cost cap trips only when the route reports a cost; an
+  unknown cost is `None`, never zero, so the token cap, the step ceiling, the wall clock
+  and the loop abort are what bound a route that reports none. A whole run (`run_eval`,
+  `run_recursive_si`) also has `RunCaps` (default $200, 50M tokens, 6 h; `--run-max-*`):
+  it is checked before each task and charged after, and a run that stops says which cap.
+- **The grader is not the model's.** A manifest task may name `verifierFiles`; the grader
+  (`eval/workspace.rs`) copies the workspace to a fresh directory, restores those files
+  from `setupFiles` (a verifier file with no setup text is refused), and runs the check
+  under the same bwrap with the stripped environment (`confined.rs`), so a task that
+  rewrote its own checker is graded by the pristine one. RSI task checkers run the same
+  way. The stripped shell environment drops every credential name the harness knows,
+  including `HANZO_ENGINE_TOKEN`, `ENGINE_GATEWAY_SHARED_SECRET` and
+  `HANZO_GATEWAY_SHARED_SECRET` (`shell::strip_secrets`, one list).
+- **Sealed and trainable.** A task is sealed unless it says `"sealed": false`; a suite
+  read from a file is sealed and runs only against a verified engine (`--engine-url`), and
+  a plaintext `--share` of a sealed suite is refused. A sealed task's receipt row says
+  `sealed` for the title, `exit=<code>` for the summary and `sealed` for the error.
+  `trainable` is true only when the run was live, the engine was verified, the suite is
+  built in (`core`, `quick`), every task is not sealed, and every sample is scored and
+  uncontended. Receipt `hanzo-gen-eval/v2` carries `engine {verified, checkpointSha256,
+  engineBuild}` (the digest is 64 hex, never all zero); every sample carries `outcome`
+  (`pass`, `fail`, `infra_error`), `requestIds`, `checkpointSha256`, `engineBuild`,
+  `hostContention` and `trainable`; a verified receipt carries the digest on every task; a
+  scored sample has at least one request id. A 404, a timeout or a refusal on any call of
+  a task, not only the first, is an `infra_error`, never a failed item; a run with more than
+  5% of them is refused. A sample taken while the host was contended is `invalidated`: it
+  is out of `passRate` and the Wilson interval, counted in `contended`, and a run with more
   than 5% of them is refused. A receipt through the gateway alias or the mock is allowed
   and is not trainable.
 - **Engine identity.** `--engine-url` plus `--checkpoint-sha256` make a run verify the
   engine (`learning::engine_identity`): the real digests must match, the model must be
-  loaded, and an alias is never substituted. A mismatch refuses before any call.
+  loaded, and an alias is never substituted; `--model` other than the engine's own model
+  is an error. The probe never follows a redirect. `VerifiedEngine::recheck` probes again
+  after every task and at the end; any difference is `Drift` and the run stops, and a
+  response whose `model` differs from the pinned one is refused
+  (`ensure_response_model`).
 - **RSI runs are live.** `gen rsi run` requires `--engine-url`, `--checkpoint-sha256` and
   `--tasks`; each outcome comes from the turn loop on the verified engine and is graded
   by the task's own checker. There is no dry, smoke or mock mode. Only `frozen_baseline`
   has a live executor; the other five arms are refused before any call. A scored outcome
   with no model call (`check_evidence`) is refused, and a test fails if one is produced.
-- **Comparisons.** `stats::compare` refuses a self-paired run, fewer than 20 paired items
-  and a baseline that passes nothing; a refused arm is unlabelled and out of attribution.
-- **The split.** Select and report share no id, no family and no prompt digest. A task
-  names its `family`; a report item in a family with a select item is a numeric twin and
-  the split is refused (`assign` buckets a family, not an item). The autopilot takes
-  held-out items and refuses an overlap before it runs.
+  An outcome carries `tokens`, `engine_build`, `host_contention` and `trainable` (never
+  true for an infra error or an invalidated sample) and no digest of the grader's output;
+  the seal needs a real 64-hex checkpoint and harness hash (the harness is the SHA-256 of
+  the running binary). A task id seen twice is refused. Infra errors and contended samples
+  are counted apart, and more than 5% of either refuses the report.
+- **Comparisons.** `stats::compare` refuses a self-paired run (the two arms share a run
+  id or a request id), fewer than 20 paired items, fewer than `MIN_DISCORDANT_PAIRS` (6)
+  discordant pairs, and a baseline that passes nothing; a refused arm is unlabelled and
+  out of attribution.
+- **The split.** Select and report share no id, no family, no prompt digest and no near
+  duplicate. A prompt is `normalise`d (case folded, whitespace collapsed, digits masked)
+  before it is hashed, and two prompts whose word trigrams overlap at 0.8 or more
+  (Jaccard) are one prompt. A task names its `family`; a report item in a family with a
+  select item is a numeric twin and the split is refused (`assign` buckets a family, not an
+  item). The autopilot recomputes every prompt digest, takes held-out items and refuses an
+  overlap before it runs.
+- **Spec validator.** The mini JSON-Schema validator in both languages knows `type`,
+  `const`, `enum`, `required`, `properties`, `additionalProperties: false`, `items`,
+  `minimum`, `minLength`, `maxLength`, `minItems`, `not`, `allOf`, `if/then/else` and
+  `pattern` of the form `^[class]{n}$` only; any other pattern panics the Rust validator,
+  so a schema cannot ask for a check nothing makes.
 
 ## Rules
 
