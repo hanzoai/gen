@@ -40,6 +40,8 @@ struct ActiveDeltaSlot {
 
 #[derive(Default)]
 struct TypedEngineState {
+    corrupt_after_deactivate: bool,
+    corrupt_next_reply: bool,
     base_model_sha256: String,
     tokenizer_sha256: String,
     active_by_tenant: BTreeMap<(String, String), ActiveDeltaSlot>,
@@ -320,6 +322,7 @@ fn handle_request(
                 .or_else(|| headers.get("x-project-id").map(String::as_str))
                 .unwrap_or("").to_string();
             let mut st = state.lock().unwrap();
+            st.corrupt_next_reply = std::mem::take(&mut st.corrupt_after_deactivate);
             let removed = st.active_by_tenant.remove(&(org_id.clone(), project_id.clone()));
             st.resident_bytes_by_tenant.insert((org_id.clone(), project_id.clone()), 0);
             ("200 OK", vec![], json!({
@@ -338,7 +341,7 @@ fn handle_request(
             let caller_org = headers.get("x-org-id").cloned().unwrap_or_default();
             let caller_project = headers.get("x-project-id").cloned().unwrap_or_default();
 
-            let st = state.lock().unwrap();
+            let mut st = state.lock().unwrap();
             if requested_model.starts_with("org:") && requested_model.contains(":project:") {
                 let owner_match = st.active_by_tenant.values().find(|slot| {
                     slot.delta_sku == requested_model
@@ -356,7 +359,12 @@ fn handle_request(
             }
             if !caller_org.is_empty() && !caller_project.is_empty() {
                 if let Some(slot) = st.active_by_tenant.get(&(caller_org, caller_project)) {
-                    return delta_reply(slot);
+                    let mut reply = delta_reply(slot);
+                    if std::mem::take(&mut st.corrupt_next_reply) {
+                        // Keep the correct answer and corrupt only the serving receipt.
+                        reply.1[0].1 = "ab".repeat(32);
+                    }
+                    return reply;
                 }
             }
             ("200 OK", vec![], json!({
@@ -698,6 +706,24 @@ async fn typed_compressed_delta_activation_isolation_rollback_and_restart() {
         expected_contains: vec!["mtls-cipher=chacha20-poly1305".to_string()],
         forbidden_in_other_projects: vec!["mtls-cipher=chacha20-poly1305".to_string()],
     };
+    engine1.state.lock().unwrap().corrupt_after_deactivate = true;
+    let corrupted = pl_a
+        .eval_with_thresholds(
+            EvalOptions {
+                rev: Some(rev2.rev.clone()),
+                scope: WeightScope::Project,
+                engine_url: Some(engine1.url.clone()),
+                admin_token: Some(TEST_ADMIN_TOKEN.into()),
+                probes: vec![probe1.clone(), probe2.clone()],
+                isolation_namespace: Some(pid_b.clone()),
+            },
+            hanzo_gen::learning::eval_receipt_v2::HostContentionThresholds::functional_mock(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(corrupted.outcome, EvalOutcome::Passed);
+    assert!(corrupted.checks.iter().any(|c| c.name == "rollback_restoration" && !c.passed));
+
     let ev2 = pl_a
         .eval_with_thresholds(
             EvalOptions {

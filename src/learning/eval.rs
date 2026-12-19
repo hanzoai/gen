@@ -634,14 +634,24 @@ impl WeightsManager {
         let kind = record.effective_artifact_kind();
         let expected_delta_sha = record.resolved_delta_sha256().map(String::from);
 
-        let prior_active_rev = identity
+        let prior = identity
             .active_projects
             .iter()
             .find(|p| {
                 p.project_id == record.project_id
                     && p.org_id.as_deref().unwrap_or("local") == org_id
-            })
-            .map(|p| p.revision.clone());
+            });
+        let prior_active_rev = prior.map(|p| p.revision.clone());
+        let prior_sha = prior.and_then(|p| p.delta_sha256.as_deref());
+        if let Some(active) = prior {
+            if let Some(local) = manifest.find_rev(&active.revision) {
+                if local.effective_artifact_kind().has_delta() {
+                    let expected = local.resolved_delta_sha256()
+                        .ok_or_else(|| anyhow::anyhow!("prior project delta digest missing"))?;
+                    anyhow::ensure!(prior_sha == Some(expected), "prior project delta identity mismatch");
+                }
+            }
+        }
 
         // (a1) Pre-activation answers on Project A `(x-org-id, x-project-id)`.
         let mut baseline_hits = 0usize;
@@ -659,6 +669,8 @@ impl WeightsManager {
             if answer_matches_expected(&reply.content, &probe.expected_contains) {
                 baseline_hits += 1;
             }
+            anyhow::ensure!(reply.delta_sha256.as_deref() == prior_sha,
+                "baseline did not serve the declared project delta");
             baseline_answers.push(reply.content);
         }
         let baseline_rate = baseline_hits as f64 / probes.len() as f64;
@@ -770,9 +782,10 @@ impl WeightsManager {
                         &probe.prompt,
                     )
                     .await?;
-                // No prior revision: require the exact deterministic baseline, no served delta.
-                if prior_active_rev.is_none()
-                    && (after.delta_sha256.is_some() || after.content != *base_ans)
+                // A matching answer alone cannot prove a rollback. Check the
+                // served binding even when the previous revision also passed.
+                if after.delta_sha256.as_deref() != prior_sha
+                    || (prior_active_rev.is_none() && after.content != *base_ans)
                 {
                     restored_ok = false;
                     break;
