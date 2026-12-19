@@ -959,7 +959,20 @@ pub(crate) async fn run_with_project_memory(
                 params.policy.compaction_trigger_bytes,
                 run_started.elapsed().as_secs(),
             );
-            let tool_payload = json!({
+            let remaining_steps = params.policy.max_steps.saturating_sub(step);
+            let step_warning = if params.policy.max_steps > 1
+                && remaining_steps > 0
+                && remaining_steps <= 20
+                && remaining_steps <= params.policy.max_steps / 2
+            {
+                Some(format!(
+                    "{remaining_steps} step(s) remaining before step ceiling ({}); wrap up and verify final output",
+                    params.policy.max_steps
+                ))
+            } else {
+                None
+            };
+            let mut tool_payload = json!({
                 "exit_code": exec.exit_code,
                 "timed_out": exec.timed_out,
                 "timeout_secs": effective_timeout.as_secs(),
@@ -968,6 +981,9 @@ pub(crate) async fn run_with_project_memory(
                 "output": exec.output,
                 "meter": meter_line,
             });
+            if let Some(warning) = step_warning {
+                tool_payload["warning"] = json!(warning);
+            }
             store.append_audit(&json!({
                 "kind": "shell-exec",
                 "turn": ctx.turn,
