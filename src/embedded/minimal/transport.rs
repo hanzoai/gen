@@ -15,7 +15,8 @@ use super::shell::MinimalPolicy;
 pub(crate) fn build_http_client(no_proxy: bool, timeout: Duration) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
+        .read_timeout(timeout)
+        .timeout(timeout.saturating_mul(4))
         .user_agent(concat!("hanzo-gen/", env!("CARGO_PKG_VERSION")));
     if no_proxy {
         builder = builder.no_proxy().redirect(reqwest::redirect::Policy::none());
