@@ -222,6 +222,7 @@ impl SessionStore {
 }
 
 /// Exponential backoff schedule for transient HTTP retries (500ms, 1s, 2s, 4s).
+/// Must stay synchronized with `spec/fixtures/retry.json`.
 pub const HTTP_RETRY_BACKOFFS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
 
 /// Whether an HTTP status code represents a transient upstream fault that
@@ -314,8 +315,8 @@ async fn gateway_status_in_success_envelope_uses_existing_retry_budget() {
 }
 
 /// Send an HTTP POST JSON request with up to 4 bounded exponential-backoff
-/// retries (`500ms, 1s, 2s, 4s`) on transient HTTP `429`/`502`/`503`/`504` and
-/// transport errors. Non-retryable client errors (`400`/`401`/`403`/`404`)
+/// retries (`500ms, 1s, 2s, 4s`) on transient HTTP `429`/`500`/`502`/`503`/`504`
+/// and transport errors. Non-retryable client errors (`400`/`401`/`403`/`404`)
 /// return immediately on the first attempt.
 pub(super) async fn send_http_with_retry(
     http: &reqwest::Client,
