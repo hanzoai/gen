@@ -16,7 +16,8 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 |---|---|
 | `src/lib.rs`, `lifecycle.rs`, `routing.rs`, `stream.rs`, `render.rs`, `supervise/` | `run(host, opts)`: resolve route, link the cloud session, equip MCP + kit, launch, stream, supervise, finalize, print the summary. `Options`, `warn`. |
 | `src/a2ui/` | Native Google A2UI 1.0 protocol types (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`), Hanzo catalog (`https://hanzo.ai/a2ui/catalog/v1`), zero-trust validator, `render_ui` agent tool + `gen __a2ui` stdio MCP server, fenced ```` ```a2ui ```` extraction, and incoming `a2ui.action` user actions. |
-| `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process harness driver for `hanzod`, Hanzo Desktop, and Mobile. |
+| `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process driver for `hanzod`, Hanzo Desktop, Mobile, and `hanzo eval` (`minimal/` single-tool `shell` loop: SSE streaming with `read_timeout(180s)`/`timeout(720s)` + truncated-stream retry, `1000`-step default ceiling, Stirrup-aligned `<=20` remaining-step budget warning, per-task & once-per-step mid-task HTTP `401` IAM token refresh, and `hanzo-gen-results` eval dataset collector). |
+| `src/wsp/`, `src/autopilot/`, `src/rsi/` | Native Rust weight-space projection primitives (`wsp`), surgical autopilot + decontam (`autopilot`), and `RecursiveSI v1` runner (`rsi`). |
 | `src/args.rs` | `Args` (the clap flags), `Args::dev(command)` (tool is a flag), `Args::into_options`, `expand` (`--<agent>` → `--backend <agent>`). |
 | `src/host.rs` | `Host` trait, `Account`, `Profile`, `Provider`, `BRAND`, `token(brand)`, `claim` (THE owner/name validator, the CLI's too), and `host::Command` (the standalone host). |
 | `src/root.rs` | `Root`: every path Gen writes under a home, from one value the launcher picks (`Root::user()` / `Root::need()` in a `main`, `Root::at(dir)` in tests). Reads `$HOME` itself: an unset, empty or relative home is no home. |
@@ -147,6 +148,13 @@ built binary. On Windows only Ctrl-C is held.
 - Shape multi-step changes into small, atomic `<type>(<scope>): <summary>` commits
   rather than monolithic dumps, keeping every commit green under `cargo test` and
   `cargo clippy --all-targets -- -D warnings`.
+- Never run 30-minute polling daemons or cron loops for agent coordination or evals:
+  use SSE streaming (`stream: true` on `/v1/chat/completions`, `hanzo team events`,
+  reactive completion) and coordinate across sibling agents via `hanzo team` channels
+  and the private Science Ledger (`hanzo-research` / `hanzo science`).
+- Always name eval outputs **Hanzo Gen results** (`hanzo-gen-results`, `hanzo eval run/results`) —
+  never "freehand" or "harness". Default step ceiling is `1000` across `shell.rs`, `eval/mod.rs`,
+  and built-in eval suites. First-class Harbor adapter lives in `hanzoai/harbor` (`AgentName.HANZO = "hanzo"`).
 
 ## Work
 
