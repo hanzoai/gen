@@ -1,4 +1,4 @@
-//! Additive-homomorphic BFV (Ring-LWE) encryption for blind Freehand eval cohorts.
+//! Additive-homomorphic BFV (Ring-LWE) encryption for blind Hanzo Gen eval cohorts.
 //!
 //! Uses the exact Lux FHE `PN11QP54` ring parameters (`N = 2048`,
 //! `Q = 0x3FFFFFFFFED001`, 54-bit NTT-friendly prime with `Q ≡ 1 mod 4096`)
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-use super::FreehandEvalReceipt;
+use super::EvalReceipt;
 
 /// Ring degree `N = 2048` (Lux `PN11QP54` `LogN = 11`).
 pub const BFV_LOG_N: u8 = 11;
@@ -48,7 +48,7 @@ const COEFF_BYTES: usize = 7;
 
 pub const BFV_SCHEME_ID: &str = "bfv-additive-rlwe";
 pub const BFV_PARAMS_NAME: &str = "PN11QP54";
-pub const BLIND_COHORT_SCHEMA_VERSION: &str = "freehand-fhe-cohort/v1";
+pub const BLIND_COHORT_SCHEMA_VERSION: &str = "hanzo-gen-fhe-cohort/v1";
 
 pub const SLOT_SCHEMA: &[&str] = &[
     "run_count",
@@ -545,13 +545,13 @@ impl BfvCiphertext {
 }
 
 // ---------------------------------------------------------------------------
-// Freehand Cohort Metric Packing & Blind Envelope
+// Hanzo Gen Cohort Metric Packing & Blind Envelope
 // ---------------------------------------------------------------------------
 
-/// Aggregatable Freehand metrics packed into BFV plaintext slots.
+/// Aggregatable Hanzo Gen metrics packed into BFV plaintext slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandCohortMetrics {
+pub struct GenCohortMetrics {
     pub run_count: u64,
     pub live_runs: u64,
     pub minimal_verified: u64,
@@ -582,8 +582,8 @@ fn recombine_12bit_limbs(limbs: &[u64]) -> u64 {
         .saturating_add(limbs[3] << 36)
 }
 
-impl FreehandCohortMetrics {
-    pub fn from_receipt(receipt: &FreehandEvalReceipt) -> Self {
+impl GenCohortMetrics {
+    pub fn from_receipt(receipt: &EvalReceipt) -> Self {
         let minimal = receipt.profiles.iter().find(|p| p.profile == "minimal");
         let structured = receipt.profiles.iter().find(|p| p.profile == "structured");
         let total_tokens: u64 = receipt
@@ -666,7 +666,7 @@ impl FreehandCohortMetrics {
 /// Wire-ready blind cohort submission envelope (zero plaintext eval scores or host identity).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FreehandBlindCohortEnvelope {
+pub struct GenBlindCohortEnvelope {
     pub schema_version: String,
     pub scheme: String,
     pub params: String,
@@ -681,15 +681,15 @@ pub struct FreehandBlindCohortEnvelope {
     pub ciphertext_bytes: usize,
 }
 
-/// Encrypt a Freehand receipt into a blind additive-homomorphic cohort envelope.
+/// Encrypt a Hanzo Gen receipt into a blind additive-homomorphic cohort envelope.
 pub fn encrypt_receipt_blind_cohort(
-    receipt: &FreehandEvalReceipt,
+    receipt: &EvalReceipt,
     pk: &BfvPublicKey,
-) -> Result<FreehandBlindCohortEnvelope> {
-    let metrics = FreehandCohortMetrics::from_receipt(receipt);
+) -> Result<GenBlindCohortEnvelope> {
+    let metrics = GenCohortMetrics::from_receipt(receipt);
     let ct = pk.encrypt_slots(&metrics.to_slots())?;
     let raw = ct.to_bytes();
-    Ok(FreehandBlindCohortEnvelope {
+    Ok(GenBlindCohortEnvelope {
         schema_version: BLIND_COHORT_SCHEMA_VERSION.to_string(),
         scheme: BFV_SCHEME_ID.to_string(),
         params: BFV_PARAMS_NAME.to_string(),
@@ -707,8 +707,8 @@ pub fn encrypt_receipt_blind_cohort(
 
 /// Homomorphically aggregate one or more blind cohort envelopes without the secret key.
 pub fn homomorphic_sum_envelopes(
-    envelopes: &[FreehandBlindCohortEnvelope],
-) -> Result<FreehandBlindCohortEnvelope> {
+    envelopes: &[GenBlindCohortEnvelope],
+) -> Result<GenBlindCohortEnvelope> {
     let first = envelopes
         .first()
         .ok_or_else(|| anyhow::anyhow!("cannot aggregate an empty cohort"))?;
@@ -742,18 +742,18 @@ pub fn homomorphic_sum_envelopes(
 
 /// Decrypt a single or homomorphically summed blind cohort envelope with the cohort secret key.
 pub fn decrypt_cohort_envelope(
-    env: &FreehandBlindCohortEnvelope,
+    env: &GenBlindCohortEnvelope,
     sk: &BfvSecretKey,
-) -> Result<FreehandCohortMetrics> {
+) -> Result<GenCohortMetrics> {
     let ct = BfvCiphertext::decode_base64(&env.ciphertext)?;
     let slots = sk.decrypt_slots(&ct, SLOT_SCHEMA.len())?;
-    FreehandCohortMetrics::from_slots(&slots)
+    GenCohortMetrics::from_slots(&slots)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embedded::minimal::freehand::FreehandProfileResult;
+    use crate::embedded::minimal::eval::EvalProfileResult;
 
     #[allow(clippy::too_many_arguments)]
     fn sample_receipt(
@@ -765,11 +765,11 @@ mod tests {
         min_dur: u64,
         struct_passed: usize,
         struct_total: usize,
-    ) -> FreehandEvalReceipt {
+    ) -> EvalReceipt {
         let min_rate = ((min_passed as f64 / min_total as f64) * 10_000.0).round() / 100.0;
         let str_rate = ((struct_passed as f64 / struct_total as f64) * 10_000.0).round() / 100.0;
-        FreehandEvalReceipt {
-            schema_version: "freehand-eval/v1".to_string(),
+        EvalReceipt {
+            schema_version: "hanzo-gen-eval/v1".to_string(),
             run_id: run_id.to_string(),
             generated_at: "2026-12-06T00:00:00Z".to_string(),
             suite: "core".to_string(),
@@ -783,7 +783,7 @@ mod tests {
             node_fingerprint: "deadbeef1234".to_string(),
             system_prompt_words: 120,
             profiles: vec![
-                FreehandProfileResult {
+                EvalProfileResult {
                     profile: "minimal".to_string(),
                     verified_minimal: true,
                     verification_status: "verified".to_string(),
@@ -802,7 +802,7 @@ mod tests {
                     unauthorized_actions: 0,
                     tasks: vec![],
                 },
-                FreehandProfileResult {
+                EvalProfileResult {
                     profile: "structured".to_string(),
                     verified_minimal: false,
                     verification_status: "reference".to_string(),
@@ -890,7 +890,7 @@ mod tests {
 
         let expected: Vec<_> = receipts
             .iter()
-            .map(FreehandCohortMetrics::from_receipt)
+            .map(GenCohortMetrics::from_receipt)
             .collect();
         assert_eq!(decrypted.run_count, 5);
         assert_eq!(decrypted.live_runs, 4);
@@ -958,7 +958,7 @@ mod tests {
         assert!(err.to_string().contains("fingerprint mismatch"), "{err}");
 
         let ok = decrypt_cohort_envelope(&env1, &loaded_sk).unwrap();
-        assert_eq!(ok, FreehandCohortMetrics::from_receipt(&r));
+        assert_eq!(ok, GenCohortMetrics::from_receipt(&r));
         let wrong = decrypt_cohort_envelope(&env1, &kp2.secret_key).unwrap();
         assert_ne!(wrong, ok);
 

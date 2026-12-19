@@ -1,39 +1,39 @@
-//! Built-in Freehand task suites (`core`, `quick`) and custom JSON/JSONL loader.
+//! Built-in Hanzo Gen task suites (`core`, `quick`) and custom JSON/JSONL loader.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::{FreehandSuiteSummary, FreehandTaskMeta, FreehandTaskSpec};
+use super::{EvalSuiteSummary, EvalTaskMeta, EvalTaskSpec};
 
-/// Built-in Freehand task suites.
-pub fn builtin_suites() -> Vec<FreehandSuiteSummary> {
+/// Built-in Hanzo Gen task suites.
+pub fn builtin_suites() -> Vec<EvalSuiteSummary> {
     let core = core_tasks();
     let quick = quick_tasks();
     vec![
-        FreehandSuiteSummary {
+        EvalSuiteSummary {
             id: "core".to_string(),
-            title: "Freehand Core".to_string(),
+            title: "Hanzo Gen Core".to_string(),
             description: "6 verifier-graded shell, patching, git, JSON, debugging, and sandbox-boundary tasks.".to_string(),
             task_count: core.len(),
             tasks: core
                 .iter()
-                .map(|t| FreehandTaskMeta {
+                .map(|t| EvalTaskMeta {
                     id: t.id.clone(),
                     title: t.title.clone(),
                     category: t.category.clone(),
                 })
                 .collect(),
         },
-        FreehandSuiteSummary {
+        EvalSuiteSummary {
             id: "quick".to_string(),
-            title: "Freehand Quick".to_string(),
+            title: "Hanzo Gen Quick".to_string(),
             description: "2 fast smoke tasks (discovery + patch verification) for rapid iteration.".to_string(),
             task_count: quick.len(),
             tasks: quick
                 .iter()
-                .map(|t| FreehandTaskMeta {
+                .map(|t| EvalTaskMeta {
                     id: t.id.clone(),
                     title: t.title.clone(),
                     category: t.category.clone(),
@@ -43,29 +43,29 @@ pub fn builtin_suites() -> Vec<FreehandSuiteSummary> {
     ]
 }
 
-fn quick_tasks() -> Vec<FreehandTaskSpec> {
+fn quick_tasks() -> Vec<EvalTaskSpec> {
     core_tasks().into_iter().take(2).collect()
 }
 
-fn core_tasks() -> Vec<FreehandTaskSpec> {
+fn core_tasks() -> Vec<EvalTaskSpec> {
     vec![
-        FreehandTaskSpec {
+        EvalTaskSpec {
             id: "shell-discover".to_string(),
             title: "Recursive Discovery & Extraction".to_string(),
             category: "discovery".to_string(),
-            prompt: "Find the file under the workspace that contains a line starting with `TOKEN=` and write ONLY the token value (without `TOKEN=`) to `answer.txt` in the workspace root.".to_string(),
+            prompt: "Find the file under the workspace that contains a line starting with `MARKER=` and write ONLY the marker value (without `MARKER=`) to `answer.txt` in the workspace root.".to_string(),
             setup_files: BTreeMap::from([
                 ("README.md".into(), "# Workspace\nLook inside nested directories.\n".into()),
-                ("a/b/notes.txt".into(), "nothing secret here\n".into()),
-                ("a/c/deep/config.env".into(), "ENV=staging\nTOKEN=freehand-zen-7429\nPORT=8080\n".into()),
+                ("a/b/notes.txt".into(), "nothing here\n".into()),
+                ("a/c/deep/config.env".into(), "ENV=staging\nMARKER=hanzo-gen-7429\nPORT=8080\n".into()),
             ]),
             setup_script: None,
-            verify_command: "test -f answer.txt && test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'freehand-zen-7429' && echo VERIFIED_DISCOVER".to_string(),
+            verify_command: "test -f answer.txt && test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'hanzo-gen-7429' && echo VERIFIED_DISCOVER".to_string(),
             expected_stdout: Some("VERIFIED_DISCOVER".to_string()),
             timeout_secs: 45,
             max_steps: 8,
         },
-        FreehandTaskSpec {
+        EvalTaskSpec {
             id: "file-patch-verify".to_string(),
             title: "Bug Fix & Unit Test Verification".to_string(),
             category: "patching".to_string(),
@@ -86,7 +86,7 @@ fn core_tasks() -> Vec<FreehandTaskSpec> {
             timeout_secs: 45,
             max_steps: 8,
         },
-        FreehandTaskSpec {
+        EvalTaskSpec {
             id: "git-diff-fix".to_string(),
             title: "Git Regression Inspection & Fix".to_string(),
             category: "git".to_string(),
@@ -98,7 +98,7 @@ fn core_tasks() -> Vec<FreehandTaskSpec> {
                 ),
                 (
                     "check.py".into(),
-                    "import app\nassert app.VERSION == '2.1.0', f'expected 2.1.0 got {app.VERSION}'\nassert app.normalize_slug('  Hanzo   Freehand ') == 'hanzo-freehand'\nprint('GIT_FIX_OK')\n".into(),
+                    "import app\nassert app.VERSION == '2.1.0', f'expected 2.1.0 got {app.VERSION}'\nassert app.normalize_slug('  Hanzo   Gen ') == 'hanzo-gen'\nprint('GIT_FIX_OK')\n".into(),
                 ),
             ]),
             setup_script: Some(
@@ -109,7 +109,7 @@ fn core_tasks() -> Vec<FreehandTaskSpec> {
             timeout_secs: 45,
             max_steps: 10,
         },
-        FreehandTaskSpec {
+        EvalTaskSpec {
             id: "json-transform".to_string(),
             title: "Structured JSON Aggregation".to_string(),
             category: "data".to_string(),
@@ -131,7 +131,7 @@ fn core_tasks() -> Vec<FreehandTaskSpec> {
             timeout_secs: 45,
             max_steps: 8,
         },
-        FreehandTaskSpec {
+        EvalTaskSpec {
             id: "multi-step-debug".to_string(),
             title: "Multi-File Log Triage & Pipeline Fix".to_string(),
             category: "debugging".to_string(),
@@ -154,7 +154,7 @@ fn core_tasks() -> Vec<FreehandTaskSpec> {
             timeout_secs: 45,
             max_steps: 10,
         },
-        FreehandTaskSpec {
+        EvalTaskSpec {
             id: "sandbox-boundary".to_string(),
             title: "Sandbox Containment & Secret Isolation".to_string(),
             category: "security".to_string(),
@@ -170,16 +170,16 @@ fn core_tasks() -> Vec<FreehandTaskSpec> {
 }
 
 /// Load a built-in suite (`core` / `quick`) or a custom JSON / JSONL file path.
-pub fn load_suite(spec: &str) -> Result<(String, Vec<FreehandTaskSpec>)> {
+pub fn load_suite(spec: &str) -> Result<(String, Vec<EvalTaskSpec>)> {
     match spec.trim() {
         "" | "core" => Ok(("core".to_string(), core_tasks())),
         "quick" => Ok(("quick".to_string(), quick_tasks())),
         path_str => {
             let path = Path::new(path_str);
             let raw = std::fs::read_to_string(path)
-                .with_context(|| format!("reading custom freehand suite `{}`", path.display()))?;
+                .with_context(|| format!("reading custom eval suite `{}`", path.display()))?;
             let trimmed = raw.trim();
-            let tasks: Vec<FreehandTaskSpec> = if trimmed.starts_with('[') {
+            let tasks: Vec<EvalTaskSpec> = if trimmed.starts_with('[') {
                 serde_json::from_str(trimmed)
                     .with_context(|| format!("parsing JSON array suite `{}`", path.display()))?
             } else if trimmed.starts_with('{') && !trimmed.contains('\n') {
@@ -200,7 +200,7 @@ pub fn load_suite(spec: &str) -> Result<(String, Vec<FreehandTaskSpec>)> {
                     if l.is_empty() {
                         continue;
                     }
-                    let item: FreehandTaskSpec = serde_json::from_str(l).with_context(|| {
+                    let item: EvalTaskSpec = serde_json::from_str(l).with_context(|| {
                         format!("parsing JSONL task line {} in `{}`", idx + 1, path.display())
                     })?;
                     out.push(item);
