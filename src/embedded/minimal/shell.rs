@@ -25,7 +25,7 @@ pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Default maximum model/tool iterations per turn.
-pub const DEFAULT_MAX_STEPS: u32 = 32;
+pub const DEFAULT_MAX_STEPS: u32 = 100;
 
 /// Default working-context byte threshold triggering automatic compaction.
 pub const DEFAULT_COMPACTION_TRIGGER_BYTES: usize = 200 * 1024;
