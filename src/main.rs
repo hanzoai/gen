@@ -52,6 +52,18 @@ async fn main() -> Result<()> {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::learning::cli::run_argv(&argv[2..], &cwd).await;
     }
+    if argv.get(1).map(String::as_str) == Some("wsp") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::wsp::cli::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("autopilot") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::autopilot::cli::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("rsi") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::rsi::cli::run_argv(&argv[2..], &cwd).await;
+    }
     if argv.get(1).map(String::as_str) == Some("exec") {
         let root = hanzo_gen::Root::need()?;
         let host = Arc::new(hanzo_gen::host::Command::found().await);
