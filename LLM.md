@@ -37,7 +37,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/private.rs` | THE owner-only atomic file write (`write`, `create`). The CLI writes its credential store and config through it. |
 | `src/theme.rs`, `home.rs`, `tier.rs` | Claude theme + config home per route; model tiers. |
 | `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (step ceiling, cost, token, wall, run caps, `Limits` flags, repeat-failure guard), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
-| `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`gen rsi`). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
+| `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`hanzo rsi`; the `gen` binary is the same code). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
 | `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
 | `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
 | `src/testmock.rs`, `tests/filesize.rs`, `tests/signals.rs` | `#[cfg(test)]` hand-rolled cloud over TCP; `<= 1,000`-line file size gate; signal relay integration suite. |
@@ -234,7 +234,7 @@ What the contract fixes, and the code enforces:
   after every task and at the end; any difference is `Drift` and the run stops, and a
   response whose `model` differs from the pinned one is refused
   (`ensure_response_model`).
-- **RSI runs are live.** `gen rsi run` requires `--engine-url`, `--checkpoint-sha256` and
+- **RSI runs are live.** `hanzo rsi run` requires `--engine-url`, `--checkpoint-sha256` and
   `--tasks`; each outcome comes from the turn loop on the verified engine and is graded
   by the task's own checker. There is no dry, smoke or mock mode. Only `frozen_baseline`
   has a live executor; the other five arms are refused before any call. A scored outcome

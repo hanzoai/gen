@@ -111,7 +111,7 @@ pub fn matrix_schema() -> Value {
 
 pub async fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
     let mut full = Vec::with_capacity(argv.len() + 1);
-    full.push("gen rsi".to_string());
+    full.push("hanzo rsi".to_string());
     full.extend_from_slice(argv);
     let cli = match RsiCli::try_parse_from(full) {
         Ok(cli) => cli,

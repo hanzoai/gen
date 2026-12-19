@@ -60,19 +60,26 @@ pub fn is_eval_subcommand(arg: &str) -> bool {
     )
 }
 
-fn print_help() {
-    println!(
-        "\
+const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
-  hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]"
-    );
+  hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
+
+A measured run names the engine and its checkpoint: --engine-url is the engine's own URL, never a
+gateway alias, and --checkpoint-sha256 is the SHA-256 of the base model it must serve. The two go
+together; the run refuses on a mismatch and stops if the engine changes. A task of a suite read
+from a file is sealed unless it says \"sealed\": false, and a sealed suite runs only that way. The
+cloud route and --mock are not trainable. Limits: --max-steps (default 100, at most 1000) bounds a
+task; --run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
+
+fn print_help() {
+    println!("{HELP}");
 }
 
 fn run_eval_fhe_keygen(args: &[String]) -> Result<()> {
@@ -831,6 +838,14 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_help_says_what_a_measured_run_needs_and_what_bounds_it() {
+        for flag in ["--engine-url", "--checkpoint-sha256", "--max-steps", "--run-max-cost-usd", "--run-max-tokens", "--run-max-wall-secs"] {
+            assert!(HELP.contains(flag), "the eval help leaves out {flag}");
+        }
+        assert!(HELP.contains("The two go\ntogether"), "the help must say the engine and its checkpoint go together");
     }
 
     #[tokio::test]

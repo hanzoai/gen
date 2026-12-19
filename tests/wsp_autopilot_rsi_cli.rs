@@ -16,6 +16,7 @@ fn wsp_cli_help_schema_and_diagnose_json() {
         .args(["wsp", "--help"])
         .output()
         .expect("run gen wsp --help");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: hanzo wsp"), "the usage names the command a user types");
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);
     assert!(help_text.contains("inspect"));
@@ -48,6 +49,7 @@ fn autopilot_cli_help_schema_and_cache_key_json() {
         .args(["autopilot", "--help"])
         .output()
         .expect("run gen autopilot --help");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: hanzo autopilot"), "the usage names the command a user types");
     assert!(help.status.success());
 
     let schema_out = Command::new(gen_bin())
@@ -94,6 +96,7 @@ fn rsi_cli_help_matrix_run_verify_seal_and_rejects_docker() {
         .args(["rsi", "--help"])
         .output()
         .expect("run gen rsi --help");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: hanzo rsi"), "the usage names the command a user types");
     assert!(help.status.success());
 
     let matrix_out = Command::new(gen_bin())
