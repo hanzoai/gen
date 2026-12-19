@@ -184,13 +184,11 @@ pub fn structured_reference_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "file_read",
-                "description": "Read a file or line range from the workspace.",
+                "description": "Read a workspace file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "start_line": { "type": "integer" },
-                        "end_line": { "type": "integer" }
+                        "path": { "type": "string" }
                     },
                     "required": ["path"]
                 }
@@ -200,7 +198,7 @@ pub fn structured_reference_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "file_edit",
-                "description": "Apply a targeted search-and-replace patch to a workspace file.",
+                "description": "Replace the first exact old_text match. Empty old_text writes the whole file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -220,96 +218,9 @@ pub fn structured_reference_tools_schema() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "pattern": { "type": "string" },
-                        "path": { "type": "string" },
-                        "glob": { "type": "string" }
+                        "pattern": { "type": "string" }
                     },
                     "required": ["pattern"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "plan_update",
-                "description": "Record or update structured step plans for the session.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "steps": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "title": { "type": "string" },
-                                    "status": { "type": "string" }
-                                },
-                                "required": ["title", "status"]
-                            }
-                        }
-                    },
-                    "required": ["steps"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "browser_navigate",
-                "description": "Drive a headless browser session for web inspection.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "url": { "type": "string" },
-                        "action": { "type": "string" }
-                    },
-                    "required": ["url"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "parallel_spawn",
-                "description": "Spawn parallel sub-agents across tasks.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "tasks": { "type": "array", "items": { "type": "string" } }
-                    },
-                    "required": ["tasks"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "render_ui",
-                "description": "Emit an interactive A2UI 1.0 surface.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "surfaceId": { "type": "string" },
-                        "root": { "type": "string" },
-                        "components": { "type": "array", "items": { "type": "object" } }
-                    },
-                    "required": ["surfaceId", "root", "components"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "mcp_call",
-                "description": "Invoke an attached MCP server tool.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "server": { "type": "string" },
-                        "tool": { "type": "string" },
-                        "arguments": { "type": "object" }
-                    },
-                    "required": ["server", "tool"]
                 }
             }
         }

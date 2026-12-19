@@ -2,6 +2,20 @@ use super::*;
 use crate::event::{project_learning_payload, Kind, Mapped};
 use serde_json::json;
 
+#[tokio::test]
+async fn source_path_breaks_signature_ties_but_never_outranks_corrections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = ProjectLearning::init(tmp.path(), true).unwrap();
+    std::fs::write(tmp.path().join("billing.rs"), "pub fn quote() {}").unwrap();
+    std::fs::write(tmp.path().join("other.rs"), "pub fn billing_quote() {}").unwrap();
+    project.ingest_repo(IngestOptions { compile: false, ..Default::default() }).await.unwrap();
+    let top = || project.memory().recall_for_task(None, 1, Some("billing quote")).unwrap().unwrap();
+    assert!(top().contains("billing.rs"));
+    project.memory().record_fact(project.policy(), WeightScope::Project,
+        SignalProvenance::UserCorrection, "Respect the reviewed override", vec![], None).unwrap();
+    assert!(top().contains("reviewed override"));
+}
+
 #[test]
 fn policy_defaults_are_fail_closed_and_round_trip_toml() {
     let default_cfg = ProjectConfig::default();

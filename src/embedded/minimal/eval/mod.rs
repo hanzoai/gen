@@ -332,7 +332,7 @@ fn new_run_id() -> String {
 }
 
 /// Prepare a fresh isolated workspace directory for one task.
-fn prepare_workspace(task: &EvalTaskSpec) -> Result<tempfile::TempDir> {
+async fn prepare_workspace(task: &EvalTaskSpec) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir().context("creating eval task workspace")?;
     for (rel, content) in &task.setup_files {
         let target = dir.path().join(rel);
@@ -342,20 +342,20 @@ fn prepare_workspace(task: &EvalTaskSpec) -> Result<tempfile::TempDir> {
         std::fs::write(&target, content)?;
     }
     if let Some(script) = &task.setup_script {
-        let status = run_shell_command(dir.path(), script, Duration::from_secs(30))?;
+        let status = run_shell_command(dir.path(), script, Duration::from_secs(30)).await?;
         if status.0 != 0 {
             bail!(
                 "setup_script failed for task `{}` (exit {}): {}",
                 task.id,
                 status.0,
-                status.1.trim()
+                format!("{}{}", status.1, status.2).trim()
             );
         }
     }
     Ok(dir)
 }
 
-fn run_shell_command(cwd: &Path, script: &str, timeout: Duration) -> Result<(i32, String)> {
+async fn run_shell_command(cwd: &Path, script: &str, timeout: Duration) -> Result<(i32, String, String)> {
     let mut cmd = if cfg!(windows) {
         let shell = crate::exe::find("powershell").unwrap_or_else(|| "powershell".into());
         let mut c = crate::exe::command(shell);
@@ -368,28 +368,53 @@ fn run_shell_command(cwd: &Path, script: &str, timeout: Duration) -> Result<(i32
         c
     };
     cmd.current_dir(cwd);
-    let _ = timeout;
-    let out = cmd.output().with_context(|| format!("running shell command in {}", cwd.display()))?;
-    let code = out.status.code().unwrap_or(-1);
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    if !out.stderr.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let mut cmd = tokio::process::Command::from(cmd);
+    cmd.kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().context("starting eval command")?;
+    #[cfg(unix)]
+    let pid = child.id();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    const LIMIT: u64 = 1 << 20;
+    let result = tokio::time::timeout(timeout, async {
+        let mut stdout = stdout.take(LIMIT + 1);
+        let mut stderr = stderr.take(LIMIT + 1);
+        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), child.wait())
+    }).await;
+    let code = match result {
+        Ok(result) => result?.2.code().unwrap_or(-1),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                // SAFETY: this command starts in its own process group.
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+            }
+            let _ = child.kill().await;
+            return Ok((124, String::new(), "command timed out".into()));
         }
-        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    };
+    if out.len() > LIMIT as usize || err.len() > LIMIT as usize {
+        return Ok((125, String::new(), "command output limit exceeded".into()));
     }
-    Ok((code, combined))
+    Ok((code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
 }
 
-fn grade_workspace(ws: &Path, task: &EvalTaskSpec) -> Result<(bool, i32, String)> {
-    let (code, output) =
-        run_shell_command(ws, &task.verify_command, Duration::from_secs(task.timeout_secs))?;
+async fn grade_workspace(ws: &Path, task: &EvalTaskSpec) -> Result<(bool, i32, String)> {
+    let (code, output, stderr) =
+        run_shell_command(ws, &task.verify_command, Duration::from_secs(task.timeout_secs)).await?;
     let trimmed = output.trim();
     let stdout_ok = match &task.expected_stdout {
         Some(expected) => trimmed.contains(expected),
         None => true,
     };
     let passed = code == 0 && stdout_ok;
+    let trimmed = if trimmed.is_empty() { stderr.trim() } else { trimmed };
     let summary = if trimmed.is_empty() {
         format!("exit={code}")
     } else {
@@ -406,7 +431,7 @@ async fn run_task_minimal(
     model: &str,
     max_steps_override: Option<u32>,
 ) -> Result<EvalTaskResult> {
-    let ws = prepare_workspace(task)?;
+    let ws = prepare_workspace(task).await?;
     let root_dir = tempfile::tempdir()?;
     let policy = MinimalPolicy {
         max_steps: max_steps_override.unwrap_or(task.max_steps),
@@ -438,7 +463,7 @@ async fn run_task_minimal(
     .await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task)?;
+    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task).await?;
 
     match turn_res {
         Ok(res) => Ok(EvalTaskResult {
@@ -494,7 +519,7 @@ async fn run_task_structured(
     model: &str,
     max_steps_override: Option<u32>,
 ) -> Result<EvalTaskResult> {
-    let ws = prepare_workspace(task)?;
+    let ws = prepare_workspace(task).await?;
     let root_dir = tempfile::tempdir()?;
     let root = Root::at(root_dir.path());
     let store = SessionStore::open(&root, &format!("struct_{}", task.id))?;
@@ -518,7 +543,7 @@ async fn run_task_structured(
     let mut messages = vec![
         json!({
             "role": "system",
-            "content": "Runtime: Hanzo structured reference harness. Complete the user task inside the workspace using the provided structured tools (file_read, file_edit, grep_search, plan_update, shell), verify your solution, and reply concisely when done.",
+            "content": "Runtime: Hanzo structured reference harness. Complete the user task inside the workspace using the provided structured tools (file_read, file_edit, grep_search, shell), verify your solution, and reply concisely when done.",
         }),
         json!({
             "role": "user",
@@ -574,6 +599,7 @@ async fn run_task_structured(
             run_error = Some("missing choices[0].message".to_string());
             break;
         };
+        let msg = super::calls::normalize(msg.clone(), step);
         let tool_calls = msg
             .get("tool_calls")
             .and_then(Value::as_array)
@@ -593,12 +619,16 @@ async fn run_task_structured(
         for (idx, tc) in tool_calls.iter().enumerate() {
             let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
             let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-            let raw_args = tc
-                .pointer("/function/arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
             tool_calls_total += 1;
+            let args = match super::calls::arguments(tc) {
+                Ok(args) => args,
+                Err(error) => {
+                    messages.push(json!({
+                        "role": "tool", "tool_call_id": call_id, "content": error,
+                    }));
+                    continue;
+                }
+            };
 
             let tool_out = match name {
                 "shell" => {
@@ -612,7 +642,7 @@ async fn run_task_structured(
                                 workspace: ws.path(),
                                 workdir: &workdir,
                                 command,
-                                timeout: Duration::from_secs(policy.default_command_timeout_secs),
+                                timeout: super::shell::clamp_timeout(args["timeout_secs"].as_u64(), &policy),
                                 policy: &policy,
                                 spill_path: &spill,
                                 history_file: Some(&store.working_context_path),
@@ -680,12 +710,12 @@ async fn run_task_structured(
                 "grep_search" => {
                     let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
                     let cmd = format!("grep -rn -- {} . 2>/dev/null | head -n 50", shell_quote(pat));
-                    match run_shell_command(ws.path(), &cmd, Duration::from_secs(15)) {
-                        Ok((_, out)) if !out.trim().is_empty() => out,
+                    match run_shell_command(ws.path(), &cmd, Duration::from_secs(15)).await {
+                        Ok((0, out, _)) if !out.trim().is_empty() => out,
+                        Ok((code, _, err)) if code != 0 => format!("grep failed ({code}): {err}"),
                         _ => "(no matches)".to_string(),
                     }
                 }
-                "plan_update" => "plan updated".to_string(),
                 other => format!("tool `{other}` is unavailable in local workspace eval; use file_read, file_edit, grep_search, or shell"),
             };
 
@@ -698,7 +728,7 @@ async fn run_task_structured(
     }
 
     let duration_ms = started.elapsed().as_millis() as u64;
-    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task)?;
+    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task).await?;
 
     Ok(EvalTaskResult {
         task_id: task.id.clone(),
@@ -718,6 +748,40 @@ async fn run_task_structured(
         verified_minimal: false,
         error: run_error,
     })
+}
+
+#[cfg(all(test, unix))]
+mod verifier_tests {
+    use super::*;
+
+    #[test]
+    fn advertised_tools_have_workspace_handlers() {
+        let tools = structured_reference_tools_schema();
+        let names: Vec<_> = tools.as_array().unwrap().iter()
+            .map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["shell", "file_read", "file_edit", "grep_search"]);
+    }
+
+    #[tokio::test]
+    async fn stderr_cannot_supply_success_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut task: EvalTaskSpec = serde_json::from_value(json!({
+            "id":"probe", "title":"probe", "category":"test", "prompt":"probe",
+            "verifyCommand":"echo PASS >&2", "expectedStdout":"PASS"
+        })).unwrap();
+        assert!(!grade_workspace(dir.path(), &task).await.unwrap().0);
+        task.verify_command = "echo PASS".into();
+        assert!(grade_workspace(dir.path(), &task).await.unwrap().0);
+    }
+
+    #[tokio::test]
+    async fn timeout_discards_partial_success_and_allows_next_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = run_shell_command(dir.path(), "echo PASS; sleep 5", Duration::from_millis(100)).await.unwrap();
+        assert_eq!(result.0, 124);
+        assert!(result.1.is_empty());
+        assert_eq!(run_shell_command(dir.path(), "echo next", Duration::from_secs(2)).await.unwrap().1.trim(), "next");
+    }
 }
 
 fn resolve_safe_file(ws: &Path, rel: &str) -> Result<PathBuf> {
