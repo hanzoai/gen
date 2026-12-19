@@ -380,6 +380,7 @@ pub(crate) async fn run_with_project_memory(
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let mut attach_stream_options = true;
     let mut step: u32 = 0;
+    let mut last_auth_refresh_step: Option<u32> = None;
     let mut msg_seq: u32 = 0;
     let run_started = std::time::Instant::now();
     let cancel_rx = params.cancel;
@@ -564,6 +565,22 @@ pub(crate) async fn run_with_project_memory(
         };
 
         if !(200..300).contains(&status_code) {
+            if status_code == 401
+                && !endpoint.is_loopback_http()
+                && endpoint.provider.starts_with("hanzo-")
+                && last_auth_refresh_step != Some(step)
+            {
+                last_auth_refresh_step = Some(step);
+                let host = crate::host::Command::found().await;
+                if let Ok(Some(acct)) =
+                    crate::host::Host::account(&host, crate::host::BRAND).await
+                {
+                    if !acct.token.trim().is_empty() && acct.token != endpoint.token {
+                        endpoint.token = acct.token;
+                        continue;
+                    }
+                }
+            }
             if use_sse_stream
                 && attach_stream_options
                 && status_code == 400
@@ -959,7 +976,20 @@ pub(crate) async fn run_with_project_memory(
                 params.policy.compaction_trigger_bytes,
                 run_started.elapsed().as_secs(),
             );
-            let tool_payload = json!({
+            let remaining_steps = params.policy.max_steps.saturating_sub(step);
+            let step_warning = if params.policy.max_steps > 1
+                && remaining_steps > 0
+                && remaining_steps <= 20
+                && remaining_steps <= params.policy.max_steps / 2
+            {
+                Some(format!(
+                    "{remaining_steps} step(s) remaining before step ceiling ({}); wrap up and verify final output",
+                    params.policy.max_steps
+                ))
+            } else {
+                None
+            };
+            let mut tool_payload = json!({
                 "exit_code": exec.exit_code,
                 "timed_out": exec.timed_out,
                 "timeout_secs": effective_timeout.as_secs(),
@@ -968,6 +998,9 @@ pub(crate) async fn run_with_project_memory(
                 "output": exec.output,
                 "meter": meter_line,
             });
+            if let Some(warning) = step_warning {
+                tool_payload["warning"] = json!(warning);
+            }
             store.append_audit(&json!({
                 "kind": "shell-exec",
                 "turn": ctx.turn,

@@ -277,9 +277,9 @@ pub fn is_retryable_malformed_json_body(code: u16, body: &str) -> bool {
 }
 
 /// Whether a `reqwest` transport error is transient (connection reset, timeout,
-/// broken body, or transient connect/request failure).
+/// broken/decoded body, or transient connect/request failure).
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
+    err.is_timeout() || err.is_connect() || err.is_body() || err.is_decode() || err.is_request()
 }
 
 #[tokio::test]
@@ -368,6 +368,7 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
     let mut tool_calls: BTreeMap<usize, ToolCallAcc> = BTreeMap::new();
     let mut usage: Option<Value> = None;
     let mut chunks_seen = 0usize;
+    let mut saw_done = false;
 
     for raw_line in sse.lines() {
         let line = raw_line.trim_end_matches('\r').trim();
@@ -382,6 +383,7 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
             continue;
         }
         if data == "[DONE]" {
+            saw_done = true;
             break;
         }
         let chunk: Value =
@@ -473,6 +475,9 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
 
     if chunks_seen == 0 {
         bail!("empty SSE chat completion stream (0 data chunks)");
+    }
+    if !saw_done && finish_reason.is_none() {
+        bail!("truncated SSE chat completion stream (missing finish_reason and [DONE])");
     }
 
     let mut message = serde_json::Map::new();
@@ -630,7 +635,7 @@ pub(super) async fn send_http_with_backoff_headers(
                         }
                         return Ok((code, text, resp_headers));
                     }
-                    Err(err) if is_retryable_transport_error(&err) && attempt < backoffs_ms.len() => {
+                    Err(_) if attempt < backoffs_ms.len() => {
                         tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]))
                             .await;
                         attempt += 1;
@@ -819,6 +824,63 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["choices"][0]["message"]["content"], "hi");
+        srv.abort();
+    }
+
+    #[test]
+    fn reassemble_sse_rejects_truncated_stream_without_done_or_finish_reason() {
+        let partial = "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n\n";
+        let err = reassemble_sse_chat_completion(partial)
+            .expect_err("truncated SSE stream should trigger retry");
+        assert!(err.to_string().contains("truncated SSE"));
+    }
+
+    #[tokio::test]
+    async fn send_http_retries_truncated_sse_stream_until_complete() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let sse = if n == 0 {
+                    "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":null}]}\n\n"
+                } else {
+                    "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let (code, text, _) = send_http_with_backoff_headers(
+            &client,
+            &url,
+            "tok",
+            None,
+            &[],
+            "{\"model\":\"zen7\",\"stream\":true}",
+            &[1, 1],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], "recovered");
         srv.abort();
     }
 }
