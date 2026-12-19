@@ -541,8 +541,13 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             )?;
         }
 
-        let resp_json: Value =
-            serde_json::from_str(&resp_text).context("decoding chat completions response JSON")?;
+        let resp_json: Value = serde_json::from_str(&resp_text).with_context(|| {
+            format!(
+                "decoding chat completions response JSON (status={status_code}, len={}, preview={:?})",
+                resp_text.len(),
+                crate::stream::cut(resp_text.trim(), 160)
+            )
+        })?;
         served_model = extract_served_model(&resp_headers, &resp_json, params.model);
         acc_usage.served_model = Some(served_model.clone());
         if let Some(u) = resp_json.get("usage") {
