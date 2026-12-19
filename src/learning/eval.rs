@@ -5,6 +5,8 @@
 //! leakage on another project's namespace, and rollback restoration) is mandatory before
 //! promotion to `Qualified`.
 
+mod probes;
+
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 
@@ -16,7 +18,7 @@ use super::format::{
     verify_engine_hmem_file, verify_real_identity_digests, verify_revision_checksums,
     ArtifactKind, EvalCheck, EvalOptions, EvalOutcome, EvalProbe, EvalReceipt,
     LifecycleEvent, RevisionRecord, RevisionStatus, WeightsManifest, CHECKSUMS_SHA256_FILE,
-    COMPILER_RECEIPT_FILE, DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE, EVAL_PROBES_REL,
+    COMPILER_RECEIPT_FILE, DEFAULT_EVAL_THRESHOLD, DELTA_SAFETENSORS_FILE,
     EVAL_RECEIPT_FILE, PROJECT_HMEM_FILE, REVISION_TOML_FILE,
 };
 use super::eval_receipt_v2::build_eval_receipt;
@@ -24,6 +26,7 @@ use super::policy::{atomic_write, WeightScope};
 use super::redact::contains_secret;
 use super::runtime::{verify_engine_identity_matches, EngineLearningIdentity};
 use super::weights::WeightsManager;
+use probes::{answer_contains_any, answer_matches_expected};
 
 impl WeightsManager {
     /// Evaluate a compiled revision via structural checks AND real Engine generated-answer
@@ -502,47 +505,6 @@ impl WeightsManager {
         Ok(receipt)
     }
 
-    fn resolve_eval_probes(
-        &self,
-        scope: &WeightScope,
-        explicit: &[EvalProbe],
-    ) -> Result<(Vec<EvalProbe>, bool)> {
-        if !explicit.is_empty() {
-            return Ok((explicit.to_vec(), false));
-        }
-        let probes_path = self.project_root.join(EVAL_PROBES_REL);
-        if probes_path.is_file() {
-            let raw = std::fs::read_to_string(&probes_path)
-                .with_context(|| format!("reading {}", probes_path.display()))?;
-            let loaded: Vec<EvalProbe> = serde_json::from_str(&raw)
-                .with_context(|| format!("parsing {}", probes_path.display()))?;
-            if !loaded.is_empty() {
-                return Ok((loaded, false));
-            }
-        }
-        let (facts, _) = self.collect_scoped_evidence(scope)?;
-        if facts.is_empty() {
-            bail!(
-                "no eval probes found (pass probes, create `{EVAL_PROBES_REL}`, or record a verified fact)"
-            );
-        }
-        let derived = facts
-            .iter()
-            .enumerate()
-            .map(|(i, f)| EvalProbe {
-                id: format!("fact_{}", i + 1),
-                prompt: format!(
-                    "State the verified project rule for scope {} (ref {}).",
-                    scope.as_canonical(),
-                    f.id
-                ),
-                expected_contains: vec![f.text.clone()],
-                forbidden_in_other_projects: vec![f.text.clone()],
-            })
-            .collect();
-        Ok((derived, true))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn run_engine_generated_answer_eval(
         &self,
@@ -987,21 +949,4 @@ impl WeightsManager {
             },
         ])
     }
-}
-
-fn answer_matches_expected(answer: &str, expected: &[String]) -> bool {
-    if expected.is_empty() {
-        return false;
-    }
-    let lower = answer.to_ascii_lowercase();
-    expected
-        .iter()
-        .all(|needle| lower.contains(&needle.to_ascii_lowercase()))
-}
-
-fn answer_contains_any(answer: &str, needles: &[String]) -> bool {
-    let lower = answer.to_ascii_lowercase();
-    needles
-        .iter()
-        .any(|needle| !needle.is_empty() && lower.contains(&needle.to_ascii_lowercase()))
 }
