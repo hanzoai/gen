@@ -35,6 +35,10 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/summary.rs`, `savings.rs`, `ledger.rs` | end-of-session block; prices/tallies/meter rows/number formatting (the console uses them too); MCP tool-call ledger. |
 | `src/private.rs` | THE owner-only atomic file write (`write`, `create`). The CLI writes its credential store and config through it. |
 | `src/theme.rs`, `home.rs`, `tier.rs` | Claude theme + config home per route; model tiers. |
+| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (step ceiling, cost, wall, repeat-failure guard), `shell.rs` (the one tool), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
+| `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`gen rsi`). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
+| `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
+| `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
 | `src/testmock.rs`, `tests/filesize.rs`, `tests/signals.rs` | `#[cfg(test)]` hand-rolled cloud over TCP; `<= 1,000`-line file size gate; signal relay integration suite. |
 
 ## The Host
@@ -125,6 +129,57 @@ was started ignoring (`nohup`) stays ignored. Dropping the relay once the child 
 reaped puts each signal back as Gen started with it, so one that comes while the
 session closes out ends Gen at once. `tests/signals.rs` holds all of it against the
 built binary. On Windows only Ctrl-C is held.
+
+## The harness contract
+
+`spec/` is the one description of the harness that Rust and Python share: `schema/*.json`
+(eval task, eval receipt, RSI outcome, RSI seal) and `fixtures/*.json` (golden vectors for
+stats, step and run caps, retry and SSE, manifests and grading, sealed receipts and sample
+provenance, the select/report split, RSI seals and analysis, the autopilot cache key and
+decontamination, the checkpoint pin). `src/spec_tests/` runs every fixture through the Rust
+code (in-crate, because it reaches crate-private items). hanzoai/python-sdk `pkg/hanzo-gen`
+vendors a copy under `hanzo_gen/spec/` and passes the same fixtures; the `hanzo` CLI is the
+only user surface, Python is a sketch.
+
+`spec/DIGEST` is SHA-256 over `"<sha256>  <path>\n"` for every file under `spec/` but
+`DIGEST`, sorted by path. Changing a fixture or schema: change the Rust, change the
+fixture, write the new digest, copy `spec/` to python-sdk `pkg/hanzo-gen/hanzo_gen/spec/`
+(`spec/ORIGIN` there names this commit and is outside the digest), set `PINNED_DIGEST` in
+`hanzo_gen/spec.py` (`spec.digest(Path("spec"))` prints it), and make both suites pass.
+
+What the contract fixes, and the code enforces:
+
+- **Steps and caps.** Default ceiling 100 (`DEFAULT_MAX_STEPS`), never above 1000
+  (`HARD_MAX_STEPS`); a suite names its own (`maxSteps` in the manifest, or `--max-steps`):
+  Terminal-Bench 4.1 runs at 500 and TB-Science at 1000, set by those suites, not here.
+  Defaults on every turn: `max_cost_usd` 20, wall clock 1800 s, and a loop abort after 5
+  identical failing commands in a row. The cost cap trips only when the route reports a
+  cost; an unknown cost is `None`, never zero, so the step ceiling, the wall clock and the
+  loop abort are what bound a route that reports none.
+- **Sealed and trainable.** A sealed task's receipt row says `sealed` for the title,
+  `exit=<code>` for the summary and `sealed` for the error; a plaintext `--share` of a
+  sealed suite is refused. `trainable` is true only when the run was live, the engine was
+  verified, the suite is built in, and no task is sealed. Receipt `hanzo-gen-eval/v2`
+  carries `engine {verified, checkpointSha256, engineBuild}`; every sample carries
+  `outcome` (`pass`, `fail`, `infra_error`), `requestIds`, `checkpointSha256`,
+  `engineBuild`, `hostContention` and `trainable`; a scored sample has at least one
+  request id. A 404 or a timeout is an `infra_error`, never a failed item; a run with more
+  than 5% of them is refused. A receipt through the gateway alias or the mock is allowed
+  and is not trainable.
+- **Engine identity.** `--engine-url` plus `--checkpoint-sha256` make a run verify the
+  engine (`learning::engine_identity`): the real digests must match, the model must be
+  loaded, and an alias is never substituted. A mismatch refuses before any call.
+- **RSI runs are live.** `gen rsi run` requires `--engine-url`, `--checkpoint-sha256` and
+  `--tasks`; each outcome comes from the turn loop on the verified engine and is graded
+  by the task's own checker. There is no dry, smoke or mock mode. Only `frozen_baseline`
+  has a live executor; the other five arms are refused before any call. A scored outcome
+  with no model call (`check_evidence`) is refused, and a test fails if one is produced.
+- **Comparisons.** `stats::compare` refuses a self-paired run, fewer than 20 paired items
+  and a baseline that passes nothing; a refused arm is unlabelled and out of attribution.
+- **The split.** Select and report share no id, no family and no prompt digest. A task
+  names its `family`; a report item in a family with a select item is a numeric twin and
+  the split is refused (`assign` buckets a family, not an item). The autopilot takes
+  held-out items and refuses an overlap before it runs.
 
 ## Rules
 
