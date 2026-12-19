@@ -79,6 +79,8 @@ Working Context & Audit: the active session history is exposed at `$GEN_HISTORY_
 
 Meter: each tool result appends `[meter] turn=N in=X out=Y ctx=P% elapsed=Zs` reporting turn, tokens, context utilization, and elapsed wall time.
 
+Efficiency: batch inspection, edits, and test verification into concise compound shell commands to minimize turns.
+
 Boundaries: workspace containment, sandbox mode, credential stripping, approvals, timeout ceiling, and execution budgets are enforced externally by the runtime.";
 
 /// Build the serialized OpenAI-compatible Chat Completions request body for
