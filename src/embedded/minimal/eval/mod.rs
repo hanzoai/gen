@@ -86,7 +86,7 @@ fn default_task_timeout_secs() -> u64 {
 }
 
 fn default_task_max_steps() -> u32 {
-    100
+    1000
 }
 
 /// Summary descriptor for a suite (returned by `hanzo eval suites --json`).
