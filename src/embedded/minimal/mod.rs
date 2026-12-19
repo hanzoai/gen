@@ -25,7 +25,7 @@ use crate::backend::{Approval, Route};
 use crate::contract::{
     HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus, PLATFORM_SHELL_TOOL_NAME,
 };
-use crate::event::{harness_profile_payload, Kind, ProfilePhase, Usage};
+use crate::event::{Kind, ProfilePhase, Usage};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::session::SessionClient;
@@ -34,8 +34,9 @@ use crate::zap;
 
 use super::{EmbeddedAction, EmbeddedTurnResult};
 
-pub mod cli;
+mod audit;
 mod calls;
+pub mod cli;
 pub mod eval;
 pub mod protocol;
 pub(crate) mod shell;
@@ -56,7 +57,8 @@ pub use shell::{
 };
 pub use store::{format_live_meter, SessionStore, WorkingContext};
 pub(super) use transport::build_http_client;
-use transport::{resolve_endpoint, InferenceTransport, ResolvedEndpoint};
+use audit::{emit_profile_event, record_policy_denial};
+use transport::{resolve_endpoint, InferenceTransport};
 
 /// Maximum automatic compactions per turn on provider context-overflow errors.
 const MAX_OVERFLOW_COMPACTIONS: u32 = 3;
@@ -155,73 +157,6 @@ fn new_session_id() -> String {
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("min_{hex}")
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn emit_profile_event(
-    phase: ProfilePhase,
-    status: &HarnessProfileStatus,
-    session_id: &str,
-    endpoint: &ResolvedEndpoint,
-    store: &SessionStore,
-    cloud: Option<(&SessionClient, &str)>,
-    profile_events: &mut Vec<Value>,
-) {
-    let payload = harness_profile_payload(phase, status);
-    profile_events.push(payload.clone());
-    let _ = store.append_audit(&json!({
-        "kind": "harness-profile",
-        "phase": phase.as_str(),
-        "transport": if endpoint.zap_client().is_some() { "zap" } else { "http" },
-        "status": status,
-    }));
-    if let Some((client, sid)) = cloud {
-        let _ = client.harness_profile_event(sid, phase, status).await;
-    } else if let Some(zap_client) = endpoint.zap_client() {
-        let _ = zap_client
-            .send_harness_profile_event(
-                session_id,
-                &endpoint.token,
-                endpoint.org.as_deref(),
-                phase,
-                status,
-            )
-            .await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_policy_denial(
-    store: &SessionStore,
-    ctx: &mut WorkingContext,
-    actions: &mut Vec<EmbeddedAction>,
-    policy_violations: &mut u64,
-    step: u32,
-    call_id: &str,
-    tool_name: &str,
-    summary: &str,
-    denial: String,
-) -> Result<()> {
-    *policy_violations += 1;
-    store.append_audit(&json!({
-        "kind": "policy-violation",
-        "turn": ctx.turn,
-        "step": step,
-        "tool": tool_name,
-        "reason": denial,
-    }))?;
-    ctx.messages.push(json!({
-        "role": "tool",
-        "tool_call_id": call_id,
-        "content": denial,
-    }));
-    actions.push(EmbeddedAction {
-        kind: "tool_call".to_string(),
-        name: tool_name.to_string(),
-        summary: summary.to_string(),
-        failed: true,
-    });
-    Ok(())
 }
 
 /// Execute one turn in the verified Native Minimal Execution Engine.
