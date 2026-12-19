@@ -18,7 +18,7 @@ pub(crate) fn build_http_client(no_proxy: bool, timeout: Duration) -> Result<req
         .timeout(timeout)
         .user_agent(concat!("hanzo-gen/", env!("CARGO_PKG_VERSION")));
     if no_proxy {
-        builder = builder.no_proxy();
+        builder = builder.no_proxy().redirect(reqwest::redirect::Policy::none());
     }
     let mut ca_paths: Vec<std::path::PathBuf> = Vec::new();
     if let Some(ca) = crate::root::Root::user_pki_ca() {

@@ -363,6 +363,39 @@ async fn exec_json_emits_thread_events_served_model_no_tools_and_output_schema()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_project_recall_reaches_only_opted_in_local_requests() {
+    use hanzo_gen::learning::{IngestOptions, ProjectLearning};
+    let ws = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("lib.rs"), "pub fn shipment_gate_791(n: usize) -> usize { n }").unwrap();
+    let pl = ProjectLearning::init(ws.path(), true).unwrap();
+    pl.ingest_repo(IngestOptions { compile: false, ..Default::default() }).await.unwrap();
+    let server = MockLlmServer::start((0..2).map(|_| MockReply::ok(json!({
+        "model":"zen7","choices":[{"message":{"role":"assistant","content":"done"}}]
+    }))).collect()).await;
+    let invoke = |api: &str, recall: bool| {
+        let mut cmd = base_gen_cmd(home.path(), ws.path());
+        cmd.env("HANZO_API_KEY","test-only").args(["exec","--json","-m","zen7","-c",
+            &format!("model_providers.local.base_url=\"{api}\""),"-c","model_provider=\"local\""]);
+        if recall { cmd.arg("--project-memory"); }
+        cmd.arg("Locate shipment gate").stdin(Stdio::null()).output().unwrap()
+    };
+    for flag in [false,true] {
+        let out = invoke(&server.base_url, flag);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
+    assert!(!requests[0].to_string().contains("shipment_gate_791"));
+    assert!(requests[1]["messages"][1]["content"].as_str().unwrap().contains("shipment_gate_791"));
+    let denied = invoke("https://example.invalid", true);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stdout).contains("loopback"), "{}", String::from_utf8_lossy(&denied.stdout));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_json_reads_x_hanzo_served_and_emits_preflight_json_errors() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();

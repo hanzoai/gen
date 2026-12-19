@@ -407,7 +407,7 @@ impl MemoryStore {
         self.recall_for_task(agent_role, max_items, None)
     }
 
-    pub(super) fn recall_for_task(
+    pub(crate) fn recall_for_task(
         &self,
         agent_role: Option<&str>,
         max_items: usize,

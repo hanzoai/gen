@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::backend::{effective_sandbox_mode, Approval, BackendKind};
 use crate::contract::HarnessProfile;
 use crate::embedded::minimal::{
-    load_output_schema, run_native_minimal_turn, EventSink, MinimalPolicy, MinimalTurnParams,
+    load_output_schema, run_with_project_memory, EventSink, MinimalPolicy, MinimalTurnParams,
     NativeTurnEvent,
 };
 use crate::host::{self, Host};
@@ -35,6 +35,7 @@ use crate::settings::Settings;
 pub struct ExecArgs {
     pub json: bool,
     pub no_tools: bool,
+    pub project_memory: bool,
     pub output_schema: Option<PathBuf>,
     pub model: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -135,6 +136,7 @@ USAGE:
 OPTIONS:
       --json                         Emit canonical ThreadEvent JSONL on stdout
       --output-schema <FILE>         Enforce JSON Schema on the final response
+      --project-memory               Recall indexed facts for a fresh local Engine turn
       --no-tools                     Omit all tools for pure text/JSON calls
   -m, --model <MODEL>                Model id (e.g. enso-auto, zen7, zen7-coder)
   -C, --cwd <DIR>                    Working directory for this run
@@ -186,6 +188,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                 return Ok(None);
             }
             "--json" => out.json = true,
+            "--project-memory" => out.project_memory = true,
             "--no-tools" => out.no_tools = true,
             "--ask" | "--safe" => out.ask = true,
             "--no-sandbox" | "--runc" | "--bare" | "--dangerously-bypass-approvals-and-sandbox" => {
@@ -507,7 +510,7 @@ pub async fn run_exec(
         ..Default::default()
     };
 
-    let res = run_native_minimal_turn(MinimalTurnParams {
+    let res = run_with_project_memory(MinimalTurnParams {
         root: &root,
         cwd: &cwd,
         prompt: &prompt,
@@ -521,7 +524,7 @@ pub async fn run_exec(
         cloud: None,
         cancel: None,
         learning: None,
-    })
+    }, args.project_memory)
     .await?;
 
     if !args.json {
