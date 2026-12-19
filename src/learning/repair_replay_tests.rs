@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn one_edit_localization() {
     use crate::learning::SessionLearning;
-    use std::process::Command;
+    use crate::exe::{command, find};
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -64,7 +64,7 @@ fn one_edit_localization() {
     }
     std::fs::write(root.join("suite.rs"), suite).unwrap();
     let exe = root.join(format!("checks{}", std::env::consts::EXE_SUFFIX));
-    let compiled = Command::new("rustc")
+    let compiled = command(find("rustc").expect("rustc on an absolute PATH entry"))
         .current_dir(root)
         .args(["--test", "suite.rs", "-o"])
         .arg(&exe)
@@ -75,7 +75,7 @@ fn one_edit_localization() {
         "{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let result = Command::new(exe).arg("--test-threads=1").output().unwrap();
+    let result = command(exe).arg("--test-threads=1").output().unwrap();
     let report = String::from_utf8_lossy(&result.stdout);
     let passed = report
         .lines()
