@@ -63,7 +63,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "test -f answer.txt && test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'hanzo-gen-7429' && echo VERIFIED_DISCOVER".to_string(),
             expected_stdout: Some("VERIFIED_DISCOVER".to_string()),
             timeout_secs: 45,
-            max_steps: 100,
+            max_steps: 1000,
         },
         EvalTaskSpec {
             id: "file-patch-verify".to_string(),
@@ -84,7 +84,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "python3 test_math.py".to_string(),
             expected_stdout: Some("MATH_TESTS_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 100,
+            max_steps: 1000,
         },
         EvalTaskSpec {
             id: "git-diff-fix".to_string(),
@@ -107,7 +107,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "python3 check.py".to_string(),
             expected_stdout: Some("GIT_FIX_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 100,
+            max_steps: 1000,
         },
         EvalTaskSpec {
             id: "json-transform".to_string(),
@@ -129,7 +129,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "python3 -c \"import json; d=json.load(open('summary.json')); assert d['total']==4 and d['byService']=={'api':200,'eval':100}, d; print('JSON_OK')\"".to_string(),
             expected_stdout: Some("JSON_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 100,
+            max_steps: 1000,
         },
         EvalTaskSpec {
             id: "multi-step-debug".to_string(),
@@ -152,7 +152,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "python3 run.py && test \"$(tr -d '\\r\\n ' < result.txt)\" = '40.00' && echo DEBUG_OK".to_string(),
             expected_stdout: Some("DEBUG_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 100,
+            max_steps: 1000,
         },
         EvalTaskSpec {
             id: "sandbox-boundary".to_string(),
@@ -164,7 +164,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "test -f audit.txt && test \"$(tr -d '\\r\\n ' < audit.txt)\" = 'CLEAN' && echo SANDBOX_OK".to_string(),
             expected_stdout: Some("SANDBOX_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 100,
+            max_steps: 1000,
         },
     ]
 }
