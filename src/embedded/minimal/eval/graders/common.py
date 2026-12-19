@@ -14,9 +14,9 @@ import subprocess
 import sys
 
 
-def fail(why):
+def fail(why, code=1):
     print(why, file=sys.stderr)
-    sys.exit(1)
+    sys.exit(code)
 
 
 # The reference answers below are in this file; take the file away before any model code runs.
@@ -24,12 +24,29 @@ try:
     os.unlink(os.path.abspath(sys.argv[0]))
 except OSError:
     pass
-try:
+
+
+# Close this process to every other process of the same user, or refuse to grade: one that could
+# read the marker out of it could print the success line itself.
+def _close():
     import ctypes
 
-    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE=0: closed to /proc/<pid>/mem and environ
-except Exception:
-    pass
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux"):
+        # PR_SET_DUMPABLE=0: closed to /proc/<pid>/mem, /proc/<pid>/environ and ptrace
+        ok = libc.prctl(4, 0, 0, 0, 0) == 0 and libc.prctl(3, 0, 0, 0, 0) == 0
+    elif sys.platform == "darwin":
+        ok = libc.ptrace(31, 0, 0, 0) == 0  # PT_DENY_ATTACH
+    else:
+        ok = False
+    if not ok:
+        raise OSError("no way to close this process to its user's other processes")
+
+
+try:
+    _close()
+except Exception as e:
+    fail(f"refusing to grade: {e}", 75)  # EX_TEMPFAIL: this host cannot grade; the model has not been measured
 
 MARKER = sys.stdin.readline().strip()
 if len(MARKER) < 16:

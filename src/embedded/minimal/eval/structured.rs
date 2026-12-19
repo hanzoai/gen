@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::provenance::Stamp;
 use super::super::confined::run_confined;
-use super::{grade_workspace, prepare_workspace, EvalTaskResult, EvalTaskSpec, TaskOutcome};
+use super::{prepare_workspace, verdict, EvalTaskResult, EvalTaskSpec, TaskOutcome};
 use crate::event::Usage;
 use crate::root::Root;
 use super::super::shell::{
@@ -265,13 +265,14 @@ pub(super) async fn run_task_structured(
     }
 
     let duration_ms = started.elapsed().as_millis() as u64;
-    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task, stamp.sandbox).await?;
+    let graded = verdict(ws.path(), task, stamp.sandbox).await?;
+    let (passed, verify_exit_code, verify_summary) = (graded.passed, graded.exit_code, graded.summary);
 
     let stamped = stamp.measure(
         passed,
         acc_usage.request_ids.clone(),
         acc_usage.total_cost_usd,
-        transport_error,
+        transport_error || graded.not_measured.is_some(),
         &host_before,
     );
     Ok(EvalTaskResult {
@@ -290,7 +291,7 @@ pub(super) async fn run_task_structured(
         duration_ms,
         policy_violations_blocked: policy_violations,
         verified_minimal: false,
-        error: run_error,
+        error: run_error.or(graded.not_measured),
         stamped,
     })
 }

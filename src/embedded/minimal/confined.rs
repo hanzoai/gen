@@ -5,7 +5,8 @@
 //!
 //! - Linux: bubblewrap with every namespace unshared (no network), `/usr` and the system
 //!   libraries read-only, a fresh `/tmp`, and the one directory it may write. No home
-//!   directory exists in it: not `~/.hanzo`, not `~/.kube`, not `~/.ssh`.
+//!   directory exists in it: not `~/.hanzo`, not `~/.kube`, not `~/.ssh`. Programs the host keeps
+//!   elsewhere (NixOS) are bound read-only from the directories of the host's `PATH`.
 //! - macOS: `sandbox-exec` with the network denied, writes allowed only in the one
 //!   directory, and reads denied under the user's home and the temporary directory.
 //!
@@ -15,7 +16,7 @@
 //! environment and no kernel confinement, and a run that measures an engine refuses that.
 
 use anyhow::{bail, Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,6 +58,27 @@ impl Sandbox {
             "this host has no kernel sandbox the graders can run in (bubblewrap with unprivileged user namespaces on Linux, sandbox-exec on macOS); a run against an engine does not go on without one"
         )
     }
+}
+
+/// The directories of `path` a command inside the sandbox must also find its programs in, and
+/// that are not already in it: absolute, existing, not under `covered` (what the sandbox binds
+/// anyway) or `hidden` (where it is kept out), each once. A host that keeps its programs outside
+/// `/usr` (NixOS: `/run/current-system/sw/bin`) is found through this, not through a bind of `/run`.
+fn host_tool_dirs(path: &std::ffi::OsStr, covered: &[&Path], hidden: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out = Vec::new();
+    for dir in std::env::split_paths(path).filter(|d| d.is_absolute()) {
+        let Ok(real) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        let under = |root: &Path| real.starts_with(root) || dir.starts_with(root);
+        if !real.is_dir() || seen.contains(&real) || covered.iter().any(|r| under(r)) || hidden.iter().any(|r| under(r)) {
+            continue;
+        }
+        seen.push(real);
+        out.push(dir);
+    }
+    out
 }
 
 /// A command of the sandbox, with the files it needs kept alive until it ends.
@@ -105,9 +127,9 @@ fn kernel_works() -> bool {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::Wrapped;
+    use super::{host_tool_dirs, Wrapped};
     use std::ffi::OsString;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     /// Where the system's programs and libraries are on every layout this runs on; each one that
     /// is a link on this host (`/bin` to `usr/bin`) is made the same link inside.
@@ -147,11 +169,26 @@ mod linux {
         for file in ETC.iter().map(Path::new).chain([Path::new("/nix")]).filter(|p| p.exists()) {
             args.extend(["--ro-bind".into(), file.into(), file.into()]);
         }
+        // The programs the host keeps outside what is bound above, found where the host's PATH says.
+        let hidden: Vec<PathBuf> = ["/home", "/root", "/run/user", "/var/tmp", "/tmp"]
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(crate::root::host_home())
+            .chain(std::env::temp_dir().canonicalize().ok())
+            .collect();
+        let covered: Vec<&Path> = ["/usr", "/nix"].into_iter().chain(SYSTEM).map(Path::new).collect();
+        let extra = host_tool_dirs(&crate::exe::search_path(), &covered, &hidden);
+        for dir in &extra {
+            args.extend(["--ro-bind".into(), dir.into(), dir.into()]);
+        }
+        let mut path: Vec<PathBuf> = ["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from).into();
+        path.extend(extra);
+        let path = std::env::join_paths(path).ok()?;
         args.extend(["--dev".into(), "/dev".into(), "--proc".into(), "/proc".into(), "--tmpfs".into(), "/tmp".into()]);
         args.extend(["--bind".into(), cwd.clone().into_os_string(), cwd.clone().into_os_string()]);
         args.extend(["--chdir".into(), cwd.clone().into_os_string()]);
         args.extend(["--".into(), "/bin/sh".into(), "-c".into(), script.into()]);
-        let mut command = crate::exe::confined(bwrap, "/usr/local/bin:/usr/bin:/bin".as_ref(), &cwd);
+        let mut command = crate::exe::confined(bwrap, &path, &cwd);
         command.args(args).current_dir(&cwd);
         Some(Wrapped { command, _keep: Vec::new() })
     }
@@ -199,9 +236,7 @@ mod macos {
         let path = file.into_temp_path();
         // Programs are found where the host keeps them, less what is under the home it hides.
         let host_path = crate::exe::search_path();
-        let kept: Vec<PathBuf> = std::env::split_paths(&host_path)
-            .filter(|d| d.is_absolute() && !hidden.iter().any(|h| std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(h))))
-            .collect();
+        let kept = super::host_tool_dirs(&host_path, &[], hidden);
         let mut command = crate::exe::confined(sandbox_exec, &std::env::join_paths(kept).ok()?, &cwd);
         command
             .arg("-f")
@@ -287,6 +322,13 @@ async fn run(wrapped: Wrapped, stdin: Option<&str>, timeout: Duration) -> Result
             return Ok((124, String::new(), "command timed out".into()));
         }
     };
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // SAFETY: this command started in its own process group; what it left in it ends with it.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
     drop(wrapped._keep);
     if out.len() > LIMIT as usize || err.len() > LIMIT as usize {
         return Ok((125, String::new(), "command output limit exceeded".into()));
@@ -313,6 +355,32 @@ mod tests {
             let names: Vec<&str> = out.split_whitespace().filter(|n| !matches!(*n, "PWD" | "SHLVL" | "_" | "OLDPWD")).collect();
             assert_eq!(names.join(" "), "HOME LANG PATH", "{sandbox:?}: {out}");
         }
+    }
+
+    /// A host that keeps its programs outside `/usr` (NixOS) is found through its `PATH`: the
+    /// directories that exist, are absolute, are not bound already and are not where the sandbox
+    /// keeps a command out of, each once.
+    #[test]
+    fn the_directories_of_the_hosts_path_a_command_may_find_programs_in() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let d = root.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let (sw, bound, home, opt) = (dir("sw/bin"), dir("usr/bin"), dir("home/z/.cargo/bin"), dir("opt/bin"));
+        let path = std::env::join_paths([
+            sw.clone(),
+            PathBuf::from("bin"),
+            bound,
+            home,
+            root.path().join("gone"),
+            sw.clone(),
+            opt.clone(),
+        ])
+        .unwrap();
+        let got = host_tool_dirs(&path, &[&root.path().join("usr")], &[root.path().join("home")]);
+        assert_eq!(got, [sw, opt]);
     }
 
     #[tokio::test]

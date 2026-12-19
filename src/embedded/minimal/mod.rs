@@ -37,6 +37,7 @@ pub mod cli;
 mod calls;
 mod events;
 pub(crate) mod confined;
+pub(crate) mod reap;
 pub mod eval;
 pub mod protocol;
 pub(crate) mod shell;

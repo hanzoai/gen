@@ -480,3 +480,25 @@ fn a_split_that_shares_an_item_a_family_or_a_prompt_is_refused_before_any_task_r
     let other = "parse an rfc three three nine nine timestamp into seconds since the epoch and reject any value whose offset is not a whole number of minutes";
     assert!(run_recursive_si(&c, &[one("a", "f1", long, Split::Select), one("b", "f2", other, Split::Report)], &exec).is_ok());
 }
+
+/// Arms that agree on every item are not certain to agree on the next: the interval on their
+/// difference is not a point (Newcombe's corrected phi; 12 of 24 under both is about 7.58 points each way).
+#[test]
+fn an_interval_over_arms_that_agree_on_every_item_has_width() {
+    let pairs: Vec<(bool, bool)> = std::iter::repeat_n((true, true), 12).chain(std::iter::repeat_n((false, false), 12)).collect();
+    let m = super::stats::paired_mcnemar(&pairs);
+    assert_eq!((m.baseline_only_b, m.candidate_only_c), (0, 0));
+    assert!((m.delta_pp_lower + 7.58).abs() < 0.01 && (m.delta_pp_upper - 7.58).abs() < 0.01, "{} {}", m.delta_pp_lower, m.delta_pp_upper);
+}
+
+/// The product of the four margins of 200,000 pairs is past what 64 bits hold.
+#[test]
+fn an_interval_over_two_hundred_thousand_pairs_is_not_an_overflow() {
+    let pairs: Vec<(bool, bool)> = std::iter::repeat_n((true, true), 100_000)
+        .chain(std::iter::repeat_n((true, false), 3))
+        .chain(std::iter::repeat_n((false, true), 3))
+        .chain(std::iter::repeat_n((false, false), 100_000))
+        .collect();
+    let m = super::stats::paired_mcnemar(&pairs);
+    assert!(m.delta_pp_lower < 0.0 && 0.0 < m.delta_pp_upper && m.delta_pp_upper < 1.0, "{} {}", m.delta_pp_lower, m.delta_pp_upper);
+}

@@ -53,7 +53,7 @@ use provenance::Stamp;
 pub use suites::{builtin_suites, load_suite};
 use suites::is_builtin;
 use mock::start_eval_mock;
-use workspace::{grade_workspace, prepare_workspace};
+use workspace::{prepare_workspace, verdict};
 
 /// Default Hanzo Cloud eval dataset name used for Hanzo Gen results collection.
 pub const DEFAULT_CLOUD_DATASET: &str = "hanzo-gen-results";
@@ -422,7 +422,8 @@ pub(crate) async fn run_task_minimal(
     .await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task, stamp.sandbox).await?;
+    let graded = verdict(ws.path(), task, stamp.sandbox).await?;
+    let (passed, verify_exit_code, verify_summary) = (graded.passed, graded.exit_code, graded.summary);
 
     match turn_res {
         Ok(res) => {
@@ -430,7 +431,7 @@ pub(crate) async fn run_task_minimal(
                 passed,
                 res.usage.request_ids.clone(),
                 res.usage.total_cost_usd,
-                false,
+                graded.not_measured.is_some(),
                 &host_before,
             );
             Ok(EvalTaskResult {
@@ -452,7 +453,7 @@ pub(crate) async fn run_task_minimal(
                 .profile_status
                 .as_ref()
                 .is_some_and(|s| s.verified_minimal),
-            error: res.error,
+            error: res.error.or(graded.not_measured),
             stamped,
         })
         }

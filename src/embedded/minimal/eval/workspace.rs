@@ -16,7 +16,53 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::super::confined::{run_confined, Sandbox};
+use super::super::reap;
 use super::EvalTaskSpec;
+
+/// What a built-in grader exits with when this host cannot grade (it could not close itself to the
+/// user's other processes): the model has not been measured. Only a task with grader files of its
+/// own is read this way; a verifier that runs the model's code is not asked what its code exits with.
+const GRADER_CANNOT_RUN: i32 = 75;
+
+/// The model was not measured: the host could not grade (no interpreter for the grader, a grader that
+/// would not run) or could not stop what the model started. An infra error, never a fail.
+#[derive(Debug)]
+pub(crate) struct NotMeasured(pub String);
+
+impl std::fmt::Display for NotMeasured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotMeasured {}
+
+/// The verdict on a workspace, or why there is none.
+pub(super) struct Verdict {
+    pub passed: bool,
+    pub exit_code: i32,
+    pub summary: String,
+    /// Why the model was not measured; `passed` is then false and the sample is an infra error.
+    pub not_measured: Option<String>,
+}
+
+/// [`grade_workspace`] after nothing of the model's is left running in `ws`; a host that cannot
+/// grade, or cannot stop what the model started, gives a [`Verdict`] with no measurement.
+pub(super) async fn verdict(ws: &Path, task: &EvalTaskSpec, sandbox: Sandbox) -> Result<Verdict> {
+    let left = reap::sweep(&reap::tag(ws)).await;
+    let graded = if left > 0 {
+        Err(NotMeasured(format!("{left} process(es) the model started are still running and could not be stopped")).into())
+    } else {
+        grade_workspace(ws, task, sandbox).await
+    };
+    match graded {
+        Ok((passed, exit_code, summary)) => Ok(Verdict { passed, exit_code, summary, not_measured: None }),
+        Err(e) => match e.downcast::<NotMeasured>() {
+            Ok(NotMeasured(why)) => Ok(Verdict { passed: false, exit_code: -1, summary: format!("exit=-1: not graded: {why}"), not_measured: Some(why) }),
+            Err(e) => Err(e),
+        },
+    }
+}
 
 /// Most bytes and entries of a workspace that are copied for grading; past either the task is not graded.
 const MAX_COPY_BYTES: u64 = 256 << 20;
@@ -123,6 +169,14 @@ pub(super) async fn grade_workspace(ws: &Path, task: &EvalTaskSpec, sandbox: San
     for (rel, text) in &task.grader_files {
         put(dir.path(), rel, text)?;
     }
+    // The program the grader starts with is found in the sandbox first: one that is not there is the
+    // host's to fix, and a command that says "not found" is not the model's failure.
+    if let Some(program) = task.verify_command.split_whitespace().next().filter(|w| w.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))) {
+        let (found, _, _) = run_confined(dir.path(), &format!("command -v {program}"), Duration::from_secs(10), None, sandbox).await?;
+        if found != 0 {
+            return Err(NotMeasured(format!("`{program}`, which grades task `{}`, is not found where the grader runs", task.id)).into());
+        }
+    }
     let marker = new_marker();
     let (code, output, stderr) = run_confined(
         dir.path(),
@@ -132,6 +186,9 @@ pub(super) async fn grade_workspace(ws: &Path, task: &EvalTaskSpec, sandbox: San
         sandbox,
     )
     .await?;
+    if code == GRADER_CANNOT_RUN && !task.grader_files.is_empty() {
+        return Err(NotMeasured(format!("the grader of task `{}` would not run here: {}", task.id, stderr.trim())).into());
+    }
     let (passed, summary) = grade(code, &output, &stderr, task.expected_stdout.as_deref(), &marker);
     Ok((passed, code, summary))
 }
@@ -331,5 +388,66 @@ mod tests {
             let (passed, summary) = graded(id, &shadows).await;
             assert!(passed, "{id}: a module that shadows the standard library must not reach the grader: {summary}");
         }
+    }
+
+    /// The grader of `id` as the harness writes it, with `prelude` run before its first line.
+    fn grader_with(prelude: &str, id: &str) -> EvalTaskSpec {
+        let mut t = builtin(id);
+        let file = t.grader_files.get_mut(".grade/grade.py").unwrap();
+        *file = format!("{prelude}\n{file}");
+        t
+    }
+
+    /// A libc that refuses to close the process to the others of its user.
+    const NO_CLOSING: &str = "import ctypes\nclass _Libc:\n    def __getattr__(self, name):\n        return lambda *a: -1\nctypes.CDLL = lambda *a, **k: _Libc()\n";
+
+    #[tokio::test]
+    async fn a_grader_that_cannot_close_itself_to_other_processes_does_not_grade() {
+        let sandbox = Sandbox::detect();
+        let (ws, id) = (tempfile::tempdir().unwrap(), "json-transform");
+        std::fs::write(ws.path().join("summary.json"), SUMMARY_FIXED).unwrap();
+        let control = verdict(ws.path(), &builtin(id), sandbox).await.unwrap();
+        assert!(control.passed && control.not_measured.is_none(), "{}", control.summary);
+        let refused = verdict(ws.path(), &grader_with(NO_CLOSING, id), sandbox).await.unwrap();
+        assert!(!refused.passed, "{}", refused.summary);
+        let why = refused.not_measured.expect("a host that cannot grade has not measured the model");
+        assert!(why.contains("refusing to grade"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn an_interpreter_the_host_does_not_have_is_not_the_models_failure() {
+        let sandbox = Sandbox::detect();
+        let ws = tempfile::tempdir().unwrap();
+        let mut t = builtin("json-transform");
+        t.verify_command = "no-such-interpreter-here -I .grade/grade.py".into();
+        let v = verdict(ws.path(), &t, sandbox).await.unwrap();
+        assert!(!v.passed && v.not_measured.as_deref().is_some_and(|w| w.contains("no-such-interpreter-here")), "{}", v.summary);
+        // A verifier that merely fails, or that runs and exits with the grader's code, is the model's fail.
+        for command in ["false", "exit 75", "exit 127"] {
+            t.verify_command = command.into();
+            t.grader_files.clear();
+            let v = verdict(ws.path(), &t, sandbox).await.unwrap();
+            assert!(!v.passed && v.not_measured.is_none(), "{command}: {}", v.summary);
+        }
+    }
+
+    /// A process of the model's that is still running when the workspace is graded is stopped first.
+    #[tokio::test]
+    async fn what_the_model_left_running_is_stopped_before_grading() {
+        let (sandbox, ws) = (Sandbox::detect(), tempfile::tempdir().unwrap());
+        let tag = reap::tag(ws.path());
+        let python = crate::exe::find("python3").unwrap();
+        let script = "import subprocess; subprocess.Popen(['sleep', '300'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)";
+        assert!(crate::exe::command(python).args(["-c", script]).env(reap::VAR, &tag).current_dir(ws.path()).status().unwrap().success());
+        assert_eq!(reap::carriers(&tag).len(), 1);
+        let mut t = builtin("json-transform");
+        t.verify_command = "true".into();
+        t.grader_files.clear();
+        t.expected_stdout = None;
+        let v = verdict(ws.path(), &t, sandbox).await.unwrap();
+        let left = reap::carriers(&tag);
+        let _ = reap::sweep(&tag).await;
+        assert!(left.is_empty(), "{left:?} was still running when the grader started");
+        assert!(v.passed && v.not_measured.is_none(), "{}", v.summary);
     }
 }

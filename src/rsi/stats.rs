@@ -79,8 +79,24 @@ fn paired_difference_ci(n11: usize, b: usize, c: usize, n00: usize) -> (f64, f64
     let nf = n as f64;
     let (p_base, p_cand) = ((n11 + b) as f64 / nf, (n11 + c) as f64 / nf);
     let (base, cand) = (wilson_ci_95(n11 + b, n), wilson_ci_95(n11 + c, n));
-    let margins = ((n11 + b) * (c + n00) * (n11 + c) * (b + n00)) as f64;
-    let phi = if margins > 0.0 { ((n11 * n00) as f64 - (b * c) as f64) / margins.sqrt() } else { 0.0 };
+    // Newcombe's corrected phi. The products are taken in f64: over 130,000 pairs they pass u64.
+    let (a, bf, cf, d) = (n11 as f64, b as f64, c as f64, n00 as f64);
+    let margins = (a + bf) * (cf + d) * (a + cf) * (bf + d);
+    let phi = if margins > 0.0 {
+        // The continuity correction takes n/2 off a positive ad - bc, and a product that does not
+        // pass n/2 counts as none: a table with no disagreement keeps a width.
+        let prod = a * d - bf * cf;
+        let corrected = if prod > nf / 2.0 {
+            prod - nf / 2.0
+        } else if prod >= 0.0 {
+            0.0
+        } else {
+            prod
+        };
+        corrected / margins.sqrt()
+    } else {
+        0.0
+    };
     let diff = p_cand - p_base;
     let lower_gap = ((p_cand - cand.lower).powi(2) + (base.upper - p_base).powi(2)
         - 2.0 * phi * (p_cand - cand.lower) * (base.upper - p_base))
