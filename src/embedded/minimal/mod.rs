@@ -375,6 +375,10 @@ pub(crate) async fn run_with_project_memory(
     let mut overflow_compactions: u32 = 0;
     let mut schema_retries: u32 = 0;
     let mut attach_response_format = params.policy.output_schema.is_some();
+    let mut use_sse_stream = !std::env::var("HANZO_GEN_DISABLE_STREAM")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let mut attach_stream_options = true;
     let mut step: u32 = 0;
     let mut msg_seq: u32 = 0;
     let run_started = std::time::Instant::now();
@@ -541,13 +545,18 @@ pub(crate) async fn run_with_project_memory(
                 )
             }
             InferenceTransport::Http { url } => {
+                let http_body = if use_sse_stream {
+                    inject_http_stream_fields(&body_json, attach_stream_options)?
+                } else {
+                    body_json.clone()
+                };
                 store::send_http_with_backoff_headers(
                     &http,
                     url,
                     &endpoint.token,
                     endpoint.org.as_deref(),
                     &extra_hdrs,
-                    &body_json,
+                    &http_body,
                     retry_backoffs,
                 )
                 .await?
@@ -555,6 +564,21 @@ pub(crate) async fn run_with_project_memory(
         };
 
         if !(200..300).contains(&status_code) {
+            if use_sse_stream
+                && attach_stream_options
+                && status_code == 400
+                && resp_text.to_ascii_lowercase().contains("stream_options")
+            {
+                attach_stream_options = false;
+                continue;
+            }
+            if use_sse_stream
+                && status_code == 400
+                && resp_text.to_ascii_lowercase().contains("stream")
+            {
+                use_sse_stream = false;
+                continue;
+            }
             if attach_response_format
                 && protocol::is_response_format_unsupported(status_code, &resp_text)
             {
@@ -1007,6 +1031,16 @@ pub(crate) async fn run_with_project_memory(
             .await;
         }
     }
+}
+
+fn inject_http_stream_fields(body_json: &str, include_usage: bool) -> Result<String> {
+    let mut body: Value =
+        serde_json::from_str(body_json).context("parsing minimal request for SSE streaming")?;
+    body["stream"] = json!(true);
+    if include_usage {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    serde_json::to_string(&body).context("serializing SSE streaming minimal request")
 }
 
 fn accumulate_usage(acc: &mut Usage, u: &Value) {
