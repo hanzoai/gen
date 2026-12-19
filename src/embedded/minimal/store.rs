@@ -221,8 +221,10 @@ impl SessionStore {
     }
 }
 
-/// Exponential backoff schedule for transient HTTP retries (500ms, 1s, 2s, 4s).
-pub const HTTP_RETRY_BACKOFFS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
+/// Exponential backoff schedule for transient HTTP retries (~60.5s total window:
+/// 500ms, 1s, 2s, 4s, 8s, 15s, 30s) so long agentic sessions survive upstream
+/// rolling deploys and brief 503 model reloads without aborting mid-task.
+pub const HTTP_RETRY_BACKOFFS_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 
 /// Whether an HTTP status code represents a transient upstream fault that
 /// should be retried with bounded exponential backoff (never 400/401/403/404).
@@ -313,9 +315,9 @@ async fn gateway_status_in_success_envelope_uses_existing_retry_budget() {
     server.await.unwrap();
 }
 
-/// Send an HTTP POST JSON request with up to 4 bounded exponential-backoff
-/// retries (`500ms, 1s, 2s, 4s`) on transient HTTP `429`/`502`/`503`/`504` and
-/// transport errors. Non-retryable client errors (`400`/`401`/`403`/`404`)
+/// Send an HTTP POST JSON request with bounded exponential-backoff retries
+/// (`HTTP_RETRY_BACKOFFS_MS`, ~60.5s total) on transient HTTP `429`/`500`/`502`/`503`/`504`
+/// and transport errors. Non-retryable client errors (`400`/`401`/`403`/`404`)
 /// return immediately on the first attempt.
 pub(super) async fn send_http_with_retry(
     http: &reqwest::Client,
