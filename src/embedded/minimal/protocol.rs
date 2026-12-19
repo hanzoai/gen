@@ -345,3 +345,38 @@ pub fn validate_schema_object(schema: Value) -> Result<Value> {
     }
     Ok(schema)
 }
+
+/// Optional combined reasoning and answer budget for native no-tools turns.
+/// Omission preserves the provider's default, including its billing behavior.
+pub(super) fn output_budget(no_tools: bool) -> Result<Option<u32>> {
+    if !no_tools {
+        return Ok(None);
+    }
+    let Some(raw) = std::env::var_os("HANZO_GEN_MAX_TOKENS") else {
+        return Ok(None);
+    };
+    let n = raw
+        .to_str()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| (1..=32768).contains(n))
+        .context("HANZO_GEN_MAX_TOKENS must be an integer in 1..=32768")?;
+    Ok(Some(n))
+}
+
+pub(super) fn with_output_budget(body: String, budget: Option<u32>) -> Result<String> {
+    let Some(n) = budget else {
+        return Ok(body);
+    };
+    let mut value: Value = serde_json::from_str(&body)?;
+    value["max_tokens"] = json!(n);
+    Ok(serde_json::to_string(&value)?)
+}
+
+/// A partial tool call must never run, even when its arguments look valid.
+pub(super) fn check_finish(response: &Value) -> Result<()> {
+    let finish = response.pointer("/choices/0/finish_reason").and_then(Value::as_str);
+    if let Some(reason @ ("length" | "max_tokens" | "max_output_tokens" | "MAX_TOKENS")) = finish {
+        bail!("model output truncated at the token limit (finish_reason={reason})");
+    }
+    Ok(())
+}

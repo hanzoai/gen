@@ -321,7 +321,9 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         .await;
     }
 
-    let http = build_http_client(endpoint.is_loopback_http(), Duration::from_secs(180))?;
+    let budget = protocol::output_budget(params.policy.no_tools)?;
+    let timeout = if budget.is_some() { 600 } else { 180 };
+    let http = build_http_client(endpoint.is_loopback_http(), Duration::from_secs(timeout))?;
 
     let mut actions: Vec<EmbeddedAction> = Vec::new();
     let mut messages_out: Vec<String> = Vec::new();
@@ -432,6 +434,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             attach_response_format,
         )?;
         latest_status = verified_status;
+        let body_json = protocol::with_output_budget(body_json, budget)?;
 
         let transport_url = match &endpoint.transport {
             InferenceTransport::Http { url } => Some(url.as_str()),
@@ -549,6 +552,10 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
             accumulate_usage(&mut acc_usage, u);
         }
 
+        if let Err(err) = protocol::check_finish(&resp_json) {
+            protocol::emit(sink, NativeTurnEvent::Error { message: err.to_string() });
+            return Err(err);
+        }
         let msg = resp_json
             .pointer("/choices/0/message")
             .ok_or_else(|| anyhow!("chat completions response missing choices[0].message"))?;

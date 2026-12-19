@@ -164,7 +164,8 @@ impl MockLlmServer {
 fn minimal_path() -> std::ffi::OsString {
     #[cfg(unix)]
     {
-        std::ffi::OsString::from("/usr/bin:/bin")
+        // Do not launch a real system-wide Hanzo CLI in this mock-only suite.
+        std::ffi::OsString::new()
     }
     #[cfg(windows)]
     {
@@ -766,4 +767,36 @@ fn cli_app_server_and_serve_alias_respond_over_stdio() {
         assert!(lines[1]["result"]["data"].as_array().unwrap().len() >= 9);
         assert_eq!(lines[2]["id"], 3);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_budget_preserves_max_effort_and_rejects_truncated_json() {
+    let server = MockLlmServer::start(vec![MockReply::ok(json!({
+        "model": "zen7",
+        "choices": [{"finish_reason":"length", "message":{"role":"assistant","content":"{}"}}]
+    }))])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    for value in ["0", "32769", "abc", "32768"] {
+        let out = base_gen_cmd(home.path(), ws.path())
+            .args(["exec", "--json", "--no-tools", "--model", "zen7", "--effort", "max", "Answer"])
+            .env("HANZO_API_URL", &server.base_url)
+            .env("HANZO_API_KEY", "hk-test-budget")
+            .env("HANZO_GEN_MAX_TOKENS", value)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stdout} {stderr}");
+        assert!(!stdout.contains("turn.completed"));
+        let expected = if value == "32768" { "truncated" } else { "HANZO_GEN_MAX_TOKENS" };
+        assert!(format!("{stdout}{stderr}").contains(expected), "{stdout} {stderr}");
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["max_tokens"], 32768);
+    assert_eq!(requests[0]["reasoning_effort"], "max");
+    assert!(requests[0].get("tools").is_none());
 }
