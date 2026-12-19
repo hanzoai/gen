@@ -135,39 +135,45 @@ pub fn clamp_timeout(requested_secs: Option<u64>, policy: &MinimalPolicy) -> Dur
     Duration::from_secs(secs)
 }
 
-/// The single platform shell tool schema exposed in native minimal mode.
+/// The minimal system prompt describes each field. Keep a short summary on
+/// the wire too, including for callers that supply their own message history.
 pub fn platform_shell_tool_schema() -> Value {
-    let shell_hint = if cfg!(windows) { "powershell" } else { "bash/sh" };
+    let shell = if cfg!(windows) { "powershell" } else { "bash/sh" };
     json!({
         "type": "function",
         "function": {
             "name": PLATFORM_SHELL_TOOL_NAME,
-            "description": format!(
-                "Run a command in the workspace via the platform shell ({shell_hint}). \
-                 Returns exit code and bounded stdout/stderr (large outputs spill to a file)."
-            ),
+            "description": format!("{shell} command, workspace-relative workdir, timeout_secs."),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Shell command to execute."
-                    },
-                    "timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Per-command timeout in seconds (model-controlled up to the runtime ceiling)."
-                    },
-                    "workdir": {
-                        "type": "string",
-                        "description": "Optional working directory relative to the workspace root."
-                    }
+                    "command": { "type": "string" },
+                    "timeout_secs": { "type": "integer", "minimum": 1 },
+                    "workdir": { "type": "string" }
                 },
                 "required": ["command"],
                 "additionalProperties": false
             }
         }
     })
+}
+
+/// The structured prompt omits the shell instructions, so it needs the
+/// full descriptions alongside the same parameter constraints.
+fn structured_shell_tool_schema() -> Value {
+    let mut tool = platform_shell_tool_schema();
+    let shell = if cfg!(windows) { "powershell" } else { "bash/sh" };
+    tool["function"]["description"] = json!(format!(
+        "Run a command in the workspace via the platform shell ({shell}). \
+         Returns exit code and bounded stdout/stderr (large outputs spill to a file)."
+    ));
+    let fields = &mut tool["function"]["parameters"]["properties"];
+    fields["command"]["description"] = json!("Shell command to execute.");
+    fields["timeout_secs"]["description"] =
+        json!("Per-command timeout in seconds (model-controlled up to the runtime ceiling).");
+    fields["workdir"]["description"] =
+        json!("Optional working directory relative to the workspace root.");
+    tool
 }
 
 /// Single-element JSON array containing ONLY the platform shell tool.
@@ -179,7 +185,7 @@ pub fn minimal_tools_json() -> Value {
 /// `tool_schema_bytes` comparison against [`minimal_tools_json`].
 pub fn structured_reference_tools_schema() -> Value {
     json!([
-        platform_shell_tool_schema(),
+        structured_shell_tool_schema(),
         {
             "type": "function",
             "function": {

@@ -367,6 +367,25 @@ async fn minimal_serialized_json_exposes_only_shell_across_initial_resume_and_co
 }
 
 #[test]
+fn compact_shell_keeps_parameter_constraints_and_documents_every_field() {
+    let tools = minimal_tools_json();
+    let minimal = &tools[0]["function"];
+    let mut structured = structured_reference_tools_schema()[0]["function"].clone();
+    assert_eq!(minimal["name"], structured["name"]);
+    let summary = minimal["description"].as_str().unwrap();
+    let properties = structured["parameters"]["properties"].as_object_mut().unwrap();
+    for (name, field) in properties {
+        assert!(summary.contains(name), "missing {name} in wire description");
+        assert!(MINIMAL_SYSTEM_PROMPT.contains(&format!("`{name}`")));
+        assert!(field.as_object_mut().unwrap().remove("description").is_some());
+    }
+    assert_eq!(minimal["parameters"], structured["parameters"]);
+    assert_eq!(minimal["parameters"]["required"], json!(["command"]));
+    assert_eq!(minimal["parameters"]["additionalProperties"], false);
+    assert_eq!(minimal["parameters"]["properties"]["timeout_secs"]["minimum"], 1);
+}
+
+#[test]
 fn minimal_tool_schema_bytes_is_strictly_smaller_than_structured() {
     let min_tools = minimal_tools_json();
     let structured_tools = structured_reference_tools_schema();
