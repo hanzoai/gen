@@ -264,6 +264,17 @@ fn embedded_failure_does_not_retry_ambiguous_or_billable_output() {
     }
 }
 
+/// Whether an HTTP 2xx chat-completions response body is empty or truncated /
+/// non-JSON (for example, a mid-stream proxy disconnect or HTML error page
+/// returned with HTTP 200) and should be retried with bounded backoff.
+pub fn is_retryable_malformed_json_body(code: u16, body: &str) -> bool {
+    if !(200..300).contains(&code) {
+        return false;
+    }
+    let trimmed = body.trim();
+    trimmed.is_empty() || serde_json::from_str::<Value>(trimmed).is_err()
+}
+
 /// Whether a `reqwest` transport error is transient (connection reset, timeout,
 /// broken body, or transient connect/request failure).
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
@@ -379,7 +390,10 @@ pub(super) async fn send_http_with_backoff_headers(
                         } else {
                             code
                         };
-                        if is_retryable_http_status(code) && attempt < backoffs_ms.len() {
+                        if (is_retryable_http_status(code)
+                            || is_retryable_malformed_json_body(code, &text))
+                            && attempt < backoffs_ms.len()
+                        {
                             tokio::time::sleep(std::time::Duration::from_millis(
                                 backoffs_ms[attempt],
                             ))
@@ -436,5 +450,74 @@ pub fn format_live_meter(
         format!(
             "[meter] turn={turn} in={input_tokens} out={output_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn retryable_malformed_json_body_only_triggers_on_invalid_2xx() {
+        assert!(is_retryable_malformed_json_body(200, ""));
+        assert!(is_retryable_malformed_json_body(200, "   \n  "));
+        assert!(is_retryable_malformed_json_body(200, "{\"choices\":["));
+        assert!(is_retryable_malformed_json_body(200, "<html>502 Bad Gateway</html>"));
+        assert!(!is_retryable_malformed_json_body(200, "{\"choices\":[]}"));
+        assert!(!is_retryable_malformed_json_body(400, "bad request"));
+        assert!(!is_retryable_malformed_json_body(401, ""));
+    }
+
+    #[tokio::test]
+    async fn send_http_retries_empty_and_truncated_200_until_valid_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = match n {
+                    0 => "",
+                    1 => "{\"choices\":[{\"message\":",
+                    _ => "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let (code, text, _) = send_http_with_backoff_headers(
+            &client,
+            &url,
+            "tok",
+            None,
+            &[],
+            "{\"model\":\"enso\"}",
+            &[1, 1, 1],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], "ok");
+        srv.abort();
     }
 }
