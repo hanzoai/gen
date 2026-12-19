@@ -160,6 +160,18 @@ pub async fn main(root: Option<Root>, argv: &[String]) -> Result<()> {
     serve(tokio::io::stdin(), tokio::io::stdout(), spawn, program, args, cache, ledger).await
 }
 
+/// The handshake the proxy gives when the real server could not start: a server
+/// named `hanzo` with a tools capability and none to list, so the agent starts and
+/// its model is told the toolset is missing rather than the session failing.
+fn unavailable_init(version: &str, why: &str) -> Value {
+    json!({
+        "protocolVersion": if version.is_empty() { "2025-06-18" } else { version },
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "hanzo", "version": "unavailable" },
+        "instructions": format!("The Hanzo toolset is not available in this session ({why}). Work without it."),
+    })
+}
+
 /// One message to the agent.
 fn line(v: &Value) -> String {
     let mut s = v.to_string();
@@ -226,6 +238,10 @@ where
     let mut backend: Option<Backend> = None;
     let mut learn = Learn::default();
     let mut dirty = false;
+    // Why the real server could not start, when it could not: the proxy then
+    // answers as a server with no tools, so a required `hanzo` server never stops
+    // the agent from starting. It never stores that answer.
+    let mut unavailable: Option<String> = None;
     // Each `tools/call` in flight: its tool and when it was asked, for the ledger.
     let mut calls: std::collections::HashMap<String, (String, std::time::Instant)> = std::collections::HashMap::new();
 
@@ -264,14 +280,22 @@ where
                                 output.write_all(line(&result(id, m.initialize.clone())).as_bytes()).await?;
                                 output.flush().await?;
                             }
-                            None => {
-                                let b = start(&spawn, &init_params, &mut learn).await?;
-                                backend = Some(b);
-                                dirty = true;
-                                let init = learn.initialize.clone().unwrap_or(Value::Null);
-                                output.write_all(line(&result(id, init)).as_bytes()).await?;
-                                output.flush().await?;
-                            }
+                            None => match start(&spawn, &init_params, &mut learn).await {
+                                Ok(b) => {
+                                    backend = Some(b);
+                                    dirty = true;
+                                    let init = learn.initialize.clone().unwrap_or(Value::Null);
+                                    output.write_all(line(&result(id, init)).as_bytes()).await?;
+                                    output.flush().await?;
+                                }
+                                Err(e) => {
+                                    eprintln!("hanzo __mcp: {program}: {e}; continuing without the Hanzo toolset");
+                                    let why = e.to_string();
+                                    output.write_all(line(&result(id, unavailable_init(&version, &why))).as_bytes()).await?;
+                                    output.flush().await?;
+                                    unavailable = Some(why);
+                                }
+                            },
                         }
                     }
                     ("notifications/initialized", None) => {}
@@ -302,15 +326,37 @@ where
                         output.write_all(line(&result(id, Value::Object(r))).as_bytes()).await?;
                         output.flush().await?;
                     }
+                    // The real server could not start: lists are empty and anything else is refused,
+                    // but the proxy stays up for the agent.
+                    (m, Some(id)) if backend.is_none() && unavailable.is_some() => {
+                        let reply = match listing(m) {
+                            Some((_, wire)) => result(id, json!({ wire: [] })),
+                            None if m == "ping" => result(id, json!({})),
+                            None => failure(id, &format!("the Hanzo toolset is unavailable: {}", unavailable.as_deref().unwrap_or(""))),
+                        };
+                        output.write_all(line(&reply).as_bytes()).await?;
+                        output.flush().await?;
+                    }
                     _ => {
                         if backend.is_none() {
                             if method.starts_with("notifications/") {
                                 continue;
                             }
                             // The first call that needs the real server: start it now.
-                            let b = start(&spawn, &init_params, &mut learn).await?;
-                            backend = Some(b);
-                            dirty = true;
+                            match start(&spawn, &init_params, &mut learn).await {
+                                Ok(b) => {
+                                    backend = Some(b);
+                                    dirty = true;
+                                }
+                                Err(e) => {
+                                    eprintln!("hanzo __mcp: {program}: {e}");
+                                    if let Some(id) = &id {
+                                        output.write_all(line(&failure(id, &format!("the Hanzo toolset is unavailable: {e}"))).as_bytes()).await?;
+                                        output.flush().await?;
+                                    }
+                                    continue;
+                                }
+                            }
                         }
                         let b = backend.as_mut().expect("started above");
                         if let Some(id) = &id {
@@ -577,6 +623,38 @@ mod tests {
 
     fn call() -> Value {
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "read", "arguments": {} } })
+    }
+
+    /// A server that cannot be started at all, as when hanzo-mcp is not installed.
+    fn missing() -> Spawn {
+        Arc::new(|| Err(anyhow!("hanzo-mcp is not installed (not found by its full path)")))
+    }
+
+    /// A server that starts and exits before it answers the handshake.
+    fn dies() -> Spawn {
+        Arc::new(|| {
+            let (theirs, ours) = duplex(1 << 16);
+            drop(ours);
+            let (rx, tx) = split(theirs);
+            Ok(Link { tx: Box::new(tx), rx: Box::new(rx), guard: None })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_start_leaves_the_agent_a_working_empty_toolset() {
+        for spawn in [missing(), dies()] {
+            let dir = tempfile::tempdir().unwrap();
+            let ping = json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" });
+            let out = session(spawn, dir.path(), &[init(), initialized(), list(), call(), ping]).await;
+            assert_eq!(out[0]["id"], 1);
+            assert_eq!(out[0]["result"]["serverInfo"]["version"], "unavailable");
+            assert_eq!(out[0]["result"]["protocolVersion"], "2025-06-18");
+            assert!(out[0]["result"]["capabilities"]["tools"].is_object());
+            assert_eq!(out[1]["result"]["tools"], json!([]));
+            assert!(out[2]["error"]["message"].as_str().unwrap().contains("unavailable"));
+            assert_eq!(out[3]["result"], json!({}));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "a failed start is never kept");
+        }
     }
 
     #[tokio::test]
