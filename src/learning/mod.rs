@@ -147,7 +147,7 @@ impl SessionLearning {
                 observer.observe_user_text(task);
             }
             // Read after processing withdrawals so the current turn also honors them.
-            let context = project.recall_context(None, 24).ok().flatten();
+            let context = project.memory().recall_for_task(None, 24, initial_task).ok().flatten();
             (status, context)
         };
         Some(Self {

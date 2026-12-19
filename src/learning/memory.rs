@@ -404,6 +404,15 @@ impl MemoryStore {
         agent_role: Option<&str>,
         max_items: usize,
     ) -> Result<Option<String>> {
+        self.recall_for_task(agent_role, max_items, None)
+    }
+
+    pub(super) fn recall_for_task(
+        &self,
+        agent_role: Option<&str>,
+        max_items: usize,
+        task: Option<&str>,
+    ) -> Result<Option<String>> {
         if max_items == 0 {
             return Ok(None);
         }
@@ -437,11 +446,21 @@ impl MemoryStore {
         let mut seen = std::collections::HashSet::new();
         facts.reverse();
         facts.retain(|f| seen.insert((f.scope.as_canonical(), f.text.clone())));
-        facts.sort_by(|a, b| {
-            b.weight
-                .total_cmp(&a.weight)
-                .then_with(|| b.created_at.cmp(&a.created_at))
-        });
+        // Rank only already-authorized evidence. Relevance breaks trust ties,
+        // never overriding human corrections. Do not persist the query.
+        let query = task.map(|q| {
+            super::corrections::token_set(&clamp_str(q, 4096))
+        }).unwrap_or_default();
+        facts.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        if !query.is_empty() {
+            facts.sort_by_cached_key(|fact| {
+                let terms = super::corrections::token_set(&fact.text);
+                std::cmp::Reverse(terms.intersection(&query).count())
+            });
+        }
+        // Stable sorting preserves relevance within a trust tier. Equal
+        // scores retain the newest-first order established above.
+        facts.sort_by(|a, b| b.weight.total_cmp(&a.weight));
         facts.truncate(max_items);
 
         let mut lessons: Vec<ExperienceEvent> = self
@@ -667,10 +686,6 @@ impl ExperienceObserver {
         if payload.get("type").and_then(Value::as_str) != Some("tool-result") {
             return;
         }
-        let is_error = payload
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let output = payload
             .get("output")
             .and_then(Value::as_str)
@@ -679,6 +694,12 @@ impl ExperienceObserver {
             .get("toolUseId")
             .and_then(Value::as_str)
             .and_then(|id| self.pending_tools.remove(id));
+
+        // Consume the call even if the result is malformed. An unknown status
+        // cannot establish a verified edit or a passing test.
+        let Some(is_error) = payload.get("isError").and_then(Value::as_bool) else {
+            return;
+        };
 
         // Guard untrusted tool output against policy mutations regardless of exit status.
         if detect_policy_mutation(output).is_some() {
@@ -723,7 +744,7 @@ impl ExperienceObserver {
                         self.last_failure = None;
                     } else {
                         self.last_failure = Some((
-                            clamp_str(cmd.trim(), 160),
+                            cmd.trim().to_owned(),
                             clamp_str(err_line, 200),
                         ));
                     }
@@ -800,17 +821,20 @@ impl ExperienceObserver {
         pass_output: &str,
         evidence_ref: Option<String>,
     ) {
-        let Some((fail_cmd, fail_err)) = self.last_failure.take() else {
+        // Compare the full check before truncating it for display. A different
+        // passing test provides no evidence about this failure or its edits.
+        if !self.last_failure.as_ref().is_some_and(|(cmd, _)| cmd == pass_cmd_raw.trim()) {
+            return;
+        }
+        let Some((failed, fail_err)) = self.last_failure.take() else {
             return;
         };
         let edited = std::mem::take(&mut self.recent_edited_files);
-        let pass_cmd = clamp_str(pass_cmd_raw.trim(), 160);
-        if edited.is_empty() {
-            if pass_cmd != fail_cmd {
-                self.last_failure = Some((fail_cmd, fail_err));
-            }
+        if edited.is_empty() || evidence_ref.is_none() {
             return;
         }
+        let fail_cmd = clamp_str(&failed, 160);
+        let pass_cmd = &fail_cmd;
         if self.policy.privacy.exclude_secrets
             && (contains_secret(pass_cmd_raw) || contains_secret(pass_output))
         {

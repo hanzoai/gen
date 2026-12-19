@@ -10,6 +10,9 @@ use super::*;
 use crate::event::Kind;
 use crate::learning::{ProjectLearning, SignalProvenance, WeightScope};
 
+#[path = "repair_replay_tests.rs"]
+mod repair_replay_tests;
+
 fn make_valid_delta_safetensors(module: &str) -> Vec<u8> {
     let u_key = format!("{module}.u.data");
     let v_key = format!("{module}.v.data");
