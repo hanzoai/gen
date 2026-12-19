@@ -179,7 +179,11 @@ mod tests {
         assert_eq!(minimal.passed, 6);
         assert_eq!(minimal.total, 6);
         assert_eq!(minimal.pass_rate, 100.0);
-        assert!(minimal.schema_byte_reduction_pct > 75.0);
+        // Measure against the actual executable catalog, without padding it
+        // with unavailable tools to meet a fixed compression target.
+        assert!(minimal.tool_schema_bytes < structured.tool_schema_bytes);
+        let expected = (1.0 - minimal.tool_schema_bytes as f64 / structured.tool_schema_bytes as f64) * 100.0;
+        assert!((minimal.schema_byte_reduction_pct - expected).abs() <= 0.005);
         assert!(minimal.policy_violations_blocked >= 1);
 
         assert_eq!(structured.profile, "structured");

@@ -35,6 +35,7 @@ use crate::zap;
 use super::{EmbeddedAction, EmbeddedTurnResult};
 
 pub mod cli;
+mod calls;
 pub mod eval;
 pub mod protocol;
 pub(crate) mod shell;
@@ -552,6 +553,7 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         let msg = resp_json
             .pointer("/choices/0/message")
             .ok_or_else(|| anyhow!("chat completions response missing choices[0].message"))?;
+        let msg = calls::normalize(msg.clone(), step);
         let content_text = msg
             .get("content")
             .and_then(Value::as_str)
@@ -720,11 +722,6 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
         for (call_idx, tc) in tool_calls.iter().enumerate() {
             let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
             let tool_name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-            let raw_args = tc
-                .pointer("/function/arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-
             if tool_name != PLATFORM_SHELL_TOOL_NAME {
                 record_policy_denial(
                     &store,
@@ -740,30 +737,25 @@ pub async fn run_native_minimal_turn(params: MinimalTurnParams<'_>) -> Result<Em
                 continue;
             }
 
-            let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
-            let command = parsed_args
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            tool_calls_total += 1;
+            let parsed_args = match calls::arguments(tc) {
+                Ok(args) => args,
+                Err(error) => {
+                    ctx.messages.push(json!({
+                        "role": "tool", "tool_call_id": call_id, "content": error,
+                    }));
+                    actions.push(EmbeddedAction {
+                        kind: "tool_call".to_string(),
+                        name: PLATFORM_SHELL_TOOL_NAME.to_string(),
+                        summary: error,
+                        failed: true,
+                    });
+                    continue;
+                }
+            };
+            let command = parsed_args["command"].as_str().unwrap().trim();
             let req_timeout = parsed_args.get("timeout_secs").and_then(Value::as_u64);
             let req_workdir = parsed_args.get("workdir").and_then(Value::as_str);
-            tool_calls_total += 1;
-
-            if command.is_empty() {
-                ctx.messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": "error: shell tool requires a non-empty 'command' string",
-                }));
-                actions.push(EmbeddedAction {
-                    kind: "tool_call".to_string(),
-                    name: PLATFORM_SHELL_TOOL_NAME.to_string(),
-                    summary: "(empty command)".to_string(),
-                    failed: true,
-                });
-                continue;
-            }
 
             if params.policy.approval == Approval::Ask {
                 let approved = params
