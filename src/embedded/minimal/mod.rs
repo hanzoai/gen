@@ -270,6 +270,7 @@ pub(crate) async fn run_with_project_memory(
     let mut attach_stream_options = true;
     let mut step: u32 = 0;
     let mut repeat_guard = budget::RepeatGuard::default();
+    let mut last_auth_refresh_step: Option<u32> = None;
     let mut msg_seq: u32 = 0;
     let run_started = std::time::Instant::now();
     let cancel_rx = params.cancel;
@@ -454,6 +455,22 @@ pub(crate) async fn run_with_project_memory(
         };
 
         if !(200..300).contains(&status_code) {
+            if status_code == 401
+                && !endpoint.is_loopback_http()
+                && endpoint.provider.starts_with("hanzo-")
+                && last_auth_refresh_step != Some(step)
+            {
+                last_auth_refresh_step = Some(step);
+                let host = crate::host::Command::found().await;
+                if let Ok(Some(acct)) =
+                    crate::host::Host::account(&host, crate::host::BRAND).await
+                {
+                    if !acct.token.trim().is_empty() && acct.token != endpoint.token {
+                        endpoint.token = acct.token;
+                        continue;
+                    }
+                }
+            }
             if use_sse_stream
                 && attach_stream_options
                 && status_code == 400
