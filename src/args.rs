@@ -115,7 +115,7 @@ pub struct Args {
     pub learn: bool,
 
     /// Disable automatic project-local learning even when a local private AI is running.
-    #[arg(long, conflicts_with = "learn")]
+    #[arg(long, visible_alias = "skip-project-memory", conflicts_with = "learn")]
     pub no_learn: bool,
 
     /// Reasoning effort level: auto | off (none) | minimal | low | medium | high | xhigh | max
@@ -237,6 +237,7 @@ impl Args {
             theme: self.theme,
             model: self.model,
             learn: self.learn,
+            skip_project_memory: self.no_learn,
             effort: self.effort,
             profile: self.profile,
             task,
@@ -383,6 +384,12 @@ mod tests {
             .into_options(crate::root::scratch())
             .unwrap();
         assert!(!default_opts.learn);
+        assert!(!default_opts.skip_project_memory);
+        for flag in ["--skip-project-memory", "--no-learn"] {
+            let opts = parse(&["gen", flag]).unwrap().into_options(crate::root::scratch()).unwrap();
+            assert!(opts.skip_project_memory);
+            assert!(parse(&["gen", flag, "--learn"]).is_err());
+        }
 
         let learning_opts = parse(&["gen", "--model", "zen7", "--learn"])
             .unwrap()

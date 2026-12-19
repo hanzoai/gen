@@ -35,7 +35,7 @@ use crate::settings::Settings;
 pub struct ExecArgs {
     pub json: bool,
     pub no_tools: bool,
-    pub project_memory: bool,
+    pub project_memory: Option<bool>,
     pub output_schema: Option<PathBuf>,
     pub model: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -136,7 +136,8 @@ USAGE:
 OPTIONS:
       --json                         Emit canonical ThreadEvent JSONL on stdout
       --output-schema <FILE>         Enforce JSON Schema on the final response
-      --project-memory               Recall indexed facts for a fresh local Engine turn
+      --skip-project-memory          Skip automatic recall for this local turn
+      --project-memory               Require indexed facts on a fresh local Engine turn
       --no-tools                     Omit all tools for pure text/JSON calls
   -m, --model <MODEL>                Model id (e.g. enso-auto, zen7, zen7-coder)
   -C, --cwd <DIR>                    Working directory for this run
@@ -188,7 +189,12 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                 return Ok(None);
             }
             "--json" => out.json = true,
-            "--project-memory" => out.project_memory = true,
+            "--project-memory" | "--skip-project-memory" | "--no-learn" => {
+                let required = a == "--project-memory";
+                if out.project_memory.replace(required).is_some_and(|old| old != required) {
+                    bail!("conflicting project memory flags");
+                }
+            }
             "--no-tools" => out.no_tools = true,
             "--ask" | "--safe" => out.ask = true,
             "--no-sandbox" | "--runc" | "--bare" | "--dangerously-bypass-approvals-and-sandbox" => {

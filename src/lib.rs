@@ -154,6 +154,8 @@ pub struct Options {
     /// Enable continuous project-local learning (`--learn` or `[learning] enabled = true`
     /// in `.hanzo/project.toml`).
     pub learn: bool,
+    /// Bypass configured learning and recall for this session.
+    pub skip_project_memory: bool,
     /// Reasoning effort level (`--effort` / `--reasoning-effort`): `auto`,
     /// `off` (`none`), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
     pub effort: Option<ReasoningEffort>,
@@ -360,8 +362,13 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         None => (cwd_or_friendly(std::env::current_dir())?, None, None),
     };
 
-    let mut session_learning =
-        learning::SessionLearning::activate(&cwd, opts.learn, opts.task.as_deref());
+    let mut session_learning = if opts.skip_project_memory
+        || matches!(std::env::var("HANZO_NO_LEARN").as_deref(), Ok("1" | "true"))
+    {
+        None
+    } else {
+        learning::SessionLearning::activate(&cwd, opts.learn, opts.task.as_deref())
+    };
     let learning_engine_hint = session_learning.as_ref().and_then(|sl| {
         learning::resolve_engine_url(None, sl.project.policy()).or_else(|| local.then(|| api.clone()))
     });
