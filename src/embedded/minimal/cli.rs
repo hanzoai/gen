@@ -1,5 +1,5 @@
-//! CLI entrypoints for `gen harness inspect` and `gen harness bench`, built
-//! directly on the canonical [`HarnessProfile`], [`HarnessProfileStatus`],
+//! In-process CLI handlers for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen>`,
+//! built directly on the canonical [`HarnessProfile`], [`HarnessProfileStatus`],
 //! [`minimal_tools_json`], and [`run_native_minimal_turn`] runtime (zero duplication).
 
 use anyhow::{bail, Result};
@@ -16,9 +16,9 @@ use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::root::Root;
 use crate::settings::Settings;
 
-use super::freehand::{
-    builtin_suites, fetch_cloud_results, run_freehand_eval, BfvKeyPair, FreehandProfileMode,
-    FreehandRunConfig, DEFAULT_CLOUD_DATASET,
+use super::eval::{
+    builtin_suites, fetch_cloud_results, run_eval, BfvKeyPair, EvalProfileMode, EvalRunConfig,
+    DEFAULT_CLOUD_DATASET,
 };
 use super::shell::{
     minimal_tools_json, structured_reference_tools_schema, MinimalPolicy,
@@ -27,61 +27,55 @@ use super::shell::{
 };
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
-/// Dispatch `gen harness <inspect|bench|freehand|eval> [flags]`.
+/// Dispatch `hanzo eval <run|suites|results|inspect|bench|fhe-keygen> [flags]`.
 pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         print_help();
         return Ok(());
     };
     match sub {
+        "run" => run_eval_subcmd(&args[1..]).await,
+        "suites" => run_eval_suites(&args[1..]),
+        "results" | "fleet" | "leaderboard" => run_eval_results(&args[1..]).await,
         "inspect" => run_inspect(&args[1..], root),
         "bench" => run_bench(&args[1..]).await,
-        "freehand" | "eval" => run_freehand_cli(&args[1..]).await,
+        "fhe-keygen" | "keygen" => run_eval_fhe_keygen(&args[1..]),
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
         }
+        flag if flag.starts_with('-') => run_eval_subcmd(args).await,
         other => bail!(
-            "unknown `gen harness` subcommand `{other}` — expected `inspect`, `bench`, `freehand`, or `eval`"
+            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `suites`, `results`, `inspect`, `bench`, or `fhe-keygen`"
         ),
     }
+}
+
+/// Returns true if the first token after `hanzo eval` belongs to the built-in
+/// Hanzo Gen eval runner (`run`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`).
+pub fn is_eval_subcommand(arg: &str) -> bool {
+    matches!(
+        arg,
+        "run" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
+    )
 }
 
 fn print_help() {
     println!(
         "\
-gen harness — inspect effective harness profile, run Freehand evals, and sync distributed results
+hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  gen harness inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
-  gen harness bench [--json]
-  gen harness freehand run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
-  gen harness freehand suites [--json]
-  gen harness freehand results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
-  gen harness freehand fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]"
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval suites [--json]
+  hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
+  hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
+  hanzo eval bench [--json]
+  hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]"
     );
 }
 
-/// Public entrypoint for `gen freehand ...` and `hanzo freehand ...` CLI dispatch.
-pub async fn run_freehand_cli(args: &[String]) -> Result<()> {
-    let sub = args.first().map(String::as_str).unwrap_or("run");
-    match sub {
-        "run" => run_freehand_subcmd(&args[1..]).await,
-        "suites" => run_freehand_suites(&args[1..]),
-        "results" | "fleet" | "leaderboard" => run_freehand_results(&args[1..]).await,
-        "fhe-keygen" | "keygen" => run_freehand_fhe_keygen(&args[1..]),
-        "-h" | "--help" | "help" => {
-            print_help();
-            Ok(())
-        }
-        flag if flag.starts_with('-') => run_freehand_subcmd(args).await,
-        other => bail!(
-            "unknown `freehand` subcommand `{other}` — expected `run`, `suites`, or `results`"
-        ),
-    }
-}
-
-fn run_freehand_fhe_keygen(args: &[String]) -> Result<()> {
+fn run_eval_fhe_keygen(args: &[String]) -> Result<()> {
     let mut as_json = false;
     let mut out_pk: Option<PathBuf> = None;
     let mut out_sk: Option<PathBuf> = None;
@@ -102,7 +96,7 @@ fn run_freehand_fhe_keygen(args: &[String]) -> Result<()> {
                 print_help();
                 return Ok(());
             }
-            other => bail!("unexpected argument `{other}` to `gen harness freehand fhe-keygen`"),
+            other => bail!("unexpected argument `{other}` to `hanzo eval fhe-keygen`"),
         }
         i += 1;
     }
@@ -125,8 +119,8 @@ fn run_freehand_fhe_keygen(args: &[String]) -> Result<()> {
     }
     if as_json {
         println!("{}", serde_json::to_string_pretty(&json!({
-            "scheme": super::freehand::fhe::BFV_SCHEME_ID,
-            "params": super::freehand::fhe::BFV_PARAMS_NAME,
+            "scheme": super::eval::fhe::BFV_SCHEME_ID,
+            "params": super::eval::fhe::BFV_PARAMS_NAME,
             "pubkeyFingerprint": fp,
             "pubkey": pk_b64,
             "secretKeyWritten": out_sk.as_ref().map(|p| p.display().to_string()),
@@ -146,7 +140,7 @@ fn run_freehand_fhe_keygen(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn run_freehand_suites(args: &[String]) -> Result<()> {
+fn run_eval_suites(args: &[String]) -> Result<()> {
     let as_json = args.iter().any(|a| a == "--json");
     let suites = builtin_suites();
     if as_json {
@@ -162,8 +156,8 @@ fn run_freehand_suites(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
-    let mut cfg = FreehandRunConfig::default();
+async fn run_eval_subcmd(args: &[String]) -> Result<()> {
+    let mut cfg = EvalRunConfig::default();
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -181,7 +175,7 @@ async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
             "--share-private" => cfg.share_private = true,
             "--cohort-pubkey" => cfg.cohort_pubkey = Some(next(&mut i, "--cohort-pubkey")?),
             "--suite" => cfg.suite = next(&mut i, "--suite")?,
-            "--profile" => cfg.profile = FreehandProfileMode::parse(&next(&mut i, "--profile")?)?,
+            "--profile" => cfg.profile = EvalProfileMode::parse(&next(&mut i, "--profile")?)?,
             "--model" => cfg.model = Some(next(&mut i, "--model")?),
             "--api" => cfg.api = Some(next(&mut i, "--api")?),
             "--token" => cfg.token = Some(next(&mut i, "--token")?),
@@ -204,7 +198,7 @@ async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
                 if let Some(v) = other.strip_prefix("--suite=") {
                     cfg.suite = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--profile=") {
-                    cfg.profile = FreehandProfileMode::parse(v)?;
+                    cfg.profile = EvalProfileMode::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--model=") {
                     cfg.model = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--api=") {
@@ -218,19 +212,19 @@ async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     cfg.out = Some(PathBuf::from(v));
                 } else {
-                    bail!("unexpected argument `{other}` to `gen harness freehand run`");
+                    bail!("unexpected argument `{other}` to `hanzo eval run`");
                 }
             }
         }
         i += 1;
     }
 
-    let receipt = run_freehand_eval(cfg).await?;
+    let receipt = run_eval(cfg).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
     } else {
         println!(
-            "Freehand Eval {} | suite={} | model={} | live={}",
+            "Hanzo Gen Eval {} | suite={} | model={} | live={}",
             receipt.run_id, receipt.suite, receipt.model_id, receipt.live_model_evaluated
         );
         for p in &receipt.profiles {
@@ -289,7 +283,7 @@ async fn run_freehand_subcmd(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn run_freehand_results(args: &[String]) -> Result<()> {
+async fn run_eval_results(args: &[String]) -> Result<()> {
     let mut as_json = false;
     let mut dataset = DEFAULT_CLOUD_DATASET.to_string();
     let mut suite: Option<String> = None;
@@ -337,7 +331,7 @@ async fn run_freehand_results(args: &[String]) -> Result<()> {
                 } else if let Some(v) = other.strip_prefix("--limit=") {
                     limit = v.parse().map_err(|_| anyhow::anyhow!("--limit must be an integer"))?;
                 } else {
-                    bail!("unexpected argument `{other}` to `gen harness freehand results`");
+                    bail!("unexpected argument `{other}` to `hanzo eval results`");
                 }
             }
         }
@@ -359,7 +353,7 @@ async fn run_freehand_results(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "Distributed Freehand Cloud Results ({}/v1/eval/datasets/{}) — {} runs ({} live) · {} models · {} nodes",
+            "Hanzo Gen Results ({}/v1/eval/datasets/{}) — {} runs ({} live) · {} models · {} nodes",
             report.api,
             report.dataset,
             report.total_runs,
@@ -477,7 +471,7 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
                 } else if let Some(name) = other.strip_prefix("--") {
                     backend_kind = BackendKind::parse(name)?;
                 } else {
-                    bail!("unexpected argument `{other}` to `gen harness inspect`");
+                    bail!("unexpected argument `{other}` to `hanzo eval inspect`");
                 }
             }
         }
@@ -614,7 +608,7 @@ async fn run_bench(args: &[String]) -> Result<()> {
                 print_help();
                 return Ok(());
             }
-            other => bail!("unexpected argument `{other}` to `gen harness bench`"),
+            other => bail!("unexpected argument `{other}` to `hanzo eval bench`"),
         }
     }
 
@@ -635,7 +629,7 @@ async fn run_bench(args: &[String]) -> Result<()> {
     let (mock_url, _server) = start_bench_mock().await?;
     let root_dir = tempfile::tempdir()?;
     let ws_dir = tempfile::tempdir()?;
-    std::fs::write(ws_dir.path().join("README.txt"), "freehand-bench-ok\n")?;
+    std::fs::write(ws_dir.path().join("README.txt"), "hanzo-gen-bench-ok\n")?;
 
     let started = Instant::now();
     let routing = Route::Via(Routing::Gateway {
@@ -781,7 +775,7 @@ async fn start_bench_mock() -> Result<(String, tokio::task::JoinHandle<()>)> {
             } else {
                 json!({
                     "choices": [{
-                        "message": { "role": "assistant", "content": "freehand-bench-ok" }
+                        "message": { "role": "assistant", "content": "hanzo-gen-bench-ok" }
                     }],
                     "usage": { "prompt_tokens": 160, "completion_tokens": 12 }
                 })

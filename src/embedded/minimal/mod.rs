@@ -35,7 +35,7 @@ use crate::zap;
 use super::{EmbeddedAction, EmbeddedTurnResult};
 
 pub mod cli;
-pub mod freehand;
+pub mod eval;
 pub mod protocol;
 pub(crate) mod shell;
 mod store;

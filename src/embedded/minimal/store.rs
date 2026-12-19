@@ -341,7 +341,7 @@ pub(super) async fn send_http_with_backoff_headers(
     }
 }
 
-/// Format the concise Freehand 1-line execution meter appended after tool output:
+/// Format the concise Hanzo Gen 1-line execution meter appended after tool output:
 /// `[meter] turn=N in=X out=Y [cached=C] ctx=P% elapsed=Zs`.
 pub fn format_live_meter(
     turn: u64,

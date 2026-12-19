@@ -86,7 +86,7 @@ impl Settings {
     /// unreadable or malformed file degrades to defaults WITHOUT clobbering it —
     /// a parse slip must never destroy a user's hand-edit.
     /// Read-only load (never creates `~/.hanzo/settings.json`), used by pure
-    /// introspection commands such as `gen harness inspect`.
+    /// introspection commands such as `hanzo eval inspect`.
     pub fn load_readonly(root: &Root) -> Settings {
         let path = Self::path(root);
         std::fs::read_to_string(&path)

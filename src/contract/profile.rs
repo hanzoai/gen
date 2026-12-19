@@ -6,7 +6,7 @@
 //!
 //! Security & honesty invariants:
 //! - Zero-config default is [`HarnessProfile::Adaptive`]: frontier
-//!   models automatically run verified native minimal (single-shell Freehand),
+//!   models automatically run verified native minimal (single-shell),
 //!   while smaller/fast-tier models and external backends use structured mode.
 //! - `verified_minimal` is `true` **only** when a native engine inspects the
 //!   actual serialized model request `tools` array and proves
@@ -34,7 +34,7 @@ pub enum HarnessProfile {
     /// Native minimal harness: exactly one model-facing execution tool (platform shell).
     Minimal,
     /// Zero-config default: frontier models run verified
-    /// native minimal (Freehand single-shell); smaller/fast models and external
+    /// native minimal (single-shell); smaller/fast models and external
     /// backends fall back explicitly (with recorded `fallback_reason`) to structured.
     #[default]
     Adaptive,
@@ -65,9 +65,9 @@ impl HarnessProfile {
     }
 
     /// Adaptive model-tier routing (`--profile adaptive`, the default):
-    /// frontier models run unrestricted Freehand (`Minimal`), while smaller or
+    /// frontier models run unrestricted single-shell (`Minimal`), while smaller or
     /// fast-tier models keep structured scaffolding (`Structured`) where
-    /// Freehand empirically drops 5–7 points (arXiv:2612.02442).
+    /// single-shell minimal mode empirically drops 5–7 points (arXiv:2612.02442).
     pub fn select_for_model(model: &str) -> Self {
         let m = model.trim().to_ascii_lowercase();
         if m.is_empty() {
