@@ -41,8 +41,20 @@ pub fn is_loopback_url(url: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
-/// Fast non-blocking (`250 ms` per endpoint) probe detecting whether a local private Zen 7
-/// learning-capable Engine is currently running and serving `/v1/learning/identity`.
+/// Timeout for probing `GET /v1/learning/identity`: fast (350ms) during speculative
+/// auto-discovery, generous (15s) when the operator explicitly named an engine URL
+/// (`--engine-url` or `HANZO_ENGINE_URL`) that may be serving concurrent GPU requests.
+pub(crate) fn identity_probe_timeout(has_explicit_url: bool) -> Duration {
+    if has_explicit_url {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_millis(350)
+    }
+}
+
+/// Fast non-blocking (`350 ms` speculative, `15 s` when explicitly configured) probe
+/// detecting whether a local private Zen 7 learning-capable Engine is currently running
+/// and serving `/v1/learning/identity`.
 pub async fn detect_local_private_ai(explicit_url: Option<&str>) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
     let mut push_if_local = |u: &str| {
@@ -54,19 +66,25 @@ pub async fn detect_local_private_ai(explicit_url: Option<&str>) -> Option<Strin
             candidates.push(trimmed.to_string());
         }
     };
-    if let Some(u) = explicit_url {
+    let mut has_explicit = false;
+    if let Some(u) = explicit_url.map(str::trim).filter(|s| !s.is_empty()) {
+        has_explicit = true;
         push_if_local(u);
     }
     if let Ok(u) = std::env::var(ENGINE_URL_ENV) {
+        if !u.trim().is_empty() {
+            has_explicit = true;
+        }
         push_if_local(&u);
     }
     for &u in LOCAL_PRIVATE_AI_URLS {
         push_if_local(u);
     }
 
+    let timeout = identity_probe_timeout(has_explicit);
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(200))
-        .timeout(Duration::from_millis(350))
+        .connect_timeout(Duration::from_millis(if has_explicit { 2000 } else { 200 }))
+        .timeout(timeout)
         .build()
         .ok()?;
 
@@ -806,5 +824,11 @@ mod resident_model_tests {
             .contains("tier2_fitted requires real model material"));
 
         server.abort();
+    }
+
+    #[test]
+    fn explicit_engine_url_uses_generous_identity_probe_timeout() {
+        assert_eq!(identity_probe_timeout(false), Duration::from_millis(350));
+        assert_eq!(identity_probe_timeout(true), Duration::from_secs(15));
     }
 }
