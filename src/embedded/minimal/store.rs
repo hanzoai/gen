@@ -5,6 +5,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -339,6 +340,205 @@ pub(super) async fn send_http_with_backoff(
     Ok((code, body))
 }
 
+/// Whether an HTTP response is an OpenAI-compatible Server-Sent Events stream.
+pub(super) fn is_sse_response(headers: &[(String, String)], body: &str) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.to_ascii_lowercase().contains("text/event-stream")
+    }) || body.trim_start().starts_with("data:")
+}
+
+/// Reassemble an OpenAI Chat Completions SSE (`text/event-stream`) payload into
+/// a canonical non-streaming Chat Completion JSON object so downstream decoding
+/// of `choices[0].message.{content,tool_calls}` and `usage` is identical across
+/// streaming and non-streaming upstreams.
+pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
+    #[derive(Default)]
+    struct ToolCallAcc {
+        id: String,
+        kind: String,
+        name: String,
+        arguments: String,
+    }
+
+    let mut id = String::new();
+    let mut model = String::new();
+    let mut finish_reason: Option<String> = None;
+    let mut content = String::new();
+    let mut tool_calls: BTreeMap<usize, ToolCallAcc> = BTreeMap::new();
+    let mut usage: Option<Value> = None;
+    let mut chunks_seen = 0usize;
+
+    for raw_line in sse.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = payload.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            break;
+        }
+        let chunk: Value =
+            serde_json::from_str(data).context("decoding SSE chat completion chunk JSON")?;
+        chunks_seen += 1;
+
+        if id.is_empty() {
+            if let Some(s) = chunk.get("id").and_then(Value::as_str) {
+                id = s.to_string();
+            }
+        }
+        if let Some(s) = chunk.get("model").and_then(Value::as_str) {
+            if !s.is_empty() {
+                model = s.to_string();
+            }
+        }
+        if let Some(u) = chunk.get("usage") {
+            if u.is_object() {
+                usage = Some(u.clone());
+            }
+        }
+
+        if let Some(choice) = chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                finish_reason = Some(fr.to_string());
+            }
+            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                    content.push_str(c);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for (pos, tc) in tcs.iter().enumerate() {
+                        let idx = tc
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize)
+                            .unwrap_or(pos);
+                        let acc = tool_calls.entry(idx).or_default();
+                        if let Some(tc_id) = tc.get("id").and_then(Value::as_str) {
+                            if !tc_id.is_empty() {
+                                acc.id = tc_id.to_string();
+                            }
+                        }
+                        if let Some(tc_ty) = tc.get("type").and_then(Value::as_str) {
+                            if !tc_ty.is_empty() {
+                                acc.kind = tc_ty.to_string();
+                            }
+                        }
+                        if let Some(func) = tc.get("function").and_then(Value::as_object) {
+                            if let Some(name) = func.get("name").and_then(Value::as_str) {
+                                acc.name.push_str(name);
+                            }
+                            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                acc.arguments.push_str(args);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(msg) = choice.get("message").and_then(Value::as_object) {
+                if let Some(c) = msg.get("content").and_then(Value::as_str) {
+                    content.push_str(c);
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for (pos, tc) in tcs.iter().enumerate() {
+                        let acc = tool_calls.entry(pos).or_default();
+                        if let Some(tc_id) = tc.get("id").and_then(Value::as_str) {
+                            acc.id = tc_id.to_string();
+                        }
+                        if let Some(tc_ty) = tc.get("type").and_then(Value::as_str) {
+                            acc.kind = tc_ty.to_string();
+                        }
+                        if let Some(func) = tc.get("function").and_then(Value::as_object) {
+                            if let Some(name) = func.get("name").and_then(Value::as_str) {
+                                acc.name = name.to_string();
+                            }
+                            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                acc.arguments = args.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if chunks_seen == 0 {
+        bail!("empty SSE chat completion stream (0 data chunks)");
+    }
+
+    let mut message = serde_json::Map::new();
+    message.insert("role".to_string(), json!("assistant"));
+    if content.is_empty() && !tool_calls.is_empty() {
+        message.insert("content".to_string(), Value::Null);
+    } else {
+        message.insert("content".to_string(), json!(content));
+    }
+    if !tool_calls.is_empty() {
+        let assembled: Vec<Value> = tool_calls
+            .into_iter()
+            .map(|(idx, acc)| {
+                let call_id = if acc.id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    acc.id
+                };
+                let kind = if acc.kind.is_empty() {
+                    "function".to_string()
+                } else {
+                    acc.kind
+                };
+                json!({
+                    "id": call_id,
+                    "type": kind,
+                    "function": {
+                        "name": acc.name,
+                        "arguments": acc.arguments,
+                    }
+                })
+            })
+            .collect();
+        message.insert("tool_calls".to_string(), Value::Array(assembled));
+    }
+
+    let mut out = serde_json::Map::new();
+    if !id.is_empty() {
+        out.insert("id".to_string(), json!(id));
+    }
+    out.insert("object".to_string(), json!("chat.completion"));
+    if !model.is_empty() {
+        out.insert("model".to_string(), json!(model));
+    }
+    out.insert(
+        "choices".to_string(),
+        json!([{
+            "index": 0,
+            "message": Value::Object(message),
+            "finish_reason": finish_reason.unwrap_or_else(|| "stop".to_string()),
+        }]),
+    );
+    if let Some(u) = usage {
+        out.insert("usage".to_string(), u);
+    }
+    Ok(Value::Object(out))
+}
+
+async fn read_response_body_streaming(mut resp: reqwest::Response) -> std::result::Result<String, reqwest::Error> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub(super) async fn send_http_with_backoff_headers(
     http: &reqwest::Client,
     url: &str,
@@ -383,15 +583,42 @@ pub(super) async fn send_http_with_backoff_headers(
                             .map(|val| (k.as_str().to_string(), val.to_string()))
                     })
                     .collect();
-                match resp.text().await {
+                match read_response_body_streaming(resp).await {
                     Ok(text) => {
-                        let code = if (200..300).contains(&code) {
+                        let is_sse = (200..300).contains(&code)
+                            && is_sse_response(&resp_headers, &text);
+                        let code = if (200..300).contains(&code) && !is_sse {
                             embedded_failure(&text).unwrap_or(code)
                         } else {
                             code
                         };
-                        if (is_retryable_http_status(code)
-                            || is_retryable_malformed_json_body(code, &text))
+                        if is_retryable_http_status(code) && attempt < backoffs_ms.len() {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                backoffs_ms[attempt],
+                            ))
+                            .await;
+                            attempt += 1;
+                            continue;
+                        }
+                        if is_sse {
+                            match reassemble_sse_chat_completion(&text) {
+                                Ok(assembled) => {
+                                    let assembled_json = serde_json::to_string(&assembled)
+                                        .context("serializing reassembled SSE completion")?;
+                                    return Ok((code, assembled_json, resp_headers));
+                                }
+                                Err(_) if attempt < backoffs_ms.len() => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(
+                                        backoffs_ms[attempt],
+                                    ))
+                                    .await;
+                                    attempt += 1;
+                                    continue;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        if is_retryable_malformed_json_body(code, &text)
                             && attempt < backoffs_ms.len()
                         {
                             tokio::time::sleep(std::time::Duration::from_millis(
@@ -518,6 +745,80 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["choices"][0]["message"]["content"], "ok");
+        srv.abort();
+    }
+
+    #[test]
+    fn reassemble_sse_handles_content_tool_calls_and_usage() {
+        let sse = concat!(
+            ": keep-alive\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"enso-auto\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Plan: \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"enso-auto\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"run test\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"enso-auto\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"sh\",\"arguments\":\"{\\\"cmd\\\":\\\"ec\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"enso-auto\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ho ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"enso-auto\",\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":34,\"total_tokens\":154}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let assembled = reassemble_sse_chat_completion(sse).expect("reassemble SSE");
+        assert_eq!(assembled["id"], "chatcmpl_1");
+        assert_eq!(assembled["model"], "enso-auto");
+        assert_eq!(assembled["choices"][0]["message"]["content"], "Plan: run test");
+        assert_eq!(assembled["choices"][0]["finish_reason"], "tool_calls");
+        let tc = &assembled["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(tc["id"], "call_abc");
+        assert_eq!(tc["function"]["name"], "sh");
+        assert_eq!(tc["function"]["arguments"], "{\"cmd\":\"echo ok\"}");
+        assert_eq!(assembled["usage"]["prompt_tokens"], 120);
+        assert_eq!(assembled["usage"]["completion_tokens"], 34);
+    }
+
+    #[test]
+    fn reassemble_sse_rejects_empty_keepalive_only_stream() {
+        let err = reassemble_sse_chat_completion(": ping\n\ndata: [DONE]\n\n")
+            .expect_err("empty SSE stream should error");
+        assert!(err.to_string().contains("0 data chunks"));
+    }
+
+    #[tokio::test]
+    async fn send_http_reassembles_sse_on_first_attempt_without_spurious_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let sse = "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let (code, text, _) = send_http_with_backoff_headers(
+            &client,
+            &url,
+            "tok",
+            None,
+            &[],
+            "{\"model\":\"enso\",\"stream\":true}",
+            &[1, 1, 1],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], "hi");
         srv.abort();
     }
 }
