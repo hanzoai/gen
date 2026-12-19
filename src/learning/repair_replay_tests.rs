@@ -1,5 +1,91 @@
 use super::*;
 
+// CPU-only paired localization assay. No text from memory is executed.
+// Only the index of a fixture file can affect the generated Rust source.
+#[test]
+fn one_edit_localization() {
+    use crate::learning::SessionLearning;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let project = ProjectLearning::init(root, true).unwrap();
+    let mut obs = project.observer(WeightScope::Project);
+    let tasks: Vec<_> = ["invoice", "session", "archive", "upload"]
+        .into_iter()
+        .flat_map(|a| {
+            ["quota", "window", "limit"]
+                .into_iter()
+                .map(move |b| (a, b))
+        })
+        .collect();
+    let files: Vec<_> = (0..tasks.len()).map(|i| format!("unit{i}.rs")).collect();
+    for (i, (a, b)) in tasks.iter().enumerate() {
+        let cmd = format!("cargo test {a}_{b}");
+        for (id, name, input, failed) in [
+            ("red", "Bash", json!({"command":cmd}), true),
+            ("fix", "Edit", json!({"file_path": &files[i]}), false),
+            ("green", "Bash", json!({"command":cmd}), false),
+        ] {
+            obs.observe_event(Kind::ToolCall, &json!({"id":id,"name":name,"input":input}));
+            obs.observe_event(Kind::Log,&json!({"type":"tool-result","toolUseId":id,"isError":failed,"output":if failed {"error: underflow"} else {"ok"}}));
+        }
+    }
+    assert_eq!(obs.captured_facts(), tasks.len());
+    drop(obs);
+    let mut suite = String::new();
+    for (i, (a, b)) in tasks.iter().enumerate() {
+        let query = format!("The {a} {b} boundary should include equality");
+        let sl = SessionLearning::activate(root, true, Some(&query)).unwrap();
+        let first = sl
+            .context
+            .as_deref()
+            .unwrap()
+            .lines()
+            .find(|l| l.contains("Resolved failure"))
+            .unwrap();
+        let selected = files.iter().position(|file| first.contains(file)).unwrap();
+        let dir = root.join(format!("case{i}"));
+        std::fs::create_dir(&dir).unwrap();
+        let source = "pub fn accepts(n:u32, cap:u32)->bool { n < cap }";
+        for (j, file) in files.iter().enumerate() {
+            let path = dir.join(file);
+            std::fs::write(&path, source).unwrap();
+            if j == selected {
+                std::fs::write(&path, source.replace(" < ", " <= ")).unwrap();
+            }
+            suite.push_str(&format!("#[path=\"case{i}/{file}\"] mod m{i}_{j};\n"));
+        }
+        suite.push_str(&format!("#[test] fn check_{i}() {{\n"));
+        for j in 0..files.len() {
+            suite.push_str(&format!("assert!(m{i}_{j}::accepts(2,3));assert!(!m{i}_{j}::accepts(4,3));assert_eq!(m{i}_{j}::accepts(3,3),{});\n",i==j));
+        }
+        suite.push_str("}\n");
+    }
+    std::fs::write(root.join("suite.rs"), suite).unwrap();
+    let exe = root.join(format!("checks{}", std::env::consts::EXE_SUFFIX));
+    let compiled = Command::new("rustc")
+        .current_dir(root)
+        .args(["--test", "suite.rs", "-o"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let result = Command::new(exe).arg("--test-threads=1").output().unwrap();
+    let report = String::from_utf8_lossy(&result.stdout);
+    let passed = report
+        .lines()
+        .filter(|line| line.starts_with("test check_") && line.ends_with(" ... ok"))
+        .count();
+    println!("localization compiled=12 passed={passed}");
+    assert!(result.status.success());
+    assert_eq!(passed, 12);
+}
+
 // Synthetic tool events only. Tests the attribution of project memory, not model quality.
 #[test]
 fn repair_memory_replay() {

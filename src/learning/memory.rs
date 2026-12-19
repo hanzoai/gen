@@ -449,12 +449,12 @@ impl MemoryStore {
         // Rank only already-authorized evidence. Relevance breaks trust ties,
         // never overriding human corrections. Do not persist the query.
         let query = task.map(|q| {
-            super::corrections::token_set(&clamp_str(q, 4096))
+            recall_terms(&clamp_str(q, 4096))
         }).unwrap_or_default();
         facts.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         if !query.is_empty() {
             facts.sort_by_cached_key(|fact| {
-                let terms = super::corrections::token_set(&fact.text);
+                let terms = recall_terms(&fact.text);
                 std::cmp::Reverse(terms.intersection(&query).count())
             });
         }
@@ -864,6 +864,26 @@ impl ExperienceObserver {
             self.captured_facts += 1;
         }
     }
+}
+
+// Keep the original identifier for exact matches. Also match natural-language
+// references to snake_case, kebab-case and camelCase names in repair records.
+// This is for retrieval only, never correction deduplication or authorization.
+fn recall_terms(text: &str) -> std::collections::HashSet<String> {
+    let mut terms = super::corrections::token_set(text);
+    let mut words = String::with_capacity(text.len());
+    let mut lower = false;
+    for ch in text.chars() {
+        if lower && ch.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        words.push(if matches!(ch, '_' | '-') { ' ' } else { ch });
+    }
+    if words != text {
+        terms.extend(super::corrections::token_set(&words));
+    }
+    terms
 }
 
 fn is_test_or_build_command(cmd: &str) -> bool {
