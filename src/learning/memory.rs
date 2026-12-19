@@ -453,9 +453,26 @@ impl MemoryStore {
         }).unwrap_or_default();
         facts.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         if !query.is_empty() {
+            // A module name in the source path is a stronger localization
+            // signal than the same word in an unrelated signature. Score each
+            // file once, without promoting a fact across trust boundaries.
+            let mut paths = std::collections::HashMap::<String, usize>::new();
             facts.sort_by_cached_key(|fact| {
                 let terms = recall_terms(&fact.text);
-                std::cmp::Reverse(terms.intersection(&query).count())
+                let path_hits = if fact.tags.iter().any(|t| t == "repo_ingest") {
+                    fact.evidence_ref.as_deref().and_then(|s| s.rsplit_once(':'))
+                        .map(|(path, _)| {
+                            if let Some(hits) = paths.get(path) {
+                                return *hits;
+                            }
+                            let hits = recall_terms(path).intersection(&query).count();
+                            paths.insert(path.to_owned(), hits);
+                            hits
+                        }).unwrap_or_default()
+                } else {
+                    0
+                };
+                std::cmp::Reverse(terms.intersection(&query).count() + path_hits)
             });
         }
         // Stable sorting preserves relevance within a trust tier. Equal
