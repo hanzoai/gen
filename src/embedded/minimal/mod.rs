@@ -22,9 +22,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::backend::{Approval, Route};
-use crate::contract::{
-    HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus, PLATFORM_SHELL_TOOL_NAME,
-};
+use crate::contract::{HarnessProfile, HarnessProfileStatus, PLATFORM_SHELL_TOOL_NAME};
 use crate::event::{harness_profile_payload, Kind, ProfilePhase, Usage};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
@@ -34,12 +32,14 @@ use crate::zap;
 
 use super::{EmbeddedAction, EmbeddedTurnResult};
 
+pub(crate) mod budget;
 pub mod cli;
 mod calls;
 pub mod eval;
 pub mod protocol;
 pub(crate) mod shell;
-mod store;
+pub(crate) mod store;
+mod request;
 mod transport;
 
 pub use protocol::{
@@ -51,10 +51,13 @@ pub use shell::{
     bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
     structured_reference_tools_schema, ApprovalFn, CommandGuardFn, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_COMPACTION_TRIGGER_BYTES,
-    DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_STEPS, HARD_MAX_STEPS,
     HARD_MAX_COMMAND_TIMEOUT_SECS,
 };
 pub use store::{format_live_meter, SessionStore, WorkingContext};
+pub use request::build_verified_minimal_request;
+pub(crate) use request::accumulate_usage;
+use request::inject_http_stream_fields;
 pub(super) use transport::build_http_client;
 use transport::{resolve_endpoint, InferenceTransport, ResolvedEndpoint};
 
@@ -83,57 +86,6 @@ Meter: each tool result appends `[meter] turn=N in=X out=Y ctx=P% elapsed=Zs` re
 Efficiency: batch inspection, edits, and test verification into concise compound shell commands to minimize turns.
 
 Boundaries: workspace containment, sandbox mode, credential stripping, approvals, timeout ceiling, and execution budgets are enforced externally by the runtime.";
-
-/// Build the serialized OpenAI-compatible Chat Completions request body for
-/// native minimal mode, along with its verified [`HarnessProfileStatus`].
-///
-/// Fails closed if the serialized `tools` array violates `model_facing_tool_count == 1`
-/// with the platform shell tool exclusively.
-pub fn build_verified_minimal_request(
-    requested_profile: HarnessProfile,
-    model: &str,
-    messages: &[Value],
-    effort: Option<ReasoningEffort>,
-    provider: &str,
-    sandbox_mode: &str,
-) -> Result<(String, HarnessProfileStatus)> {
-    let tools = minimal_tools_json();
-    let mut body = json!({
-        "model": model,
-        "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
-    });
-    if let Some(level) = effort.and_then(ReasoningEffort::codex_wire) {
-        body["reasoning_effort"] = json!(level);
-    }
-
-    let serialized = serde_json::to_string(&body).context("serializing minimal model request")?;
-    let parsed: Value =
-        serde_json::from_str(&serialized).context("verifying serialized minimal model request")?;
-    let wire_tools = parsed
-        .get("tools")
-        .ok_or_else(|| anyhow!("serialized minimal request missing 'tools' array"))?;
-    let status = HarnessProfileStatus::from_serialized_native_tools(
-        requested_profile,
-        wire_tools,
-        provider,
-        sandbox_mode,
-        None,
-    );
-    if !status.verified_minimal
-        || status.verification_status != HarnessVerificationStatus::VerifiedMinimal
-        || status.model_facing_tool_count != 1
-        || status.tool_names.as_slice() != [PLATFORM_SHELL_TOOL_NAME]
-    {
-        bail!(
-            "native minimal invariant violated on serialized request: tools={:?} count={}",
-            status.tool_names,
-            status.model_facing_tool_count
-        );
-    }
-    Ok((serialized, status))
-}
 
 /// Parameters for a single native minimal execution turn.
 pub struct MinimalTurnParams<'a> {
@@ -380,6 +332,7 @@ pub(crate) async fn run_with_project_memory(
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let mut attach_stream_options = true;
     let mut step: u32 = 0;
+    let mut repeat_guard = budget::RepeatGuard::default();
     let mut msg_seq: u32 = 0;
     let run_started = std::time::Instant::now();
     let cancel_rx = params.cancel;
@@ -439,32 +392,27 @@ pub(crate) async fn run_with_project_memory(
             ));
         }
 
-        if let Some(max_cost) = params.policy.max_cost_usd {
-            if acc_usage.total_cost_usd.unwrap_or(0.0) > max_cost {
-                policy_violations += 1;
-                let msg = format!(
-                    "budget ceiling exceeded: cost ${:.4} > max ${:.4}",
-                    acc_usage.total_cost_usd.unwrap_or(0.0),
-                    max_cost
-                );
-                store.append_audit(&json!({ "kind": "policy-violation", "reason": msg }))?;
-                store.save_context(&ctx)?;
-                protocol::emit(sink, NativeTurnEvent::Error { message: msg.clone() });
-                return Ok(make_result(
-                    false,
-                    "error",
-                    Some(msg),
-                    session_id,
-                    served_model,
-                    messages_out,
-                    actions,
-                    tool_calls_total,
-                    acc_usage,
-                    latest_status,
-                    policy_violations,
-                    profile_events,
-                ));
-            }
+        if let Some(msg) = budget::cost_exceeded(acc_usage.total_cost_usd, params.policy.max_cost_usd)
+            .or_else(|| budget::wall_exceeded(run_started.elapsed().as_secs(), params.policy.max_wall_secs))
+        {
+            policy_violations += 1;
+            store.append_audit(&json!({ "kind": "policy-violation", "reason": msg }))?;
+            store.save_context(&ctx)?;
+            protocol::emit(sink, NativeTurnEvent::Error { message: msg.clone() });
+            return Ok(make_result(
+                false,
+                "error",
+                Some(msg),
+                session_id,
+                served_model,
+                messages_out,
+                actions,
+                tool_calls_total,
+                acc_usage,
+                latest_status,
+                policy_violations,
+                profile_events,
+            ));
         }
 
         // Keep retrieved material out of the persisted session and system
@@ -631,6 +579,9 @@ pub(crate) async fn run_with_project_memory(
         })?;
         served_model = extract_served_model(&resp_headers, &resp_json, params.model);
         acc_usage.served_model = Some(served_model.clone());
+        acc_usage
+            .request_ids
+            .extend(protocol::request_id(&resp_headers, &resp_json));
         if let Some(u) = resp_json.get("usage") {
             accumulate_usage(&mut acc_usage, u);
         }
@@ -771,12 +722,17 @@ pub(crate) async fn run_with_project_memory(
         }
 
         step += 1;
-        if step > params.policy.max_steps {
+        let step_stop = budget::exceeded(step, params.policy.max_steps)
+            .then(|| {
+                format!(
+                    "step budget ceiling exceeded ({} > max_steps {})",
+                    step,
+                    params.policy.effective_max_steps()
+                )
+            })
+            .or_else(|| repeat_guard.tripped(params.policy.max_repeat_failures));
+        if let Some(err) = step_stop {
             policy_violations += 1;
-            let err = format!(
-                "step budget ceiling exceeded ({} > max_steps {})",
-                step, params.policy.max_steps
-            );
             store.append_audit(&json!({ "kind": "policy-violation", "reason": err }))?;
             store.save_context(&ctx)?;
             protocol::emit(sink, NativeTurnEvent::Error { message: err.clone() });
@@ -950,6 +906,7 @@ pub(crate) async fn run_with_project_memory(
             }
 
             let failed = exec.exit_code != 0 || exec.timed_out;
+            repeat_guard.observe(command, failed);
             let meter_line = format_live_meter(
                 ctx.turn,
                 acc_usage.input_tokens.unwrap_or(0),
@@ -959,19 +916,7 @@ pub(crate) async fn run_with_project_memory(
                 params.policy.compaction_trigger_bytes,
                 run_started.elapsed().as_secs(),
             );
-            let remaining_steps = params.policy.max_steps.saturating_sub(step);
-            let step_warning = if params.policy.max_steps > 1
-                && remaining_steps > 0
-                && remaining_steps <= 20
-                && remaining_steps <= params.policy.max_steps / 2
-            {
-                Some(format!(
-                    "{remaining_steps} step(s) remaining before step ceiling ({}); wrap up and verify final output",
-                    params.policy.max_steps
-                ))
-            } else {
-                None
-            };
+            let step_warning = budget::warning(step, params.policy.max_steps);
             let mut tool_payload = json!({
                 "exit_code": exec.exit_code,
                 "timed_out": exec.timed_out,
@@ -1046,48 +991,5 @@ pub(crate) async fn run_with_project_memory(
             )
             .await;
         }
-    }
-}
-
-fn inject_http_stream_fields(body_json: &str, include_usage: bool) -> Result<String> {
-    let mut body: Value =
-        serde_json::from_str(body_json).context("parsing minimal request for SSE streaming")?;
-    body["stream"] = json!(true);
-    if include_usage {
-        body["stream_options"] = json!({ "include_usage": true });
-    }
-    serde_json::to_string(&body).context("serializing SSE streaming minimal request")
-}
-
-fn accumulate_usage(acc: &mut Usage, u: &Value) {
-    let add_opt = |dst: &mut Option<u64>, val: Option<u64>| {
-        if let Some(v) = val {
-            *dst = Some(dst.unwrap_or(0).saturating_add(v));
-        }
-    };
-    let input = u
-        .get("prompt_tokens")
-        .or_else(|| u.get("input_tokens"))
-        .and_then(Value::as_u64);
-    let output = u
-        .get("completion_tokens")
-        .or_else(|| u.get("output_tokens"))
-        .and_then(Value::as_u64);
-    let cached = u
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| u.get("cached_tokens"))
-        .or_else(|| u.get("cached_input_tokens"))
-        .and_then(Value::as_u64);
-    let cost = u
-        .get("total_cost_usd")
-        .or_else(|| u.get("cost_usd"))
-        .and_then(Value::as_f64);
-
-    add_opt(&mut acc.input_tokens, input);
-    add_opt(&mut acc.output_tokens, output);
-    add_opt(&mut acc.cache_read_tokens, cached);
-    acc.num_turns = Some(acc.num_turns.unwrap_or(0) + 1);
-    if let Some(c) = cost {
-        acc.total_cost_usd = Some(acc.total_cost_usd.unwrap_or(0.0) + c);
     }
 }

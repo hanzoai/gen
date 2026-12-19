@@ -106,48 +106,41 @@ fn rsi_cli_help_matrix_run_verify_seal_and_rejects_docker() {
     assert_eq!(matrix["arms"].as_array().unwrap().len(), 6);
     assert_eq!(matrix["sandbox_required"], "hanzo-vm");
 
-    // Fail-closed rejection of docker / runc / orbstack / colima via CLI.
+    // Fail-closed rejection of docker / runc / orbstack / colima via CLI, before the engine is contacted.
+    let dir = tempfile::tempdir().unwrap();
+    let tasks = dir.path().join("tasks.json");
+    std::fs::write(
+        &tasks,
+        r#"[{"item_id":"r-0","track":"RSI-Code","family":"f-0","prompt":"p","verifier_cmd":"true","split":"report"}]"#,
+    )
+    .unwrap();
+    let report_path = dir.path().join("rsi_report.json");
+    let sha = "a1".repeat(32);
+    let run_args = |sandbox: &str| {
+        vec![
+            "rsi".to_string(), "run".into(), "--engine-url".into(), "http://127.0.0.1:9".into(),
+            "--checkpoint-sha256".into(), sha.clone(), "--sandbox".into(), sandbox.into(),
+            "--tasks".into(), tasks.display().to_string(), "--out".into(), report_path.display().to_string(),
+        ]
+    };
     for bad in ["docker", "runc", "orbstack", "colima"] {
-        let bad_run = Command::new(gen_bin())
-            .args(["rsi", "run", "--sandbox", bad, "--json"])
-            .output()
-            .expect("run gen rsi run with forbidden sandbox");
+        let bad_run = Command::new(gen_bin()).args(run_args(bad)).output().expect("run gen rsi run with forbidden sandbox");
+        assert!(!bad_run.status.success(), "CLI must reject forbidden sandbox '{bad}'");
         assert!(
-            !bad_run.status.success(),
-            "CLI must reject forbidden sandbox '{bad}'"
+            !String::from_utf8_lossy(&bad_run.stderr).contains("verifying the checkpoint"),
+            "'{bad}' must be refused before the engine is asked anything"
         );
     }
 
-    // Valid hanzo-vm run + AntiTamperSeal verification roundtrip.
-    let dir = tempfile::tempdir().unwrap();
-    let report_path = dir.path().join("rsi_report.json");
-    let ok_run = Command::new(gen_bin())
-        .args([
-            "rsi",
-            "run",
-            "--run-id",
-            "cli-smoke-1",
-            "--sandbox",
-            "hanzo-vm",
-            "--out",
-            report_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("run gen rsi run --sandbox hanzo-vm");
-    assert!(ok_run.status.success());
+    // No engine, no run: nothing is measured, so nothing is written.
+    let no_engine = Command::new(gen_bin()).args(run_args("hanzo-vm")).output().expect("run gen rsi run with no engine");
+    assert!(!no_engine.status.success());
+    assert!(String::from_utf8_lossy(&no_engine.stderr).contains("verifying the checkpoint"));
+    assert!(!report_path.exists(), "no report without a model run");
 
-    let verify = Command::new(gen_bin())
-        .args([
-            "rsi",
-            "verify-seal",
-            "--report",
-            report_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("run gen rsi verify-seal");
-    assert!(verify.status.success());
-    let vjson: Value = serde_json::from_slice(&verify.stdout).expect("parse verify JSON");
-    assert_eq!(vjson["verified"], true);
+    // The runner has no flag that supplies outcomes without a model.
+    let help = Command::new(gen_bin()).args(["rsi", "run", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&help.stdout).to_lowercase();
+    assert!(help.contains("--engine-url") && help.contains("--checkpoint-sha256"));
+    assert!(!help.contains("dry") && !help.contains("smoke") && !help.contains("mock"));
 }

@@ -232,7 +232,7 @@ pub fn is_retryable_http_status(code: u16) -> bool {
 
 // Some proxies return a JSON error with a successful HTTP status. Only
 // replay explicit transient failures without output or reported usage.
-fn embedded_failure(body: &str) -> Option<u16> {
+pub(crate) fn embedded_failure(body: &str) -> Option<u16> {
     let v: Value = serde_json::from_str(body).ok()?;
     if v.get("usage").is_some_and(|u| !u.is_null())
         || v.get("choices").is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|a| !a.is_empty()))
@@ -536,6 +536,46 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
     Ok(Value::Object(out))
 }
 
+/// The verdict on one HTTP response from the model endpoint.
+///
+/// `transient` says the response is a fault worth sending again; `reply` is what
+/// the caller gets when it is not retried, either because it is final or because
+/// the backoff schedule ran out. An SSE stream arrives reassembled into one chat
+/// completion. `spec/fixtures/retry.json` is the contract; the Python mirror
+/// (`hanzo_gen.retry.judge`) must agree.
+pub(crate) struct Judged {
+    pub transient: bool,
+    pub reply: Result<(u16, String)>,
+}
+
+pub(crate) fn judge_response(code: u16, headers: &[(String, String)], text: &str) -> Judged {
+    let is_ok = (200..300).contains(&code);
+    let is_sse = is_ok && is_sse_response(headers, text);
+    let code = if is_ok && !is_sse {
+        embedded_failure(text).unwrap_or(code)
+    } else {
+        code
+    };
+    if is_retryable_http_status(code) {
+        return Judged { transient: true, reply: Ok((code, text.to_string())) };
+    }
+    if is_sse {
+        return match reassemble_sse_chat_completion(text) {
+            Ok(assembled) => Judged {
+                transient: false,
+                reply: serde_json::to_string(&assembled)
+                    .context("serializing reassembled SSE completion")
+                    .map(|body| (code, body)),
+            },
+            Err(err) => Judged { transient: true, reply: Err(err) },
+        };
+    }
+    Judged {
+        transient: is_retryable_malformed_json_body(code, text),
+        reply: Ok((code, text.to_string())),
+    }
+}
+
 async fn read_response_body_streaming(mut resp: reqwest::Response) -> std::result::Result<String, reqwest::Error> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
@@ -590,14 +630,8 @@ pub(super) async fn send_http_with_backoff_headers(
                     .collect();
                 match read_response_body_streaming(resp).await {
                     Ok(text) => {
-                        let is_sse = (200..300).contains(&code)
-                            && is_sse_response(&resp_headers, &text);
-                        let code = if (200..300).contains(&code) && !is_sse {
-                            embedded_failure(&text).unwrap_or(code)
-                        } else {
-                            code
-                        };
-                        if is_retryable_http_status(code) && attempt < backoffs_ms.len() {
+                        let judged = judge_response(code, &resp_headers, &text);
+                        if judged.transient && attempt < backoffs_ms.len() {
                             tokio::time::sleep(std::time::Duration::from_millis(
                                 backoffs_ms[attempt],
                             ))
@@ -605,35 +639,8 @@ pub(super) async fn send_http_with_backoff_headers(
                             attempt += 1;
                             continue;
                         }
-                        if is_sse {
-                            match reassemble_sse_chat_completion(&text) {
-                                Ok(assembled) => {
-                                    let assembled_json = serde_json::to_string(&assembled)
-                                        .context("serializing reassembled SSE completion")?;
-                                    return Ok((code, assembled_json, resp_headers));
-                                }
-                                Err(_) if attempt < backoffs_ms.len() => {
-                                    tokio::time::sleep(std::time::Duration::from_millis(
-                                        backoffs_ms[attempt],
-                                    ))
-                                    .await;
-                                    attempt += 1;
-                                    continue;
-                                }
-                                Err(err) => return Err(err),
-                            }
-                        }
-                        if is_retryable_malformed_json_body(code, &text)
-                            && attempt < backoffs_ms.len()
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                backoffs_ms[attempt],
-                            ))
-                            .await;
-                            attempt += 1;
-                            continue;
-                        }
-                        return Ok((code, text, resp_headers));
+                        let (code, body) = judged.reply?;
+                        return Ok((code, body, resp_headers));
                     }
                     Err(_) if attempt < backoffs_ms.len() => {
                         tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]))

@@ -7,10 +7,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use super::runner::{
-    run_recursive_si, smoke_tasks_for_tracks, DryRunExecutor, RecursiveSiReport, RsiRunConfig,
-    RsiTask,
-};
+use super::engine::{ensure_live_arms, EngineExecutor, LIVE_ARMS};
+use super::runner::{run_recursive_si, RecursiveSiReport, RsiRunConfig, RsiTask};
 use super::spec::{AblationArm, RsiTrack, SandboxIsolationPolicy, RECURSIVE_SI_SPEC_VERSION};
 
 #[derive(Parser, Debug)]
@@ -24,6 +22,7 @@ pub struct RsiCli {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum RsiSubcommand {
     /// Print the canonical 6-track x 6-arm RecursiveSI v1 specification matrix
     Matrix {
@@ -31,23 +30,33 @@ pub enum RsiSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Execute a RecursiveSI v1 evaluation run (enforces native hanzo-vm isolation fail-closed)
+    /// Execute a RecursiveSI v1 run: every task goes through the turn loop against a
+    /// local engine whose checkpoint is verified first (hanzo-vm isolation, fail-closed)
     Run {
         #[arg(long, default_value = "rsi-run-1")]
         run_id: String,
-        #[arg(long, default_value = "model-agnostic")]
-        model: String,
+        /// The engine's own URL (its /v1/learning/identity is probed); never a gateway alias
+        #[arg(long)]
+        engine_url: String,
+        /// The base-model SHA-256 the run is pinned to; the run refuses unless the engine serves it
+        #[arg(long)]
+        checkpoint_sha256: String,
+        /// A model loaded on the engine; defaults to the one it serves
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, env = "HANZO_ENGINE_TOKEN", hide_env_values = true)]
+        token: Option<String>,
         #[arg(long, default_value = "hanzo-vm")]
         sandbox: String,
         /// Optional comma-separated subset of tracks (defaults to all 6)
         #[arg(long)]
         tracks: Option<String>,
-        /// Optional comma-separated subset of ablation arms (defaults to all 6)
+        /// Comma-separated ablation arms (defaults to the arms this build can run: frozen_baseline)
         #[arg(long)]
         arms: Option<String>,
-        /// Optional tasks JSON file (`Vec<RsiTask>`); uses offline smoke tasks if omitted
+        /// Tasks JSON file (`Vec<RsiTask>`: item_id, track, family, prompt, verifier_cmd, split)
         #[arg(long)]
-        tasks: Option<PathBuf>,
+        tasks: PathBuf,
         /// Optional output path to write the sealed RecursiveSiReport JSON
         #[arg(long)]
         out: Option<PathBuf>,
@@ -107,10 +116,10 @@ pub async fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
         }
         Err(err) => return Err(err.into()),
     };
-    run(cli)
+    run(cli).await
 }
 
-pub fn run(cli: RsiCli) -> Result<()> {
+pub async fn run(cli: RsiCli) -> Result<()> {
     match cli.command {
         RsiSubcommand::Matrix { json: as_json } => {
             let schema = matrix_schema();
@@ -141,7 +150,10 @@ pub fn run(cli: RsiCli) -> Result<()> {
         }
         RsiSubcommand::Run {
             run_id,
+            engine_url,
+            checkpoint_sha256,
             model,
+            token,
             sandbox,
             tracks,
             arms,
@@ -163,8 +175,9 @@ pub fn run(cli: RsiCli) -> Result<()> {
                     .filter(|s| !s.trim().is_empty())
                     .map(AblationArm::from_str)
                     .collect::<Result<Vec<_>>>()?,
-                None => AblationArm::ALL.to_vec(),
+                None => LIVE_ARMS.to_vec(),
             };
+            ensure_live_arms(&parsed_arms)?;
             let sandbox_policy = SandboxIsolationPolicy {
                 runtime: sandbox,
                 ..SandboxIsolationPolicy::default()
@@ -172,25 +185,25 @@ pub fn run(cli: RsiCli) -> Result<()> {
             // Fail-closed immediately before loading tasks.
             sandbox_policy.validate()?;
 
+            let task_list: Vec<RsiTask> = serde_json::from_str(
+                &std::fs::read_to_string(&tasks)
+                    .with_context(|| format!("reading tasks {}", tasks.display()))?,
+            )
+            .with_context(|| format!("parsing tasks {}", tasks.display()))?;
+            let executor =
+                EngineExecutor::connect(&engine_url, &checkpoint_sha256, model.as_deref(), token).await?;
+
             let cfg = RsiRunConfig {
                 run_id,
-                model_id: model,
-                checkpoint_sha256: "checkpoint-unset".into(),
+                model_id: executor.engine().model_id.clone(),
+                checkpoint_sha256: executor.engine().base_model_sha256.clone(),
                 harness_sha256: format!("hanzo-gen-{}", env!("CARGO_PKG_VERSION")),
                 tracks: parsed_tracks.clone(),
                 arms: parsed_arms,
                 sandbox: sandbox_policy,
             };
 
-            let task_list: Vec<RsiTask> = match tasks {
-                Some(path) => serde_json::from_str(
-                    &std::fs::read_to_string(&path)
-                        .with_context(|| format!("reading tasks {}", path.display()))?,
-                )?,
-                None => smoke_tasks_for_tracks(&parsed_tracks),
-            };
-
-            let report = run_recursive_si(&cfg, &task_list, &DryRunExecutor)?;
+            let report = tokio::task::block_in_place(|| run_recursive_si(&cfg, &task_list, &executor))?;
             if let Some(out_path) = out {
                 std::fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
             }

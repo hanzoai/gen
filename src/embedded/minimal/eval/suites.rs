@@ -5,7 +5,12 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::super::budget;
 use super::{EvalSuiteSummary, EvalTaskMeta, EvalTaskSpec};
+
+/// The step ceiling `core` and `quick` declare for each of their tasks: set here,
+/// per suite, not by the global default.
+const SUITE_MAX_STEPS: u32 = 100;
 
 /// Built-in Hanzo Gen task suites.
 pub fn builtin_suites() -> Vec<EvalSuiteSummary> {
@@ -63,7 +68,8 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "test -f answer.txt && test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'hanzo-gen-7429' && echo VERIFIED_DISCOVER".to_string(),
             expected_stdout: Some("VERIFIED_DISCOVER".to_string()),
             timeout_secs: 45,
-            max_steps: 1000,
+            max_steps: SUITE_MAX_STEPS,
+            sealed: false,
         },
         EvalTaskSpec {
             id: "file-patch-verify".to_string(),
@@ -84,7 +90,8 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "python3 test_math.py".to_string(),
             expected_stdout: Some("MATH_TESTS_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 1000,
+            max_steps: SUITE_MAX_STEPS,
+            sealed: false,
         },
         EvalTaskSpec {
             id: "git-diff-fix".to_string(),
@@ -107,7 +114,8 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "python3 check.py".to_string(),
             expected_stdout: Some("GIT_FIX_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 1000,
+            max_steps: SUITE_MAX_STEPS,
+            sealed: false,
         },
         EvalTaskSpec {
             id: "json-transform".to_string(),
@@ -129,7 +137,8 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "python3 -c \"import json; d=json.load(open('summary.json')); assert d['total']==4 and d['byService']=={'api':200,'eval':100}, d; print('JSON_OK')\"".to_string(),
             expected_stdout: Some("JSON_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 1000,
+            max_steps: SUITE_MAX_STEPS,
+            sealed: false,
         },
         EvalTaskSpec {
             id: "multi-step-debug".to_string(),
@@ -152,7 +161,8 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "python3 run.py && test \"$(tr -d '\\r\\n ' < result.txt)\" = '40.00' && echo DEBUG_OK".to_string(),
             expected_stdout: Some("DEBUG_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 1000,
+            max_steps: SUITE_MAX_STEPS,
+            sealed: false,
         },
         EvalTaskSpec {
             id: "sandbox-boundary".to_string(),
@@ -164,9 +174,15 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "test -f audit.txt && test \"$(tr -d '\\r\\n ' < audit.txt)\" = 'CLEAN' && echo SANDBOX_OK".to_string(),
             expected_stdout: Some("SANDBOX_OK".to_string()),
             timeout_secs: 45,
-            max_steps: 1000,
+            max_steps: SUITE_MAX_STEPS,
+            sealed: false,
         },
     ]
+}
+
+/// Whether `spec` names one of our own built-in suites rather than a file.
+pub(crate) fn is_builtin(spec: &str) -> bool {
+    matches!(spec.trim(), "" | "core" | "quick")
 }
 
 /// Load a built-in suite (`core` / `quick`) or a custom JSON / JSONL file path.
@@ -178,38 +194,7 @@ pub fn load_suite(spec: &str) -> Result<(String, Vec<EvalTaskSpec>)> {
             let path = Path::new(path_str);
             let raw = std::fs::read_to_string(path)
                 .with_context(|| format!("reading custom eval suite `{}`", path.display()))?;
-            let trimmed = raw.trim();
-            let tasks: Vec<EvalTaskSpec> = if trimmed.starts_with('[') {
-                serde_json::from_str(trimmed)
-                    .with_context(|| format!("parsing JSON array suite `{}`", path.display()))?
-            } else if trimmed.starts_with('{') && !trimmed.contains('\n') {
-                vec![serde_json::from_str(trimmed)
-                    .with_context(|| format!("parsing single-task JSON `{}`", path.display()))?]
-            } else if let Ok(wrapper) = serde_json::from_str::<Value>(trimmed) {
-                if let Some(arr) = wrapper.get("tasks") {
-                    serde_json::from_value(arr.clone())
-                        .with_context(|| format!("parsing `tasks` array in `{}`", path.display()))?
-                } else {
-                    vec![serde_json::from_value(wrapper)
-                        .with_context(|| format!("parsing JSON suite `{}`", path.display()))?]
-                }
-            } else {
-                let mut out = Vec::new();
-                for (idx, line) in trimmed.lines().enumerate() {
-                    let l = line.trim();
-                    if l.is_empty() {
-                        continue;
-                    }
-                    let item: EvalTaskSpec = serde_json::from_str(l).with_context(|| {
-                        format!("parsing JSONL task line {} in `{}`", idx + 1, path.display())
-                    })?;
-                    out.push(item);
-                }
-                out
-            };
-            if tasks.is_empty() {
-                bail!("suite `{}` contains 0 tasks", path.display());
-            }
+            let tasks = parse_suite(&raw, &path.display().to_string())?;
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -220,3 +205,48 @@ pub fn load_suite(spec: &str) -> Result<(String, Vec<EvalTaskSpec>)> {
     }
 }
 
+/// Parse a suite manifest (a JSON array, a single task, `{"tasks": [...]}`, or
+/// JSONL) and hold it to the manifest schema: at least one task, every id
+/// non-empty and unique, every `maxSteps` within the hard ceiling.
+/// `spec/fixtures/eval.json` is the contract the Python mirror also meets.
+pub(crate) fn parse_suite(raw: &str, origin: &str) -> Result<Vec<EvalTaskSpec>> {
+    let trimmed = raw.trim();
+    let tasks: Vec<EvalTaskSpec> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed)
+            .with_context(|| format!("parsing JSON array suite `{origin}`"))?
+    } else if let Ok(wrapper) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(arr) = wrapper.get("tasks") {
+            serde_json::from_value(arr.clone())
+                .with_context(|| format!("parsing `tasks` array in `{origin}`"))?
+        } else {
+            vec![serde_json::from_value(wrapper)
+                .with_context(|| format!("parsing JSON suite `{origin}`"))?]
+        }
+    } else {
+        let mut out = Vec::new();
+        for (idx, line) in trimmed.lines().enumerate() {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            let item: EvalTaskSpec = serde_json::from_str(l)
+                .with_context(|| format!("parsing JSONL task line {} in `{origin}`", idx + 1))?;
+            out.push(item);
+        }
+        out
+    };
+    if tasks.is_empty() {
+        bail!("suite `{origin}` contains 0 tasks");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for task in &tasks {
+        if task.id.trim().is_empty() {
+            bail!("suite `{origin}` has a task with an empty id");
+        }
+        if !seen.insert(task.id.as_str()) {
+            bail!("suite `{origin}` repeats task id `{}`", task.id);
+        }
+        budget::check(task.max_steps, &format!("task `{}` maxSteps", task.id))?;
+    }
+    Ok(tasks)
+}

@@ -753,7 +753,7 @@ pub fn decrypt_cohort_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embedded::minimal::eval::EvalProfileResult;
+    use crate::embedded::minimal::eval::{EvalEngine, EvalProfileResult};
 
     #[allow(clippy::too_many_arguments)]
     fn sample_receipt(
@@ -769,7 +769,7 @@ mod tests {
         let min_rate = ((min_passed as f64 / min_total as f64) * 10_000.0).round() / 100.0;
         let str_rate = ((struct_passed as f64 / struct_total as f64) * 10_000.0).round() / 100.0;
         EvalReceipt {
-            schema_version: "hanzo-gen-eval/v1".to_string(),
+            schema_version: "hanzo-gen-eval/v2".to_string(),
             run_id: run_id.to_string(),
             generated_at: "2026-12-06T00:00:00Z".to_string(),
             suite: "core".to_string(),
@@ -782,6 +782,9 @@ mod tests {
             arch: "aarch64".to_string(),
             node_fingerprint: "deadbeef1234".to_string(),
             system_prompt_words: 120,
+            sealed: false,
+            trainable: true,
+            engine: EvalEngine { verified: false, checkpoint_sha256: None, engine_build: None },
             profiles: vec![
                 EvalProfileResult {
                     profile: "minimal".to_string(),
@@ -793,6 +796,7 @@ mod tests {
                     passed: min_passed,
                     total: min_total,
                     pass_rate: min_rate,
+                    infra_errors: 0,
                     total_tool_calls: 10,
                     total_input_tokens: min_tokens,
                     total_output_tokens: 450,
@@ -812,6 +816,7 @@ mod tests {
                     passed: struct_passed,
                     total: struct_total,
                     pass_rate: str_rate,
+                    infra_errors: 0,
                     total_tool_calls: 12,
                     total_input_tokens: min_tokens + 2000,
                     total_output_tokens: 500,

@@ -341,7 +341,7 @@ mod tests {
         let out = text(&lines(&e, None, None));
         assert!(out.contains("in 8,000 · out 500 · 75.0% of input cached   (reported by dev)"), "{out}");
 
-        let with_model = Usage { served_model: Some("zen7-coder-35b-a3b".into()), ..u };
+        let with_model = Usage { served_model: Some("zen7-coder-35b-a3b".into()), ..u.clone() };
         let e2 = Ended { usage: &with_model, ..e };
         let out2 = text(&lines(&e2, None, None));
         assert!(out2.contains("zen7-coder-35b-a3b"), "{out2}");

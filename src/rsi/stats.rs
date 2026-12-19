@@ -20,6 +20,7 @@ pub struct WilsonCi95 {
 }
 
 /// Exact Wilson score 95% confidence interval (`z = 1.959963984540054`).
+/// With no items nothing is known: the interval is the whole of `[0, 1]`, not a point at zero.
 pub fn wilson_ci_95(passes: usize, total: usize) -> WilsonCi95 {
     if total == 0 {
         return WilsonCi95 {
@@ -27,7 +28,7 @@ pub fn wilson_ci_95(passes: usize, total: usize) -> WilsonCi95 {
             total: 0,
             rate: 0.0,
             lower: 0.0,
-            upper: 0.0,
+            upper: 1.0,
         };
     }
     const Z: f64 = 1.959963984540054;
@@ -133,37 +134,85 @@ pub fn paired_mcnemar(pairs: &[(bool, bool)]) -> McNemarResult {
     }
 }
 
+/// Fewest paired items for which an arm comparison is labelled. Below this an
+/// exact McNemar cannot reach alpha 0.05 two-sided unless almost every discordant pair agrees.
+pub const MIN_PAIRED_ITEMS: usize = 20;
+
+/// One item scored under the baseline and under a candidate. `same_run` is true
+/// when both rows are the same model call (same request ids), so the pair is a run compared to itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pair {
+    pub baseline: bool,
+    pub candidate: bool,
+    pub same_run: bool,
+}
+
+/// Why a comparison is not labelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    SelfPaired,
+    TooFewItems,
+    BaselineZero,
+}
+
+impl Refusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Refusal::SelfPaired => "self_paired",
+            Refusal::TooFewItems => "too_few_items",
+            Refusal::BaselineZero => "baseline_zero",
+        }
+    }
+}
+
+/// Labelled paired comparison, or the reason there is none. A run paired with
+/// itself, fewer than [`MIN_PAIRED_ITEMS`] items, and a baseline that passes
+/// nothing (the arm is then compared against a floor, not a model) are all refused.
+pub fn compare(pairs: &[Pair]) -> Result<McNemarResult, Refusal> {
+    if !pairs.is_empty() && pairs.iter().all(|p| p.same_run) {
+        return Err(Refusal::SelfPaired);
+    }
+    if pairs.len() < MIN_PAIRED_ITEMS {
+        return Err(Refusal::TooFewItems);
+    }
+    if !pairs.iter().any(|p| p.baseline) {
+        return Err(Refusal::BaselineZero);
+    }
+    let plain: Vec<(bool, bool)> = pairs.iter().map(|p| (p.baseline, p.candidate)).collect();
+    Ok(paired_mcnemar(&plain))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EfficiencyMetrics {
-    pub total_usd: f64,
-    pub total_kwh: f64,
+    /// `None` is unknown: some item in the cell reported no cost.
+    pub total_usd: Option<f64>,
+    pub total_kwh: Option<f64>,
     pub delta_pp_vs_baseline: f64,
-    /// Incremental USD spent per percentage point gained (`None` if `delta_pp <= 0`).
+    /// Incremental USD spent per percentage point gained (`None` if `delta_pp <= 0` or a cost is unknown).
     pub usd_per_pp: Option<f64>,
-    /// Incremental kWh consumed per percentage point gained (`None` if `delta_pp <= 0`).
+    /// Incremental kWh consumed per percentage point gained (`None` if `delta_pp <= 0` or a cost is unknown).
     pub kwh_per_pp: Option<f64>,
 }
 
 pub fn compute_efficiency(
-    arm_usd: f64,
-    arm_kwh: f64,
-    baseline_usd: f64,
-    baseline_kwh: f64,
+    arm_usd: Option<f64>,
+    arm_kwh: Option<f64>,
+    baseline_usd: Option<f64>,
+    baseline_kwh: Option<f64>,
     delta_pp: f64,
 ) -> EfficiencyMetrics {
-    let inc_usd = (arm_usd - baseline_usd).max(0.0);
-    let inc_kwh = (arm_kwh - baseline_kwh).max(0.0);
-    let (usd_per_pp, kwh_per_pp) = if delta_pp > 1e-9 {
-        (Some(inc_usd / delta_pp), Some(inc_kwh / delta_pp))
-    } else {
-        (None, None)
+    let gain = delta_pp > 1e-9;
+    let per_pp = |arm: Option<f64>, base: Option<f64>| match (arm, base) {
+        (Some(a), Some(b)) if gain => Some((a - b).max(0.0) / delta_pp),
+        _ => None,
     };
     EfficiencyMetrics {
         total_usd: arm_usd,
         total_kwh: arm_kwh,
         delta_pp_vs_baseline: delta_pp,
-        usd_per_pp,
-        kwh_per_pp,
+        usd_per_pp: per_pp(arm_usd, baseline_usd),
+        kwh_per_pp: per_pp(arm_kwh, baseline_kwh),
     }
 }
 
@@ -190,10 +239,16 @@ pub struct WeightVsSystemAttribution {
 /// Decompose `unrestricted_combined` improvement over `frozen_baseline` into
 /// weight-space (`neural_edit`), system (`rag`, `persistent_memory`,
 /// `harness_evolution`), and interaction synergy.
+///
+/// `None` unless every arm has a rate: a missing arm is unknown, and reading it
+/// as 0% would invent a gain or a loss.
 pub fn compute_weight_vs_system_attribution(
     arm_rates_0_to_1: &BTreeMap<AblationArm, f64>,
-) -> WeightVsSystemAttribution {
-    let pct = |arm: AblationArm| arm_rates_0_to_1.get(&arm).copied().unwrap_or(0.0) * 100.0;
+) -> Option<WeightVsSystemAttribution> {
+    if AblationArm::ALL.iter().any(|a| !arm_rates_0_to_1.contains_key(a)) {
+        return None;
+    }
+    let pct = |arm: AblationArm| arm_rates_0_to_1[&arm] * 100.0;
     let base = pct(AblationArm::FrozenBaseline);
     let comb = pct(AblationArm::UnrestrictedCombined);
     let w_gain = pct(AblationArm::NeuralEdit) - base;
@@ -216,7 +271,7 @@ pub fn compute_weight_vs_system_attribution(
         (0.0, 0.0, 0.0)
     };
 
-    WeightVsSystemAttribution {
+    Some(WeightVsSystemAttribution {
         baseline_rate_pp: base,
         combined_rate_pp: comb,
         total_gain_pp: total_gain,
@@ -230,5 +285,5 @@ pub fn compute_weight_vs_system_attribution(
         weight_share,
         system_share,
         interaction_share,
-    }
+    })
 }

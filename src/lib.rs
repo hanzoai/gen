@@ -873,3 +873,6 @@ fn uuid_v4() -> String {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod spec_tests;

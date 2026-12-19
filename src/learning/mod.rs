@@ -24,10 +24,12 @@
 //!       checksums.sha256
 //! ```
 
+mod answer;
 pub mod compiler;
 pub mod correction_store;
 pub mod corrections;
 pub mod engine_compile;
+pub mod engine_identity;
 mod eval;
 pub mod eval_receipt_v2;
 pub mod format;
@@ -38,6 +40,7 @@ pub mod preferences;
 pub mod redact;
 pub mod runtime;
 pub mod shadow;
+mod signals;
 pub mod startup;
 pub mod ttt;
 mod verify;

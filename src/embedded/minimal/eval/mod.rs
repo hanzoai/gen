@@ -15,7 +15,6 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,23 +22,19 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{Approval, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
-use crate::event::Usage;
 use crate::root::Root;
 
-use super::shell::{
-    execute_shell_tool, minimal_tools_json, resolve_workdir, structured_reference_tools_schema,
-    MinimalPolicy, ShellExecRequest,
-};
-use super::{
-    accumulate_usage, run_native_minimal_turn, MinimalTurnParams, SessionStore,
-    MINIMAL_SYSTEM_PROMPT,
-};
+use super::shell::{minimal_tools_json, structured_reference_tools_schema, MinimalPolicy};
+use super::{budget, run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
 
 mod cloud;
 pub mod fhe;
 mod mock;
-mod suites;
+pub(crate) mod provenance;
+pub(crate) mod sealed;
+mod structured;
+pub(crate) mod suites;
 
 pub use cloud::{
     check_cloud_egress_env, check_cloud_egress_policy, fetch_cloud_results, resolve_cloud_auth,
@@ -49,7 +44,10 @@ pub use fhe::{
     decrypt_cohort_envelope, encrypt_receipt_blind_cohort, homomorphic_sum_envelopes, BfvCiphertext,
     BfvKeyPair, BfvPublicKey, BfvSecretKey, GenBlindCohortEnvelope, GenCohortMetrics,
 };
+pub use provenance::{check_infra_rate, EvalEngine, HostContention, Stamped, TaskOutcome, MAX_INFRA_PER_MILLE};
+use provenance::Stamp;
 pub use suites::{builtin_suites, load_suite};
+use suites::is_builtin;
 use mock::start_eval_mock;
 
 /// Default Hanzo Cloud eval dataset name used for Hanzo Gen results collection.
@@ -79,6 +77,11 @@ pub struct EvalTaskSpec {
     pub timeout_secs: u64,
     #[serde(default = "default_task_max_steps")]
     pub max_steps: u32,
+    /// Test-set content that must never leave the run: the receipt names the
+    /// task by id only, carries no verifier output, is `trainable: false` and
+    /// is never shared in plaintext (see `sealed.rs`).
+    #[serde(default)]
+    pub sealed: bool,
 }
 
 fn default_task_timeout_secs() -> u64 {
@@ -86,7 +89,7 @@ fn default_task_timeout_secs() -> u64 {
 }
 
 fn default_task_max_steps() -> u32 {
-    1000
+    super::DEFAULT_MAX_STEPS
 }
 
 /// Summary descriptor for a suite (returned by `hanzo eval suites --json`).
@@ -155,6 +158,10 @@ pub struct EvalRunConfig {
     pub source: String,
     pub max_steps: Option<u32>,
     pub out: Option<PathBuf>,
+    /// Measure a local engine instead of the gateway: its checkpoint is verified
+    /// on its own port against `checkpoint_sha256`, and the run refuses on a mismatch.
+    pub engine_url: Option<String>,
+    pub checkpoint_sha256: Option<String>,
 }
 
 impl Default for EvalRunConfig {
@@ -174,6 +181,8 @@ impl Default for EvalRunConfig {
             source: "cli".to_string(),
             max_steps: None,
             out: None,
+            engine_url: None,
+            checkpoint_sha256: None,
         }
     }
 }
@@ -199,6 +208,9 @@ pub struct EvalTaskResult {
     pub verified_minimal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// How the sample was measured: outcome, request ids, checkpoint, build, contention, trainable.
+    #[serde(flatten)]
+    pub stamped: Stamped,
 }
 
 /// Aggregate result for one harness profile (`minimal` or `structured`) across all suite tasks.
@@ -214,6 +226,8 @@ pub struct EvalProfileResult {
     pub passed: usize,
     pub total: usize,
     pub pass_rate: f64,
+    /// Tasks the model never answered; left out of `passed`, `total` and `pass_rate`.
+    pub infra_errors: usize,
     pub total_tool_calls: u64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
@@ -263,6 +277,13 @@ pub struct EvalReceipt {
     pub arch: String,
     pub node_fingerprint: String,
     pub system_prompt_words: usize,
+    /// A task in the suite is sealed test-set content: this receipt holds no
+    /// task text, no verifier output, and is never shared in plaintext.
+    pub sealed: bool,
+    /// May this receipt feed training. Only our own built-in suites can say yes.
+    pub trainable: bool,
+    /// What the run measured: a verified checkpoint, or an alias or mock that is not trainable.
+    pub engine: EvalEngine,
     pub profiles: Vec<EvalProfileResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud: Option<EvalCloudShareReceipt>,
@@ -405,32 +426,38 @@ async fn run_shell_command(cwd: &Path, script: &str, timeout: Duration) -> Resul
     Ok((code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
 }
 
+/// The verdict on a verifier run: exit 0 and, when the task names one, its
+/// stdout containing `expected_stdout`. The summary is `exit=N` plus the first
+/// 180 characters of stdout (stderr when stdout is empty).
+/// `spec/fixtures/eval.json` is the contract the Python mirror also meets.
+pub(crate) fn grade(code: i32, stdout: &str, stderr: &str, expected_stdout: Option<&str>) -> (bool, String) {
+    let trimmed = stdout.trim();
+    let stdout_ok = expected_stdout.is_none_or(|expected| trimmed.contains(expected));
+    let shown = if trimmed.is_empty() { stderr.trim() } else { trimmed };
+    let summary = if shown.is_empty() {
+        format!("exit={code}")
+    } else {
+        format!("exit={code}: {}", shown.chars().take(180).collect::<String>())
+    };
+    (code == 0 && stdout_ok, summary)
+}
+
 async fn grade_workspace(ws: &Path, task: &EvalTaskSpec) -> Result<(bool, i32, String)> {
     let (code, output, stderr) =
         run_shell_command(ws, &task.verify_command, Duration::from_secs(task.timeout_secs)).await?;
-    let trimmed = output.trim();
-    let stdout_ok = match &task.expected_stdout {
-        Some(expected) => trimmed.contains(expected),
-        None => true,
-    };
-    let passed = code == 0 && stdout_ok;
-    let trimmed = if trimmed.is_empty() { stderr.trim() } else { trimmed };
-    let summary = if trimmed.is_empty() {
-        format!("exit={code}")
-    } else {
-        let cut: String = trimmed.chars().take(180).collect();
-        format!("exit={code}: {cut}")
-    };
+    let (passed, summary) = grade(code, &output, &stderr, task.expected_stdout.as_deref());
     Ok((passed, code, summary))
 }
 
 /// Execute a single task under the **Minimal** native single-shell runtime.
-async fn run_task_minimal(
+pub(crate) async fn run_task_minimal(
     task: &EvalTaskSpec,
     routing: &Route,
     model: &str,
     max_steps_override: Option<u32>,
+    stamp: &Stamp,
 ) -> Result<EvalTaskResult> {
+    let host_before = Stamp::host_before();
     let ws = prepare_workspace(task).await?;
     let root_dir = tempfile::tempdir()?;
     let policy = MinimalPolicy {
@@ -466,11 +493,19 @@ async fn run_task_minimal(
     let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task).await?;
 
     match turn_res {
-        Ok(res) => Ok(EvalTaskResult {
+        Ok(res) => {
+            let stamped = stamp.measure(
+                passed,
+                res.usage.request_ids.clone(),
+                res.usage.total_cost_usd,
+                false,
+                &host_before,
+            );
+            Ok(EvalTaskResult {
             task_id: task.id.clone(),
             title: task.title.clone(),
             category: task.category.clone(),
-            passed,
+            passed: stamped.outcome == TaskOutcome::Pass,
             agent_ok: res.ok,
             verify_exit_code,
             verify_summary,
@@ -486,12 +521,16 @@ async fn run_task_minimal(
                 .as_ref()
                 .is_some_and(|s| s.verified_minimal),
             error: res.error,
-        }),
-        Err(err) => Ok(EvalTaskResult {
+            stamped,
+        })
+        }
+        Err(err) => {
+            let stamped = stamp.measure(passed, Vec::new(), None, true, &host_before);
+            Ok(EvalTaskResult {
             task_id: task.id.clone(),
             title: task.title.clone(),
             category: task.category.clone(),
-            passed,
+            passed: false,
             agent_ok: false,
             verify_exit_code,
             verify_summary,
@@ -504,255 +543,40 @@ async fn run_task_minimal(
             policy_violations_blocked: 0,
             verified_minimal: false,
             error: Some(err.to_string()),
-        }),
+            stamped,
+        })
+        }
     }
 }
 
-/// Execute a single task under the **Structured** multi-tool reference harness
-/// (`structured_reference_tools_schema()`) on the exact same model endpoint and
-/// external workspace sandbox for matched A/B evaluation.
-async fn run_task_structured(
+/// Run one task against an engine whose checkpoint was verified, and return the stamped result.
+/// The stamp is `trainable: false`: a sample is never promoted to training by the runner that made it.
+pub(crate) async fn run_task_on_engine(
     task: &EvalTaskSpec,
-    api_base: &str,
+    engine: &crate::learning::engine_identity::VerifiedEngine,
     token: &str,
-    org: Option<&str>,
-    model: &str,
-    max_steps_override: Option<u32>,
+    max_steps: Option<u32>,
 ) -> Result<EvalTaskResult> {
-    let ws = prepare_workspace(task).await?;
-    let root_dir = tempfile::tempdir()?;
-    let root = Root::at(root_dir.path());
-    let store = SessionStore::open(&root, &format!("struct_{}", task.id))?;
-    let policy = MinimalPolicy {
-        max_steps: max_steps_override.unwrap_or(task.max_steps),
-        default_command_timeout_secs: task.timeout_secs.min(60),
-        max_command_timeout_secs: task.timeout_secs.max(60),
-        ..Default::default()
+    let route = Route::Via(Routing::Gateway {
+        api: engine.url.clone(),
+        token: token.to_string(),
+        org: None,
+        model: engine.model_id.clone(),
+        small_fast_model: engine.model_id.clone(),
+        context_window: 200_000,
+    });
+    let stamp = Stamp {
+        checkpoint_sha256: Some(engine.base_model_sha256.clone()),
+        engine_build: Some(engine.build.clone()),
+        trainable: false,
     };
-
-    let trimmed = api_base.trim().trim_end_matches('/');
-    let url = if trimmed.ends_with("/v1") || trimmed.contains("/v1/") {
-        format!("{trimmed}/chat/completions")
-    } else {
-        format!("{trimmed}/v1/chat/completions")
-    };
-    let is_loopback = url.contains("127.0.0.1") || url.contains("localhost");
-    let http = super::build_http_client(is_loopback, Duration::from_secs(120))?;
-
-    let tools = structured_reference_tools_schema();
-    let mut messages = vec![
-        json!({
-            "role": "system",
-            "content": "Runtime: Hanzo structured reference harness. Complete the user task inside the workspace using the provided structured tools (file_read, file_edit, grep_search, shell), verify your solution, and reply concisely when done.",
-        }),
-        json!({
-            "role": "user",
-            "content": task.prompt,
-        }),
-    ];
-
-    let started = Instant::now();
-    let mut acc_usage = Usage::default();
-    let mut tool_calls_total: u64 = 0;
-    let mut policy_violations: u64 = 0;
-    let mut step: u32 = 0;
-    let mut agent_ok = true;
-    let mut run_error: Option<String> = None;
-
-    loop {
-        let body = serde_json::to_string(&json!({
-            "model": model,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
-        }))?;
-        let resp = super::store::send_http_with_retry(&http, &url, token, org, &body).await;
-        let (status_code, resp_text) = match resp {
-            Ok(v) => v,
-            Err(e) => {
-                agent_ok = false;
-                run_error = Some(e.to_string());
-                break;
-            }
-        };
-        if !(200..300).contains(&status_code) {
-            agent_ok = false;
-            run_error = Some(format!(
-                "structured request failed with HTTP {status_code}: {}",
-                crate::stream::cut(resp_text.trim(), 240)
-            ));
-            break;
-        }
-        let resp_json: Value = match serde_json::from_str(&resp_text) {
-            Ok(v) => v,
-            Err(e) => {
-                agent_ok = false;
-                run_error = Some(e.to_string());
-                break;
-            }
-        };
-        if let Some(u) = resp_json.get("usage") {
-            accumulate_usage(&mut acc_usage, u);
-        }
-        let Some(msg) = resp_json.pointer("/choices/0/message") else {
-            agent_ok = false;
-            run_error = Some("missing choices[0].message".to_string());
-            break;
-        };
-        let msg = super::calls::normalize(msg.clone(), step);
-        let tool_calls = msg
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if tool_calls.is_empty() {
-            break;
-        }
-        step += 1;
-        if step > policy.max_steps {
-            policy_violations += 1;
-            agent_ok = false;
-            run_error = Some(format!("step budget exceeded ({step} > {})", policy.max_steps));
-            break;
-        }
-        messages.push(msg.clone());
-        for (idx, tc) in tool_calls.iter().enumerate() {
-            let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
-            let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-            tool_calls_total += 1;
-            let args = match super::calls::arguments(tc) {
-                Ok(args) => args,
-                Err(error) => {
-                    messages.push(json!({
-                        "role": "tool", "tool_call_id": call_id, "content": error,
-                    }));
-                    continue;
-                }
-            };
-
-            let tool_out = match name {
-                "shell" => {
-                    let command = args.get("command").and_then(Value::as_str).unwrap_or("").trim();
-                    let req_workdir = args.get("workdir").and_then(Value::as_str);
-                    match resolve_workdir(ws.path(), req_workdir, &policy.sandbox_mode) {
-                        Ok(workdir) => {
-                            let spill = store.scratch_dir.join(format!("s{step}_{idx}.out"));
-                            match execute_shell_tool(ShellExecRequest {
-                                root: &root,
-                                workspace: ws.path(),
-                                workdir: &workdir,
-                                command,
-                                timeout: super::shell::clamp_timeout(args["timeout_secs"].as_u64(), &policy),
-                                policy: &policy,
-                                spill_path: &spill,
-                                history_file: Some(&store.working_context_path),
-                                session_tmp: Some(&store.tmp_dir),
-                            })
-                            .await
-                            {
-                                Ok(o) => format!("exit_code: {}\n{}", o.exit_code, o.output),
-                                Err(e) => format!("error: {e}"),
-                            }
-                        }
-                        Err(e) => {
-                            policy_violations += 1;
-                            format!("policy_violation: {e}")
-                        }
-                    }
-                }
-                "file_read" => {
-                    let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
-                    match resolve_safe_file(ws.path(), rel) {
-                        Ok(p) => match std::fs::read_to_string(&p) {
-                            Ok(s) => s,
-                            Err(e) => format!("error reading {rel}: {e}"),
-                        },
-                        Err(e) => {
-                            policy_violations += 1;
-                            format!("policy_violation: {e}")
-                        }
-                    }
-                }
-                "file_edit" => {
-                    let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
-                    let old_text = args.get("old_text").and_then(Value::as_str).unwrap_or("");
-                    let new_text = args.get("new_text").and_then(Value::as_str).unwrap_or("");
-                    match resolve_safe_file(ws.path(), rel) {
-                        Ok(p) => {
-                            if old_text.is_empty() {
-                                if let Some(parent) = p.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                match std::fs::write(&p, new_text) {
-                                    Ok(()) => format!("wrote {rel}"),
-                                    Err(e) => format!("error writing {rel}: {e}"),
-                                }
-                            } else {
-                                match std::fs::read_to_string(&p) {
-                                    Ok(cur) if cur.contains(old_text) => {
-                                        let next = cur.replacen(old_text, new_text, 1);
-                                        match std::fs::write(&p, next) {
-                                            Ok(()) => format!("updated {rel}"),
-                                            Err(e) => format!("error writing {rel}: {e}"),
-                                        }
-                                    }
-                                    Ok(_) => format!("error: old_text not found in {rel}"),
-                                    Err(e) => format!("error reading {rel}: {e}"),
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            policy_violations += 1;
-                            format!("policy_violation: {e}")
-                        }
-                    }
-                }
-                "grep_search" => {
-                    let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
-                    let cmd = format!("grep -rn -- {} . 2>/dev/null | head -n 50", shell_quote(pat));
-                    match run_shell_command(ws.path(), &cmd, Duration::from_secs(15)).await {
-                        Ok((0, out, _)) if !out.trim().is_empty() => out,
-                        Ok((code, _, err)) if code != 0 => format!("grep failed ({code}): {err}"),
-                        _ => "(no matches)".to_string(),
-                    }
-                }
-                other => format!("tool `{other}` is unavailable in local workspace eval; use file_read, file_edit, grep_search, or shell"),
-            };
-
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": tool_out,
-            }));
-        }
-    }
-
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task).await?;
-
-    Ok(EvalTaskResult {
-        task_id: task.id.clone(),
-        title: task.title.clone(),
-        category: task.category.clone(),
-        passed,
-        agent_ok,
-        verify_exit_code,
-        verify_summary,
-        tool_calls: tool_calls_total,
-        turns: acc_usage.num_turns.unwrap_or(1),
-        input_tokens: acc_usage.input_tokens.unwrap_or(0),
-        output_tokens: acc_usage.output_tokens.unwrap_or(0),
-        cached_tokens: acc_usage.cache_read_tokens.unwrap_or(0),
-        duration_ms,
-        policy_violations_blocked: policy_violations,
-        verified_minimal: false,
-        error: run_error,
-    })
+    run_task_minimal(task, &route, &engine.model_id, max_steps, &stamp).await
 }
 
 #[cfg(all(test, unix))]
 mod verifier_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn advertised_tools_have_workspace_handlers() {
@@ -784,18 +608,6 @@ mod verifier_tests {
     }
 }
 
-fn resolve_safe_file(ws: &Path, rel: &str) -> Result<PathBuf> {
-    let p = Path::new(rel.trim());
-    if rel.trim().is_empty() || p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        bail!("path `{rel}` outside workspace denied");
-    }
-    Ok(ws.join(p))
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 fn aggregate_profile(
     profile_name: &str,
     status: &HarnessProfileStatus,
@@ -803,8 +615,12 @@ fn aggregate_profile(
     tasks: Vec<EvalTaskResult>,
     total_duration_ms: u64,
 ) -> EvalProfileResult {
-    let total = tasks.len();
-    let passed = tasks.iter().filter(|t| t.passed).count();
+    let infra_errors = tasks
+        .iter()
+        .filter(|t| t.stamped.outcome == TaskOutcome::InfraError)
+        .count();
+    let total = tasks.len() - infra_errors;
+    let passed = tasks.iter().filter(|t| t.stamped.outcome == TaskOutcome::Pass).count();
     let pass_rate = if total > 0 {
         ((passed as f64 / total as f64) * 10_000.0).round() / 100.0
     } else {
@@ -830,6 +646,7 @@ fn aggregate_profile(
         passed,
         total,
         pass_rate,
+        infra_errors,
         total_tool_calls: tasks.iter().map(|t| t.tool_calls).sum(),
         total_input_tokens: tasks.iter().map(|t| t.input_tokens).sum(),
         total_output_tokens: tasks.iter().map(|t| t.output_tokens).sum(),
@@ -850,12 +667,29 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
     if cfg.share || cfg.share_private {
         check_cloud_egress_env()?;
     }
+    if let Some(n) = cfg.max_steps {
+        budget::check(n, "--max-steps")?;
+    }
     let (suite_name, tasks) = load_suite(&cfg.suite)?;
+    let sealed = sealed::any(&tasks);
+    if sealed && cfg.share {
+        bail!("suite `{suite_name}` is sealed: its receipt is private and never shared in plaintext (keep it local or use --share-private)");
+    }
     let structured_schema = structured_reference_tools_schema();
     let minimal_schema = minimal_tools_json();
     let structured_bytes = serde_json::to_vec(&structured_schema)?.len();
 
-    let (api_url, token, org, model_id, _mock_guard) = if cfg.mock {
+    let engine = match (&cfg.engine_url, &cfg.checkpoint_sha256) {
+        (Some(_), _) if cfg.mock => bail!("--engine-url measures a real engine; it cannot be combined with --mock"),
+        (Some(url), Some(sha)) => Some(
+            crate::learning::engine_identity::verify(url, sha, cfg.model.as_deref(), cfg.token.clone()).await?,
+        ),
+        (None, None) => None,
+        _ => bail!("--engine-url and --checkpoint-sha256 go together: an engine is only measured against the checkpoint the run names"),
+    };
+    let (api_url, token, org, model_id, _mock_guard) = if let Some(e) = &engine {
+        (e.url.clone(), cfg.token.clone().unwrap_or_default(), None, e.model_id.clone(), None)
+    } else if cfg.mock {
         let (mock_url, handle) = start_eval_mock().await?;
         let model = cfg
             .model
@@ -890,6 +724,12 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         context_window: 200_000,
     });
 
+    let stamp = Stamp {
+        checkpoint_sha256: engine.as_ref().map(|e| e.base_model_sha256.clone()),
+        engine_build: engine.as_ref().map(|e| e.build.clone()),
+        trainable: sealed::trainable(!cfg.mock, engine.is_some(), is_builtin(&cfg.suite), &tasks),
+    };
+    let refresh_auth = !cfg.mock && engine.is_none() && cfg.token.is_none();
     let mut profiles = Vec::new();
 
     if matches!(
@@ -899,7 +739,7 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         let started = Instant::now();
         let mut results = Vec::with_capacity(tasks.len());
         for task in &tasks {
-            let task_routing = if !cfg.mock && cfg.token.is_none() {
+            let task_routing = if refresh_auth {
                 if let Ok((fresh_api, fresh_tok, fresh_org)) =
                     resolve_cloud_auth(cfg.api.as_deref(), None, cfg.org.as_deref()).await
                 {
@@ -917,7 +757,10 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
             } else {
                 routing.clone()
             };
-            results.push(run_task_minimal(task, &task_routing, &model_id, cfg.max_steps).await?);
+            results.push(sealed::conceal(
+                task,
+                run_task_minimal(task, &task_routing, &model_id, cfg.max_steps, &stamp).await?,
+            ));
         }
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Minimal,
@@ -942,24 +785,26 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         let started = Instant::now();
         let mut results = Vec::with_capacity(tasks.len());
         for task in &tasks {
-            let (task_api, task_tok, task_org) = if !cfg.mock && cfg.token.is_none() {
+            let (task_api, task_tok, task_org) = if refresh_auth {
                 resolve_cloud_auth(cfg.api.as_deref(), None, cfg.org.as_deref())
                     .await
                     .unwrap_or_else(|_| (api_url.clone(), token.clone(), org.clone()))
             } else {
                 (api_url.clone(), token.clone(), org.clone())
             };
-            results.push(
-                run_task_structured(
+            results.push(sealed::conceal(
+                task,
+                structured::run_task_structured(
                     task,
                     &task_api,
                     &task_tok,
                     task_org.as_deref(),
                     &model_id,
                     cfg.max_steps,
+                    &stamp,
                 )
                 .await?,
-            );
+            ));
         }
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Structured,
@@ -977,8 +822,13 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         ));
     }
 
+    for p in &profiles {
+        check_infra_rate(p.infra_errors, p.tasks.len())
+            .with_context(|| format!("profile `{}` of suite `{suite_name}`", p.profile))?;
+    }
+
     let mut receipt = EvalReceipt {
-        schema_version: "hanzo-gen-eval/v1".to_string(),
+        schema_version: "hanzo-gen-eval/v2".to_string(),
         run_id: new_run_id(),
         generated_at: Utc::now().to_rfc3339(),
         suite: suite_name,
@@ -991,6 +841,13 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         arch: std::env::consts::ARCH.to_string(),
         node_fingerprint: anonymous_node_fingerprint(),
         system_prompt_words: MINIMAL_SYSTEM_PROMPT.split_whitespace().count(),
+        sealed,
+        trainable: stamp.trainable,
+        engine: EvalEngine {
+            verified: engine.is_some(),
+            checkpoint_sha256: stamp.checkpoint_sha256.clone(),
+            engine_build: stamp.engine_build.clone(),
+        },
         profiles,
         cloud: None,
     };

@@ -97,6 +97,9 @@ pub struct Usage {
     pub duration_ms: Option<u64>,
     #[serde(rename = "servedModel", skip_serializing_if = "Option::is_none")]
     pub served_model: Option<String>,
+    /// The id the serving side gave each model call, in call order.
+    #[serde(rename = "requestIds", skip_serializing_if = "Vec::is_empty")]
+    pub request_ids: Vec<String>,
 }
 
 impl Usage {
@@ -117,6 +120,7 @@ impl Usage {
         if other.num_turns.is_some() { self.num_turns = other.num_turns; }
         if other.duration_ms.is_some() { self.duration_ms = other.duration_ms; }
         if other.served_model.is_some() { self.served_model = other.served_model; }
+        self.request_ids.extend(other.request_ids);
     }
 }
 

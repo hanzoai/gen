@@ -10,6 +10,7 @@ pub(super) async fn start_eval_mock() -> Result<(String, tokio::task::JoinHandle
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
+        let mut served = 0u64;
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut buf = Vec::new();
             let mut tmp = [0u8; 4096];
@@ -119,6 +120,9 @@ pub(super) async fn start_eval_mock() -> Result<(String, tokio::task::JoinHandle
                 })
             };
 
+            served += 1;
+            let mut body = body;
+            body["id"] = json!(format!("mock-{served}"));
             let payload = body.to_string();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -152,6 +156,7 @@ fn mock_command_for_prompt(prompt: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use serde_json::{json, Value};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

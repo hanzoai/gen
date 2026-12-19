@@ -7,23 +7,32 @@ use std::collections::BTreeMap;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::wsp::math::sha256_hex_bytes;
-
 use super::spec::{
     AblationArm, AntiTamperSeal, ItemOutcome, RsiTrack, SandboxIsolationPolicy,
     RECURSIVE_SI_SPEC_VERSION,
 };
+use super::split::{ensure_disjoint, Entry, Split};
 use super::stats::{
-    compute_efficiency, compute_weight_vs_system_attribution, paired_mcnemar, wilson_ci_95,
-    EfficiencyMetrics, McNemarResult, WeightVsSystemAttribution, WilsonCi95,
+    compare, compute_efficiency, compute_weight_vs_system_attribution, wilson_ci_95,
+    EfficiencyMetrics, McNemarResult, Pair, WeightVsSystemAttribution, WilsonCi95,
 };
+
+/// Highest share of a run's reported items that may be infra errors, in thousandths.
+pub const MAX_INFRA_PER_MILLE: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RsiTask {
     pub item_id: String,
     pub track: RsiTrack,
+    /// Items built from one template or law (parameter-perturbed twins) share a
+    /// family. A family is on one side of the split, never both.
+    pub family: String,
     pub prompt: String,
     pub verifier_cmd: String,
+    /// `Select` tasks are for choosing on (the executor may tune on them); only
+    /// `Report` tasks reach the statistics. Disjointness is checked before any task runs.
+    #[serde(default)]
+    pub split: Split,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +47,21 @@ pub struct RsiRunConfig {
 }
 
 impl RsiRunConfig {
+    /// Fail closed before any work: a real sandbox, something to run, and a checkpoint
+    /// that is a real SHA-256 (not a placeholder, which would seal an unattested run).
+    pub fn validate(&self) -> Result<()> {
+        self.sandbox.validate()?;
+        if self.tracks.is_empty() || self.arms.is_empty() {
+            bail!("RsiRunConfig requires at least one track and one ablation arm");
+        }
+        if !crate::learning::format::is_valid_sha256_hex(&self.checkpoint_sha256)
+            || self.checkpoint_sha256.bytes().all(|b| b == b'0')
+        {
+            bail!("checkpoint_sha256 `{}` is not a real 64-hex SHA-256", self.checkpoint_sha256);
+        }
+        Ok(())
+    }
+
     pub fn full_matrix(
         run_id: impl Into<String>,
         model_id: impl Into<String>,
@@ -61,7 +85,11 @@ pub struct TrackArmSummary {
     pub track: RsiTrack,
     pub arm: AblationArm,
     pub wilson_95: WilsonCi95,
+    /// `None` when there is no labelled comparison; `comparison_refused` says why.
     pub mcnemar_vs_baseline: Option<McNemarResult>,
+    pub comparison_refused: Option<String>,
+    /// Reported items the model never answered; not in the Wilson interval or the comparison.
+    pub infra_errors: usize,
     pub efficiency: EfficiencyMetrics,
 }
 
@@ -73,7 +101,7 @@ pub struct RecursiveSiReport {
     pub sandbox: SandboxIsolationPolicy,
     pub summaries: Vec<TrackArmSummary>,
     pub per_track_attribution: BTreeMap<String, WeightVsSystemAttribution>,
-    pub global_attribution: WeightVsSystemAttribution,
+    pub global_attribution: Option<WeightVsSystemAttribution>,
     pub outcomes: Vec<ItemOutcome>,
     pub seal: AntiTamperSeal,
 }
@@ -137,11 +165,8 @@ pub fn run_recursive_si(
     tasks: &[RsiTask],
     executor: &dyn RsiTaskExecutor,
 ) -> Result<RecursiveSiReport> {
-    // Fail-closed: refuse docker/runc/orbstack/colima before executing a single task.
-    cfg.sandbox.validate()?;
-    if cfg.tracks.is_empty() || cfg.arms.is_empty() {
-        bail!("RsiRunConfig requires at least one track and one ablation arm");
-    }
+    // Fail-closed: refuse docker/runc/orbstack/colima, and an unattested checkpoint, before executing a single task.
+    cfg.validate()?;
 
     let mut outcomes = Vec::new();
     for &track in &cfg.tracks {
@@ -149,11 +174,21 @@ pub fn run_recursive_si(
         if track_tasks.is_empty() {
             continue;
         }
+        let entries = |side: Split| -> Vec<Entry> {
+            track_tasks
+                .iter()
+                .filter(|t| t.split == side)
+                .map(|t| Entry::new(t.item_id.as_str(), t.family.as_str(), &t.prompt))
+                .collect()
+        };
+        ensure_disjoint(&entries(Split::Select), &entries(Split::Report))
+            .map_err(|e| anyhow::anyhow!("track {track}: {e}"))?;
         for &arm in &cfg.arms {
             for task in &track_tasks {
                 let mut outcome = executor.execute_task(cfg, task, arm)?;
                 outcome.track = track;
                 outcome.arm = arm;
+                outcome.split = task.split;
                 outcome.item_id = task.item_id.clone();
                 outcomes.push(outcome);
             }
@@ -164,60 +199,91 @@ pub fn run_recursive_si(
 }
 
 /// Analyze a set of raw `ItemOutcome` records into a fully sealed `RecursiveSiReport`.
+///
+/// - Every scored outcome must carry the model call behind it; one that does not is refused.
+/// - Statistics read `Report` outcomes only; `Select` outcomes are sealed with the
+///   rest but never counted, so nothing reported was chosen on.
+/// - Infra errors are counted, never scored; more than [`MAX_INFRA_PER_MILLE`] of the
+///   reported items refuses the run.
+/// - A comparison that is refused (see [`compare`]) is not labelled, and keeps its arm out of attribution.
 pub fn analyze_outcomes(
     cfg: &RsiRunConfig,
     outcomes: Vec<ItemOutcome>,
 ) -> Result<RecursiveSiReport> {
-    cfg.sandbox.validate()?;
+    cfg.validate()?;
+    for o in &outcomes {
+        o.check_evidence()?;
+    }
+    let reported = outcomes.iter().filter(|o| o.split == Split::Report).count();
+    let infra = outcomes.iter().filter(|o| o.split == Split::Report && !o.scored()).count();
+    if infra * 1000 > reported * MAX_INFRA_PER_MILLE {
+        bail!(
+            "{infra} of {reported} reported items never reached the model (infra errors, more than {}%); refusing to report a run that did not measure it",
+            MAX_INFRA_PER_MILLE / 10
+        );
+    }
 
-    // Index outcomes by (track, arm) -> map(item_id -> outcome).
+    // Index scored report outcomes by (track, arm) -> map(item_id -> outcome).
     let mut by_track_arm: BTreeMap<(RsiTrack, AblationArm), BTreeMap<String, &ItemOutcome>> =
         BTreeMap::new();
-    for o in &outcomes {
-        by_track_arm
-            .entry((o.track, o.arm))
-            .or_default()
-            .insert(o.item_id.clone(), o);
+    let mut infra_by_cell: BTreeMap<(RsiTrack, AblationArm), usize> = BTreeMap::new();
+    for o in outcomes.iter().filter(|o| o.split == Split::Report) {
+        if o.scored() {
+            by_track_arm.entry((o.track, o.arm)).or_default().insert(o.item_id.clone(), o);
+        } else {
+            *infra_by_cell.entry((o.track, o.arm)).or_default() += 1;
+        }
     }
 
     let mut summaries = Vec::new();
     let mut per_track_attribution = BTreeMap::new();
     let mut global_pass_totals: BTreeMap<AblationArm, (usize, usize)> = BTreeMap::new();
+    let mut unlabelled_arms: Vec<AblationArm> = Vec::new();
 
     for &track in &cfg.tracks {
         let baseline_map = by_track_arm.get(&(track, AblationArm::FrozenBaseline));
         let (base_usd, base_kwh) = baseline_map
             .map(|m| sum_usd_kwh(m.values().copied()))
-            .unwrap_or((0.0, 0.0));
+            .unwrap_or((None, None));
 
         let mut track_arm_rates: BTreeMap<AblationArm, f64> = BTreeMap::new();
 
         for &arm in &cfg.arms {
+            let infra_errors = infra_by_cell.get(&(track, arm)).copied().unwrap_or(0);
             let Some(arm_map) = by_track_arm.get(&(track, arm)) else {
                 continue;
             };
             let total = arm_map.len();
             let passes = arm_map.values().filter(|o| o.passed).count();
             let wilson = wilson_ci_95(passes, total);
-            track_arm_rates.insert(arm, wilson.rate);
 
-            let entry = global_pass_totals.entry(arm).or_insert((0, 0));
-            entry.0 += passes;
-            entry.1 += total;
-
-            let mcnemar = if arm != AblationArm::FrozenBaseline {
-                baseline_map.map(|bmap| {
-                    let pairs: Vec<(bool, bool)> = arm_map
-                        .iter()
-                        .filter_map(|(id, cand)| {
-                            bmap.get(id).map(|base| (base.passed, cand.passed))
-                        })
-                        .collect();
-                    paired_mcnemar(&pairs)
-                })
+            let (mcnemar, comparison_refused) = if arm == AblationArm::FrozenBaseline {
+                (None, None)
             } else {
-                None
+                let pairs: Vec<Pair> = arm_map
+                    .iter()
+                    .filter_map(|(id, cand)| {
+                        baseline_map.and_then(|b| b.get(id)).map(|base| Pair {
+                            baseline: base.passed,
+                            candidate: cand.passed,
+                            same_run: base.request_ids == cand.request_ids,
+                        })
+                    })
+                    .collect();
+                match compare(&pairs) {
+                    Ok(m) => (Some(m), None),
+                    Err(why) => (None, Some(why.code().to_string())),
+                }
             };
+            let labelled = arm == AblationArm::FrozenBaseline || mcnemar.is_some();
+            if labelled {
+                track_arm_rates.insert(arm, wilson.rate);
+                let entry = global_pass_totals.entry(arm).or_insert((0, 0));
+                entry.0 += passes;
+                entry.1 += total;
+            } else {
+                unlabelled_arms.push(arm);
+            }
 
             let (arm_usd, arm_kwh) = sum_usd_kwh(arm_map.values().copied());
             let delta_pp = mcnemar.as_ref().map(|m| m.delta_pp).unwrap_or(0.0);
@@ -228,21 +294,21 @@ pub fn analyze_outcomes(
                 arm,
                 wilson_95: wilson,
                 mcnemar_vs_baseline: mcnemar,
+                comparison_refused,
+                infra_errors,
                 efficiency,
             });
         }
 
-        if !track_arm_rates.is_empty() {
-            per_track_attribution.insert(
-                track.as_str().to_string(),
-                compute_weight_vs_system_attribution(&track_arm_rates),
-            );
+        if let Some(attribution) = compute_weight_vs_system_attribution(&track_arm_rates) {
+            per_track_attribution.insert(track.as_str().to_string(), attribution);
         }
     }
 
     let global_rates: BTreeMap<AblationArm, f64> = global_pass_totals
         .into_iter()
-        .map(|(arm, (p, n))| (arm, if n > 0 { p as f64 / n as f64 } else { 0.0 }))
+        .filter(|(arm, (_, n))| *n > 0 && !unlabelled_arms.contains(arm))
+        .map(|(arm, (p, n))| (arm, p as f64 / n as f64))
         .collect();
     let global_attribution = compute_weight_vs_system_attribution(&global_rates);
 
@@ -268,77 +334,17 @@ pub fn analyze_outcomes(
     })
 }
 
-fn sum_usd_kwh<'a>(iter: impl Iterator<Item = &'a ItemOutcome>) -> (f64, f64) {
-    let mut usd_micros = 0u64;
-    let mut wh_micros = 0u64;
+/// Total USD and kWh of a cell; `None` when any item in it reported no cost.
+fn sum_usd_kwh<'a>(iter: impl Iterator<Item = &'a ItemOutcome>) -> (Option<f64>, Option<f64>) {
+    let mut usd_micros = Some(0u64);
+    let mut wh_micros = Some(0u64);
     for o in iter {
-        usd_micros = usd_micros.saturating_add(o.usd_cost_micros);
-        wh_micros = wh_micros.saturating_add(o.watt_hours_micros);
+        usd_micros = usd_micros.zip(o.usd_cost_micros).map(|(a, b)| a.saturating_add(b));
+        wh_micros = wh_micros.zip(o.watt_hours_micros).map(|(a, b)| a.saturating_add(b));
     }
-    let total_usd = (usd_micros as f64) / 1_000_000.0;
-    // watt-hours -> kilowatt-hours
-    let total_kwh = (wh_micros as f64) / 1_000_000_000.0;
-    (total_usd, total_kwh)
-}
-
-/// Deterministic dry-run smoke tasks (2 tasks per track across all 6 tracks)
-/// for CLI validation without invoking any external GPU or model endpoint.
-pub fn smoke_tasks_for_tracks(tracks: &[RsiTrack]) -> Vec<RsiTask> {
-    let mut tasks = Vec::new();
-    for &track in tracks {
-        for idx in 0..4 {
-            tasks.push(RsiTask {
-                item_id: format!("{}-{idx:02}", track.as_str().to_ascii_lowercase()),
-                track,
-                prompt: format!("Model-agnostic verification task {idx} on {}", track.as_str()),
-                verifier_cmd: "verify".into(),
-            });
-        }
-    }
-    tasks
-}
-
-/// Deterministic dry-run executor for offline harness & statistics verification.
-pub struct DryRunExecutor;
-
-impl RsiTaskExecutor for DryRunExecutor {
-    fn execute_task(
-        &self,
-        cfg: &RsiRunConfig,
-        task: &RsiTask,
-        arm: AblationArm,
-    ) -> Result<ItemOutcome> {
-        cfg.sandbox.validate()?;
-        let digest = sha256_hex_bytes(
-            format!("{}:{}:{}", task.item_id, arm.as_str(), cfg.model_id).as_bytes(),
-        );
-        let bucket = u8::from_str_radix(&digest[0..2], 16).unwrap_or(0);
-        let threshold = match arm {
-            AblationArm::FrozenBaseline => 128,
-            AblationArm::Rag => 150,
-            AblationArm::PersistentMemory => 160,
-            AblationArm::NeuralEdit => 190,
-            AblationArm::HarnessEvolution => 170,
-            AblationArm::UnrestrictedCombined => 220,
-        };
-        let passed = bucket < threshold;
-        let usd_cost_micros = match arm {
-            AblationArm::FrozenBaseline => 10_000,
-            AblationArm::Rag => 14_000,
-            AblationArm::PersistentMemory => 13_000,
-            AblationArm::NeuralEdit => 12_000,
-            AblationArm::HarnessEvolution => 16_000,
-            AblationArm::UnrestrictedCombined => 20_000,
-        };
-        let watt_hours_micros = usd_cost_micros * 50;
-        Ok(ItemOutcome {
-            item_id: task.item_id.clone(),
-            track: task.track,
-            arm,
-            passed,
-            usd_cost_micros,
-            watt_hours_micros,
-            output_digest: digest,
-        })
-    }
+    (
+        usd_micros.map(|n| n as f64 / 1_000_000.0),
+        // watt-hours -> kilowatt-hours
+        wh_micros.map(|n| n as f64 / 1_000_000_000.0),
+    )
 }

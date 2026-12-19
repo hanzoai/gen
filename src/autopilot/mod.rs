@@ -23,5 +23,5 @@ pub use decontam::{
 pub use engine::{
     run_surgical_autopilot, AutopilotConfig, AutopilotReport, DevEvaluator, DevItem, EvalResult,
     GateDecision, NegativeControlRecord, PatchProposer, ReservedGateOracle, ReservedGateVerdict,
-    StepTrace, WatermarkCheck, AUTOPILOT_PROTOCOL_VERSION,
+    StepTrace, watermark_regressed, WatermarkCheck, AUTOPILOT_PROTOCOL_VERSION,
 };

@@ -443,6 +443,7 @@ fn usage(u: &Value) -> Usage {
         num_turns: None,
         duration_ms: None,
         served_model: None,
+        request_ids: Vec::new(),
     }
 }
 

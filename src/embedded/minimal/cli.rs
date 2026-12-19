@@ -66,7 +66,7 @@ fn print_help() {
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
@@ -178,6 +178,10 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
             "--profile" => cfg.profile = EvalProfileMode::parse(&next(&mut i, "--profile")?)?,
             "--model" => cfg.model = Some(next(&mut i, "--model")?),
             "--api" => cfg.api = Some(next(&mut i, "--api")?),
+            "--engine-url" => cfg.engine_url = Some(next(&mut i, "--engine-url")?),
+            "--checkpoint-sha256" => {
+                cfg.checkpoint_sha256 = Some(next(&mut i, "--checkpoint-sha256")?)
+            }
             "--token" => cfg.token = Some(next(&mut i, "--token")?),
             "--org" => cfg.org = Some(next(&mut i, "--org")?),
             "--dataset" => cfg.dataset = next(&mut i, "--dataset")?,
@@ -203,6 +207,10 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     cfg.model = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--api=") {
                     cfg.api = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--engine-url=") {
+                    cfg.engine_url = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--checkpoint-sha256=") {
+                    cfg.checkpoint_sha256 = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--dataset=") {
                     cfg.dataset = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--source=") {
@@ -789,4 +797,26 @@ async fn start_bench_mock() -> Result<(String, tokio::task::JoinHandle<()>)> {
         }
     });
     Ok((format!("http://{addr}"), handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_engine_and_its_checkpoint_go_together() {
+        for a in [
+            &["--engine-url", "http://127.0.0.1:9"][..],
+            &["--engine-url=http://127.0.0.1:9"][..],
+            &["--checkpoint-sha256", "ab"][..],
+            &["--checkpoint-sha256=ab"][..],
+        ] {
+            let e = run_eval_subcmd(&args(a)).await.unwrap_err();
+            assert!(e.to_string().contains("go together"), "{a:?}: {e}");
+        }
+    }
 }

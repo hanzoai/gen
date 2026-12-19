@@ -202,6 +202,15 @@ pub async fn share_receipt_to_cloud(
     org_override: Option<&str>,
     dataset: &str,
 ) -> EvalCloudShareReceipt {
+    if receipt.sealed {
+        return failed_share_receipt(
+            api_override.unwrap_or("https://api.hanzo.ai").to_string(),
+            dataset,
+            receipt.run_id.clone(),
+            "sealed receipt is private and is never shared in plaintext".to_string(),
+            None,
+        );
+    }
     if let Err(policy_err) = check_cloud_egress_env() {
         return failed_share_receipt(
             api_override.unwrap_or("https://api.hanzo.ai").to_string(),
@@ -244,7 +253,7 @@ pub async fn share_receipt_to_cloud(
             "description": "Hanzo Gen evaluation results submitted from Hanzo CLI & Desktop.",
             "metadata": {
                 "kind": "hanzo-gen-eval-collector",
-                "schemaVersion": "hanzo-gen-eval/v1"
+                "schemaVersion": "hanzo-gen-eval/v2"
             }
         }));
     if let Some(o) = &org {
@@ -286,6 +295,8 @@ pub async fn share_receipt_to_cloud(
             "arch": receipt.arch,
             "nodeFingerprint": receipt.node_fingerprint,
             "generatedAt": receipt.generated_at,
+            "sealed": receipt.sealed,
+            "trainable": receipt.trainable,
         },
         "expectedOutput": {
             "profiles": receipt.profiles.iter().map(|p| json!({

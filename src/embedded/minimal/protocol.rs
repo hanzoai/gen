@@ -104,6 +104,29 @@ pub fn extract_served_model(
     requested_model.to_string()
 }
 
+/// The id the serving side gave this model call: the `x-request-id` (or
+/// `x-hanzo-request-id`) header, else the completion's own `id`. `None` when the
+/// response names none, so a call nobody can look up is never recorded as one.
+pub fn request_id(headers: &[(String, String)], resp_json: &Value) -> Option<String> {
+    ["x-request-id", "x-hanzo-request-id"]
+        .iter()
+        .find_map(|target| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| v.trim())
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            resp_json
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        })
+        .map(str::to_string)
+}
+
 /// Read and validate a JSON Schema file passed via `--output-schema <FILE>`.
 pub fn load_output_schema(path: &Path) -> Result<Value> {
     let raw = std::fs::read_to_string(path)

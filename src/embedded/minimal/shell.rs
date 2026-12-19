@@ -24,8 +24,12 @@ pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
 /// Default combined stdout+stderr byte budget before deterministic spill-to-file.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
-/// Default maximum model/tool iterations per turn.
-pub const DEFAULT_MAX_STEPS: u32 = 1000;
+/// Default maximum model/tool iterations per interactive turn. An eval suite
+/// that needs more says so per suite; nothing raises the default globally.
+pub const DEFAULT_MAX_STEPS: u32 = 100;
+
+/// Absolute ceiling on model/tool iterations: no policy, flag or manifest may exceed it.
+pub const HARD_MAX_STEPS: u32 = 1000;
 
 /// Default working-context byte threshold triggering automatic compaction.
 pub const DEFAULT_COMPACTION_TRIGGER_BYTES: usize = 200 * 1024;
@@ -44,6 +48,10 @@ pub struct MinimalPolicy {
     pub max_output_bytes: usize,
     pub max_steps: u32,
     pub max_cost_usd: Option<f64>,
+    /// Wall-clock ceiling for the whole run; `None` removes it.
+    pub max_wall_secs: Option<u64>,
+    /// Abort after this many identical consecutive failing commands; `None` removes it.
+    pub max_repeat_failures: Option<u32>,
     pub sandbox_mode: String,
     pub read_only: bool,
     pub approval: Approval,
@@ -76,6 +84,8 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("max_output_bytes", &self.max_output_bytes)
             .field("max_steps", &self.max_steps)
             .field("max_cost_usd", &self.max_cost_usd)
+            .field("max_wall_secs", &self.max_wall_secs)
+            .field("max_repeat_failures", &self.max_repeat_failures)
             .field("sandbox_mode", &self.sandbox_mode)
             .field("read_only", &self.read_only)
             .field("approval", &self.approval)
@@ -95,7 +105,9 @@ impl Default for MinimalPolicy {
             max_command_timeout_secs: DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_steps: DEFAULT_MAX_STEPS,
-            max_cost_usd: None,
+            max_cost_usd: Some(super::budget::DEFAULT_MAX_COST_USD),
+            max_wall_secs: Some(super::budget::DEFAULT_MAX_WALL_SECS),
+            max_repeat_failures: Some(super::budget::DEFAULT_MAX_REPEAT_FAILURES),
             sandbox_mode: "workspace-write".to_string(),
             read_only: false,
             approval: Approval::Auto,
@@ -119,6 +131,11 @@ impl MinimalPolicy {
     pub fn effective_max_timeout_secs(&self) -> u64 {
         self.max_command_timeout_secs
             .clamp(1, HARD_MAX_COMMAND_TIMEOUT_SECS)
+    }
+
+    /// Effective step ceiling (always `1..=HARD_MAX_STEPS`).
+    pub fn effective_max_steps(&self) -> u32 {
+        super::budget::effective(self.max_steps)
     }
 
     /// Whether read-only containment is required.
