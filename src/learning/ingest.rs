@@ -186,6 +186,10 @@ pub fn extract_repo_facts(
     if !root_dir.exists() {
         bail!("ingest directory does not exist: {}", root_dir.display());
     }
+    extract_under(root_dir, Path::new(""), max_files, max_facts)
+}
+
+fn extract_under(root_dir: &Path, prefix: &Path, max_files: usize, max_facts: usize) -> Result<RepoScanOutput> {
     let canon_root = std::fs::canonicalize(root_dir)
         .with_context(|| format!("canonicalizing ingest directory {}", root_dir.display()))?;
     let t0 = Instant::now();
@@ -218,9 +222,7 @@ pub fn extract_repo_facts(
         files_scanned += 1;
         *languages.entry(lang.as_str().to_string()).or_insert(0) += 1;
 
-        let rel = path
-            .strip_prefix(&canon_root)
-            .unwrap_or(&path)
+        let rel = prefix.join(path.strip_prefix(&canon_root).unwrap_or(&path))
             .to_string_lossy()
             .replace('\\', "/");
 
@@ -269,7 +271,12 @@ pub async fn ingest_repository(
         Some(d) => learning.project_root().join(d),
         None => learning.project_root().to_path_buf(),
     };
-    let scan = extract_repo_facts(&target_dir, opts.max_files, opts.max_facts)?;
+    // Preserve project-relative evidence when two vendored packages both
+    // declare e.g. src/lib.rs. Never put an external absolute path in a fact.
+    let project = learning.project_root().canonicalize()?;
+    let target = target_dir.canonicalize()?;
+    let prefix = target.strip_prefix(&project).unwrap_or(Path::new(""));
+    let scan = extract_under(&target, prefix, opts.max_files, opts.max_facts)?;
 
     let memory = learning.memory();
     let existing = memory.load_facts(Some(&opts.scope))?;
@@ -435,6 +442,24 @@ fn collect_source_files(
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn vendored_sources_retain_distinct_project_relative_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let pl = ProjectLearning::init(dir.path(), true).unwrap();
+        for pkg in ["vendor/a", "vendor/b"] {
+            let root = dir.path().join(pkg);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("lib.rs"), "pub fn calculate_quota(n: u32) -> u32 { n }").unwrap();
+            pl.ingest_repo(IngestOptions {
+                dir: Some(pkg.into()), compile: false, ..Default::default()
+            }).await.unwrap();
+        }
+        let facts = pl.memory().load_facts(Some(&WeightScope::Project)).unwrap();
+        for pkg in ["vendor/a", "vendor/b"] {
+            assert!(facts.iter().any(|fact| fact.evidence_ref.as_deref().unwrap_or("").starts_with(&format!("{pkg}/lib.rs:"))));
+        }
+    }
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
