@@ -105,30 +105,73 @@ impl Recipe {
     fn guard_linux(&self, launch: &mut Launch, workspace: &Path, scratch: &Path) -> Result<()> {
         let tool = crate::exe::find("bwrap")
             .ok_or_else(|| anyhow!("{}: bwrap not found", READ_ONLY_UNSUPPORTED))?;
-        // Everything is readable; only the workspace is read-only. The scratch
-        // and the session home stay writable so the agent can keep its own state.
-        let mut prefix: Vec<OsString> = vec![
-            "--ro-bind".into(), "/".into(), "--bind".into(), scratch.into(),
-            "--bind".into(), self.root.home().into(),
-        ];
-        if Path::new("/tmp").is_dir() {
-            prefix.extend(["--bind".into(), "/tmp".into()]);
-        }
-        // Last bind wins: a workspace under the home must still be read-only.
-        prefix.extend(["--ro-bind".into(), workspace.into(), "--die-with-parent".into(), "--".into()]);
-        denied(
-            &tool,
-            &prefix.iter().cloned().chain([
-                shell().into(), "-c".into(),
-                format!("printf x > {}", shell_quote(&workspace.join(".hanzo-readonly-probe"))).into(),
-            ]).collect::<Vec<_>>(),
-            &workspace.join(".hanzo-readonly-probe"),
-        )?;
+        let prefix = linux_prefix(workspace, scratch, self.root.home());
+        probe_linux(&tool, &prefix, workspace, scratch)?;
         replace_command(launch, &tool, &prefix)?;
         Ok(())
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_prefix(workspace: &Path, scratch: &Path, home: &Path) -> Vec<OsString> {
+    // Every bind takes a source and a destination, even for identical paths.
+    let mut args = Vec::new();
+    let mut bind = |kind: &str, path: &Path| {
+        args.extend([OsString::from(kind), path.into(), path.into()]);
+    };
+    bind("--ro-bind", Path::new("/"));
+    bind("--bind", scratch);
+    bind("--bind", home);
+    if Path::new("/tmp").is_dir() {
+        bind("--bind", Path::new("/tmp"));
+    }
+    // A workspace under the home or /tmp must stay read-only.
+    bind("--ro-bind", workspace);
+    args.extend([OsString::from("--die-with-parent"), OsString::from("--")]);
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux(tool: &Path, prefix: &[OsString], workspace: &Path, scratch: &Path) -> Result<()> {
+    // The scratch directory is unique per launch. Never unlink a preexisting
+    // workspace file and never mistake a failure to exec the shell for a denial.
+    let suffix = scratch
+        .file_name()
+        .context("missing scratch directory name")?;
+    let probe = workspace.join(format!(".hanzo-probe-{}", suffix.to_string_lossy()));
+    if probe.try_exists()? {
+        bail!("{}: probe path already exists", READ_ONLY_UNSUPPORTED);
+    }
+    // Pass paths as arguments, including paths with spaces or non-UTF8 bytes.
+    // A failed redirection can abort a POSIX shell, so isolate it in a child.
+    let script = r#"cd "$1" && test -r . && test -x . || exit 10
+test ! -e "$2" && test ! -L "$2" || exit 11
+if (set -C; printf x > "$2"); then exit 12; fi
+printf read-only-ok"#;
+    let output = crate::exe::command(tool)
+        .args(prefix)
+        .arg(shell())
+        .args(["-c", script, "probe"])
+        .arg(workspace)
+        .arg(&probe)
+        .output()
+        .with_context(|| format!("probing the read-only sandbox {}", tool.display()))?;
+    let wrote = probe.try_exists()?;
+    if wrote && output.status.code() == Some(12) {
+        let _ = std::fs::remove_file(&probe);
+    }
+    if wrote || !output.status.success() || output.stdout != b"read-only-ok" {
+        bail!(
+            "{}: read-only probe failed for {} ({})",
+            READ_ONLY_UNSUPPORTED,
+            workspace.display(),
+            output.status
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 /// Run a command that must NOT be able to write `probe`, and confirm it did not.
 fn denied(tool: &Path, args: &[OsString], probe: &Path) -> Result<()> {
     let _ = std::fs::remove_file(probe);
@@ -184,6 +227,7 @@ fn shell() -> PathBuf {
     PathBuf::from("cmd.exe")
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn shell_quote(s: &Path) -> String {
     let s = s.to_string_lossy().replace('\'', "'\\''");
     format!("'{s}'")
@@ -257,6 +301,79 @@ mod tests {
         assert!(args.iter().any(|a| a == "true"), "the original argv was lost: {args:?}");
         assert_eq!(s.get_current_dir(), Some(real.as_path()));
         assert_eq!(s.get_envs().find(|(k, _)| *k == "HANZO_READONLY_TEST").unwrap().1.unwrap(), "1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_binds_are_paired_and_workspace_is_last() {
+        let home = Path::new("/home/operator");
+        let scratch = home.join("readonly-test");
+        let ws = home.join("some project");
+        let args = linux_prefix(&ws, &scratch, home);
+        let mut expected = vec![
+            "--ro-bind",
+            "/",
+            "/",
+            "--bind",
+            "/home/operator/readonly-test",
+            "/home/operator/readonly-test",
+            "--bind",
+            "/home/operator",
+            "/home/operator",
+        ];
+        if Path::new("/tmp").is_dir() {
+            expected.extend(["--bind", "/tmp", "/tmp"]);
+        }
+        expected.extend([
+            "--ro-bind",
+            "/home/operator/some project",
+            "/home/operator/some project",
+            "--die-with-parent",
+            "--",
+        ]);
+        assert_eq!(
+            args,
+            expected.into_iter().map(OsString::from).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_rejects_launcher_failures_and_unconfined_writes() {
+        let ws = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        for script in ["exit 1", "exit 0", r#"exec "$@""#] {
+            let args = ["-c", script, "launcher"].map(OsString::from);
+            assert!(probe_linux(&shell(), &args, ws.path(), scratch.path()).is_err());
+        }
+        assert_eq!(std::fs::read_dir(ws.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allows_workspace_reads_and_denies_child_writes() {
+        if !supported() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let ws = home.path().join("project with spaces");
+        std::fs::create_dir(&ws).unwrap();
+        let file = ws.join("tracked.txt");
+        std::fs::write(&file, "unchanged").unwrap();
+        let scratch = tempfile::tempdir_in(home.path()).unwrap();
+        let tool = crate::exe::find("bwrap").unwrap();
+        let args = linux_prefix(&ws, scratch.path(), home.path());
+        probe_linux(&tool, &args, &ws, scratch.path()).unwrap();
+        let out = crate::exe::command(&tool)
+            .args(&args)
+            .arg(shell())
+            .args(["-c", r#"cat "$1" && ! (printf changed > "$1")"#, "probe"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"unchanged");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "unchanged");
     }
 
     #[test]

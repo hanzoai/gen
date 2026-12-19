@@ -348,6 +348,45 @@ pub(super) fn is_sse_response(headers: &[(String, String)], body: &str) -> bool 
     }) || body.trim_start().starts_with("data:")
 }
 
+// An explicit failure or usage record is different from an interrupted stream.
+// Only retry a standalone transient gateway rejection with no reported usage.
+fn sse_allows_retry(body: &str) -> bool {
+    let mut frames = 0;
+    let mut transient = false;
+    let mut failed = false;
+    for line in body.lines().map(str::trim) {
+        if line
+            .strip_prefix("event:")
+            .is_some_and(|v| v.trim() == "error")
+        {
+            failed = true;
+        }
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data == "[DONE]" || data.is_empty() {
+            continue;
+        }
+        frames += 1;
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            if !v["usage"].is_null() {
+                return false;
+            }
+            if !v["error"].is_null() || v["type"] == "error" || v["detail"].is_string() {
+                failed = true;
+                transient = embedded_failure(data).is_some_and(is_retryable_http_status);
+            }
+            if let Some("error" | "length" | "content_filter") = v
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+            {
+                return false;
+            }
+        }
+    }
+    !failed || (frames == 1 && transient)
+}
+
 /// Reassemble an OpenAI Chat Completions SSE (`text/event-stream`) payload into
 /// a canonical non-streaming Chat Completion JSON object so downstream decoding
 /// of `choices[0].message.{content,tool_calls}` and `usage` is identical across
@@ -374,6 +413,12 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
         if line.is_empty() || line.starts_with(':') {
             continue;
         }
+        if line
+            .strip_prefix("event:")
+            .is_some_and(|v| v.trim() == "error")
+        {
+            bail!("SSE chat completion returned an error event");
+        }
         let Some(payload) = line.strip_prefix("data:") else {
             continue;
         };
@@ -386,6 +431,9 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
         }
         let chunk: Value =
             serde_json::from_str(data).context("decoding SSE chat completion chunk JSON")?;
+        if !chunk["error"].is_null() || chunk["type"] == "error" || chunk["detail"].is_string() {
+            bail!("SSE chat completion returned an error payload");
+        }
         chunks_seen += 1;
 
         if id.is_empty() {
@@ -481,6 +529,20 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
         message.insert("content".to_string(), Value::Null);
     } else {
         message.insert("content".to_string(), json!(content));
+    }
+    if matches!(
+        finish_reason.as_deref(),
+        Some("error" | "length" | "content_filter")
+    ) {
+        bail!("SSE chat completion did not finish successfully");
+    }
+    if content.trim().is_empty() && tool_calls.is_empty() {
+        bail!("SSE chat completion contained no assistant output");
+    }
+    if (finish_reason.as_deref() == Some("tool_calls") && tool_calls.is_empty())
+        || tool_calls.values().any(|call| call.name.trim().is_empty())
+    {
+        bail!("incomplete SSE tool call");
     }
     if !tool_calls.is_empty() {
         let assembled: Vec<Value> = tool_calls
@@ -607,7 +669,9 @@ pub(super) async fn send_http_with_backoff_headers(
                                         .context("serializing reassembled SSE completion")?;
                                     return Ok((code, assembled_json, resp_headers));
                                 }
-                                Err(_) if attempt < backoffs_ms.len() => {
+                                Err(_)
+                                    if attempt < backoffs_ms.len() && sse_allows_retry(&text) =>
+                                {
                                     tokio::time::sleep(std::time::Duration::from_millis(
                                         backoffs_ms[attempt],
                                     ))
@@ -746,6 +810,28 @@ mod tests {
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["choices"][0]["message"]["content"], "ok");
         srv.abort();
+    }
+
+    #[test]
+    fn sse_terminal_errors_and_empty_outputs_are_not_answers() {
+        for frame in [
+            r#"data: {"error":{"code":403}}"#,
+            r#"data: {"choices":[],"usage":{"total_tokens":8}}"#,
+            r#"data: {"choices":[{"delta":{"content":"cut"},"finish_reason":"length"}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"cut"},"finish_reason":"error"}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"cut"},"finish_reason":"content_filter"}]}"#,
+            "event: error\ndata: {}",
+        ] {
+            let body = format!("{frame}\n\ndata: [DONE]\n\n");
+            assert!(reassemble_sse_chat_completion(&body).is_err());
+            assert!(!sse_allows_retry(&body));
+        }
+        let empty = r#"data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":"stop"}]}"#;
+        assert!(reassemble_sse_chat_completion(empty).is_err());
+        let transient = r#"data: {"error":{"code":503}}"#;
+        assert!(sse_allows_retry(transient));
+        assert!(!sse_allows_retry(&format!("{empty}\n\n{transient}")));
+        assert!(sse_allows_retry(": ping\n\ndata: [DONE]"));
     }
 
     #[test]
