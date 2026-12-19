@@ -2,11 +2,14 @@
 //!
 //! Anything that picks, accepts, ranks or rolls back a candidate (an edit, an
 //! arm, a harness variant) looks only at the `Select` side. Every number put in
-//! a report comes from the `Report` side. The two sides share no item id and no
-//! prompt, so a score that is reported was never chosen on.
+//! a report comes from the `Report` side. The two sides share no item id, no family
+//! and no prompt, so a score that is reported was never chosen on. A prompt is compared
+//! as [`normalise`] reads it (case, spacing and every number folded away), exactly and
+//! by word-trigram overlap, so a numeric twin or a light rewording is the same prompt.
 //!
 //! `spec/fixtures/split.json` is the contract the Python mirror also meets.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -52,21 +55,59 @@ pub fn assign(item_id: &str, seed: u64, report_per_mille: u32) -> Split {
     }
 }
 
-/// An item as the split sees it: its id, its family and the SHA-256 of its prompt.
+/// A prompt with its case (ASCII), its spacing and its numbers folded away: ASCII upper case
+/// lowered, every maximal run of ASCII digits replaced by `#`, whitespace collapsed to one space.
+pub fn normalise(prompt: &str) -> String {
+    let mut out = String::with_capacity(prompt.len());
+    let mut in_digits = false;
+    for c in prompt.chars() {
+        if c.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+            }
+            in_digits = true;
+        } else {
+            in_digits = false;
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The word trigrams of a normalised prompt; a prompt of fewer than three words is its own one gram.
+fn grams(normalised: &str) -> BTreeSet<String> {
+    let words: Vec<&str> = normalised.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.len() < 3 {
+        return BTreeSet::from([normalised.to_string()]);
+    }
+    words.windows(3).map(|w| w.join(" ")).collect()
+}
+
+/// An item as the split sees it: its id, its family, the SHA-256 of its normalised prompt and its trigrams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub family: String,
     pub digest: String,
+    pub grams: BTreeSet<String>,
 }
 
 impl Entry {
     pub fn new(id: impl Into<String>, family: impl Into<String>, prompt: &str) -> Self {
+        let normalised = normalise(prompt);
         Self {
             id: id.into(),
             family: family.into(),
-            digest: hex_encode(&Sha256::digest(prompt.as_bytes())),
+            digest: hex_encode(&Sha256::digest(normalised.as_bytes())),
+            grams: grams(&normalised),
         }
+    }
+
+    /// Whether two prompts share at least 80% of their trigrams (Jaccard, compared in integers).
+    fn near(&self, other: &Entry) -> bool {
+        let inter = self.grams.intersection(&other.grams).count();
+        let union = self.grams.len() + other.grams.len() - inter;
+        union > 0 && inter * 10 >= union * 8
     }
 }
 
@@ -78,6 +119,7 @@ pub enum Refused {
     SharedId(String),
     SharedFamily(String),
     SharedDigest(String),
+    SharedNearDuplicate(String),
 }
 
 impl Refused {
@@ -89,6 +131,7 @@ impl Refused {
             Self::SharedId(_) => "shared_id",
             Self::SharedFamily(_) => "shared_family",
             Self::SharedDigest(_) => "shared_digest",
+            Self::SharedNearDuplicate(_) => "shared_near_duplicate",
         }
     }
 }
@@ -101,6 +144,7 @@ impl fmt::Display for Refused {
             Self::SharedFamily(id) => write!(f, "split refused: item `{id}` is in a family that has items on the select side"),
             Self::SharedId(id) => write!(f, "split refused: item `{id}` is on both the select and the report side"),
             Self::SharedDigest(id) => write!(f, "split refused: item `{id}` repeats a select-side prompt on the report side"),
+            Self::SharedNearDuplicate(id) => write!(f, "split refused: item `{id}` is a near duplicate of a select-side prompt"),
         }
     }
 }
@@ -125,6 +169,9 @@ pub fn ensure_disjoint(select: &[Entry], report: &[Entry]) -> Result<(), Refused
         }
         if select.iter().any(|s| s.digest == r.digest) {
             return Err(Refused::SharedDigest(r.id.clone()));
+        }
+        if select.iter().any(|s| s.near(r)) {
+            return Err(Refused::SharedNearDuplicate(r.id.clone()));
         }
     }
     Ok(())

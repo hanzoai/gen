@@ -52,6 +52,10 @@ pub struct MinimalPolicy {
     pub max_wall_secs: Option<u64>,
     /// Abort after this many identical consecutive failing commands; `None` removes it.
     pub max_repeat_failures: Option<u32>,
+    /// Token ceiling for the run: what bounds a route that reports no cost. `None` removes it.
+    pub max_tokens: Option<u64>,
+    /// A run pinned to a verified engine: every response must name exactly this model.
+    pub pinned_model: Option<String>,
     pub sandbox_mode: String,
     pub read_only: bool,
     pub approval: Approval,
@@ -86,6 +90,8 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("max_cost_usd", &self.max_cost_usd)
             .field("max_wall_secs", &self.max_wall_secs)
             .field("max_repeat_failures", &self.max_repeat_failures)
+            .field("max_tokens", &self.max_tokens)
+            .field("pinned_model", &self.pinned_model)
             .field("sandbox_mode", &self.sandbox_mode)
             .field("read_only", &self.read_only)
             .field("approval", &self.approval)
@@ -108,6 +114,8 @@ impl Default for MinimalPolicy {
             max_cost_usd: Some(super::budget::DEFAULT_MAX_COST_USD),
             max_wall_secs: Some(super::budget::DEFAULT_MAX_WALL_SECS),
             max_repeat_failures: Some(super::budget::DEFAULT_MAX_REPEAT_FAILURES),
+            max_tokens: Some(super::budget::DEFAULT_MAX_TOKENS),
+            pinned_model: None,
             sandbox_mode: "workspace-write".to_string(),
             read_only: false,
             approval: Approval::Auto,
@@ -310,7 +318,19 @@ pub(crate) const STRIPPED_SHELL_ENV: &[&str] = &[
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    // The engine's admin token and the gateway secrets: a model that read them
+    // could call the engine's admin routes or speak as the gateway.
+    "HANZO_ENGINE_TOKEN",
+    "ENGINE_GATEWAY_SHARED_SECRET",
+    "HANZO_GATEWAY_SHARED_SECRET",
 ];
+
+/// Take every [`STRIPPED_SHELL_ENV`] variable out of what `cmd` inherits.
+pub(crate) fn strip_secrets(cmd: &mut std::process::Command) {
+    for var in STRIPPED_SHELL_ENV {
+        cmd.env_remove(var);
+    }
+}
 
 pub(super) fn resolve_workdir(workspace: &Path, rel: Option<&str>, sandbox_mode: &str) -> Result<PathBuf> {
     let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
@@ -397,9 +417,7 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    for var in STRIPPED_SHELL_ENV {
-        cmd.env_remove(var);
-    }
+    strip_secrets(cmd.as_std_mut());
     if let Some(hist) = history_file {
         cmd.env("GEN_HISTORY_FILE", hist);
     }

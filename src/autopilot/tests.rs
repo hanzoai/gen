@@ -465,3 +465,36 @@ async fn overlapping_or_empty_heldout_is_refused_before_anything_runs() {
         assert_eq!(store.active_sha256(), before);
     }
 }
+
+#[tokio::test]
+async fn a_prompt_digest_that_is_not_the_prompts_is_refused_and_a_renumbered_twin_is_a_twin() {
+    let dev = vec![DevItem::new("dev-0", "fam-a", "Compute the sum of 12 and 7 and report it")];
+    let oracle = StaticReservedOracle { decision: GateDecision::Submit };
+    let refused = |heldout: Vec<DevItem>| {
+        let (dev, oracle) = (dev.clone(), &oracle);
+        async move {
+            run_surgical_autopilot(
+                &make_cfg("run-twin-1"),
+                &mut make_base_store(),
+                &mut EvalCache::new(),
+                &dev,
+                &[],
+                &heldout,
+                &SlotEvaluator,
+                &SlotProposer { sabotage_item: None },
+                oracle,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+        }
+    };
+    // The file says another digest than the prompt's: refused, whatever it says.
+    let mut forged = DevItem::new("held-0", "fam-b", "A different held-out question about tides");
+    forged.prompt_digest = "f".repeat(64);
+    assert!(refused(vec![forged]).await.contains("prompt_digest"));
+    // Honest digests, the same template with other numbers and other spacing: the same prompt.
+    let twin = DevItem::new("held-1", "fam-b", "compute the SUM of 31 and 9   and report it");
+    assert!(refused(vec![twin]).await.contains("repeats a select-side prompt"));
+}

@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::embedded::minimal::budget::{RunBudget, RunCaps};
+
 use super::spec::{
     AblationArm, AntiTamperSeal, ItemOutcome, RsiTrack, SandboxIsolationPolicy,
     RECURSIVE_SI_SPEC_VERSION,
@@ -33,6 +35,20 @@ pub struct RsiTask {
     /// `Report` tasks reach the statistics. Disjointness is checked before any task runs.
     #[serde(default)]
     pub split: Split,
+    /// Files the verifier needs in the workspace, by path: written before the model runs.
+    #[serde(default)]
+    pub setup_files: BTreeMap<String, String>,
+    /// Setup files that are the verifier's own: put back from this text, outside the workspace the
+    /// model writes in, before the verifier runs. The model cannot overwrite what grades it.
+    #[serde(default)]
+    pub verifier_files: Vec<String>,
+    /// Test-set content: the report is private and not trainable. A task is sealed unless it says `false`.
+    #[serde(default = "sealed_unless_said_otherwise")]
+    pub sealed: bool,
+}
+
+fn sealed_unless_said_otherwise() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +60,9 @@ pub struct RsiRunConfig {
     pub tracks: Vec<RsiTrack>,
     pub arms: Vec<AblationArm>,
     pub sandbox: SandboxIsolationPolicy,
+    /// Spend, token and wall-clock ceilings for the whole run.
+    #[serde(default)]
+    pub caps: RunCaps,
 }
 
 impl RsiRunConfig {
@@ -54,10 +73,10 @@ impl RsiRunConfig {
         if self.tracks.is_empty() || self.arms.is_empty() {
             bail!("RsiRunConfig requires at least one track and one ablation arm");
         }
-        if !crate::learning::format::is_valid_sha256_hex(&self.checkpoint_sha256)
-            || self.checkpoint_sha256.bytes().all(|b| b == b'0')
-        {
-            bail!("checkpoint_sha256 `{}` is not a real 64-hex SHA-256", self.checkpoint_sha256);
+        for (what, sha) in [("checkpoint_sha256", &self.checkpoint_sha256), ("harness_sha256", &self.harness_sha256)] {
+            if !crate::learning::format::is_valid_sha256_hex(sha) || sha.bytes().all(|b| b == b'0') {
+                bail!("{what} `{sha}` is not a real 64-hex SHA-256");
+            }
         }
         Ok(())
     }
@@ -76,6 +95,7 @@ impl RsiRunConfig {
             tracks: RsiTrack::ALL.to_vec(),
             arms: AblationArm::ALL.to_vec(),
             sandbox: SandboxIsolationPolicy::default(),
+            caps: RunCaps::default(),
         }
     }
 }
@@ -90,6 +110,8 @@ pub struct TrackArmSummary {
     pub comparison_refused: Option<String>,
     /// Reported items the model never answered; not in the Wilson interval or the comparison.
     pub infra_errors: usize,
+    /// Reported items that ran on a busy or unmeasured host; not in the interval or the comparison either.
+    pub contended: usize,
     pub efficiency: EfficiencyMetrics,
 }
 
@@ -99,6 +121,8 @@ pub struct RecursiveSiReport {
     pub run_id: String,
     pub model_id: String,
     pub sandbox: SandboxIsolationPolicy,
+    /// A task of the run is test-set content: this report is private and never trainable.
+    pub sealed: bool,
     pub summaries: Vec<TrackArmSummary>,
     pub per_track_attribution: BTreeMap<String, WeightVsSystemAttribution>,
     pub global_attribution: Option<WeightVsSystemAttribution>,
@@ -167,6 +191,12 @@ pub fn run_recursive_si(
 ) -> Result<RecursiveSiReport> {
     // Fail-closed: refuse docker/runc/orbstack/colima, and an unattested checkpoint, before executing a single task.
     cfg.validate()?;
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(t) = tasks.iter().find(|t| !seen.insert(t.item_id.as_str())) {
+        bail!("item id `{}` is used by more than one task; an outcome is looked up by id, so one would replace the other", t.item_id);
+    }
+    let sealed = tasks.iter().any(|t| t.sealed);
+    let mut budget = RunBudget::new(cfg.caps);
 
     let mut outcomes = Vec::new();
     for &track in &cfg.tracks {
@@ -185,7 +215,10 @@ pub fn run_recursive_si(
             .map_err(|e| anyhow::anyhow!("track {track}: {e}"))?;
         for &arm in &cfg.arms {
             for task in &track_tasks {
+                budget.check()?;
                 let mut outcome = executor.execute_task(cfg, task, arm)?;
+                budget.charge(outcome.usd_cost_micros.map(|u| u as f64 / 1_000_000.0), outcome.tokens);
+                outcome.trainable &= !sealed;
                 outcome.track = track;
                 outcome.arm = arm;
                 outcome.split = task.split;
@@ -195,7 +228,9 @@ pub fn run_recursive_si(
         }
     }
 
-    analyze_outcomes(cfg, outcomes)
+    let mut report = analyze_outcomes(cfg, outcomes)?;
+    report.sealed = sealed;
+    Ok(report)
 }
 
 /// Analyze a set of raw `ItemOutcome` records into a fully sealed `RecursiveSiReport`.
@@ -211,14 +246,28 @@ pub fn analyze_outcomes(
     outcomes: Vec<ItemOutcome>,
 ) -> Result<RecursiveSiReport> {
     cfg.validate()?;
+    let mut seen = std::collections::BTreeSet::new();
     for o in &outcomes {
         o.check_evidence()?;
+        if !seen.insert((o.track, o.arm, o.item_id.as_str())) {
+            bail!("item `{}` has more than one outcome for {} / {}; refusing to pick one", o.item_id, o.track, o.arm);
+        }
     }
     let reported = outcomes.iter().filter(|o| o.split == Split::Report).count();
-    let infra = outcomes.iter().filter(|o| o.split == Split::Report && !o.scored()).count();
+    let infra = outcomes.iter().filter(|o| o.split == Split::Report && o.infra()).count();
+    let contended = outcomes
+        .iter()
+        .filter(|o| o.split == Split::Report && !o.infra() && o.host_contention.invalidated)
+        .count();
     if infra * 1000 > reported * MAX_INFRA_PER_MILLE {
         bail!(
             "{infra} of {reported} reported items never reached the model (infra errors, more than {}%); refusing to report a run that did not measure it",
+            MAX_INFRA_PER_MILLE / 10
+        );
+    }
+    if contended * 1000 > reported * MAX_INFRA_PER_MILLE {
+        bail!(
+            "{contended} of {reported} reported items ran on a contended or unmeasured host (more than {}%); refusing to report a run that was not measured on a quiet host",
             MAX_INFRA_PER_MILLE / 10
         );
     }
@@ -227,11 +276,14 @@ pub fn analyze_outcomes(
     let mut by_track_arm: BTreeMap<(RsiTrack, AblationArm), BTreeMap<String, &ItemOutcome>> =
         BTreeMap::new();
     let mut infra_by_cell: BTreeMap<(RsiTrack, AblationArm), usize> = BTreeMap::new();
+    let mut contended_by_cell: BTreeMap<(RsiTrack, AblationArm), usize> = BTreeMap::new();
     for o in outcomes.iter().filter(|o| o.split == Split::Report) {
         if o.scored() {
             by_track_arm.entry((o.track, o.arm)).or_default().insert(o.item_id.clone(), o);
-        } else {
+        } else if o.infra() {
             *infra_by_cell.entry((o.track, o.arm)).or_default() += 1;
+        } else {
+            *contended_by_cell.entry((o.track, o.arm)).or_default() += 1;
         }
     }
 
@@ -250,6 +302,7 @@ pub fn analyze_outcomes(
 
         for &arm in &cfg.arms {
             let infra_errors = infra_by_cell.get(&(track, arm)).copied().unwrap_or(0);
+            let contended = contended_by_cell.get(&(track, arm)).copied().unwrap_or(0);
             let Some(arm_map) = by_track_arm.get(&(track, arm)) else {
                 continue;
             };
@@ -266,7 +319,7 @@ pub fn analyze_outcomes(
                         baseline_map.and_then(|b| b.get(id)).map(|base| Pair {
                             baseline: base.passed,
                             candidate: cand.passed,
-                            same_run: base.request_ids == cand.request_ids,
+                            same_run: base.request_ids.iter().any(|id| cand.request_ids.contains(id)),
                         })
                     })
                     .collect();
@@ -296,6 +349,7 @@ pub fn analyze_outcomes(
                 mcnemar_vs_baseline: mcnemar,
                 comparison_refused,
                 infra_errors,
+                contended,
                 efficiency,
             });
         }
@@ -326,6 +380,7 @@ pub fn analyze_outcomes(
         run_id: cfg.run_id.clone(),
         model_id: cfg.model_id.clone(),
         sandbox: cfg.sandbox.clone(),
+        sealed: false,
         summaries,
         per_track_attribution,
         global_attribution,

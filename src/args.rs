@@ -62,6 +62,9 @@ pub struct Args {
     #[arg(long)]
     pub no_tools: bool,
 
+    #[command(flatten)]
+    pub limits: crate::embedded::minimal::Limits,
+
     /// Path to a JSON Schema file describing the expected final response shape.
     #[arg(long, value_name = "FILE")]
     pub output_schema: Option<std::path::PathBuf>,
@@ -240,6 +243,7 @@ impl Args {
             skip_project_memory: self.no_learn,
             effort: self.effort,
             profile: self.profile,
+            limits: self.limits,
             task,
             passthrough: self.passthrough,
             root,
@@ -397,6 +401,17 @@ mod tests {
             .unwrap();
         assert!(learning_opts.learn);
         assert_eq!(learning_opts.model.as_deref(), Some("zen7"));
+    }
+
+    #[test]
+    fn turn_limits_flags_reach_the_options() {
+        let o = parse(&["gen", "--max-steps", "300", "--max-wall-secs", "7200", "--max-cost-usd", "50", "--max-tokens", "9000000", "review"])
+            .unwrap()
+            .into_options(crate::root::scratch())
+            .unwrap();
+        let l = o.limits;
+        assert_eq!((l.max_steps, l.max_wall_secs, l.max_cost_usd, l.max_tokens), (Some(300), Some(7200), Some(50.0), Some(9_000_000)));
+        assert!(parse(&["gen", "--max-steps", "many", "review"]).is_err());
     }
 
     #[test]

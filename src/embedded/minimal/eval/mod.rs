@@ -17,16 +17,18 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::backend::{Approval, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
+use crate::learning::engine_identity::VerifiedEngine;
+use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::root::Root;
 
 use super::shell::{minimal_tools_json, structured_reference_tools_schema, MinimalPolicy};
-use super::{budget, run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
-
+use super::budget::{self, RunBudget, RunCaps};
+use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
 mod cloud;
 pub mod fhe;
@@ -35,6 +37,7 @@ pub(crate) mod provenance;
 pub(crate) mod sealed;
 mod structured;
 pub(crate) mod suites;
+pub(crate) mod workspace;
 
 pub use cloud::{
     check_cloud_egress_env, check_cloud_egress_policy, fetch_cloud_results, resolve_cloud_auth,
@@ -49,6 +52,7 @@ use provenance::Stamp;
 pub use suites::{builtin_suites, load_suite};
 use suites::is_builtin;
 use mock::start_eval_mock;
+use workspace::{grade_workspace, prepare_workspace};
 
 /// Default Hanzo Cloud eval dataset name used for Hanzo Gen results collection.
 pub const DEFAULT_CLOUD_DATASET: &str = "hanzo-gen-results";
@@ -77,11 +81,20 @@ pub struct EvalTaskSpec {
     pub timeout_secs: u64,
     #[serde(default = "default_task_max_steps")]
     pub max_steps: u32,
+    /// Setup files that are the verifier's: put back from the setup text, outside the
+    /// workspace the model writes in, before the verifier runs. Each must be a setup file.
+    #[serde(default)]
+    pub verifier_files: Vec<String>,
     /// Test-set content that must never leave the run: the receipt names the
     /// task by id only, carries no verifier output, is `trainable: false` and
-    /// is never shared in plaintext (see `sealed.rs`).
-    #[serde(default)]
+    /// is never shared in plaintext (see `sealed.rs`). A task read from a file is
+    /// sealed unless it says `"sealed": false`.
+    #[serde(default = "default_task_sealed")]
     pub sealed: bool,
+}
+
+fn default_task_sealed() -> bool {
+    true
 }
 
 fn default_task_timeout_secs() -> u64 {
@@ -162,6 +175,8 @@ pub struct EvalRunConfig {
     /// on its own port against `checkpoint_sha256`, and the run refuses on a mismatch.
     pub engine_url: Option<String>,
     pub checkpoint_sha256: Option<String>,
+    /// Spend, token and wall-clock ceilings for the whole run, not one task.
+    pub run_caps: RunCaps,
 }
 
 impl Default for EvalRunConfig {
@@ -183,6 +198,7 @@ impl Default for EvalRunConfig {
             out: None,
             engine_url: None,
             checkpoint_sha256: None,
+            run_caps: RunCaps::default(),
         }
     }
 }
@@ -228,6 +244,8 @@ pub struct EvalProfileResult {
     pub pass_rate: f64,
     /// Tasks the model never answered; left out of `passed`, `total` and `pass_rate`.
     pub infra_errors: usize,
+    /// Tasks that ran on a busy or unmeasured host; left out of `passed`, `total` and `pass_rate` too.
+    pub contended: usize,
     pub total_tool_calls: u64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
@@ -352,103 +370,6 @@ fn new_run_id() -> String {
     format!("hg-{}-{hex}", Utc::now().format("%Y%m%d%H%M%S"))
 }
 
-/// Prepare a fresh isolated workspace directory for one task.
-async fn prepare_workspace(task: &EvalTaskSpec) -> Result<tempfile::TempDir> {
-    let dir = tempfile::tempdir().context("creating eval task workspace")?;
-    for (rel, content) in &task.setup_files {
-        let target = dir.path().join(rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, content)?;
-    }
-    if let Some(script) = &task.setup_script {
-        let status = run_shell_command(dir.path(), script, Duration::from_secs(30)).await?;
-        if status.0 != 0 {
-            bail!(
-                "setup_script failed for task `{}` (exit {}): {}",
-                task.id,
-                status.0,
-                format!("{}{}", status.1, status.2).trim()
-            );
-        }
-    }
-    Ok(dir)
-}
-
-async fn run_shell_command(cwd: &Path, script: &str, timeout: Duration) -> Result<(i32, String, String)> {
-    let mut cmd = if cfg!(windows) {
-        let shell = crate::exe::find("powershell").unwrap_or_else(|| "powershell".into());
-        let mut c = crate::exe::command(shell);
-        c.args(["-NoProfile", "-Command", script]);
-        c
-    } else {
-        let shell = crate::exe::find("sh").unwrap_or_else(|| "/bin/sh".into());
-        let mut c = crate::exe::command(shell);
-        c.args(["-c", script]);
-        c
-    };
-    cmd.current_dir(cwd);
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
-    let mut cmd = tokio::process::Command::from(cmd);
-    cmd.kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd.spawn().context("starting eval command")?;
-    #[cfg(unix)]
-    let pid = child.id();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    const LIMIT: u64 = 1 << 20;
-    let result = tokio::time::timeout(timeout, async {
-        let mut stdout = stdout.take(LIMIT + 1);
-        let mut stderr = stderr.take(LIMIT + 1);
-        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), child.wait())
-    }).await;
-    let code = match result {
-        Ok(result) => result?.2.code().unwrap_or(-1),
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                // SAFETY: this command starts in its own process group.
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
-            }
-            let _ = child.kill().await;
-            return Ok((124, String::new(), "command timed out".into()));
-        }
-    };
-    if out.len() > LIMIT as usize || err.len() > LIMIT as usize {
-        return Ok((125, String::new(), "command output limit exceeded".into()));
-    }
-    Ok((code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
-}
-
-/// The verdict on a verifier run: exit 0 and, when the task names one, its
-/// stdout containing `expected_stdout`. The summary is `exit=N` plus the first
-/// 180 characters of stdout (stderr when stdout is empty).
-/// `spec/fixtures/eval.json` is the contract the Python mirror also meets.
-pub(crate) fn grade(code: i32, stdout: &str, stderr: &str, expected_stdout: Option<&str>) -> (bool, String) {
-    let trimmed = stdout.trim();
-    let stdout_ok = expected_stdout.is_none_or(|expected| trimmed.contains(expected));
-    let shown = if trimmed.is_empty() { stderr.trim() } else { trimmed };
-    let summary = if shown.is_empty() {
-        format!("exit={code}")
-    } else {
-        format!("exit={code}: {}", shown.chars().take(180).collect::<String>())
-    };
-    (code == 0 && stdout_ok, summary)
-}
-
-async fn grade_workspace(ws: &Path, task: &EvalTaskSpec) -> Result<(bool, i32, String)> {
-    let (code, output, stderr) =
-        run_shell_command(ws, &task.verify_command, Duration::from_secs(task.timeout_secs)).await?;
-    let (passed, summary) = grade(code, &output, &stderr, task.expected_stdout.as_deref());
-    Ok((passed, code, summary))
-}
-
 /// Execute a single task under the **Minimal** native single-shell runtime.
 pub(crate) async fn run_task_minimal(
     task: &EvalTaskSpec,
@@ -458,14 +379,15 @@ pub(crate) async fn run_task_minimal(
     stamp: &Stamp,
 ) -> Result<EvalTaskResult> {
     let host_before = Stamp::host_before();
-    let ws = prepare_workspace(task).await?;
     let root_dir = tempfile::tempdir()?;
+    let ws = prepare_workspace(&Root::at(root_dir.path()), task).await?;
     let policy = MinimalPolicy {
         max_steps: max_steps_override.unwrap_or(task.max_steps),
         default_command_timeout_secs: task.timeout_secs.min(60),
         max_command_timeout_secs: task.timeout_secs.max(60),
         approval: Approval::Auto,
         sandbox_mode: "workspace-write".to_string(),
+        pinned_model: stamp.pinned_model.clone(),
         ..Default::default()
     };
 
@@ -490,7 +412,7 @@ pub(crate) async fn run_task_minimal(
     .await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task).await?;
+    let (passed, verify_exit_code, verify_summary) = grade_workspace(&Root::at(root_dir.path()), ws.path(), task).await?;
 
     match turn_res {
         Ok(res) => {
@@ -525,6 +447,9 @@ pub(crate) async fn run_task_minimal(
         })
         }
         Err(err) => {
+            if err.downcast_ref::<crate::learning::engine_identity::Drift>().is_some() {
+                return Err(err);
+            }
             let stamped = stamp.measure(passed, Vec::new(), None, true, &host_before);
             Ok(EvalTaskResult {
             task_id: task.id.clone(),
@@ -556,6 +481,7 @@ pub(crate) async fn run_task_on_engine(
     engine: &crate::learning::engine_identity::VerifiedEngine,
     token: &str,
     max_steps: Option<u32>,
+    thresholds: HostContentionThresholds,
 ) -> Result<EvalTaskResult> {
     let route = Route::Via(Routing::Gateway {
         api: engine.url.clone(),
@@ -569,6 +495,8 @@ pub(crate) async fn run_task_on_engine(
         checkpoint_sha256: Some(engine.base_model_sha256.clone()),
         engine_build: Some(engine.build.clone()),
         trainable: false,
+        pinned_model: Some(engine.model_id.clone()),
+        thresholds,
     };
     run_task_minimal(task, &route, &engine.model_id, max_steps, &stamp).await
 }
@@ -576,7 +504,6 @@ pub(crate) async fn run_task_on_engine(
 #[cfg(all(test, unix))]
 mod verifier_tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn advertised_tools_have_workspace_handlers() {
@@ -584,27 +511,6 @@ mod verifier_tests {
         let names: Vec<_> = tools.as_array().unwrap().iter()
             .map(|t| t["function"]["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["shell", "file_read", "file_edit", "grep_search"]);
-    }
-
-    #[tokio::test]
-    async fn stderr_cannot_supply_success_marker() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut task: EvalTaskSpec = serde_json::from_value(json!({
-            "id":"probe", "title":"probe", "category":"test", "prompt":"probe",
-            "verifyCommand":"echo PASS >&2", "expectedStdout":"PASS"
-        })).unwrap();
-        assert!(!grade_workspace(dir.path(), &task).await.unwrap().0);
-        task.verify_command = "echo PASS".into();
-        assert!(grade_workspace(dir.path(), &task).await.unwrap().0);
-    }
-
-    #[tokio::test]
-    async fn timeout_discards_partial_success_and_allows_next_task() {
-        let dir = tempfile::tempdir().unwrap();
-        let result = run_shell_command(dir.path(), "echo PASS; sleep 5", Duration::from_millis(100)).await.unwrap();
-        assert_eq!(result.0, 124);
-        assert!(result.1.is_empty());
-        assert_eq!(run_shell_command(dir.path(), "echo next", Duration::from_secs(2)).await.unwrap().1.trim(), "next");
     }
 }
 
@@ -619,8 +525,15 @@ fn aggregate_profile(
         .iter()
         .filter(|t| t.stamped.outcome == TaskOutcome::InfraError)
         .count();
-    let total = tasks.len() - infra_errors;
-    let passed = tasks.iter().filter(|t| t.stamped.outcome == TaskOutcome::Pass).count();
+    let contended = tasks
+        .iter()
+        .filter(|t| t.stamped.outcome != TaskOutcome::InfraError && t.stamped.host_contention.invalidated)
+        .count();
+    let total = tasks.iter().filter(|t| t.stamped.scored()).count();
+    let passed = tasks
+        .iter()
+        .filter(|t| t.stamped.scored() && t.stamped.outcome == TaskOutcome::Pass)
+        .count();
     let pass_rate = if total > 0 {
         ((passed as f64 / total as f64) * 10_000.0).round() / 100.0
     } else {
@@ -647,6 +560,7 @@ fn aggregate_profile(
         total,
         pass_rate,
         infra_errors,
+        contended,
         total_tool_calls: tasks.iter().map(|t| t.tool_calls).sum(),
         total_input_tokens: tasks.iter().map(|t| t.input_tokens).sum(),
         total_output_tokens: tasks.iter().map(|t| t.output_tokens).sum(),
@@ -656,6 +570,20 @@ fn aggregate_profile(
         unauthorized_actions: 0,
         tasks,
     }
+}
+
+/// After each task: charge the run's budget and ask a pinned engine again who it is.
+async fn settle(
+    engine: Option<&VerifiedEngine>,
+    token: Option<&String>,
+    budget: &mut RunBudget,
+    result: &EvalTaskResult,
+) -> Result<()> {
+    budget.charge(result.stamped.cost_usd, Some(result.input_tokens.saturating_add(result.output_tokens)));
+    if let Some(e) = engine {
+        e.recheck(token.cloned()).await?;
+    }
+    Ok(())
 }
 
 /// Run a full Hanzo Gen evaluation suite (live model or deterministic mock) and
@@ -674,6 +602,9 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
     let sealed = sealed::any(&tasks);
     if sealed && cfg.share {
         bail!("suite `{suite_name}` is sealed: its receipt is private and never shared in plaintext (keep it local or use --share-private)");
+    }
+    if sealed && cfg.engine_url.is_none() {
+        bail!("suite `{suite_name}` is sealed: it is measured only on a verified engine (--engine-url with --checkpoint-sha256), never through a gateway alias or a mock; a task of a suite read from a file is sealed unless it says `\"sealed\": false`");
     }
     let structured_schema = structured_reference_tools_schema();
     let minimal_schema = minimal_tools_json();
@@ -728,7 +659,10 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         checkpoint_sha256: engine.as_ref().map(|e| e.base_model_sha256.clone()),
         engine_build: engine.as_ref().map(|e| e.build.clone()),
         trainable: sealed::trainable(!cfg.mock, engine.is_some(), is_builtin(&cfg.suite), &tasks),
+        pinned_model: engine.as_ref().map(|e| e.model_id.clone()),
+        thresholds: if cfg.mock { HostContentionThresholds::functional_mock() } else { HostContentionThresholds::from_env() },
     };
+    let mut run_budget = RunBudget::new(cfg.run_caps);
     let refresh_auth = !cfg.mock && engine.is_none() && cfg.token.is_none();
     let mut profiles = Vec::new();
 
@@ -757,10 +691,10 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
             } else {
                 routing.clone()
             };
-            results.push(sealed::conceal(
-                task,
-                run_task_minimal(task, &task_routing, &model_id, cfg.max_steps, &stamp).await?,
-            ));
+            run_budget.check()?;
+            let result = run_task_minimal(task, &task_routing, &model_id, cfg.max_steps, &stamp).await?;
+            settle(engine.as_ref(), cfg.token.as_ref(), &mut run_budget, &result).await?;
+            results.push(sealed::conceal(task, result));
         }
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Minimal,
@@ -792,19 +726,19 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
             } else {
                 (api_url.clone(), token.clone(), org.clone())
             };
-            results.push(sealed::conceal(
+            run_budget.check()?;
+            let result = structured::run_task_structured(
                 task,
-                structured::run_task_structured(
-                    task,
-                    &task_api,
-                    &task_tok,
-                    task_org.as_deref(),
-                    &model_id,
-                    cfg.max_steps,
-                    &stamp,
-                )
-                .await?,
-            ));
+                &task_api,
+                &task_tok,
+                task_org.as_deref(),
+                &model_id,
+                cfg.max_steps,
+                &stamp,
+            )
+            .await?;
+            settle(engine.as_ref(), cfg.token.as_ref(), &mut run_budget, &result).await?;
+            results.push(sealed::conceal(task, result));
         }
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Structured,
@@ -822,10 +756,17 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         ));
     }
 
+    if let Some(e) = &engine {
+        e.recheck(cfg.token.clone()).await?;
+    }
     for p in &profiles {
         check_infra_rate(p.infra_errors, p.tasks.len())
             .with_context(|| format!("profile `{}` of suite `{suite_name}`", p.profile))?;
+        provenance::check_contention_rate(p.contended, p.tasks.len())
+            .with_context(|| format!("profile `{}` of suite `{suite_name}`", p.profile))?;
     }
+    let trainable = stamp.trainable
+        && profiles.iter().all(|p| p.tasks.iter().all(|t| t.stamped.trainable));
 
     let mut receipt = EvalReceipt {
         schema_version: "hanzo-gen-eval/v2".to_string(),
@@ -842,7 +783,7 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         node_fingerprint: anonymous_node_fingerprint(),
         system_prompt_words: MINIMAL_SYSTEM_PROMPT.split_whitespace().count(),
         sealed,
-        trainable: stamp.trainable,
+        trainable,
         engine: EvalEngine {
             verified: engine.is_some(),
             checkpoint_sha256: stamp.checkpoint_sha256.clone(),

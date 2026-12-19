@@ -7,8 +7,10 @@
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
+use crate::embedded::minimal::eval::suites::check_task;
 use crate::embedded::minimal::eval::{run_task_on_engine, EvalTaskResult, EvalTaskSpec, TaskOutcome};
 use crate::learning::engine_identity::{verify, VerifiedEngine};
+use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::wsp::math::sha256_hex_bytes;
 
 use super::runner::{RsiRunConfig, RsiTask, RsiTaskExecutor};
@@ -22,6 +24,14 @@ pub const LIVE_ARMS: [AblationArm; 1] = [AblationArm::FrozenBaseline];
 pub struct EngineExecutor {
     engine: VerifiedEngine,
     token: String,
+    thresholds: HostContentionThresholds,
+}
+
+/// SHA-256 of the running executable: the harness that produced a report, not a version string.
+pub fn harness_sha256() -> Result<String> {
+    let exe = std::env::current_exe().context("locating the running harness")?;
+    let bytes = std::fs::read(&exe).with_context(|| format!("reading the running harness {}", exe.display()))?;
+    Ok(sha256_hex_bytes(&bytes))
 }
 
 impl EngineExecutor {
@@ -33,11 +43,26 @@ impl EngineExecutor {
         token: Option<String>,
     ) -> Result<Self> {
         let engine = verify(engine_url, checkpoint_sha256, model, token.clone()).await?;
-        Ok(Self { engine, token: token.unwrap_or_default() })
+        Ok(Self { engine, token: token.unwrap_or_default(), thresholds: HostContentionThresholds::from_env() })
+    }
+
+    /// Hold host contention to `thresholds` instead of the environment's.
+    pub fn with_thresholds(mut self, thresholds: HostContentionThresholds) -> Self {
+        self.thresholds = thresholds;
+        self
     }
 
     pub fn engine(&self) -> &VerifiedEngine {
         &self.engine
+    }
+
+    fn token(&self) -> Option<String> {
+        Some(self.token.clone()).filter(|t| !t.is_empty())
+    }
+
+    /// Ask the engine once more, at the end of the run, whether it is still what the run was pinned to.
+    pub async fn finish(&self) -> Result<()> {
+        self.engine.recheck(self.token()).await
     }
 }
 
@@ -69,10 +94,20 @@ impl RsiTaskExecutor for EngineExecutor {
             "category": task.track.as_str(),
             "prompt": task.prompt,
             "verifyCommand": task.verifier_cmd,
+            "setupFiles": task.setup_files,
+            "verifierFiles": task.verifier_files,
+            "sealed": task.sealed,
         }))
         .context("building the task for the turn loop")?;
+        check_task(&spec, "rsi tasks")?;
         let result = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(run_task_on_engine(&spec, &self.engine, &self.token, None))
+            tokio::runtime::Handle::current().block_on(async {
+                let result =
+                    run_task_on_engine(&spec, &self.engine, &self.token, None, self.thresholds.clone()).await?;
+                // After every task: still the engine the run was pinned to?
+                self.engine.recheck(self.token()).await?;
+                Ok::<_, anyhow::Error>(result)
+            })
         })?;
         Ok(outcome_of(task, arm, &result))
     }
@@ -94,6 +129,10 @@ fn outcome_of(task: &RsiTask, arm: AblationArm, r: &EvalTaskResult) -> ItemOutco
         usd_cost_micros: r.stamped.cost_usd.map(|c| (c * 1_000_000.0).round() as u64),
         // Power is not measured in-process: unknown, never zero.
         watt_hours_micros: None,
-        output_digest: sha256_hex_bytes(r.verify_summary.as_bytes()),
+        tokens: Some(r.input_tokens.saturating_add(r.output_tokens)).filter(|n| *n > 0),
+        engine_build: r.stamped.engine_build.clone().unwrap_or_default(),
+        host_contention: r.stamped.host_contention.clone(),
+        // A run through here is never promoted to training by the runner that made it.
+        trainable: false,
     }
 }

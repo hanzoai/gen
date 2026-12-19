@@ -627,6 +627,19 @@ impl EngineMemoryClient {
         })
     }
 
+    /// The same client that refuses every redirect. An identity probe that followed one
+    /// would read some other server's checkpoint and report it as this engine's.
+    pub fn without_redirects(mut self) -> Result<Self> {
+        self.http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building Engine HTTP client")?;
+        Ok(self)
+    }
+
     /// Attach a trusted gateway shared secret (`x-hanzo-gateway-auth`) for hosted Engine calls.
     pub fn with_gateway_secret(mut self, secret: Option<String>) -> Self {
         self.gateway_secret = secret

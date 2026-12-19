@@ -88,9 +88,32 @@ fn is(value: &Value, kind: &str) -> bool {
     }
 }
 
+/// Whether `s` is exactly `n` characters from the class of `^[<class>]{<n>}$` (`a-b` ranges and single characters).
+fn pattern_matches(pattern: &str, s: &str) -> bool {
+    let (class, count) = pattern
+        .strip_prefix("^[")
+        .and_then(|p| p.strip_suffix("}$"))
+        .and_then(|p| p.split_once("]{"))
+        .unwrap_or_else(|| panic!("unsupported schema pattern `{pattern}`"));
+    let count: usize = count.parse().unwrap_or_else(|_| panic!("unsupported schema pattern `{pattern}`"));
+    let class: Vec<char> = class.chars().collect();
+    let (mut ranges, mut i) = (Vec::new(), 0);
+    while i < class.len() {
+        if i + 2 < class.len() && class[i + 1] == '-' {
+            ranges.push((class[i], class[i + 2]));
+            i += 3;
+        } else {
+            ranges.push((class[i], class[i]));
+            i += 1;
+        }
+    }
+    s.chars().count() == count && s.chars().all(|c| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi))
+}
+
 /// The violations of `instance` against the subset of JSON Schema the spec uses:
 /// `type`, `const`, `enum`, `required`, `properties`, `additionalProperties: false`,
-/// `items`, `minimum`, `minLength`, `maxLength`, `minItems`, `allOf` and `if`/`then`/`else`.
+/// `items`, `minimum`, `minLength`, `maxLength`, `minItems`, `pattern`, `not`, `allOf` and `if`/`then`/`else`.
+/// `pattern` is the one form `^[<class>]{<n>}$`; any other is a spec error, not a silent pass.
 /// The Python mirror implements the same subset (`hanzo_gen.spec.check`).
 pub(super) fn check(instance: &Value, sch: &Value, at: &str) -> Vec<String> {
     let mut bad = Vec::new();
@@ -127,6 +150,11 @@ pub(super) fn check(instance: &Value, sch: &Value, at: &str) -> Vec<String> {
         if n > sch.get("maxLength").and_then(Value::as_u64).unwrap_or(n) {
             bad.push(format!("{at}: too long"));
         }
+        if let Some(p) = sch.get("pattern").and_then(Value::as_str) {
+            if !pattern_matches(p, s) {
+                bad.push(format!("{at}: does not match {p}"));
+            }
+        }
     }
     if let Some(obj) = instance.as_object() {
         let props = sch.get("properties").and_then(Value::as_object);
@@ -156,6 +184,11 @@ pub(super) fn check(instance: &Value, sch: &Value, at: &str) -> Vec<String> {
             for (i, item) in arr.iter().enumerate() {
                 bad.extend(check(item, items, &format!("{at}[{i}]")));
             }
+        }
+    }
+    if let Some(sub) = sch.get("not") {
+        if check(instance, sub, at).is_empty() {
+            bad.push(format!("{at}: matches what the schema forbids"));
         }
     }
     for sub in sch.get("allOf").and_then(Value::as_array).into_iter().flatten() {
@@ -193,4 +226,14 @@ fn the_validator_applies_conditionals() {
     assert!(check(&serde_json::json!({ "a": 2 }), &sch, "$").is_empty());
     assert!(!check(&serde_json::json!({ "a": true }), &sch, "$").is_empty());
     assert!(!check(&serde_json::json!({}), &sch, "$").is_empty());
+}
+
+#[test]
+fn the_validator_applies_pattern_and_not() {
+    let sch = serde_json::json!({ "type": ["string", "null"], "pattern": "^[0-9a-f]{4}$", "not": { "const": "0000" } });
+    assert!(check(&serde_json::json!("ab12"), &sch, "$").is_empty());
+    assert!(check(&serde_json::json!(null), &sch, "$").is_empty());
+    for bad in ["AB12", "ab1", "ab123", "zz12", "0000", ""] {
+        assert!(!check(&serde_json::json!(bad), &sch, "$").is_empty(), "{bad}");
+    }
 }

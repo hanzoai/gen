@@ -226,11 +226,14 @@ pub async fn run_surgical_autopilot(
     if dev_items.is_empty() {
         bail!("dev_items (T_dev) must be non-empty");
     }
-    let entry = |i: &DevItem| Entry {
-        id: i.item_id.clone(),
-        family: i.family.clone(),
-        digest: i.prompt_digest.clone(),
-    };
+    // The prompt digest in an item is read from a file; it is never trusted. Both the split and
+    // the cache key are built from the prompt itself.
+    for item in dev_items.iter().chain(negative_control_items).chain(heldout_items) {
+        if item.prompt_digest != sha256_hex_bytes(item.prompt.as_bytes()) {
+            bail!("item `{}` carries a prompt_digest that is not the digest of its prompt; refusing to run", item.item_id);
+        }
+    }
+    let entry = |i: &DevItem| Entry::new(i.item_id.as_str(), i.family.as_str(), &i.prompt);
     let selection: Vec<Entry> = dev_items.iter().chain(negative_control_items).map(entry).collect();
     let reported: Vec<Entry> = heldout_items.iter().map(entry).collect();
     ensure_disjoint(&selection, &reported)?;

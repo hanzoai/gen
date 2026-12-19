@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::wsp::math::hex_encode;
 
+use crate::embedded::minimal::eval::HostContention;
+
 use super::split::Split;
 
 pub const RECURSIVE_SI_SPEC_VERSION: &str = "RecursiveSI-v1";
@@ -251,18 +253,30 @@ pub struct ItemOutcome {
     /// `None` is unknown (the engine reported no cost), never zero.
     pub usd_cost_micros: Option<u64>,
     pub watt_hours_micros: Option<u64>,
-    pub output_digest: String,
+    /// Tokens the item used, input and output; `None` when the route reported none.
+    pub tokens: Option<u64>,
+    /// `<engine_version>@<git_rev>` of the engine that answered.
+    pub engine_build: String,
+    /// Was the host busy (or unmeasurable) while the item ran. Such an item is not scored.
+    pub host_contention: HostContention,
+    /// May this item feed training. Test content and an unverified engine say no.
+    pub trainable: bool,
 }
 
 impl ItemOutcome {
-    /// Scored items are the ones that count toward a rate.
+    /// Scored items are the ones that count toward a rate: the model answered and the host was quiet.
     pub fn scored(&self) -> bool {
-        self.infra_error.is_none()
+        self.infra_error.is_none() && !self.host_contention.invalidated
+    }
+
+    /// The model never answered (not: the host was busy).
+    pub fn infra(&self) -> bool {
+        self.infra_error.is_some()
     }
 
     /// An outcome that claims a result must carry the model call behind it.
     pub fn check_evidence(&self) -> anyhow::Result<()> {
-        if self.scored() && (self.model_calls == 0 || self.request_ids.is_empty()) {
+        if !self.infra() && (self.model_calls == 0 || self.request_ids.is_empty()) {
             anyhow::bail!(
                 "outcome for item `{}` ({} / {}) has no model call behind it (model_calls={}, request_ids={}); refusing to count it",
                 self.item_id,
@@ -304,7 +318,8 @@ impl AntiTamperSeal {
                 o.arm.as_str(),
                 o.item_id.as_str(),
                 o.split.as_str(),
-                o.output_digest.as_str(),
+                o.engine_build.as_str(),
+                o.host_contention.detail.as_str(),
             ] {
                 h.update((s.len() as u64).to_le_bytes());
                 h.update(s.as_bytes());
@@ -324,7 +339,8 @@ impl AntiTamperSeal {
                 h.update((id.len() as u64).to_le_bytes());
                 h.update(id.as_bytes());
             }
-            for v in [o.usd_cost_micros, o.watt_hours_micros] {
+            h.update([u8::from(o.host_contention.invalidated), u8::from(o.trainable)]);
+            for v in [o.usd_cost_micros, o.watt_hours_micros, o.tokens] {
                 match v {
                     Some(n) => {
                         h.update([1u8]);

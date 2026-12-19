@@ -3,11 +3,13 @@
 use serde_json::{json, Value};
 
 use super::{check, fixture, schema};
-use crate::embedded::minimal::eval::provenance::Stamp;
+use crate::embedded::minimal::eval::provenance::{check_contention_rate, Stamp};
 use crate::embedded::minimal::eval::sealed;
+use crate::embedded::minimal::eval::workspace::grade;
+use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::embedded::minimal::eval::suites::parse_suite;
 use crate::embedded::minimal::eval::{
-    check_infra_rate, grade, load_suite, run_eval, EvalRunConfig, EvalTaskResult, EvalTaskSpec,
+    check_infra_rate, load_suite, run_eval, EvalRunConfig, EvalTaskResult, EvalTaskSpec,
 };
 
 #[test]
@@ -24,6 +26,8 @@ fn manifests_match_the_fixture() {
                     assert_eq!(g.timeout_secs, w["timeoutSecs"].as_u64().unwrap(), "{name}");
                     assert_eq!(g.sealed, w["sealed"].as_bool().unwrap(), "{name}");
                     assert_eq!(g.expected_stdout.as_deref(), w["expectedStdout"].as_str(), "{name}");
+                    let files: Vec<&str> = w["verifierFiles"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+                    assert_eq!(g.verifier_files, files, "{name}");
                 }
             }
             (got, want) => panic!("{name}: {:?} vs {want:?}", got.map(|t| t.len())),
@@ -84,7 +88,13 @@ fn trainable_matches_the_fixture() {
 #[test]
 fn outcomes_and_infra_rates_match_the_fixture() {
     let before = Stamp::host_before();
-    let stamp = Stamp { checkpoint_sha256: None, engine_build: None, trainable: false };
+    let stamp = Stamp {
+        checkpoint_sha256: None,
+        engine_build: None,
+        trainable: false,
+        pinned_model: None,
+        thresholds: HostContentionThresholds::functional_mock(),
+    };
     for c in fixture("receipt")["outcome"].as_array().unwrap() {
         let ids: Vec<String> = c["request_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
         let got = stamp.measure(c["passed"].as_bool().unwrap(), ids, None, c["transport_error"].as_bool().unwrap(), &before);
@@ -93,6 +103,32 @@ fn outcomes_and_infra_rates_match_the_fixture() {
     for c in fixture("receipt")["infra_rate"].as_array().unwrap() {
         let r = check_infra_rate(c["infra"].as_u64().unwrap() as usize, c["total"].as_u64().unwrap() as usize);
         assert_eq!(r.is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+    }
+    for c in fixture("receipt")["contention_rate"].as_array().unwrap() {
+        let r = check_contention_rate(c["contended"].as_u64().unwrap() as usize, c["total"].as_u64().unwrap() as usize);
+        assert_eq!(r.is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+    }
+}
+
+#[test]
+fn a_contended_sample_is_not_scored_and_not_trainable_as_the_fixture_says() {
+    for c in fixture("receipt")["sample"].as_array().unwrap() {
+        let thresholds = HostContentionThresholds {
+            force_contention: c["invalidated"].as_bool().unwrap(),
+            ..HostContentionThresholds::functional_mock()
+        };
+        let stamp = Stamp {
+            checkpoint_sha256: None,
+            engine_build: None,
+            trainable: c["run_trainable"].as_bool().unwrap(),
+            pinned_model: None,
+            thresholds,
+        };
+        let answered = c["outcome"] == "pass";
+        let ids = if answered { vec!["r1".to_string()] } else { Vec::new() };
+        let got = stamp.measure(answered, ids, None, !answered, &Stamp::host_before());
+        assert_eq!(got.scored(), c["scored"].as_bool().unwrap(), "{c}");
+        assert_eq!(got.trainable, c["trainable"].as_bool().unwrap(), "{c}");
     }
 }
 

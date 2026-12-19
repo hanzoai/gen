@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::{check, close, fixture, schema};
 use crate::learning::engine_identity::pin;
 use crate::learning::runtime::EngineLearningIdentity;
-use crate::rsi::split::{assign, ensure_disjoint, Entry, Split};
+use crate::rsi::split::{assign, ensure_disjoint, normalise, Entry, Split};
 use crate::rsi::{
     analyze_outcomes, AblationArm, AntiTamperSeal, ItemOutcome, RsiRunConfig, RsiTrack,
     SandboxIsolationPolicy,
@@ -23,6 +23,13 @@ fn the_split_assigns_the_same_side_in_every_language() {
 
 fn entries(v: &Value) -> Vec<Entry> {
     v.as_array().unwrap().iter().map(|e| Entry::new(e["id"].as_str().unwrap(), e["family"].as_str().unwrap(), e["prompt"].as_str().unwrap())).collect()
+}
+
+#[test]
+fn prompts_are_normalised_as_the_fixture_says() {
+    for c in fixture("split")["normalise"].as_array().unwrap() {
+        assert_eq!(normalise(c["prompt"].as_str().unwrap()), c["normalised"].as_str().unwrap(), "{c}");
+    }
 }
 
 #[test]
@@ -61,8 +68,13 @@ fn the_sandbox_and_the_checkpoint_pin_match_the_fixture() {
         let p = SandboxIsolationPolicy { runtime: c["runtime"].as_str().unwrap().into(), ..SandboxIsolationPolicy::default() };
         assert_eq!(p.validate().is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
+    let real = "ab".repeat(32);
     for c in fx["checkpoint"].as_array().unwrap() {
-        let cfg = RsiRunConfig::full_matrix("r", "m", c["sha"].as_str().unwrap(), "h");
+        let cfg = RsiRunConfig::full_matrix("r", "m", c["sha"].as_str().unwrap(), real.as_str());
+        assert_eq!(cfg.validate().is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+    }
+    for c in fx["harness"].as_array().unwrap() {
+        let cfg = RsiRunConfig::full_matrix("r", "m", real.as_str(), c["sha"].as_str().unwrap());
         assert_eq!(cfg.validate().is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
 }
@@ -103,6 +115,14 @@ fn the_rsi_schemas_accept_what_the_code_writes() {
         assert_eq!(check(&serde_json::to_value(round).unwrap(), &schema("rsi-outcome"), "$"), Vec::<String>::new());
     }
     assert_eq!(check(&seal["expect"], &schema("rsi-seal"), "$"), Vec::<String>::new());
+    // A trainable outcome ran on a quiet host and was answered.
+    let mut busy = seal["outcomes"][2].clone();
+    assert_eq!(busy["trainable"], true);
+    busy["host_contention"]["invalidated"] = true.into();
+    assert!(!check(&busy, &schema("rsi-outcome"), "$").is_empty());
+    let mut unanswered = seal["outcomes"][4].clone();
+    unanswered["trainable"] = true.into();
+    assert!(!check(&unanswered, &schema("rsi-outcome"), "$").is_empty());
     // An outcome nothing answered, claiming a result, does not meet the schema either.
     let mut bare = seal["outcomes"][0].clone();
     bare["model_calls"] = 0.into();
@@ -112,7 +132,7 @@ fn the_rsi_schemas_accept_what_the_code_writes() {
 }
 
 fn cfg_for(tracks: &[&str], arms: &[&str]) -> RsiRunConfig {
-    let mut cfg = RsiRunConfig::full_matrix("fixture", "m", "ab".repeat(32), "h");
+    let mut cfg = RsiRunConfig::full_matrix("fixture", "m", "ab".repeat(32), "cd".repeat(32));
     cfg.tracks = tracks.iter().map(|t| RsiTrack::from_str(t).unwrap()).collect();
     cfg.arms = arms.iter().map(|a| AblationArm::from_str(a).unwrap()).collect();
     cfg
@@ -134,6 +154,7 @@ fn the_analysis_matches_the_fixture() {
         assert_eq!((s.wilson_95.passes as u64, s.wilson_95.total as u64), (w["passes"].as_u64().unwrap(), w["total"].as_u64().unwrap()), "{at}");
         assert!(close(s.wilson_95.lower, w["lower"].as_f64().unwrap()) && close(s.wilson_95.upper, w["upper"].as_f64().unwrap()), "{at}");
         assert_eq!(s.infra_errors as u64, w["infra_errors"].as_u64().unwrap(), "{at}");
+        assert_eq!(s.contended as u64, w["contended"].as_u64().unwrap(), "{at}");
         assert_eq!(s.comparison_refused.as_deref(), w["comparison_refused"].as_str(), "{at}");
         match (&s.mcnemar_vs_baseline, w["b"].as_u64()) {
             (Some(m), Some(b)) => {
@@ -158,6 +179,8 @@ fn analyses_that_cannot_stand_are_refused() {
         let needle = match c["error"].as_str().unwrap() {
             "no_model_call" => "no model call behind it",
             "infra_rate" => "never reached the model",
+            "contended_rate" => "contended or unmeasured host",
+            "duplicate_outcome" => "more than one outcome",
             other => panic!("unknown refusal {other}"),
         };
         assert!(err.contains(needle), "{}: {err}", c["name"]);

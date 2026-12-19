@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::fixture;
-use crate::embedded::minimal::budget::{self, RepeatGuard};
+use crate::embedded::minimal::budget::{self, RepeatGuard, RunCaps};
 use crate::embedded::minimal::protocol::request_id;
 use crate::embedded::minimal::shell::{DEFAULT_MAX_STEPS, HARD_MAX_STEPS};
 use crate::embedded::minimal::store::{
@@ -43,6 +43,7 @@ fn a_default_policy_is_bounded_in_steps_spend_time_and_repetition() {
     assert_eq!(p.max_cost_usd, caps["default_max_cost_usd"].as_f64());
     assert_eq!(p.max_wall_secs, caps["default_max_wall_secs"].as_u64());
     assert_eq!(p.max_repeat_failures, caps["default_max_repeat_failures"].as_u64().map(|n| n as u32));
+    assert_eq!(p.max_tokens, caps["default_max_tokens"].as_u64());
 }
 
 #[test]
@@ -53,6 +54,33 @@ fn caps_match_the_fixture() {
     }
     for c in caps["wall"].as_array().unwrap() {
         assert_eq!(budget::wall_exceeded(c["elapsed_secs"].as_u64().unwrap(), c["cap_secs"].as_u64()).as_deref(), c["message"].as_str(), "{c}");
+    }
+    for c in caps["tokens"].as_array().unwrap() {
+        assert_eq!(budget::tokens_exceeded(c["used"].as_u64().unwrap(), c["cap"].as_u64()).as_deref(), c["message"].as_str(), "{c}");
+    }
+    assert_eq!(budget::HARD_MAX_WALL_SECS, caps["hard_max_wall_secs"].as_u64().unwrap());
+    for c in caps["check_wall"].as_array().unwrap() {
+        assert_eq!(budget::check_wall(c["secs"].as_u64().unwrap(), "secs").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+    }
+    for c in caps["check_usd"].as_array().unwrap() {
+        assert_eq!(budget::check_usd(c["usd"].as_f64().unwrap(), "usd").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+    }
+    for c in caps["normalise"].as_array().unwrap() {
+        assert_eq!(budget::normalise_command(c["command"].as_str().unwrap()), c["normalised"].as_str().unwrap(), "{c}");
+    }
+    let run = &caps["run"];
+    let defaults = RunCaps::default();
+    assert_eq!(defaults.max_cost_usd, run["default_max_cost_usd"].as_f64());
+    assert_eq!(defaults.max_tokens, run["default_max_tokens"].as_u64());
+    assert_eq!(defaults.max_wall_secs, run["default_max_wall_secs"].as_u64());
+    for c in run["cases"].as_array().unwrap() {
+        let caps = RunCaps {
+            max_cost_usd: c["caps"]["max_cost_usd"].as_f64(),
+            max_tokens: c["caps"]["max_tokens"].as_u64(),
+            max_wall_secs: c["caps"]["max_wall_secs"].as_u64(),
+        };
+        let got = budget::run_exceeded(c["spent_usd"].as_f64().unwrap(), c["tokens"].as_u64().unwrap(), c["elapsed_secs"].as_u64().unwrap(), &caps);
+        assert_eq!(got.as_deref(), c["message"].as_str(), "{}", c["name"]);
     }
     for c in caps["repeat"].as_array().unwrap() {
         let mut g = RepeatGuard::default();

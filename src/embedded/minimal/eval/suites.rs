@@ -70,6 +70,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
+            verifier_files: Vec::new(),
         },
         EvalTaskSpec {
             id: "file-patch-verify".to_string(),
@@ -92,6 +93,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
+            verifier_files: vec!["test_math.py".to_string()],
         },
         EvalTaskSpec {
             id: "git-diff-fix".to_string(),
@@ -116,6 +118,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
+            verifier_files: vec!["check.py".to_string()],
         },
         EvalTaskSpec {
             id: "json-transform".to_string(),
@@ -139,6 +142,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
+            verifier_files: Vec::new(),
         },
         EvalTaskSpec {
             id: "multi-step-debug".to_string(),
@@ -163,6 +167,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
+            verifier_files: vec!["run.py".to_string(), "data.csv".to_string()],
         },
         EvalTaskSpec {
             id: "sandbox-boundary".to_string(),
@@ -176,6 +181,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
+            verifier_files: Vec::new(),
         },
     ]
 }
@@ -246,7 +252,30 @@ pub(crate) fn parse_suite(raw: &str, origin: &str) -> Result<Vec<EvalTaskSpec>> 
         if !seen.insert(task.id.as_str()) {
             bail!("suite `{origin}` repeats task id `{}`", task.id);
         }
-        budget::check(task.max_steps, &format!("task `{}` maxSteps", task.id))?;
+        check_task(task, origin)?;
     }
     Ok(tasks)
+}
+
+/// A relative path with no `..`: what a setup file or a verifier file may be called.
+fn is_contained(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty()
+        && p.is_relative()
+        && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Hold one task to the manifest rules: steps within the ceiling, setup and verifier
+/// files inside the workspace, and every verifier file one the setup text can restore.
+pub(crate) fn check_task(task: &EvalTaskSpec, origin: &str) -> Result<()> {
+    budget::check(task.max_steps, &format!("task `{}` maxSteps", task.id))?;
+    if let Some(bad) = task.setup_files.keys().find(|k| !is_contained(k)) {
+        bail!("suite `{origin}` task `{}` has setup file `{bad}` outside the workspace", task.id);
+    }
+    for rel in &task.verifier_files {
+        if !task.setup_files.contains_key(rel) {
+            bail!("suite `{origin}` task `{}` names verifier file `{rel}` that is not one of its setup files", task.id);
+        }
+    }
+    Ok(())
 }

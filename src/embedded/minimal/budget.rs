@@ -1,13 +1,14 @@
 //! Run budget: the ceiling on model/tool rounds in one turn, the proactive
-//! warning near it, the spend and wall-clock caps, the abort on a command that
-//! keeps failing, and the bounds every override is held to.
+//! warning near it, the spend, token and wall-clock caps of a turn and of a whole
+//! run, the abort on a command that keeps failing, and the bounds every override
+//! is held to.
 //!
 //! Pure functions; `spec/fixtures/steps.json` is their contract and the Python
 //! mirror (`hanzo_gen.budget`) must return the same answers.
 
 use anyhow::{bail, Result};
 
-use super::shell::{DEFAULT_MAX_STEPS, HARD_MAX_STEPS};
+use super::shell::{MinimalPolicy, DEFAULT_MAX_STEPS, HARD_MAX_STEPS};
 
 /// Default spend ceiling for one run, in USD. Applies when the route reports cost.
 pub const DEFAULT_MAX_COST_USD: f64 = 20.0;
@@ -17,6 +18,18 @@ pub const DEFAULT_MAX_WALL_SECS: u64 = 1800;
 
 /// Default count of identical consecutive failing commands after which a run aborts.
 pub const DEFAULT_MAX_REPEAT_FAILURES: u32 = 5;
+
+/// Default token ceiling for one turn (input plus output, every call). It is what bounds a
+/// route that reports no cost, where the spend cap can never trip.
+pub const DEFAULT_MAX_TOKENS: u64 = 2_000_000;
+
+/// No turn may be raised past this many seconds, whatever the flag says.
+pub const HARD_MAX_WALL_SECS: u64 = 86_400;
+
+/// Default spend, token and wall-clock ceilings for a whole run of many tasks (a suite, an RSI matrix).
+pub const DEFAULT_RUN_MAX_COST_USD: f64 = 200.0;
+pub const DEFAULT_RUN_MAX_TOKENS: u64 = 50_000_000;
+pub const DEFAULT_RUN_MAX_WALL_SECS: u64 = 6 * 3600;
 
 /// The ceiling a turn actually runs under: `configured` held to `1..=HARD_MAX_STEPS`.
 pub fn effective(configured: u32) -> u32 {
@@ -62,7 +75,165 @@ pub fn wall_exceeded(elapsed_secs: u64, cap_secs: Option<u64>) -> Option<String>
     (elapsed_secs > cap).then(|| format!("wall-clock ceiling exceeded: {elapsed_secs}s > max {cap}s"))
 }
 
+/// The abort message when the turn has used more than `cap` tokens, input and output together.
+/// The spend cap needs a reported cost; this one needs only the token counts every route returns.
+pub fn tokens_exceeded(used: u64, cap: Option<u64>) -> Option<String> {
+    let cap = cap?;
+    (used > cap).then(|| format!("token ceiling exceeded: {used} > max {cap}"))
+}
+
+/// Fail closed on a wall-clock override outside `1..=HARD_MAX_WALL_SECS`.
+pub fn check_wall(secs: u64, what: &str) -> Result<u64> {
+    if !(1..=HARD_MAX_WALL_SECS).contains(&secs) {
+        bail!("{what} must be between 1 and {HARD_MAX_WALL_SECS} seconds, got {secs} (default {DEFAULT_MAX_WALL_SECS})");
+    }
+    Ok(secs)
+}
+
+/// Fail closed on a spend ceiling that is not a positive, finite number of dollars.
+pub fn check_usd(usd: f64, what: &str) -> Result<f64> {
+    if !usd.is_finite() || usd <= 0.0 {
+        bail!("{what} must be a positive number of dollars, got {usd}");
+    }
+    Ok(usd)
+}
+
+/// What a user may raise or lower for one turn, by flag (`--max-steps 300`) or `-c max_steps=300`.
+/// Unset keeps the default; every value is held to its bound before the turn starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, clap::Args)]
+pub struct Limits {
+    /// Most model rounds in one turn (default 100, at most 1000)
+    #[arg(long)]
+    pub max_steps: Option<u32>,
+    /// Most seconds one turn may run (default 1800, at most 86400)
+    #[arg(long)]
+    pub max_wall_secs: Option<u64>,
+    /// Most dollars one turn may spend, when the route reports cost (default 20)
+    #[arg(long)]
+    pub max_cost_usd: Option<f64>,
+    /// Most tokens one turn may use, input and output (default 2000000)
+    #[arg(long)]
+    pub max_tokens: Option<u64>,
+}
+
+impl Limits {
+    /// Read one `key=value` (a flag spelled `--max-steps` or a `-c` key `max_steps`).
+    /// `Ok(false)` when the key is not a limit; an unparsable value is an error.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
+        let name = key.trim_start_matches('-').replace('-', "_");
+        let bad = |what: &str| anyhow::anyhow!("--{} must be {what}, got `{value}`", name.replace('_', "-"));
+        match name.as_str() {
+            "max_steps" => self.max_steps = Some(value.trim().parse().map_err(|_| bad("an integer"))?),
+            "max_wall_secs" => self.max_wall_secs = Some(value.trim().parse().map_err(|_| bad("an integer"))?),
+            "max_cost_usd" => self.max_cost_usd = Some(value.trim().parse().map_err(|_| bad("a number"))?),
+            "max_tokens" => self.max_tokens = Some(value.trim().parse().map_err(|_| bad("an integer"))?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// These limits where set, else `other`'s.
+    pub fn or(self, other: Limits) -> Limits {
+        Limits {
+            max_steps: self.max_steps.or(other.max_steps),
+            max_wall_secs: self.max_wall_secs.or(other.max_wall_secs),
+            max_cost_usd: self.max_cost_usd.or(other.max_cost_usd),
+            max_tokens: self.max_tokens.or(other.max_tokens),
+        }
+    }
+
+    /// Hold every set limit to its bound and put it on the policy; one outside its bound is an error.
+    pub fn apply(&self, policy: &mut MinimalPolicy) -> Result<()> {
+        if let Some(n) = self.max_steps {
+            policy.max_steps = check(n, "--max-steps")?;
+        }
+        if let Some(s) = self.max_wall_secs {
+            policy.max_wall_secs = Some(check_wall(s, "--max-wall-secs")?);
+        }
+        if let Some(usd) = self.max_cost_usd {
+            policy.max_cost_usd = Some(check_usd(usd, "--max-cost-usd")?);
+        }
+        if let Some(n) = self.max_tokens {
+            if n == 0 {
+                bail!("--max-tokens must be at least 1, got 0");
+            }
+            policy.max_tokens = Some(n);
+        }
+        Ok(())
+    }
+}
+
+/// The ceilings of a whole run. `None` removes one; the default has all three.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunCaps {
+    pub max_cost_usd: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub max_wall_secs: Option<u64>,
+}
+
+impl Default for RunCaps {
+    fn default() -> Self {
+        Self {
+            max_cost_usd: Some(DEFAULT_RUN_MAX_COST_USD),
+            max_tokens: Some(DEFAULT_RUN_MAX_TOKENS),
+            max_wall_secs: Some(DEFAULT_RUN_MAX_WALL_SECS),
+        }
+    }
+}
+
+/// The abort message when a run has gone past any of its ceilings: spend (known costs only),
+/// tokens, or wall clock, in that order. `None` while within all of them.
+/// `spec/fixtures/steps.json` (`run`) is the contract.
+pub fn run_exceeded(spent_usd: f64, tokens: u64, elapsed_secs: u64, caps: &RunCaps) -> Option<String> {
+    cost_exceeded(Some(spent_usd), caps.max_cost_usd)
+        .or_else(|| tokens_exceeded(tokens, caps.max_tokens))
+        .or_else(|| wall_exceeded(elapsed_secs, caps.max_wall_secs))
+        .map(|m| format!("run {m}"))
+}
+
+/// What a run has spent so far, checked before each task so the next one is not started over a ceiling.
+#[derive(Debug)]
+pub struct RunBudget {
+    caps: RunCaps,
+    started: std::time::Instant,
+    usd: f64,
+    tokens: u64,
+}
+
+impl RunBudget {
+    pub fn new(caps: RunCaps) -> Self {
+        Self { caps, started: std::time::Instant::now(), usd: 0.0, tokens: 0 }
+    }
+
+    /// Add one finished task. An unknown cost adds nothing to the spend (it is not zero, it is
+    /// not known): the tokens, which every route reports, bound it.
+    pub fn charge(&mut self, cost_usd: Option<f64>, tokens: Option<u64>) {
+        self.usd += cost_usd.unwrap_or(0.0);
+        self.tokens = self.tokens.saturating_add(tokens.unwrap_or(0));
+    }
+
+    /// Refuse to go on when a ceiling has been passed.
+    pub fn check(&self) -> Result<()> {
+        match run_exceeded(self.usd, self.tokens, self.started.elapsed().as_secs(), &self.caps) {
+            Some(msg) => bail!("{msg}; the tasks not yet run were not run and nothing is reported"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A command with its whitespace collapsed, a trailing `;` or `&` and a trailing `# comment` dropped:
+/// what two attempts at the same thing have in common when only the spelling changed.
+pub fn normalise_command(command: &str) -> String {
+    let mut text = command.trim();
+    if let Some(i) = text.find(" #") {
+        text = text[..i].trim_end();
+    }
+    let text = text.trim_end_matches([';', '&']).trim_end();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Counts identical consecutive failing commands; any success or different command resets it.
+/// Commands are compared as [`normalise_command`] spells them.
 #[derive(Debug, Default)]
 pub struct RepeatGuard {
     last: Option<String>,
@@ -71,6 +242,7 @@ pub struct RepeatGuard {
 
 impl RepeatGuard {
     pub fn observe(&mut self, command: &str, failed: bool) {
+        let command = &normalise_command(command);
         if !failed {
             self.last = None;
             self.count = 0;
@@ -88,5 +260,57 @@ impl RepeatGuard {
         (self.count >= cap.max(1)).then(|| {
             format!("loop abort: the same command failed {} times in a row", self.count)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_raise_the_defaults_up_to_the_hard_ceiling_and_no_further() {
+        let mut policy = MinimalPolicy::default();
+        assert_eq!((policy.max_steps, policy.max_wall_secs), (DEFAULT_MAX_STEPS, Some(DEFAULT_MAX_WALL_SECS)));
+        let mut l = Limits::default();
+        for (key, value) in [("--max-steps", "1000"), ("max_wall_secs", "86400"), ("--max-cost-usd", "75.5"), ("max-tokens", "9000000")] {
+            assert!(l.set(key, value).unwrap(), "{key}");
+        }
+        l.apply(&mut policy).unwrap();
+        assert_eq!(policy.max_steps, 1000);
+        assert_eq!(policy.max_wall_secs, Some(86_400));
+        assert_eq!(policy.max_cost_usd, Some(75.5));
+        assert_eq!(policy.max_tokens, Some(9_000_000));
+
+        for limits in [
+            Limits { max_steps: Some(1001), ..Default::default() },
+            Limits { max_steps: Some(0), ..Default::default() },
+            Limits { max_wall_secs: Some(86_401), ..Default::default() },
+            Limits { max_wall_secs: Some(0), ..Default::default() },
+            Limits { max_cost_usd: Some(0.0), ..Default::default() },
+            Limits { max_cost_usd: Some(f64::NAN), ..Default::default() },
+            Limits { max_tokens: Some(0), ..Default::default() },
+        ] {
+            assert!(limits.apply(&mut MinimalPolicy::default()).is_err(), "{limits:?}");
+        }
+    }
+
+    #[test]
+    fn a_limit_that_is_not_set_leaves_the_default_and_a_flag_beats_a_config_value() {
+        let mut policy = MinimalPolicy::default();
+        Limits::default().apply(&mut policy).unwrap();
+        assert_eq!(policy.max_steps, DEFAULT_MAX_STEPS);
+        let flag = Limits { max_steps: Some(300), ..Default::default() };
+        let config = Limits { max_steps: Some(50), max_tokens: Some(7), ..Default::default() };
+        let merged = flag.or(config);
+        assert_eq!((merged.max_steps, merged.max_tokens), (Some(300), Some(7)));
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_is_an_error_and_another_key_is_not_a_limit() {
+        let mut l = Limits::default();
+        assert!(l.set("--max-steps", "many").unwrap_err().to_string().contains("--max-steps must be an integer"));
+        assert!(l.set("--max-cost-usd", "lots").is_err());
+        assert!(!l.set("--model", "zen7").unwrap());
+        assert_eq!(l, Limits::default());
     }
 }

@@ -5,6 +5,7 @@
 //! answer. A run that names a checkpoint refuses unless the engine serves exactly it.
 
 use anyhow::{bail, Context, Result};
+use std::fmt;
 
 use super::compiler::EngineMemoryClient;
 use super::format::{is_valid_sha256_hex, verify_real_identity_digests};
@@ -23,6 +24,42 @@ pub struct VerifiedEngine {
     pub build: String,
 }
 
+/// What the engine said, or did, that is not what the run was pinned to. It ends the run:
+/// nothing measured after it is the checkpoint the receipt names.
+#[derive(Debug)]
+pub struct Drift(pub String);
+
+impl fmt::Display for Drift {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "engine drift: {}; the run is stopped and nothing it measured is reported", self.0)
+    }
+}
+
+impl std::error::Error for Drift {}
+
+impl VerifiedEngine {
+    /// Ask the engine again who it is and refuse unless every field is what the pin read:
+    /// checkpoint, tokenizer, model id and build. A router that answered the first probe
+    /// truthfully and then stopped does not survive this.
+    pub async fn recheck(&self, token: Option<String>) -> Result<()> {
+        let now = verify(&self.url, &self.base_model_sha256, Some(&self.model_id), token)
+            .await
+            .map_err(|e| anyhow::Error::new(Drift(format!("the engine at {} no longer verifies: {e:#}", self.url))))?;
+        if now != *self {
+            return Err(Drift(format!("the engine at {} now reports {now:?}, the run was pinned to {self:?}", self.url)).into());
+        }
+        Ok(())
+    }
+}
+
+/// Refuse a chat response that does not name the pinned model: it came from something else.
+pub fn ensure_response_model(pinned: &str, reported: Option<&str>) -> Result<()> {
+    match reported {
+        Some(m) if m == pinned => Ok(()),
+        other => Err(Drift(format!("a response names model {other:?}, the run is pinned to `{pinned}`")).into()),
+    }
+}
+
 /// Probe the engine at `engine_url` and refuse unless it serves `expected_sha256`.
 pub async fn verify(
     engine_url: &str,
@@ -33,7 +70,7 @@ pub async fn verify(
     let url = engine_url.trim().trim_end_matches('/').to_string();
     let policy = LearningPolicy::default();
     policy.ensure_endpoint_allowed(&url)?;
-    let client = EngineMemoryClient::new(&url, token, &policy)?;
+    let client = EngineMemoryClient::new(&url, token, &policy)?.without_redirects()?;
     let identity = client
         .learning_identity(requested_model, None, None)
         .await
@@ -62,8 +99,8 @@ pub fn pin(
         bail!("checkpoint mismatch: the engine at {url} serves {actual}, the run is pinned to {expected_sha256}; refusing to measure");
     }
     if let Some(model) = requested_model.filter(|m| !m.trim().is_empty()) {
-        if model != identity.model_id && !identity.loaded_models.iter().any(|m| m == model) {
-            bail!("model `{model}` is not loaded on the engine at {url} (it serves `{}`); an alias is never substituted", identity.model_id);
+        if model != identity.model_id {
+            bail!("model `{model}` was asked for but the engine at {url} reports `{}`; an alias or another loaded model is never substituted", identity.model_id);
         }
     }
     let build = match (identity.engine_version.as_deref(), identity.git_rev.as_deref()) {

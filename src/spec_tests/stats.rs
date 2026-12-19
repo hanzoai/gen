@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::{close, fixture, num};
 use crate::rsi::stats::{
     compare, compute_efficiency, compute_weight_vs_system_attribution, paired_mcnemar, wilson_ci_95, Pair,
-    MIN_PAIRED_ITEMS,
+    MIN_DISCORDANT_PAIRS, MIN_PAIRED_ITEMS,
 };
 use crate::rsi::AblationArm;
 
@@ -82,6 +82,7 @@ fn attribution_matches_the_fixture_and_is_unknown_when_an_arm_is_missing() {
 fn comparisons_that_cannot_be_labelled_are_refused_as_the_fixture_says() {
     let fx = fixture("stats");
     assert_eq!(MIN_PAIRED_ITEMS, u(&fx["min_paired_items"]));
+    assert_eq!(MIN_DISCORDANT_PAIRS, u(&fx["min_discordant_pairs"]));
     for c in fx["compare"].as_array().unwrap() {
         let pairs: Vec<Pair> = c["pairs"]
             .as_array()

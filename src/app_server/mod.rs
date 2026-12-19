@@ -334,7 +334,8 @@ where
         }
     });
 
-    let overrides = parse_config_overrides(&cfg.config_overrides);
+    let overrides = parse_config_overrides(&cfg.config_overrides)?;
+    overrides.limits.apply(&mut crate::embedded::minimal::MinimalPolicy::default())?;
     let state = Arc::new(ServerState {
         root,
         host,

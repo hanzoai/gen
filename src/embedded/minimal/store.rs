@@ -584,6 +584,36 @@ async fn read_response_body_streaming(mut resp: reqwest::Response) -> std::resul
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// What a stream thrown away for a retry still told us: the id the server gave it and the usage
+/// it had already reported. The model was called, so the turn that paid for it must show it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Abandoned {
+    pub request_id: Option<String>,
+    pub usage: Option<Value>,
+}
+
+/// The id and the last usage of a successful (2xx) event stream that was cut off, read from the
+/// chunks that arrived. `None` when it is no event stream or no chunk arrived: nothing was called.
+pub(crate) fn abandoned_stream(code: u16, headers: &[(String, String)], text: &str) -> Option<Abandoned> {
+    if !(200..300).contains(&code) || !is_sse_response(headers, text) {
+        return None;
+    }
+    let chunks: Vec<Value> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|d| *d != "[DONE]")
+        .filter_map(|d| serde_json::from_str(d).ok())
+        .collect();
+    let first = chunks.first()?;
+    let id = chunks.iter().find_map(|c| c.get("id").filter(|v| v.is_string()).cloned());
+    let usage = chunks.iter().rev().find_map(|c| c.get("usage").filter(|u| !u.is_null()).cloned());
+    Some(Abandoned {
+        request_id: super::protocol::request_id(headers, &serde_json::json!({ "id": id.unwrap_or_else(|| first["id"].clone()) })),
+        usage,
+    })
+}
+
 pub(super) async fn send_http_with_backoff_headers(
     http: &reqwest::Client,
     url: &str,
@@ -593,7 +623,23 @@ pub(super) async fn send_http_with_backoff_headers(
     body_json: &str,
     backoffs_ms: &[u64],
 ) -> Result<(u16, String, Vec<(String, String)>)> {
+    let (code, body, headers, _) =
+        send_http_attempts(http, url, token, org, extra_headers, body_json, backoffs_ms).await?;
+    Ok((code, body, headers))
+}
+
+/// As [`send_http_with_backoff_headers`], and the id and usage of every cut-off stream it retried past.
+pub(super) async fn send_http_attempts(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    org: Option<&str>,
+    extra_headers: &[(String, String)],
+    body_json: &str,
+    backoffs_ms: &[u64],
+) -> Result<(u16, String, Vec<(String, String)>, Vec<Abandoned>)> {
     let mut attempt = 0usize;
+    let mut abandoned: Vec<Abandoned> = Vec::new();
     let extra_has_org = extra_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("x-org-id"));
@@ -632,6 +678,7 @@ pub(super) async fn send_http_with_backoff_headers(
                     Ok(text) => {
                         let judged = judge_response(code, &resp_headers, &text);
                         if judged.transient && attempt < backoffs_ms.len() {
+                            abandoned.extend(abandoned_stream(code, &resp_headers, &text));
                             tokio::time::sleep(std::time::Duration::from_millis(
                                 backoffs_ms[attempt],
                             ))
@@ -640,7 +687,7 @@ pub(super) async fn send_http_with_backoff_headers(
                             continue;
                         }
                         let (code, body) = judged.reply?;
-                        return Ok((code, body, resp_headers));
+                        return Ok((code, body, resp_headers, abandoned));
                     }
                     Err(_) if attempt < backoffs_ms.len() => {
                         tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]))
@@ -888,6 +935,49 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["choices"][0]["message"]["content"], "recovered");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a_retried_cut_off_stream_reports_the_id_and_usage_it_had_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let (extra, sse) = if hits_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        "X-Request-Id: req-cut\r\n",
+                        "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":7}}\n\n",
+                    )
+                } else {
+                    ("", "data: {\"id\":\"s2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let (code, _, _, gone) =
+            send_http_attempts(&client, &url, "tok", None, &[], "{\"stream\":true}", &[1, 1]).await.unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(
+            gone,
+            vec![Abandoned {
+                request_id: Some("req-cut".to_string()),
+                usage: Some(serde_json::json!({ "prompt_tokens": 40, "completion_tokens": 7 })),
+            }]
+        );
         srv.abort();
     }
 }

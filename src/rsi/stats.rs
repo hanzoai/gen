@@ -138,8 +138,13 @@ pub fn paired_mcnemar(pairs: &[(bool, bool)]) -> McNemarResult {
 /// exact McNemar cannot reach alpha 0.05 two-sided unless almost every discordant pair agrees.
 pub const MIN_PAIRED_ITEMS: usize = 20;
 
+/// Fewest discordant pairs (one arm passed, the other failed) for which a comparison is labelled.
+/// With fewer than six, an exact two-sided McNemar cannot reach 0.05 whatever they say, and a
+/// comparison where the arms all but agree is most often one arm read twice.
+pub const MIN_DISCORDANT_PAIRS: usize = 6;
+
 /// One item scored under the baseline and under a candidate. `same_run` is true
-/// when both rows are the same model call (same request ids), so the pair is a run compared to itself.
+/// when the two rows share a model call (a request id in common), so the pair is a run compared to itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pair {
     pub baseline: bool,
@@ -154,6 +159,7 @@ pub enum Refusal {
     SelfPaired,
     TooFewItems,
     BaselineZero,
+    TooFewDiscordant,
 }
 
 impl Refusal {
@@ -162,15 +168,17 @@ impl Refusal {
             Refusal::SelfPaired => "self_paired",
             Refusal::TooFewItems => "too_few_items",
             Refusal::BaselineZero => "baseline_zero",
+            Refusal::TooFewDiscordant => "too_few_discordant",
         }
     }
 }
 
-/// Labelled paired comparison, or the reason there is none. A run paired with
-/// itself, fewer than [`MIN_PAIRED_ITEMS`] items, and a baseline that passes
-/// nothing (the arm is then compared against a floor, not a model) are all refused.
+/// Labelled paired comparison, or the reason there is none. Any pair that is one run read twice,
+/// fewer than [`MIN_PAIRED_ITEMS`] items, a baseline that passes nothing (the arm is then compared
+/// against a floor, not a model), and fewer than [`MIN_DISCORDANT_PAIRS`] discordant pairs are all
+/// refused, in that order.
 pub fn compare(pairs: &[Pair]) -> Result<McNemarResult, Refusal> {
-    if !pairs.is_empty() && pairs.iter().all(|p| p.same_run) {
+    if pairs.iter().any(|p| p.same_run) {
         return Err(Refusal::SelfPaired);
     }
     if pairs.len() < MIN_PAIRED_ITEMS {
@@ -178,6 +186,9 @@ pub fn compare(pairs: &[Pair]) -> Result<McNemarResult, Refusal> {
     }
     if !pairs.iter().any(|p| p.baseline) {
         return Err(Refusal::BaselineZero);
+    }
+    if pairs.iter().filter(|p| p.baseline != p.candidate).count() < MIN_DISCORDANT_PAIRS {
+        return Err(Refusal::TooFewDiscordant);
     }
     let plain: Vec<(bool, bool)> = pairs.iter().map(|p| (p.baseline, p.candidate)).collect();
     Ok(paired_mcnemar(&plain))

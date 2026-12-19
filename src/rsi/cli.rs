@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use super::engine::{ensure_live_arms, EngineExecutor, LIVE_ARMS};
+use super::engine::{ensure_live_arms, harness_sha256, EngineExecutor, LIVE_ARMS};
+use crate::embedded::minimal::budget::{self, RunCaps};
 use super::runner::{run_recursive_si, RecursiveSiReport, RsiRunConfig, RsiTask};
 use super::spec::{AblationArm, RsiTrack, SandboxIsolationPolicy, RECURSIVE_SI_SPEC_VERSION};
 
@@ -60,6 +61,15 @@ pub enum RsiSubcommand {
         /// Optional output path to write the sealed RecursiveSiReport JSON
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Stop the run once it has spent this many dollars (default 200); a call with no price counts by tokens
+        #[arg(long)]
+        run_max_cost_usd: Option<f64>,
+        /// Stop the run once the model calls have used this many tokens (default 50000000)
+        #[arg(long)]
+        run_max_tokens: Option<u64>,
+        /// Stop the run after this many seconds (default 21600, at most 86400)
+        #[arg(long)]
+        run_max_wall_secs: Option<u64>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -159,8 +169,21 @@ pub async fn run(cli: RsiCli) -> Result<()> {
             arms,
             tasks,
             out,
+            run_max_cost_usd,
+            run_max_tokens,
+            run_max_wall_secs,
             json: as_json,
         } => {
+            let mut caps = RunCaps::default();
+            if let Some(usd) = run_max_cost_usd {
+                caps.max_cost_usd = Some(budget::check_usd(usd, "--run-max-cost-usd")?);
+            }
+            if let Some(tokens) = run_max_tokens {
+                caps.max_tokens = Some(tokens);
+            }
+            if let Some(secs) = run_max_wall_secs {
+                caps.max_wall_secs = Some(budget::check_wall(secs, "--run-max-wall-secs")?);
+            }
             let parsed_tracks = match tracks {
                 Some(raw) => raw
                     .split(',')
@@ -197,13 +220,16 @@ pub async fn run(cli: RsiCli) -> Result<()> {
                 run_id,
                 model_id: executor.engine().model_id.clone(),
                 checkpoint_sha256: executor.engine().base_model_sha256.clone(),
-                harness_sha256: format!("hanzo-gen-{}", env!("CARGO_PKG_VERSION")),
+                harness_sha256: harness_sha256()?,
                 tracks: parsed_tracks.clone(),
                 arms: parsed_arms,
                 sandbox: sandbox_policy,
+                caps,
             };
 
             let report = tokio::task::block_in_place(|| run_recursive_si(&cfg, &task_list, &executor))?;
+            // The engine must still be the pinned one now; if not, nothing the run measured is written.
+            executor.finish().await?;
             if let Some(out_path) = out {
                 std::fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
             }

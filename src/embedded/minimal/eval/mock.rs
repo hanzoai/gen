@@ -207,6 +207,7 @@ mod tests {
             "id": "custom-1",
             "title": "Custom Shell Task",
             "category": "custom",
+            "sealed": false,
             "prompt": "Find MARKER= and write to answer.txt",
             "setupFiles": { "dir/settings.env": "MARKER=hanzo-gen-7429\n" },
             "verifyCommand": "test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'hanzo-gen-7429'"
@@ -225,6 +226,43 @@ mod tests {
         assert_eq!(receipt.suite, "custom");
         assert_eq!(receipt.profiles[0].passed, 1);
         assert_eq!(receipt.profiles[0].total, 1);
+    }
+
+    fn write_suite(dir: &std::path::Path, extra: Value) -> String {
+        let mut task = json!({
+            "id": "c1", "title": "T", "category": "custom", "prompt": "do it", "verifyCommand": "true",
+        });
+        task.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let path = dir.join("suite.json");
+        std::fs::write(&path, json!([task]).to_string()).unwrap();
+        path.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_suite_read_from_a_file_is_sealed_and_only_a_verified_engine_may_measure_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sealed = write_suite(tmp.path(), json!({}));
+        let err = run_eval(EvalRunConfig { suite: sealed, mock: true, ..Default::default() }).await.unwrap_err();
+        assert!(err.to_string().contains("is sealed") && err.to_string().contains("--engine-url"), "{err:#}");
+        let open = write_suite(tmp.path(), json!({ "sealed": false }));
+        let receipt = run_eval(EvalRunConfig { suite: open, mock: true, ..Default::default() }).await.unwrap();
+        assert!(!receipt.sealed && !receipt.trainable);
+    }
+
+    #[tokio::test]
+    async fn a_run_stops_between_tasks_when_it_has_spent_its_tokens() {
+        // Every mock answer reports tokens; a one-token run cap is spent by the first task.
+        let err = run_eval(EvalRunConfig {
+            suite: "quick".to_string(),
+            mock: true,
+            run_caps: RunCaps { max_cost_usd: None, max_tokens: Some(1), max_wall_secs: None },
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("run token ceiling exceeded"), "{err:#}");
+        let fine = run_eval(EvalRunConfig { suite: "quick".to_string(), mock: true, ..Default::default() }).await;
+        assert!(fine.is_ok(), "the default run caps do not stop a quick suite");
     }
 
     #[tokio::test]

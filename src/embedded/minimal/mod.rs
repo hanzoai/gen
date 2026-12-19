@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use crate::backend::{Approval, Route};
 use crate::contract::{HarnessProfile, HarnessProfileStatus, PLATFORM_SHELL_TOOL_NAME};
-use crate::event::{harness_profile_payload, Kind, ProfilePhase, Usage};
+use crate::event::{Kind, ProfilePhase, Usage};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::session::SessionClient;
@@ -35,6 +35,8 @@ use super::{EmbeddedAction, EmbeddedTurnResult};
 pub(crate) mod budget;
 pub mod cli;
 mod calls;
+mod events;
+pub(crate) mod confined;
 pub mod eval;
 pub mod protocol;
 pub(crate) mod shell;
@@ -54,12 +56,14 @@ pub use shell::{
     DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_STEPS, HARD_MAX_STEPS,
     HARD_MAX_COMMAND_TIMEOUT_SECS,
 };
+pub use budget::Limits;
 pub use store::{format_live_meter, SessionStore, WorkingContext};
 pub use request::build_verified_minimal_request;
 pub(crate) use request::accumulate_usage;
 use request::inject_http_stream_fields;
 pub(super) use transport::build_http_client;
-use transport::{resolve_endpoint, InferenceTransport, ResolvedEndpoint};
+use events::{emit_profile_event, record_policy_denial};
+use transport::{resolve_endpoint, InferenceTransport};
 
 /// Maximum automatic compactions per turn on provider context-overflow errors.
 const MAX_OVERFLOW_COMPACTIONS: u32 = 3;
@@ -109,73 +113,6 @@ fn new_session_id() -> String {
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("min_{hex}")
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn emit_profile_event(
-    phase: ProfilePhase,
-    status: &HarnessProfileStatus,
-    session_id: &str,
-    endpoint: &ResolvedEndpoint,
-    store: &SessionStore,
-    cloud: Option<(&SessionClient, &str)>,
-    profile_events: &mut Vec<Value>,
-) {
-    let payload = harness_profile_payload(phase, status);
-    profile_events.push(payload.clone());
-    let _ = store.append_audit(&json!({
-        "kind": "harness-profile",
-        "phase": phase.as_str(),
-        "transport": if endpoint.zap_client().is_some() { "zap" } else { "http" },
-        "status": status,
-    }));
-    if let Some((client, sid)) = cloud {
-        let _ = client.harness_profile_event(sid, phase, status).await;
-    } else if let Some(zap_client) = endpoint.zap_client() {
-        let _ = zap_client
-            .send_harness_profile_event(
-                session_id,
-                &endpoint.token,
-                endpoint.org.as_deref(),
-                phase,
-                status,
-            )
-            .await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_policy_denial(
-    store: &SessionStore,
-    ctx: &mut WorkingContext,
-    actions: &mut Vec<EmbeddedAction>,
-    policy_violations: &mut u64,
-    step: u32,
-    call_id: &str,
-    tool_name: &str,
-    summary: &str,
-    denial: String,
-) -> Result<()> {
-    *policy_violations += 1;
-    store.append_audit(&json!({
-        "kind": "policy-violation",
-        "turn": ctx.turn,
-        "step": step,
-        "tool": tool_name,
-        "reason": denial,
-    }))?;
-    ctx.messages.push(json!({
-        "role": "tool",
-        "tool_call_id": call_id,
-        "content": denial,
-    }));
-    actions.push(EmbeddedAction {
-        kind: "tool_call".to_string(),
-        name: tool_name.to_string(),
-        summary: summary.to_string(),
-        failed: true,
-    });
-    Ok(())
 }
 
 /// Execute one turn in the verified Native Minimal Execution Engine.
@@ -394,6 +331,10 @@ pub(crate) async fn run_with_project_memory(
 
         if let Some(msg) = budget::cost_exceeded(acc_usage.total_cost_usd, params.policy.max_cost_usd)
             .or_else(|| budget::wall_exceeded(run_started.elapsed().as_secs(), params.policy.max_wall_secs))
+            .or_else(|| {
+                let used = acc_usage.input_tokens.unwrap_or(0).saturating_add(acc_usage.output_tokens.unwrap_or(0));
+                budget::tokens_exceeded(used, params.policy.max_tokens)
+            })
         {
             policy_violations += 1;
             store.append_audit(&json!({ "kind": "policy-violation", "reason": msg }))?;
@@ -450,7 +391,7 @@ pub(crate) async fn run_with_project_memory(
             .learning
             .map(|sl| sl.inference_http_headers_for_url(transport_url))
             .unwrap_or_default();
-        let (status_code, resp_text, resp_headers) = match &endpoint.transport {
+        let (status_code, resp_text, resp_headers, abandoned) = match &endpoint.transport {
             InferenceTransport::Zap { client, target } => {
                 let mut headers = vec![
                     ("Content-Type".to_string(), "application/json".to_string()),
@@ -490,6 +431,7 @@ pub(crate) async fn run_with_project_memory(
                     zap_resp.status,
                     String::from_utf8_lossy(&zap_resp.body).into_owned(),
                     zap_resp.headers,
+                    Vec::new(),
                 )
             }
             InferenceTransport::Http { url } => {
@@ -498,7 +440,7 @@ pub(crate) async fn run_with_project_memory(
                 } else {
                     body_json.clone()
                 };
-                store::send_http_with_backoff_headers(
+                store::send_http_attempts(
                     &http,
                     url,
                     &endpoint.token,
@@ -577,8 +519,21 @@ pub(crate) async fn run_with_project_memory(
                 crate::stream::cut(resp_text.trim(), 160)
             )
         })?;
+        if let Some(pinned) = params.policy.pinned_model.as_deref() {
+            crate::learning::engine_identity::ensure_response_model(
+                pinned,
+                resp_json.get("model").and_then(Value::as_str),
+            )?;
+        }
         served_model = extract_served_model(&resp_headers, &resp_json, params.model);
         acc_usage.served_model = Some(served_model.clone());
+        // Streams cut off and retried were model calls too: their ids and usage stay on the turn.
+        for gone in abandoned {
+            acc_usage.request_ids.extend(gone.request_id);
+            if let Some(u) = gone.usage {
+                accumulate_usage(&mut acc_usage, &u);
+            }
+        }
         acc_usage
             .request_ids
             .extend(protocol::request_id(&resp_headers, &resp_json));

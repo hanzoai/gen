@@ -25,7 +25,7 @@ use super::shell::{
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_MAX_STEPS,
 };
-use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
+use super::{budget, run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
 /// Dispatch `hanzo eval <run|suites|results|inspect|bench|fhe-keygen> [flags]`.
 pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
@@ -66,7 +66,7 @@ fn print_help() {
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
@@ -178,6 +178,29 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
             "--profile" => cfg.profile = EvalProfileMode::parse(&next(&mut i, "--profile")?)?,
             "--model" => cfg.model = Some(next(&mut i, "--model")?),
             "--api" => cfg.api = Some(next(&mut i, "--api")?),
+            "--run-max-cost-usd" => {
+                cfg.run_caps.max_cost_usd = Some(budget::check_usd(
+                    next(&mut i, "--run-max-cost-usd")?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--run-max-cost-usd must be a number"))?,
+                    "--run-max-cost-usd",
+                )?)
+            }
+            "--run-max-tokens" => {
+                cfg.run_caps.max_tokens = Some(
+                    next(&mut i, "--run-max-tokens")?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--run-max-tokens must be an integer"))?,
+                )
+            }
+            "--run-max-wall-secs" => {
+                cfg.run_caps.max_wall_secs = Some(budget::check_wall(
+                    next(&mut i, "--run-max-wall-secs")?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--run-max-wall-secs must be an integer"))?,
+                    "--run-max-wall-secs",
+                )?)
+            }
             "--engine-url" => cfg.engine_url = Some(next(&mut i, "--engine-url")?),
             "--checkpoint-sha256" => {
                 cfg.checkpoint_sha256 = Some(next(&mut i, "--checkpoint-sha256")?)

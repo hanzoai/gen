@@ -362,7 +362,7 @@ async fn execute_turn_bg(
         }
     }
 
-    let policy = MinimalPolicy {
+    let mut policy = MinimalPolicy {
         sandbox_mode: thread.sandbox.clone(),
         approval: thread.approval,
         no_tools: state.overrides.disable_tools,
@@ -371,7 +371,9 @@ async fn execute_turn_bg(
         ..Default::default()
     };
 
-    let res = run_native_minimal_turn(MinimalTurnParams {
+    let res = match state.overrides.limits.apply(&mut policy) {
+        Err(e) => Err(e),
+        Ok(()) => run_native_minimal_turn(MinimalTurnParams {
         root: &state.root,
         cwd: &thread.cwd,
         prompt: &prompt,
@@ -386,7 +388,8 @@ async fn execute_turn_bg(
         cancel: Some(cancel_rx),
         learning: None,
     })
-    .await;
+    .await,
+    };
 
     let dur = started_inst.elapsed().as_millis() as i64;
     match res {

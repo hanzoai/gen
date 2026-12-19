@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::backend::{effective_sandbox_mode, Approval, BackendKind};
 use crate::contract::HarnessProfile;
 use crate::embedded::minimal::{
-    load_output_schema, run_with_project_memory, EventSink, MinimalPolicy, MinimalTurnParams,
+    load_output_schema, run_with_project_memory, EventSink, Limits, MinimalPolicy, MinimalTurnParams,
     NativeTurnEvent,
 };
 use crate::host::{self, Host};
@@ -50,6 +50,7 @@ pub struct ExecArgs {
     pub api: Option<String>,
     pub instructions: Option<String>,
     pub config_overrides: Vec<String>,
+    pub limits: Limits,
     pub prompt: Option<String>,
 }
 
@@ -63,9 +64,10 @@ pub struct ConfigOverrides {
     pub disable_tools: bool,
     pub developer_instructions: Option<String>,
     pub base_url: Option<String>,
+    pub limits: Limits,
 }
 
-pub fn parse_config_overrides(entries: &[String]) -> ConfigOverrides {
+pub fn parse_config_overrides(entries: &[String]) -> Result<ConfigOverrides> {
     let mut out = ConfigOverrides::default();
     let mut selected_provider: Option<String> = None;
     let mut provider_urls: HashMap<String, String> = HashMap::new();
@@ -91,6 +93,9 @@ pub fn parse_config_overrides(entries: &[String]) -> ConfigOverrides {
                 }
             }
             "developer_instructions" if !val.is_empty() => out.developer_instructions = Some(val),
+            "max_steps" | "max_wall_secs" | "max_cost_usd" | "max_tokens" => {
+                out.limits.set(key, &val)?;
+            }
             "model_provider" if !val.is_empty() => selected_provider = Some(val),
             other => {
                 if let Some(rest) = other.strip_prefix("model_providers.") {
@@ -111,7 +116,7 @@ pub fn parse_config_overrides(entries: &[String]) -> ConfigOverrides {
     } else if provider_urls.len() == 1 {
         out.base_url = provider_urls.into_values().next();
     }
-    out
+    Ok(out)
 }
 
 fn unquote_toml_value(v: &str) -> String {
@@ -147,6 +152,10 @@ OPTIONS:
       --skip-git-repo-check          Skip git repository trust check
       --effort <LEVEL>               Reasoning effort: auto | off | minimal | low | medium | high | xhigh | max
       --profile <PROFILE>            Harness profile: adaptive | minimal | structured
+      --max-steps <N>                Most model rounds in the turn (default 100, at most 1000)
+      --max-wall-secs <N>            Most seconds the turn may run (default 1800, at most 86400)
+      --max-cost-usd <N>             Most dollars the turn may spend when the route reports cost (default 20)
+      --max-tokens <N>               Most tokens the turn may use, input and output (default 2000000)
       --resume <SESSION_ID>          Resume a previous native session
       --api <URL>                    Override Hanzo gateway / OpenAI-compatible API URL
       --brand <BRAND>                Auth brand (default: hanzo)
@@ -216,6 +225,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                 let raw = next_val(&mut i, a)?;
                 out.profile = Some(HarnessProfile::parse(&raw)?);
             }
+            "--max-steps" | "--max-wall-secs" | "--max-cost-usd" | "--max-tokens" => {
+                let value = next_val(&mut i, a)?;
+                out.limits.set(a, &value)?;
+            }
             "--resume" => out.resume = Some(next_val(&mut i, a)?),
             "--api" => out.api = Some(next_val(&mut i, a)?),
             "--brand" => out.brand = next_val(&mut i, a)?,
@@ -249,6 +262,8 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                     out.brand = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--config=").or_else(|| other.strip_prefix("-c=")) {
                     out.config_overrides.push(v.to_string());
+                } else if other.split_once('=').map(|(k, v)| out.limits.set(k, v)).transpose()?.unwrap_or(false) {
+                    // a limit given as --max-steps=300
                 } else if other.starts_with('-') && other != "-" {
                     bail!("unexpected flag `{other}` to `gen exec`");
                 } else {
@@ -376,7 +391,7 @@ pub async fn run_exec(
         None => None,
     };
 
-    let overrides = parse_config_overrides(&args.config_overrides);
+    let overrides = parse_config_overrides(&args.config_overrides)?;
     let no_tools = args.no_tools || overrides.disable_tools;
     let model_flag = args.model.as_deref().or(overrides.model.as_deref());
     let api_override = args.api.as_deref().or(overrides.base_url.as_deref());
@@ -507,7 +522,7 @@ pub async fn run_exec(
         None
     };
 
-    let policy = MinimalPolicy {
+    let mut policy = MinimalPolicy {
         sandbox_mode,
         approval,
         no_tools,
@@ -515,6 +530,7 @@ pub async fn run_exec(
         event_sink,
         ..Default::default()
     };
+    args.limits.or(overrides.limits).apply(&mut policy)?;
 
     let res = run_with_project_memory(MinimalTurnParams {
         root: &root,
@@ -547,4 +563,32 @@ pub async fn run_exec(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn turn_limits_come_from_flags_and_config_and_a_flag_wins() {
+        let args = parse_args(&argv(&["--max-steps", "300", "--max-wall-secs=7200", "-c", "max_steps=50", "-c", "max_tokens=9", "hello"]))
+            .unwrap()
+            .unwrap();
+        let overrides = parse_config_overrides(&args.config_overrides).unwrap();
+        let limits = args.limits.or(overrides.limits);
+        assert_eq!((limits.max_steps, limits.max_wall_secs, limits.max_tokens), (Some(300), Some(7200), Some(9)));
+        assert_eq!(args.prompt.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_limit_that_is_not_a_number_is_refused_not_ignored() {
+        assert!(parse_args(&argv(&["--max-steps", "many", "hi"])).is_err());
+        assert!(parse_args(&argv(&["--max-cost-usd=lots", "hi"])).is_err());
+        assert!(parse_config_overrides(&argv(&["max_tokens=lots"])).is_err());
+        assert!(parse_args(&argv(&["--max-steps"])).is_err(), "a flag with no value");
+    }
 }

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::embedded::minimal::budget::RunCaps;
+use crate::embedded::minimal::eval::HostContention;
 
 #[test]
 fn sandbox_policy_enforces_hanzo_vm_and_rejects_docker_runc_orbstack_colima() {
@@ -108,10 +110,11 @@ fn wilson_95_ci_and_efficiency_and_attribution_math() {
     );
 }
 
+const HARNESS: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
 const CHECKPOINT: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 
 fn cfg(run: &str) -> RsiRunConfig {
-    RsiRunConfig::full_matrix(run, "engine-model", &CHECKPOINT[..64], "harness-sha")
+    RsiRunConfig::full_matrix(run, "engine-model", &CHECKPOINT[..64], HARNESS)
 }
 
 /// A model answer as the analysis requires it: with the call behind it.
@@ -127,7 +130,10 @@ fn answered(task: &RsiTask, arm: AblationArm, passed: bool) -> ItemOutcome {
         request_ids: vec![format!("req-{}-{}", task.item_id, arm.as_str())],
         usd_cost_micros: Some(1_000),
         watt_hours_micros: None,
-        output_digest: "d".into(),
+        tokens: Some(10),
+        engine_build: "1.7.110@abcdef0".into(),
+        host_contention: HostContention { invalidated: false, detail: "idle".into() },
+        trainable: false,
     }
 }
 
@@ -139,7 +145,17 @@ fn task(id: &str, family: &str, prompt: &str, track: RsiTrack, split: Split) -> 
         prompt: prompt.into(),
         verifier_cmd: "true".into(),
         split,
+        setup_files: Default::default(),
+        verifier_files: Vec::new(),
+        sealed: false,
     }
+}
+
+/// A prompt no other item's reads like: the number spelled out, because the split masks digits.
+fn prompt_of(track: RsiTrack, i: usize) -> String {
+    const DIGITS: [&str; 10] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+    let spelled: Vec<&str> = format!("{i:02}").bytes().map(|b| DIGITS[(b - b'0') as usize]).collect();
+    format!("explain {} case {}", track.as_str().to_lowercase(), spelled.join(" "))
 }
 
 /// `n_report` report items and `n_select` select items per track, each its own family.
@@ -149,7 +165,7 @@ fn tasks_for(tracks: &[RsiTrack], n_report: usize, n_select: usize) -> Vec<RsiTa
         for i in 0..n_report + n_select {
             let split = if i < n_report { Split::Report } else { Split::Select };
             let id = format!("{}-{i:02}", t.as_str());
-            out.push(task(&id, &format!("fam-{id}"), &format!("prompt {id}"), t, split));
+            out.push(task(&id, &format!("fam-{id}"), &prompt_of(t, i), t, split));
         }
     }
     out
@@ -275,15 +291,120 @@ fn comparisons_that_cannot_be_labelled_are_refused() {
         (s.comparison_refused, s.mcnemar_vs_baseline.is_some(), report.per_track_attribution.len())
     };
     let some = |i: usize| i.is_multiple_of(2);
-    let more = |i: usize| i.is_multiple_of(2) || i.is_multiple_of(3);
+    let more = |i: usize| i.is_multiple_of(2) || i.is_multiple_of(3) || i.is_multiple_of(5) || i.is_multiple_of(7);
+    let barely = |i: usize| i.is_multiple_of(2) || i.is_multiple_of(3);
     // 24 items, a baseline that passes some, a different run: labelled (and attribution still needs all six arms).
     assert_eq!(run(24, some, more, false), (None, true, 0));
     // The candidate rows are the baseline rows: a run compared to itself.
     assert_eq!(run(24, some, some, true), (Some("self_paired".to_string()), false, 0));
     // Too few items for an exact test to say anything.
     assert_eq!(run(8, some, more, false).0.as_deref(), Some("too_few_items"));
+    // Enough items, but too few that differ for the exact test to say anything.
+    assert_eq!(run(24, some, barely, false).0.as_deref(), Some("too_few_discordant"));
     // A baseline that passes nothing is a floor, not a model.
     assert_eq!(run(24, |_| false, more, false).0.as_deref(), Some("baseline_zero"));
+}
+
+#[test]
+fn one_model_call_counted_for_both_arms_makes_the_pair_self_paired() {
+    let mut two = cfg("rsi-refuse-2");
+    two.tracks = vec![RsiTrack::RsiCode];
+    two.arms = vec![AblationArm::FrozenBaseline, AblationArm::Rag];
+    let exec = GenHarnessExecutor::new(|_c, t, arm| {
+        let idx: usize = t.item_id.rsplit('-').next().unwrap().parse().unwrap();
+        let mut o = answered(t, arm, if arm == AblationArm::Rag { idx.is_multiple_of(2) || idx.is_multiple_of(3) || idx.is_multiple_of(5) || idx.is_multiple_of(7) } else { idx.is_multiple_of(2) });
+        if idx == 5 {
+            o.request_ids = vec!["req-the-same-call".to_string()];
+        }
+        Ok(o)
+    });
+    let report = run_recursive_si(&two, &tasks_for(&[RsiTrack::RsiCode], 24, 1), &exec).unwrap();
+    let rag = report.summaries.iter().find(|s| s.arm == AblationArm::Rag).unwrap();
+    assert_eq!(rag.comparison_refused.as_deref(), Some("self_paired"));
+    assert!(rag.mcnemar_vs_baseline.is_none());
+}
+
+#[test]
+fn a_contended_outcome_is_counted_apart_and_never_scored() {
+    let mut one = cfg("rsi-contended-1");
+    one.tracks = vec![RsiTrack::RsiCode];
+    one.arms = vec![AblationArm::FrozenBaseline];
+    let exec = GenHarnessExecutor::new(|_c, t, arm| {
+        let mut o = answered(t, arm, true);
+        if t.item_id.ends_with("-03") {
+            o.passed = false;
+            o.host_contention = HostContention { invalidated: true, detail: "load 9.1 above 4.0".into() };
+        }
+        Ok(o)
+    });
+    let report = run_recursive_si(&one, &tasks_for(&[RsiTrack::RsiCode], 40, 1), &exec).unwrap();
+    let s = &report.summaries[0];
+    assert_eq!((s.wilson_95.passes, s.wilson_95.total, s.contended, s.infra_errors), (39, 39, 1, 0));
+}
+
+#[test]
+fn two_outcomes_for_one_item_are_refused() {
+    let mut one = cfg("rsi-dup-1");
+    one.tracks = vec![RsiTrack::RsiCode];
+    one.arms = vec![AblationArm::FrozenBaseline];
+    let mut tasks = tasks_for(&[RsiTrack::RsiCode], 24, 1);
+    let twin = RsiTask { prompt: "something else entirely about parsing dates".into(), family: "fam-other".into(), ..tasks[3].clone() };
+    tasks.push(twin);
+    let exec = GenHarnessExecutor::new(|_c, t, arm| Ok(answered(t, arm, true)));
+    let err = run_recursive_si(&one, &tasks, &exec).unwrap_err().to_string();
+    assert!(err.contains("more than one task"), "{err}");
+
+    // The same holds one level down, for outcomes handed to the analysis directly.
+    let o = answered(&tasks[0], AblationArm::FrozenBaseline, true);
+    let err = analyze_outcomes(&one, vec![o.clone(), o]).unwrap_err().to_string();
+    assert!(err.contains("more than one outcome"), "{err}");
+}
+
+#[test]
+fn a_run_cap_stops_the_run_between_tasks() {
+    let mut one = cfg("rsi-cap-1");
+    one.tracks = vec![RsiTrack::RsiCode];
+    one.arms = vec![AblationArm::FrozenBaseline];
+    let tasks = tasks_for(&[RsiTrack::RsiCode], 24, 1);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let counted = &calls;
+    // Each answer costs $1: a $2.50 run stops before the fourth task.
+    let exec = GenHarnessExecutor::new(move |_c, t, arm| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut o = answered(t, arm, true);
+        o.usd_cost_micros = Some(1_000_000);
+        Ok(o)
+    });
+    one.caps.max_cost_usd = Some(2.5);
+    let err = run_recursive_si(&one, &tasks, &exec).unwrap_err().to_string();
+    assert!(err.contains("run budget ceiling exceeded"), "{err}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // A route that reports no cost is bounded by the tokens it reports.
+    calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    let unpriced = GenHarnessExecutor::new(move |_c, t, arm| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut o = answered(t, arm, true);
+        o.usd_cost_micros = None;
+        o.tokens = Some(1_000);
+        Ok(o)
+    });
+    one.caps = RunCaps { max_cost_usd: Some(1.0), max_tokens: Some(2_500), max_wall_secs: None };
+    let err = run_recursive_si(&one, &tasks, &unpriced).unwrap_err().to_string();
+    assert!(err.contains("token ceiling"), "{err}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // A task that takes longer than the wall cap stops the run before the next one.
+    calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    let slow = GenHarnessExecutor::new(move |_c, t, arm| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        Ok(answered(t, arm, true))
+    });
+    one.caps = RunCaps { max_cost_usd: None, max_tokens: None, max_wall_secs: Some(1) };
+    let err = run_recursive_si(&one, &tasks, &slow).unwrap_err().to_string();
+    assert!(err.contains("wall-clock ceiling"), "{err}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -312,10 +433,20 @@ fn a_split_that_shares_an_item_a_family_or_a_prompt_is_refused_before_any_task_r
     let one = |id: &str, family: &str, prompt: &str, split| task(id, family, prompt, RsiTrack::RsiCode, split);
     let exec = GenHarnessExecutor::new(|_c, t, arm| Ok(answered(t, arm, true)));
     let refused = |tasks: Vec<RsiTask>| run_recursive_si(&c, &tasks, &exec).unwrap_err().to_string();
-    assert!(refused(vec![one("a", "f1", "p1", Split::Select), one("b", "f2", "p1", Split::Report)]).contains("repeats a select-side prompt"));
-    assert!(refused(vec![one("a", "f1", "p1", Split::Select), one("a", "f2", "p2", Split::Report)]).contains("both the select and the report side"));
-    assert!(refused(vec![one("a", "f1", "p1", Split::Select), one("b", "f1", "p2", Split::Report)]).contains("family that has items on the select side"));
-    assert!(refused(vec![one("a", " ", "p1", Split::Select), one("b", "f2", "p2", Split::Report)]).contains("names no family"));
-    assert!(refused(vec![one("a", "f1", "p1", Split::Select)]).contains("report side is empty"));
-    assert!(run_recursive_si(&c, &[one("a", "f1", "p1", Split::Select), one("b", "f2", "p2", Split::Report)], &exec).is_ok());
+    assert!(refused(vec![one("a", "f1", "alpha", Split::Select), one("b", "f2", "alpha", Split::Report)]).contains("repeats a select-side prompt"));
+    assert!(refused(vec![one("a", "f1", "alpha", Split::Select), one("a", "f2", "bravo", Split::Report)]).contains("more than one task"));
+    assert!(refused(vec![one("a", "f1", "alpha", Split::Select), one("b", "f1", "bravo", Split::Report)]).contains("family that has items on the select side"));
+    assert!(refused(vec![one("a", " ", "alpha", Split::Select), one("b", "f2", "bravo", Split::Report)]).contains("names no family"));
+    assert!(refused(vec![one("a", "f1", "alpha", Split::Select)]).contains("report side is empty"));
+    assert!(run_recursive_si(&c, &[one("a", "f1", "alpha", Split::Select), one("b", "f2", "bravo", Split::Report)], &exec).is_ok());
+
+    // Case, spacing and numbers do not make a different prompt.
+    assert!(refused(vec![one("a", "f1", "Solve  the TASK 12", Split::Select), one("b", "f2", "solve the task\n7", Split::Report)]).contains("repeats a select-side prompt"));
+    // A reworded copy is a copy: one word changed in a long prompt shares nearly every trigram.
+    let long = "write a function that reads a csv file of daily temperatures computes the rolling seven day average and prints the three hottest weeks together with their dates in ascending order of date";
+    let reworded = long.replace("hottest", "coldest");
+    let near = refused(vec![one("a", "f1", long, Split::Select), one("b", "f2", &reworded, Split::Report)]);
+    assert!(near.contains("near duplicate"), "{near}");
+    let other = "parse an rfc three three nine nine timestamp into seconds since the epoch and reject any value whose offset is not a whole number of minutes";
+    assert!(run_recursive_si(&c, &[one("a", "f1", long, Split::Select), one("b", "f2", other, Split::Report)], &exec).is_ok());
 }

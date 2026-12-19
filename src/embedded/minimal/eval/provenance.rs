@@ -53,7 +53,13 @@ pub struct Stamped {
 pub(crate) struct Stamp {
     pub checkpoint_sha256: Option<String>,
     pub engine_build: Option<String>,
+    /// May the run feed training at all (a verified engine, our own suite, no test content).
+    /// A sample is trainable only if this holds and its own host was uncontended.
     pub trainable: bool,
+    /// The model every response must name, for a run pinned to a verified engine.
+    pub pinned_model: Option<String>,
+    /// What counts as a busy host. A mock run measures no model, so it is held to nothing.
+    pub thresholds: HostContentionThresholds,
 }
 
 impl Stamp {
@@ -70,11 +76,7 @@ impl Stamp {
         transport_error: bool,
         before: &HostContentionSample,
     ) -> Stamped {
-        let contention = evaluate_host_contention(
-            before,
-            &sample_host_contention(),
-            &HostContentionThresholds::default(),
-        );
+        let contention = evaluate_host_contention(before, &sample_host_contention(), &self.thresholds);
         let outcome = if transport_error || request_ids.is_empty() {
             TaskOutcome::InfraError
         } else if passed {
@@ -87,11 +89,11 @@ impl Stamp {
             request_ids,
             checkpoint_sha256: self.checkpoint_sha256.clone(),
             engine_build: self.engine_build.clone(),
+            trainable: self.trainable && !contention.invalidated && outcome != TaskOutcome::InfraError,
             host_contention: HostContention {
                 invalidated: contention.invalidated,
                 detail: contention.detail,
             },
-            trainable: self.trainable,
             cost_usd,
         }
     }
@@ -121,12 +123,60 @@ pub fn check_infra_rate(infra: usize, total: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuse a run whose contended samples (a busy host, or a host that could not be measured) are
+/// more than [`MAX_INFRA_PER_MILLE`] of its tasks. They are left out of every rate, so too many
+/// of them would leave a rate that describes a few quiet moments.
+pub fn check_contention_rate(contended: usize, total: usize) -> anyhow::Result<()> {
+    if total > 0 && contended * 1000 > total * MAX_INFRA_PER_MILLE {
+        anyhow::bail!(
+            "{contended} of {total} tasks ran on a contended or unmeasured host (more than {}%); refusing to report rates for a run that was not measured on a quiet host",
+            MAX_INFRA_PER_MILLE / 10
+        );
+    }
+    Ok(())
+}
+
+impl Stamped {
+    /// Counts toward a rate: the model answered and the host was quiet.
+    pub fn scored(&self) -> bool {
+        self.outcome != TaskOutcome::InfraError && !self.host_contention.invalidated
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn stamp() -> Stamp {
-        Stamp { checkpoint_sha256: None, engine_build: None, trainable: false }
+        Stamp {
+            checkpoint_sha256: None,
+            engine_build: None,
+            trainable: false,
+            pinned_model: None,
+            thresholds: HostContentionThresholds::functional_mock(),
+        }
+    }
+
+    #[test]
+    fn a_contended_sample_is_not_scored_and_not_trainable() {
+        let before = Stamp::host_before();
+        let quiet = Stamp { trainable: true, ..stamp() }.measure(true, vec!["r".into()], None, false, &before);
+        assert!(quiet.scored() && quiet.trainable);
+        let busy = Stamp {
+            trainable: true,
+            thresholds: HostContentionThresholds { force_contention: true, ..HostContentionThresholds::functional_mock() },
+            ..stamp()
+        }
+        .measure(true, vec!["r".into()], None, false, &before);
+        assert!(busy.host_contention.invalidated);
+        assert!(!busy.scored(), "a contended sample is left out of the rate");
+        assert!(!busy.trainable, "and out of training");
+    }
+
+    #[test]
+    fn a_run_on_a_busy_host_is_refused() {
+        assert!(check_contention_rate(1, 20).is_ok());
+        assert!(check_contention_rate(2, 20).is_err());
     }
 
     #[test]

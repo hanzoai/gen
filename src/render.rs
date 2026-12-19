@@ -204,6 +204,7 @@ mod tests {
             skip_project_memory: false,
             effort: None,
             profile: None,
+            limits: Default::default(),
             passthrough: vec![],
             root: crate::root::scratch(),
         };
@@ -263,6 +264,7 @@ mod tests {
             skip_project_memory: false,
             effort: Some(crate::reasoning::ReasoningEffort::XHigh),
             profile: None,
+            limits: Default::default(),
             passthrough: vec![],
             root: crate::root::scratch(),
         };
