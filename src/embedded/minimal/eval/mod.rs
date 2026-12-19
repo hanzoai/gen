@@ -899,7 +899,25 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         let started = Instant::now();
         let mut results = Vec::with_capacity(tasks.len());
         for task in &tasks {
-            results.push(run_task_minimal(task, &routing, &model_id, cfg.max_steps).await?);
+            let task_routing = if !cfg.mock && cfg.token.is_none() {
+                if let Ok((fresh_api, fresh_tok, fresh_org)) =
+                    resolve_cloud_auth(cfg.api.as_deref(), None, cfg.org.as_deref()).await
+                {
+                    Route::Via(Routing::Gateway {
+                        api: fresh_api,
+                        token: fresh_tok,
+                        org: fresh_org,
+                        model: model_id.clone(),
+                        small_fast_model: model_id.clone(),
+                        context_window: 200_000,
+                    })
+                } else {
+                    routing.clone()
+                }
+            } else {
+                routing.clone()
+            };
+            results.push(run_task_minimal(task, &task_routing, &model_id, cfg.max_steps).await?);
         }
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Minimal,
@@ -924,12 +942,19 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         let started = Instant::now();
         let mut results = Vec::with_capacity(tasks.len());
         for task in &tasks {
+            let (task_api, task_tok, task_org) = if !cfg.mock && cfg.token.is_none() {
+                resolve_cloud_auth(cfg.api.as_deref(), None, cfg.org.as_deref())
+                    .await
+                    .unwrap_or_else(|_| (api_url.clone(), token.clone(), org.clone()))
+            } else {
+                (api_url.clone(), token.clone(), org.clone())
+            };
             results.push(
                 run_task_structured(
                     task,
-                    &api_url,
-                    &token,
-                    org.as_deref(),
+                    &task_api,
+                    &task_tok,
+                    task_org.as_deref(),
                     &model_id,
                     cfg.max_steps,
                 )
