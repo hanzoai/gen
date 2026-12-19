@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::embedded::minimal::confined::Sandbox;
+
 use crate::learning::eval_receipt_v2::{
     evaluate_host_contention, sample_host_contention, HostContentionSample, HostContentionThresholds,
 };
@@ -60,6 +62,8 @@ pub(crate) struct Stamp {
     pub pinned_model: Option<String>,
     /// What counts as a busy host. A mock run measures no model, so it is held to nothing.
     pub thresholds: HostContentionThresholds,
+    /// What the graders and setup scripts of the run are run in.
+    pub sandbox: Sandbox,
 }
 
 impl Stamp {
@@ -154,6 +158,7 @@ mod tests {
             trainable: false,
             pinned_model: None,
             thresholds: HostContentionThresholds::functional_mock(),
+            sandbox: Sandbox::Absent,
         }
     }
 

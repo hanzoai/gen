@@ -33,7 +33,7 @@ pub(super) async fn run_task_structured(
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
     let root = Root::at(root_dir.path());
-    let ws = prepare_workspace(&root, task).await?;
+    let ws = prepare_workspace(task, stamp.sandbox).await?;
     let store = SessionStore::open(&root, &format!("struct_{}", task.id))?;
     let policy = MinimalPolicy {
         max_steps: max_steps_override.unwrap_or(task.max_steps),
@@ -247,7 +247,7 @@ pub(super) async fn run_task_structured(
                 "grep_search" => {
                     let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
                     let cmd = format!("grep -rn -- {} . 2>/dev/null | head -n 50", shell_quote(pat));
-                    match run_confined(&root, ws.path(), &cmd, Duration::from_secs(15)).await {
+                    match run_confined(ws.path(), &cmd, Duration::from_secs(15), None, stamp.sandbox).await {
                         Ok((0, out, _)) if !out.trim().is_empty() => out,
                         Ok((code, _, err)) if code != 0 => format!("grep failed ({code}): {err}"),
                         _ => "(no matches)".to_string(),
@@ -265,7 +265,7 @@ pub(super) async fn run_task_structured(
     }
 
     let duration_ms = started.elapsed().as_millis() as u64;
-    let (passed, verify_exit_code, verify_summary) = grade_workspace(&root, ws.path(), task).await?;
+    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task, stamp.sandbox).await?;
 
     let stamped = stamp.measure(
         passed,

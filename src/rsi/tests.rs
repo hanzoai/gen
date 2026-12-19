@@ -78,18 +78,22 @@ fn wilson_95_ci_and_efficiency_and_attribution_math() {
     let ci_none = wilson_ci_95(0, 0);
     assert_eq!((ci_none.lower, ci_none.upper), (0.0, 1.0));
 
-    let eff = compute_efficiency(Some(2.50), Some(0.40), Some(1.00), Some(0.10), 15.0);
+    let eff = compute_efficiency(Some(2.50), Some(0.40), Some(1.00), Some(0.10), Some(15.0));
     assert!((eff.usd_per_pp.unwrap() - 0.10).abs() < 1e-12);
     assert!((eff.kwh_per_pp.unwrap() - 0.02).abs() < 1e-12);
 
-    let no_gain = compute_efficiency(Some(2.0), Some(0.5), Some(1.0), Some(0.1), 0.0);
+    let no_gain = compute_efficiency(Some(2.0), Some(0.5), Some(1.0), Some(0.1), Some(0.0));
     assert!(no_gain.usd_per_pp.is_none());
     assert!(no_gain.kwh_per_pp.is_none());
 
     // An unknown cost is not a free one.
-    let unknown = compute_efficiency(None, Some(0.5), Some(1.0), Some(0.1), 10.0);
+    let unknown = compute_efficiency(None, Some(0.5), Some(1.0), Some(0.1), Some(10.0));
     assert!(unknown.usd_per_pp.is_none());
     assert!(unknown.kwh_per_pp.is_some());
+
+    // No decided comparison is no difference: unknown, and nothing is priced.
+    let undecided = compute_efficiency(Some(2.0), Some(0.5), Some(1.0), Some(0.1), None);
+    assert!(undecided.delta_pp_vs_baseline.is_none() && undecided.usd_per_pp.is_none() && undecided.kwh_per_pp.is_none());
 
     let mut rates = BTreeMap::new();
     rates.insert(AblationArm::FrozenBaseline, 0.50);
@@ -147,6 +151,7 @@ fn task(id: &str, family: &str, prompt: &str, track: RsiTrack, split: Split) -> 
         split,
         setup_files: Default::default(),
         verifier_files: Vec::new(),
+        grader_files: Default::default(),
         sealed: false,
     }
 }
@@ -288,21 +293,46 @@ fn comparisons_that_cannot_be_labelled_are_refused() {
         });
         let report = run_recursive_si(&two, &tasks_for(&[RsiTrack::RsiCode], n, 1), &exec).unwrap();
         let s = report.summaries.iter().find(|s| s.arm == AblationArm::Rag).unwrap().clone();
-        (s.comparison_refused, s.mcnemar_vs_baseline.is_some(), report.per_track_attribution.len())
+        (s.comparison_refused, s.mcnemar_vs_baseline.is_some(), s.inconclusive)
     };
     let some = |i: usize| i.is_multiple_of(2);
     let more = |i: usize| i.is_multiple_of(2) || i.is_multiple_of(3) || i.is_multiple_of(5) || i.is_multiple_of(7);
     let barely = |i: usize| i.is_multiple_of(2) || i.is_multiple_of(3);
-    // 24 items, a baseline that passes some, a different run: labelled (and attribution still needs all six arms).
-    assert_eq!(run(24, some, more, false), (None, true, 0));
+    // 24 items, a baseline that passes some, a different run: a comparison that decides.
+    assert_eq!(run(24, some, more, false), (None, true, false));
     // The candidate rows are the baseline rows: a run compared to itself.
-    assert_eq!(run(24, some, some, true), (Some("self_paired".to_string()), false, 0));
+    assert_eq!(run(24, some, some, true), (Some("self_paired".to_string()), false, false));
     // Too few items for an exact test to say anything.
-    assert_eq!(run(8, some, more, false).0.as_deref(), Some("too_few_items"));
-    // Enough items, but too few that differ for the exact test to say anything.
-    assert_eq!(run(24, some, barely, false).0.as_deref(), Some("too_few_discordant"));
+    assert_eq!(run(8, some, more, false), (Some("too_few_items".to_string()), false, false));
     // A baseline that passes nothing is a floor, not a model.
-    assert_eq!(run(24, |_| false, more, false).0.as_deref(), Some("baseline_zero"));
+    assert_eq!(run(24, |_| false, more, false), (Some("baseline_zero".to_string()), false, false));
+    // Enough items, but too few that differ: not refused. The comparison is made and says it decides nothing.
+    assert_eq!(run(24, some, barely, false), (None, true, true));
+}
+
+/// Too few discordant pairs is a result with its counts, its p and an interval on the difference; the
+/// arm is out of the attribution and has no cost per point, and its difference is not read as zero.
+#[test]
+fn a_comparison_with_too_few_discordant_pairs_is_inconclusive_with_its_numbers() {
+    let mut two = cfg("rsi-inconclusive-1");
+    two.tracks = vec![RsiTrack::RsiCode];
+    two.arms = vec![AblationArm::FrozenBaseline, AblationArm::Rag];
+    let exec = GenHarnessExecutor::new(|_c, t, arm| {
+        let idx: usize = t.item_id.rsplit('-').next().unwrap().parse().unwrap();
+        // The candidate passes what the baseline passes, and items 1 and 3 besides.
+        Ok(answered(t, arm, idx.is_multiple_of(2) || (arm == AblationArm::Rag && (idx == 1 || idx == 3))))
+    });
+    let report = run_recursive_si(&two, &tasks_for(&[RsiTrack::RsiCode], 24, 1), &exec).unwrap();
+    let rag = report.summaries.iter().find(|s| s.arm == AblationArm::Rag).unwrap();
+    assert!(rag.inconclusive && rag.comparison_refused.is_none());
+    let m = rag.mcnemar_vs_baseline.as_ref().expect("counts, p and an interval are reported");
+    assert_eq!((m.baseline_only_b, m.candidate_only_c), (0, 2));
+    assert!(m.exact_p_value > 0.05);
+    assert!(m.delta_pp > 0.0 && m.delta_pp_lower < 0.0 && m.delta_pp_upper > m.delta_pp, "{m:?}");
+    assert_eq!(rag.efficiency.delta_pp_vs_baseline, None, "an undecided difference is not priced, and is not zero");
+    assert_eq!(rag.efficiency.usd_per_pp, None);
+    let base = report.summaries.iter().find(|s| s.arm == AblationArm::FrozenBaseline).unwrap();
+    assert_eq!(base.efficiency.delta_pp_vs_baseline, None, "the baseline has no difference from itself to report");
 }
 
 #[test]

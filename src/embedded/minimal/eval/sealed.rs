@@ -17,9 +17,10 @@ pub(crate) fn any(tasks: &[EvalTaskSpec]) -> bool {
 }
 
 /// A receipt may feed training only if a model really answered, on an engine whose
-/// checkpoint was verified, for a suite that is ours and holds no test content.
-pub(crate) fn trainable(live: bool, verified: bool, builtin: bool, tasks: &[EvalTaskSpec]) -> bool {
-    live && verified && builtin && !any(tasks)
+/// checkpoint was verified, for a suite that is ours and holds no test content, and every
+/// grader ran in the kernel sandbox (`confined`).
+pub(crate) fn trainable(live: bool, verified: bool, builtin: bool, confined: bool, tasks: &[EvalTaskSpec]) -> bool {
+    live && verified && builtin && confined && !any(tasks)
 }
 
 /// The receipt row for a finished task: unchanged unless the task is sealed.

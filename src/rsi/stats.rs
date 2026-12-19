@@ -63,6 +63,32 @@ pub struct McNemarResult {
     pub exact_p_value: f64,
     /// Percentage-point gain `(candidate_rate - baseline_rate) * 100`.
     pub delta_pp: f64,
+    /// 95% interval on that difference, in percentage points: Newcombe's hybrid score interval for
+    /// paired proportions. It has width when no pair disagrees, which a Wald interval would not.
+    pub delta_pp_lower: f64,
+    pub delta_pp_upper: f64,
+}
+
+/// Newcombe (1998, method 10) 95% interval for `p_cand - p_base` over `n` pairs, as fractions, where
+/// `n11` pairs passed under both, `b` under the baseline only and `c` under the candidate only.
+fn paired_difference_ci(n11: usize, b: usize, c: usize, n00: usize) -> (f64, f64) {
+    let n = n11 + b + c + n00;
+    if n == 0 {
+        return (-1.0, 1.0);
+    }
+    let nf = n as f64;
+    let (p_base, p_cand) = ((n11 + b) as f64 / nf, (n11 + c) as f64 / nf);
+    let (base, cand) = (wilson_ci_95(n11 + b, n), wilson_ci_95(n11 + c, n));
+    let margins = ((n11 + b) * (c + n00) * (n11 + c) * (b + n00)) as f64;
+    let phi = if margins > 0.0 { ((n11 * n00) as f64 - (b * c) as f64) / margins.sqrt() } else { 0.0 };
+    let diff = p_cand - p_base;
+    let lower_gap = ((p_cand - cand.lower).powi(2) + (base.upper - p_base).powi(2)
+        - 2.0 * phi * (p_cand - cand.lower) * (base.upper - p_base))
+        .max(0.0);
+    let upper_gap = ((cand.upper - p_cand).powi(2) + (p_base - base.lower).powi(2)
+        - 2.0 * phi * (cand.upper - p_cand) * (p_base - base.lower))
+        .max(0.0);
+    ((diff - lower_gap.sqrt()).max(-1.0), (diff + upper_gap.sqrt()).min(1.0))
 }
 
 fn log_factorial(n: usize) -> f64 {
@@ -122,6 +148,7 @@ pub fn paired_mcnemar(pairs: &[(bool, bool)]) -> McNemarResult {
     let base_rate = (n11 + b) as f64 / total;
     let cand_rate = (n11 + c) as f64 / total;
     let delta_pp = (cand_rate - base_rate) * 100.0;
+    let (lower, upper) = paired_difference_ci(n11, b, c, n00);
 
     McNemarResult {
         n11,
@@ -131,6 +158,8 @@ pub fn paired_mcnemar(pairs: &[(bool, bool)]) -> McNemarResult {
         chi2_corrected,
         exact_p_value,
         delta_pp,
+        delta_pp_lower: lower * 100.0,
+        delta_pp_upper: upper * 100.0,
     }
 }
 
@@ -138,9 +167,10 @@ pub fn paired_mcnemar(pairs: &[(bool, bool)]) -> McNemarResult {
 /// exact McNemar cannot reach alpha 0.05 two-sided unless almost every discordant pair agrees.
 pub const MIN_PAIRED_ITEMS: usize = 20;
 
-/// Fewest discordant pairs (one arm passed, the other failed) for which a comparison is labelled.
+/// Fewest discordant pairs (one arm passed, the other failed) for which a comparison can say anything.
 /// With fewer than six, an exact two-sided McNemar cannot reach 0.05 whatever they say, and a
-/// comparison where the arms all but agree is most often one arm read twice.
+/// comparison where the arms all but agree is most often one arm read twice. Such a comparison is
+/// reported as inconclusive, with its counts, its p and its interval: it is not hidden.
 pub const MIN_DISCORDANT_PAIRS: usize = 6;
 
 /// One item scored under the baseline and under a candidate. `same_run` is true
@@ -152,14 +182,13 @@ pub struct Pair {
     pub same_run: bool,
 }
 
-/// Why a comparison is not labelled.
+/// Why a comparison cannot be made at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
     SelfPaired,
     TooFewItems,
     BaselineZero,
-    TooFewDiscordant,
 }
 
 impl Refusal {
@@ -168,16 +197,22 @@ impl Refusal {
             Refusal::SelfPaired => "self_paired",
             Refusal::TooFewItems => "too_few_items",
             Refusal::BaselineZero => "baseline_zero",
-            Refusal::TooFewDiscordant => "too_few_discordant",
         }
     }
 }
 
-/// Labelled paired comparison, or the reason there is none. Any pair that is one run read twice,
-/// fewer than [`MIN_PAIRED_ITEMS`] items, a baseline that passes nothing (the arm is then compared
-/// against a floor, not a model), and fewer than [`MIN_DISCORDANT_PAIRS`] discordant pairs are all
-/// refused, in that order.
-pub fn compare(pairs: &[Pair]) -> Result<McNemarResult, Refusal> {
+/// A paired comparison that was made. It is `inconclusive` when fewer than [`MIN_DISCORDANT_PAIRS`]
+/// pairs disagree: the counts, p and interval are the arms' own, and they decide nothing.
+#[derive(Debug, Clone)]
+pub struct Comparison {
+    pub mcnemar: McNemarResult,
+    pub inconclusive: bool,
+}
+
+/// Paired comparison, or the reason there is none. Any pair that is one run read twice, fewer than
+/// [`MIN_PAIRED_ITEMS`] items, and a baseline that passes nothing (the arm is then compared against a
+/// floor, not a model) are refused, in that order. Too few discordant pairs is reported, not refused.
+pub fn compare(pairs: &[Pair]) -> Result<Comparison, Refusal> {
     if pairs.iter().any(|p| p.same_run) {
         return Err(Refusal::SelfPaired);
     }
@@ -187,11 +222,10 @@ pub fn compare(pairs: &[Pair]) -> Result<McNemarResult, Refusal> {
     if !pairs.iter().any(|p| p.baseline) {
         return Err(Refusal::BaselineZero);
     }
-    if pairs.iter().filter(|p| p.baseline != p.candidate).count() < MIN_DISCORDANT_PAIRS {
-        return Err(Refusal::TooFewDiscordant);
-    }
     let plain: Vec<(bool, bool)> = pairs.iter().map(|p| (p.baseline, p.candidate)).collect();
-    Ok(paired_mcnemar(&plain))
+    let mcnemar = paired_mcnemar(&plain);
+    let inconclusive = mcnemar.baseline_only_b + mcnemar.candidate_only_c < MIN_DISCORDANT_PAIRS;
+    Ok(Comparison { mcnemar, inconclusive })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,7 +233,8 @@ pub struct EfficiencyMetrics {
     /// `None` is unknown: some item in the cell reported no cost.
     pub total_usd: Option<f64>,
     pub total_kwh: Option<f64>,
-    pub delta_pp_vs_baseline: f64,
+    /// `None` is unknown: no labelled comparison against the baseline.
+    pub delta_pp_vs_baseline: Option<f64>,
     /// Incremental USD spent per percentage point gained (`None` if `delta_pp <= 0` or a cost is unknown).
     pub usd_per_pp: Option<f64>,
     /// Incremental kWh consumed per percentage point gained (`None` if `delta_pp <= 0` or a cost is unknown).
@@ -211,11 +246,10 @@ pub fn compute_efficiency(
     arm_kwh: Option<f64>,
     baseline_usd: Option<f64>,
     baseline_kwh: Option<f64>,
-    delta_pp: f64,
+    delta_pp: Option<f64>,
 ) -> EfficiencyMetrics {
-    let gain = delta_pp > 1e-9;
-    let per_pp = |arm: Option<f64>, base: Option<f64>| match (arm, base) {
-        (Some(a), Some(b)) if gain => Some((a - b).max(0.0) / delta_pp),
+    let per_pp = |arm: Option<f64>, base: Option<f64>| match (arm, base, delta_pp) {
+        (Some(a), Some(b), Some(d)) if d > 1e-9 => Some((a - b).max(0.0) / d),
         _ => None,
     };
     EfficiencyMetrics {

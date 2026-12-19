@@ -63,7 +63,14 @@ fn caps_match_the_fixture() {
         assert_eq!(budget::check_wall(c["secs"].as_u64().unwrap(), "secs").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
     for c in caps["check_usd"].as_array().unwrap() {
-        assert_eq!(budget::check_usd(c["usd"].as_f64().unwrap(), "usd").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+        assert_eq!(budget::check_usd(c["usd"].as_f64().unwrap(), c["ceiling"].as_f64().unwrap(), "usd").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+    }
+    assert_eq!(budget::HARD_MAX_COST_USD, caps["hard_max_cost_usd"].as_f64().unwrap());
+    assert_eq!(budget::HARD_MAX_TOKENS, caps["hard_max_tokens"].as_u64().unwrap());
+    assert_eq!(budget::HARD_RUN_MAX_COST_USD, caps["hard_run_max_cost_usd"].as_f64().unwrap());
+    assert_eq!(budget::HARD_RUN_MAX_TOKENS, caps["hard_run_max_tokens"].as_u64().unwrap());
+    for c in caps["check_tokens"].as_array().unwrap() {
+        assert_eq!(budget::check_tokens(c["tokens"].as_u64().unwrap(), c["ceiling"].as_u64().unwrap(), "tokens").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
     for c in caps["normalise"].as_array().unwrap() {
         assert_eq!(budget::normalise_command(c["command"].as_str().unwrap()), c["normalised"].as_str().unwrap(), "{c}");

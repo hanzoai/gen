@@ -7,7 +7,9 @@
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 
+use crate::embedded::minimal::confined::Sandbox;
 use crate::embedded::minimal::eval::suites::check_task;
+use crate::embedded::minimal::eval::sealed::conceal;
 use crate::embedded::minimal::eval::{run_task_on_engine, EvalTaskResult, EvalTaskSpec, TaskOutcome};
 use crate::learning::engine_identity::{verify, VerifiedEngine};
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
@@ -25,6 +27,7 @@ pub struct EngineExecutor {
     engine: VerifiedEngine,
     token: String,
     thresholds: HostContentionThresholds,
+    sandbox: Sandbox,
 }
 
 /// SHA-256 of the running executable: the harness that produced a report, not a version string.
@@ -36,14 +39,29 @@ pub fn harness_sha256() -> Result<String> {
 
 impl EngineExecutor {
     /// Verify the engine serves `checkpoint_sha256` and hold it to that for the whole run.
+    ///
+    /// Refused before the engine is asked anything on a host with no kernel sandbox: the graders run
+    /// code the model wrote, and an outcome that came from graders that were not confined is not made.
     pub async fn connect(
         engine_url: &str,
         checkpoint_sha256: &str,
         model: Option<&str>,
         token: Option<String>,
     ) -> Result<Self> {
+        Self::connect_in(Sandbox::detect(), engine_url, checkpoint_sha256, model, token).await
+    }
+
+    /// [`Self::connect`] for graders run in `sandbox`.
+    pub(crate) async fn connect_in(
+        sandbox: Sandbox,
+        engine_url: &str,
+        checkpoint_sha256: &str,
+        model: Option<&str>,
+        token: Option<String>,
+    ) -> Result<Self> {
+        sandbox.require_kernel()?;
         let engine = verify(engine_url, checkpoint_sha256, model, token.clone()).await?;
-        Ok(Self { engine, token: token.unwrap_or_default(), thresholds: HostContentionThresholds::from_env() })
+        Ok(Self { engine, token: token.unwrap_or_default(), thresholds: HostContentionThresholds::from_env(), sandbox })
     }
 
     /// Hold host contention to `thresholds` instead of the environment's.
@@ -96,20 +114,29 @@ impl RsiTaskExecutor for EngineExecutor {
             "verifyCommand": task.verifier_cmd,
             "setupFiles": task.setup_files,
             "verifierFiles": task.verifier_files,
+            "graderFiles": task.grader_files,
             "sealed": task.sealed,
         }))
         .context("building the task for the turn loop")?;
         check_task(&spec, "rsi tasks")?;
         let result = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                let result =
-                    run_task_on_engine(&spec, &self.engine, &self.token, None, self.thresholds.clone()).await?;
+                let result = run_task_on_engine(
+                    &spec,
+                    &self.engine,
+                    &self.token,
+                    None,
+                    self.thresholds.clone(),
+                    self.sandbox,
+                )
+                .await?;
                 // After every task: still the engine the run was pinned to?
                 self.engine.recheck(self.token()).await?;
                 Ok::<_, anyhow::Error>(result)
             })
         })?;
-        Ok(outcome_of(task, arm, &result))
+        // What a sealed task's row says, and nothing more: its error text is test-set content too.
+        Ok(outcome_of(task, arm, &conceal(&spec, result)))
     }
 }
 

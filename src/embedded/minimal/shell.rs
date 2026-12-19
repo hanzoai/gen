@@ -321,6 +321,7 @@ pub(crate) const STRIPPED_SHELL_ENV: &[&str] = &[
     // The engine's admin token and the gateway secrets: a model that read them
     // could call the engine's admin routes or speak as the gateway.
     "HANZO_ENGINE_TOKEN",
+    "HANZO_LOCAL_ENGINE_TOKEN",
     "ENGINE_GATEWAY_SHARED_SECRET",
     "HANZO_GATEWAY_SHARED_SECRET",
 ];
@@ -729,7 +730,7 @@ fn dedup_paths(paths: &mut Vec<PathBuf>) {
 }
 
 #[cfg(target_os = "linux")]
-fn bwrap_workspace_supported() -> bool {
+pub(crate) fn bwrap_workspace_supported() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
         let Some(bwrap) = crate::exe::find("bwrap") else {
@@ -810,4 +811,34 @@ fn wrap_launch_command(
     next.stderr(std::process::Stdio::piped());
     next.kill_on_drop(true);
     launch.command = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_secrets;
+
+    #[test]
+    fn every_token_the_runtime_reads_is_taken_out_of_the_model_shell() {
+        let held = [
+            "HANZO_USER_KEY",
+            "HANZO_API_KEY",
+            "HANZO_MCP_TOKEN",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "HANZO_ENGINE_TOKEN",
+            "HANZO_LOCAL_ENGINE_TOKEN",
+            "ENGINE_GATEWAY_SHARED_SECRET",
+            "HANZO_GATEWAY_SHARED_SECRET",
+        ];
+        let mut cmd = crate::exe::command("true");
+        for var in held {
+            cmd.env(var, "secret");
+        }
+        strip_secrets(&mut cmd);
+        for var in held {
+            let seen = cmd.get_envs().find(|(k, _)| *k == var).map(|(_, v)| v);
+            assert_eq!(seen, Some(None), "{var} must be removed from what the model's shell inherits");
+        }
+    }
 }

@@ -156,10 +156,13 @@ fn the_analysis_matches_the_fixture() {
         assert_eq!(s.infra_errors as u64, w["infra_errors"].as_u64().unwrap(), "{at}");
         assert_eq!(s.contended as u64, w["contended"].as_u64().unwrap(), "{at}");
         assert_eq!(s.comparison_refused.as_deref(), w["comparison_refused"].as_str(), "{at}");
+        assert_eq!(s.inconclusive, w["inconclusive"].as_bool().unwrap(), "{at}");
+        assert_eq!(s.efficiency.delta_pp_vs_baseline, w["delta_pp_vs_baseline"].as_f64(), "{at}");
         match (&s.mcnemar_vs_baseline, w["b"].as_u64()) {
             (Some(m), Some(b)) => {
                 assert_eq!((m.baseline_only_b as u64, m.candidate_only_c as u64), (b, w["c"].as_u64().unwrap()), "{at}");
                 assert!(close(m.exact_p_value, w["exact_p_value"].as_f64().unwrap()) && close(m.delta_pp, w["delta_pp"].as_f64().unwrap()), "{at}");
+                assert!(close(m.delta_pp_lower, w["delta_pp_lower"].as_f64().unwrap()) && close(m.delta_pp_upper, w["delta_pp_upper"].as_f64().unwrap()), "{at}");
             }
             (None, None) => {}
             (got, want) => panic!("{at}: {got:?} vs {want:?}"),

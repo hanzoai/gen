@@ -26,10 +26,22 @@ pub const DEFAULT_MAX_TOKENS: u64 = 2_000_000;
 /// No turn may be raised past this many seconds, whatever the flag says.
 pub const HARD_MAX_WALL_SECS: u64 = 86_400;
 
+/// Nor past this spend or these tokens: a flag may raise a default, not remove the cap.
+pub const HARD_MAX_COST_USD: f64 = 1_000.0;
+pub const HARD_MAX_TOKENS: u64 = 100_000_000;
+
 /// Default spend, token and wall-clock ceilings for a whole run of many tasks (a suite, an RSI matrix).
 pub const DEFAULT_RUN_MAX_COST_USD: f64 = 200.0;
 pub const DEFAULT_RUN_MAX_TOKENS: u64 = 50_000_000;
 pub const DEFAULT_RUN_MAX_WALL_SECS: u64 = 6 * 3600;
+
+/// What no flag raises a run's spend or tokens past (the wall clock is held to [`HARD_MAX_WALL_SECS`]).
+pub const HARD_RUN_MAX_COST_USD: f64 = 10_000.0;
+pub const HARD_RUN_MAX_TOKENS: u64 = 2_000_000_000;
+
+// A run holds at least one turn, and no default is past its own ceiling.
+const _: () = assert!(HARD_RUN_MAX_COST_USD >= HARD_MAX_COST_USD && HARD_RUN_MAX_TOKENS >= HARD_MAX_TOKENS);
+const _: () = assert!(DEFAULT_MAX_TOKENS <= HARD_MAX_TOKENS && DEFAULT_RUN_MAX_COST_USD <= HARD_RUN_MAX_COST_USD && DEFAULT_RUN_MAX_TOKENS <= HARD_RUN_MAX_TOKENS);
 
 /// The ceiling a turn actually runs under: `configured` held to `1..=HARD_MAX_STEPS`.
 pub fn effective(configured: u32) -> u32 {
@@ -90,12 +102,20 @@ pub fn check_wall(secs: u64, what: &str) -> Result<u64> {
     Ok(secs)
 }
 
-/// Fail closed on a spend ceiling that is not a positive, finite number of dollars.
-pub fn check_usd(usd: f64, what: &str) -> Result<f64> {
-    if !usd.is_finite() || usd <= 0.0 {
-        bail!("{what} must be a positive number of dollars, got {usd}");
+/// Fail closed on a spend ceiling that is not a positive, finite number of dollars, or is past `ceiling`.
+pub fn check_usd(usd: f64, ceiling: f64, what: &str) -> Result<f64> {
+    if !usd.is_finite() || usd <= 0.0 || usd > ceiling {
+        bail!("{what} must be a positive number of dollars, at most {ceiling}, got {usd}");
     }
     Ok(usd)
+}
+
+/// Fail closed on a token ceiling outside `1..=ceiling`.
+pub fn check_tokens(tokens: u64, ceiling: u64, what: &str) -> Result<u64> {
+    if !(1..=ceiling).contains(&tokens) {
+        bail!("{what} must be between 1 and {ceiling} tokens, got {tokens}");
+    }
+    Ok(tokens)
 }
 
 /// What a user may raise or lower for one turn, by flag (`--max-steps 300`) or `-c max_steps=300`.
@@ -108,10 +128,10 @@ pub struct Limits {
     /// Most seconds one turn may run (default 1800, at most 86400)
     #[arg(long)]
     pub max_wall_secs: Option<u64>,
-    /// Most dollars one turn may spend, when the route reports cost (default 20)
+    /// Most dollars one turn may spend, when the route reports cost (default 20, at most 1000)
     #[arg(long)]
     pub max_cost_usd: Option<f64>,
-    /// Most tokens one turn may use, input and output (default 2000000)
+    /// Most tokens one turn may use, input and output (default 2000000, at most 100000000)
     #[arg(long)]
     pub max_tokens: Option<u64>,
 }
@@ -151,13 +171,10 @@ impl Limits {
             policy.max_wall_secs = Some(check_wall(s, "--max-wall-secs")?);
         }
         if let Some(usd) = self.max_cost_usd {
-            policy.max_cost_usd = Some(check_usd(usd, "--max-cost-usd")?);
+            policy.max_cost_usd = Some(check_usd(usd, HARD_MAX_COST_USD, "--max-cost-usd")?);
         }
         if let Some(n) = self.max_tokens {
-            if n == 0 {
-                bail!("--max-tokens must be at least 1, got 0");
-            }
-            policy.max_tokens = Some(n);
+            policy.max_tokens = Some(check_tokens(n, HARD_MAX_TOKENS, "--max-tokens")?);
         }
         Ok(())
     }
@@ -289,9 +306,20 @@ mod tests {
             Limits { max_cost_usd: Some(0.0), ..Default::default() },
             Limits { max_cost_usd: Some(f64::NAN), ..Default::default() },
             Limits { max_tokens: Some(0), ..Default::default() },
+            Limits { max_tokens: Some(HARD_MAX_TOKENS + 1), ..Default::default() },
+            Limits { max_cost_usd: Some(HARD_MAX_COST_USD + 0.01), ..Default::default() },
+            Limits { max_cost_usd: Some(1e12), ..Default::default() },
+            Limits { max_tokens: Some(u64::MAX), ..Default::default() },
         ] {
             assert!(limits.apply(&mut MinimalPolicy::default()).is_err(), "{limits:?}");
         }
+    }
+
+    #[test]
+    fn a_limit_at_the_hard_ceiling_is_allowed() {
+        let mut policy = MinimalPolicy::default();
+        Limits { max_tokens: Some(HARD_MAX_TOKENS), max_cost_usd: Some(HARD_MAX_COST_USD), ..Default::default() }.apply(&mut policy).unwrap();
+        assert_eq!((policy.max_tokens, policy.max_cost_usd), (Some(HARD_MAX_TOKENS), Some(HARD_MAX_COST_USD)));
     }
 
     #[test]

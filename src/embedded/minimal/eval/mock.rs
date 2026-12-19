@@ -250,6 +250,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_receipt_says_whether_its_graders_were_confined_and_is_trainable_only_when_they_were() {
+        let cfg = || EvalRunConfig { suite: "quick".to_string(), mock: true, ..Default::default() };
+        let open = run_eval_in(cfg(), Sandbox::Absent).await.unwrap();
+        assert!(!open.confined && !open.trainable);
+        let value = serde_json::to_value(&open).unwrap();
+        assert_eq!(value["confined"], false);
+        assert_eq!(crate::spec_tests::check(&value, &crate::spec_tests::schema("eval-receipt"), "$"), Vec::<String>::new());
+        let detected = run_eval(cfg()).await.unwrap();
+        assert_eq!(detected.confined, Sandbox::detect().is_kernel());
+        if detected.confined {
+            assert_eq!(detected.profiles[0].passed, detected.profiles[0].total, "the graders ran in the sandbox and passed");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_run_is_refused_on_a_host_with_no_kernel_sandbox_before_the_engine_is_asked() {
+        // Nothing listens on port 1: any other error would mean the engine was asked first.
+        let err = run_eval_in(
+            EvalRunConfig {
+                suite: "quick".to_string(),
+                engine_url: Some("http://127.0.0.1:1".to_string()),
+                checkpoint_sha256: Some("ab".repeat(32)),
+                ..Default::default()
+            },
+            Sandbox::Absent,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no kernel sandbox"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn a_run_stops_between_tasks_when_it_has_spent_its_tokens() {
         // Every mock answer reports tokens; a one-token run cap is spent by the first task.
         let err = run_eval(EvalRunConfig {

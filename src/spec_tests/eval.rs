@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 
 use super::{check, fixture, schema};
+use crate::embedded::minimal::confined::Sandbox;
 use crate::embedded::minimal::eval::provenance::{check_contention_rate, Stamp};
 use crate::embedded::minimal::eval::sealed;
 use crate::embedded::minimal::eval::workspace::grade;
@@ -38,7 +39,7 @@ fn manifests_match_the_fixture() {
 #[test]
 fn grading_matches_the_fixture() {
     for c in fixture("eval")["grade"].as_array().unwrap() {
-        let (passed, summary) = grade(c["code"].as_i64().unwrap() as i32, c["stdout"].as_str().unwrap(), c["stderr"].as_str().unwrap(), c["expected_stdout"].as_str());
+        let (passed, summary) = grade(c["code"].as_i64().unwrap() as i32, c["stdout"].as_str().unwrap(), c["stderr"].as_str().unwrap(), c["expected_stdout"].as_str(), c["marker"].as_str().unwrap_or(""));
         assert_eq!(passed, c["passed"].as_bool().unwrap(), "{c}");
         assert_eq!(summary, c["summary"].as_str().unwrap(), "{c}");
     }
@@ -79,7 +80,7 @@ fn trainable_matches_the_fixture() {
             .enumerate()
             .map(|(i, s)| spec_of(&json!({ "id": format!("t{i}"), "title": "", "category": "", "prompt": "", "verifyCommand": "true", "sealed": s })))
             .collect();
-        let got = sealed::trainable(c["live"].as_bool().unwrap(), c["verified"].as_bool().unwrap(), c["builtin"].as_bool().unwrap(), &tasks);
+        let got = sealed::trainable(c["live"].as_bool().unwrap(), c["verified"].as_bool().unwrap(), c["builtin"].as_bool().unwrap(), c["confined"].as_bool().unwrap(), &tasks);
         assert_eq!(got, c["trainable"].as_bool().unwrap(), "{c}");
         assert_eq!(sealed::any(&tasks), c["sealed"].as_bool().unwrap(), "{c}");
     }
@@ -94,6 +95,7 @@ fn outcomes_and_infra_rates_match_the_fixture() {
         trainable: false,
         pinned_model: None,
         thresholds: HostContentionThresholds::functional_mock(),
+        sandbox: Sandbox::Absent,
     };
     for c in fixture("receipt")["outcome"].as_array().unwrap() {
         let ids: Vec<String> = c["request_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
@@ -123,6 +125,7 @@ fn a_contended_sample_is_not_scored_and_not_trainable_as_the_fixture_says() {
             trainable: c["run_trainable"].as_bool().unwrap(),
             pinned_model: None,
             thresholds,
+            sandbox: Sandbox::Absent,
         };
         let answered = c["outcome"] == "pass";
         let ids = if answered { vec!["r1".to_string()] } else { Vec::new() };

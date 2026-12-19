@@ -183,15 +183,18 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     next(&mut i, "--run-max-cost-usd")?
                         .parse()
                         .map_err(|_| anyhow::anyhow!("--run-max-cost-usd must be a number"))?,
+                    budget::HARD_RUN_MAX_COST_USD,
                     "--run-max-cost-usd",
                 )?)
             }
             "--run-max-tokens" => {
-                cfg.run_caps.max_tokens = Some(
+                cfg.run_caps.max_tokens = Some(budget::check_tokens(
                     next(&mut i, "--run-max-tokens")?
                         .parse()
                         .map_err(|_| anyhow::anyhow!("--run-max-tokens must be an integer"))?,
-                )
+                    budget::HARD_RUN_MAX_TOKENS,
+                    "--run-max-tokens",
+                )?)
             }
             "--run-max-wall-secs" => {
                 cfg.run_caps.max_wall_secs = Some(budget::check_wall(
@@ -840,6 +843,16 @@ mod tests {
         ] {
             let e = run_eval_subcmd(&args(a)).await.unwrap_err();
             assert!(e.to_string().contains("go together"), "{a:?}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_cap_past_its_hard_ceiling_is_refused_before_anything_runs() {
+        let past_cost = (budget::HARD_RUN_MAX_COST_USD + 1.0).to_string();
+        let past_tokens = (budget::HARD_RUN_MAX_TOKENS + 1).to_string();
+        for (flag, value) in [("--run-max-cost-usd", past_cost.as_str()), ("--run-max-tokens", past_tokens.as_str()), ("--run-max-tokens", "0"), ("--run-max-cost-usd", "0")] {
+            let e = run_eval_subcmd(&args(&["--mock", "--suite", "quick", flag, value])).await.unwrap_err();
+            assert!(e.to_string().contains(flag) && e.to_string().contains("must be"), "{flag} {value}: {e}");
         }
     }
 }

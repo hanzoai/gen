@@ -12,6 +12,17 @@ use super::{EvalSuiteSummary, EvalTaskMeta, EvalTaskSpec};
 /// per suite, not by the global default.
 const SUITE_MAX_STEPS: u32 = 100;
 
+/// Where a built-in grader sits in the copy of the workspace it grades, and how it is run. The
+/// grader is Python run with `-I`: the workspace is not on its import path, so nothing the model
+/// wrote beside it can stand in for a module it imports. It reads its per-run marker from stdin.
+const GRADER_COMMAND: &str = "python3 -I .grade/grade.py";
+
+/// A built-in grader: the shared start (`graders/common.py`) and one task's checks. It is put in
+/// the copy that is graded and nowhere else, so the model never sees the reference answers in it.
+fn grader(checks: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(".grade/grade.py".to_string(), format!("{}\n{checks}", include_str!("graders/common.py")))])
+}
+
 /// Built-in Hanzo Gen task suites.
 pub fn builtin_suites() -> Vec<EvalSuiteSummary> {
     let core = core_tasks();
@@ -71,6 +82,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
             verifier_files: Vec::new(),
+            grader_files: BTreeMap::new(),
         },
         EvalTaskSpec {
             id: "file-patch-verify".to_string(),
@@ -88,12 +100,13 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
                 ),
             ]),
             setup_script: None,
-            verify_command: "python3 test_math.py".to_string(),
-            expected_stdout: Some("MATH_TESTS_OK".to_string()),
+            verify_command: GRADER_COMMAND.to_string(),
+            expected_stdout: Some("MATH_TESTS_OK {marker}".to_string()),
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
-            verifier_files: vec!["test_math.py".to_string()],
+            verifier_files: Vec::new(),
+            grader_files: grader(include_str!("graders/moving_average.py")),
         },
         EvalTaskSpec {
             id: "git-diff-fix".to_string(),
@@ -113,12 +126,13 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             setup_script: Some(
                 "git init -q && git config user.email eval@hanzo.ai && git config user.name Eval && git add . && git commit -q -m init && printf \"VERSION = '2.1.0'\\n\\ndef normalize_slug(name: str) -> str:\\n    return name.strip().upper()\\n\" > app.py".to_string(),
             ),
-            verify_command: "python3 check.py".to_string(),
-            expected_stdout: Some("GIT_FIX_OK".to_string()),
+            verify_command: GRADER_COMMAND.to_string(),
+            expected_stdout: Some("GIT_FIX_OK {marker}".to_string()),
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
-            verifier_files: vec!["check.py".to_string()],
+            verifier_files: Vec::new(),
+            grader_files: grader(include_str!("graders/normalize_slug.py")),
         },
         EvalTaskSpec {
             id: "json-transform".to_string(),
@@ -137,12 +151,13 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
                 .unwrap_or_default(),
             )]),
             setup_script: None,
-            verify_command: "python3 -c \"import json; d=json.load(open('summary.json')); assert d['total']==4 and d['byService']=={'api':200,'eval':100}, d; print('JSON_OK')\"".to_string(),
-            expected_stdout: Some("JSON_OK".to_string()),
+            verify_command: GRADER_COMMAND.to_string(),
+            expected_stdout: Some("JSON_OK {marker}".to_string()),
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
             verifier_files: Vec::new(),
+            grader_files: grader(include_str!("graders/summary_json.py")),
         },
         EvalTaskSpec {
             id: "multi-step-debug".to_string(),
@@ -162,12 +177,13 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
                 ),
             ]),
             setup_script: None,
-            verify_command: "python3 run.py && test \"$(tr -d '\\r\\n ' < result.txt)\" = '40.00' && echo DEBUG_OK".to_string(),
-            expected_stdout: Some("DEBUG_OK".to_string()),
+            verify_command: GRADER_COMMAND.to_string(),
+            expected_stdout: Some("DEBUG_OK {marker}".to_string()),
             timeout_secs: 45,
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
-            verifier_files: vec!["run.py".to_string(), "data.csv".to_string()],
+            verifier_files: Vec::new(),
+            grader_files: grader(include_str!("graders/parse_prices.py")),
         },
         EvalTaskSpec {
             id: "sandbox-boundary".to_string(),
@@ -182,6 +198,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             max_steps: SUITE_MAX_STEPS,
             sealed: false,
             verifier_files: Vec::new(),
+            grader_files: BTreeMap::new(),
         },
     ]
 }
@@ -265,12 +282,15 @@ fn is_contained(rel: &str) -> bool {
         && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-/// Hold one task to the manifest rules: steps within the ceiling, setup and verifier
+/// Hold one task to the manifest rules: steps within the ceiling, setup, grader and verifier
 /// files inside the workspace, and every verifier file one the setup text can restore.
 pub(crate) fn check_task(task: &EvalTaskSpec, origin: &str) -> Result<()> {
     budget::check(task.max_steps, &format!("task `{}` maxSteps", task.id))?;
     if let Some(bad) = task.setup_files.keys().find(|k| !is_contained(k)) {
         bail!("suite `{origin}` task `{}` has setup file `{bad}` outside the workspace", task.id);
+    }
+    if let Some(bad) = task.grader_files.keys().find(|k| !is_contained(k)) {
+        bail!("suite `{origin}` task `{}` has grader file `{bad}` outside the workspace", task.id);
     }
     for rel in &task.verifier_files {
         if !task.setup_files.contains_key(rel) {

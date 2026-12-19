@@ -11,6 +11,7 @@ use super::engine::EngineExecutor;
 use super::*;
 use crate::backend::{Approval, Route, Routing};
 use crate::contract::HarnessProfile;
+use crate::embedded::minimal::confined::Sandbox;
 use crate::embedded::minimal::{run_native_minimal_turn, MinimalPolicy, MinimalTurnParams};
 use crate::embedded::EmbeddedTurnResult;
 use crate::root::Root;
@@ -187,6 +188,7 @@ fn task(id: &str, family: &str, split: Split, verifier: &str) -> RsiTask {
         split,
         setup_files: Default::default(),
         verifier_files: Vec::new(),
+        grader_files: Default::default(),
         sealed: false,
     }
 }
@@ -256,6 +258,22 @@ async fn rsi_run_with_no_engine_emits_nothing() {
     with_arm.extend(["--arms".into(), "rag".into()]);
     let err = cli::run_argv(&with_arm, dir.path()).await.unwrap_err();
     assert!(err.to_string().contains("no live executor"), "{err:#}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cap_past_its_hard_ceiling_is_refused_before_the_engine_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let past_cost = (crate::embedded::minimal::budget::HARD_RUN_MAX_COST_USD + 1.0).to_string();
+    let past_tokens = (crate::embedded::minimal::budget::HARD_RUN_MAX_TOKENS + 1).to_string();
+    for (flag, value) in [("--run-max-cost-usd", past_cost.as_str()), ("--run-max-tokens", past_tokens.as_str())] {
+        // Nothing listens on port 9: a refusal about the cap means the cap was read first.
+        let tasks = dir.path().join("tasks.json");
+        let argv: Vec<String> = ["run", "--engine-url", "http://127.0.0.1:9", "--checkpoint-sha256", SHA, "--tasks", tasks.to_str().unwrap(), flag, value]
+            .map(String::from)
+            .to_vec();
+        let err = cli::run_argv(&argv, dir.path()).await.unwrap_err();
+        assert!(err.to_string().contains(flag) && err.to_string().contains("must be"), "{flag}: {err:#}");
+    }
 }
 
 fn three_tasks() -> Vec<RsiTask> {
@@ -331,6 +349,27 @@ async fn a_failure_on_a_later_call_makes_the_task_an_infra_error() {
     assert!(outcome.infra_error.is_some(), "{outcome:?}");
     assert!(!outcome.scored());
     assert!(!outcome.passed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_task_that_failed_to_run_gives_no_error_text() {
+    let (exec, cfg, _) = connected(Fake { tool_first: true, fail_chat_from: Some(2), ..Fake::honest(SHA) }).await;
+    let mut sealed = task("rep-0", "fam-b", Split::Report, "true");
+    sealed.sealed = true;
+    let outcome = exec.execute_task(&cfg, &sealed, AblationArm::FrozenBaseline).unwrap();
+    assert_eq!(outcome.infra_error.as_deref(), Some("sealed"), "{outcome:?}");
+    let open = task("rep-1", "fam-c", Split::Report, "true");
+    let outcome = exec.execute_task(&cfg, &open, AblationArm::FrozenBaseline).unwrap();
+    assert!(outcome.infra_error.as_deref().is_some_and(|e| e != "sealed"), "an open task keeps what went wrong: {outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_with_no_kernel_sandbox_is_refused_before_the_engine_is_asked() {
+    let (url, seen) = fake(Fake::honest(SHA)).await;
+    let err = EngineExecutor::connect_in(Sandbox::Absent, &url, SHA, None, None).await.err().unwrap();
+    assert!(err.to_string().contains("no kernel sandbox"), "{err:#}");
+    assert_eq!(seen.probes.load(Ordering::SeqCst), 0, "the engine was not probed");
+    assert_eq!(seen.chats.load(Ordering::SeqCst), 0);
 }
 
 /// One turn against the loopback engine under `policy`.

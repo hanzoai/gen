@@ -78,6 +78,16 @@ impl Root {
     }
 }
 
+/// The home the environment names for this process, when it names an absolute one.
+pub(crate) fn host_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Make `dir` the home of the child `cmd` starts.
+pub(crate) fn set_home(cmd: &mut std::process::Command, dir: &Path) {
+    cmd.env("HOME", dir);
+}
+
 /// A root of its own for one test process, removed when the process ends.
 #[cfg(test)]
 pub(crate) fn scratch() -> Root {

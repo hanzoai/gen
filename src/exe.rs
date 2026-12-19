@@ -83,6 +83,26 @@ pub fn bare(program: impl AsRef<OsStr>) -> std::process::Command {
     cmd
 }
 
+/// `program` with an environment of exactly `PATH=path`, `HOME=home` and a `LANG`: what a
+/// sandboxed grader or setup script gets, and nothing of the session's, no token and no key.
+pub fn confined(program: impl AsRef<OsStr>, path: &OsStr, home: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_clear();
+    cmd.env("PATH", path);
+    crate::root::set_home(&mut cmd, home);
+    cmd.env("LANG", std::env::var_os("LANG").filter(|l| !l.is_empty()).unwrap_or_else(|| "C.UTF-8".into()));
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+    cmd
+}
+
+/// The absolute entries of this process's PATH, joined: the directories [`find`] searches.
+pub fn search_path() -> OsString {
+    std::env::var_os("PATH").and_then(|p| search(&p)).unwrap_or_default()
+}
+
 fn confine(cmd: &mut std::process::Command) {
     match std::env::var_os("PATH").and_then(|p| search(&p)) {
         Some(p) => cmd.env("PATH", p),

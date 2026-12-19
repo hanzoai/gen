@@ -26,6 +26,7 @@ use crate::learning::engine_identity::VerifiedEngine;
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::root::Root;
 
+use super::confined::Sandbox;
 use super::shell::{minimal_tools_json, structured_reference_tools_schema, MinimalPolicy};
 use super::budget::{self, RunBudget, RunCaps};
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
@@ -85,6 +86,12 @@ pub struct EvalTaskSpec {
     /// workspace the model writes in, before the verifier runs. Each must be a setup file.
     #[serde(default)]
     pub verifier_files: Vec<String>,
+    /// Files written into the copy of the workspace that is graded, and into no other place: the
+    /// grader and what it knows. The model is never handed them, so a grader can hold the
+    /// reference answer. A grader that runs the model's code compares its answers itself and
+    /// prints `{marker}` (see `workspace.rs`) only when they are right.
+    #[serde(default)]
+    pub grader_files: BTreeMap<String, String>,
     /// Test-set content that must never leave the run: the receipt names the
     /// task by id only, carries no verifier output, is `trainable: false` and
     /// is never shared in plaintext (see `sealed.rs`). A task read from a file is
@@ -302,6 +309,9 @@ pub struct EvalReceipt {
     pub trainable: bool,
     /// What the run measured: a verified checkpoint, or an alias or mock that is not trainable.
     pub engine: EvalEngine,
+    /// Every grader and setup script ran in the kernel sandbox of `confined.rs`. A run against an
+    /// engine, and a trainable one, are made only when this is true.
+    pub confined: bool,
     pub profiles: Vec<EvalProfileResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud: Option<EvalCloudShareReceipt>,
@@ -380,7 +390,7 @@ pub(crate) async fn run_task_minimal(
 ) -> Result<EvalTaskResult> {
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
-    let ws = prepare_workspace(&Root::at(root_dir.path()), task).await?;
+    let ws = prepare_workspace(task, stamp.sandbox).await?;
     let policy = MinimalPolicy {
         max_steps: max_steps_override.unwrap_or(task.max_steps),
         default_command_timeout_secs: task.timeout_secs.min(60),
@@ -412,7 +422,7 @@ pub(crate) async fn run_task_minimal(
     .await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    let (passed, verify_exit_code, verify_summary) = grade_workspace(&Root::at(root_dir.path()), ws.path(), task).await?;
+    let (passed, verify_exit_code, verify_summary) = grade_workspace(ws.path(), task, stamp.sandbox).await?;
 
     match turn_res {
         Ok(res) => {
@@ -482,6 +492,7 @@ pub(crate) async fn run_task_on_engine(
     token: &str,
     max_steps: Option<u32>,
     thresholds: HostContentionThresholds,
+    sandbox: Sandbox,
 ) -> Result<EvalTaskResult> {
     let route = Route::Via(Routing::Gateway {
         api: engine.url.clone(),
@@ -497,6 +508,7 @@ pub(crate) async fn run_task_on_engine(
         trainable: false,
         pinned_model: Some(engine.model_id.clone()),
         thresholds,
+        sandbox,
     };
     run_task_minimal(task, &route, &engine.model_id, max_steps, &stamp).await
 }
@@ -589,6 +601,12 @@ async fn settle(
 /// Run a full Hanzo Gen evaluation suite (live model or deterministic mock) and
 /// optionally share the sanitized receipt to Hanzo Cloud.
 pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
+    run_eval_in(cfg, Sandbox::detect()).await
+}
+
+/// [`run_eval`] with the graders run in `sandbox`. A run against an engine refuses anything but the
+/// kernel sandbox, and the receipt says whether it had it.
+pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<EvalReceipt> {
     if cfg.share && cfg.share_private {
         bail!("cannot combine --share and --share-private (choose either plaintext --share or blind FHE --share-private)");
     }
@@ -605,6 +623,9 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
     }
     if sealed && cfg.engine_url.is_none() {
         bail!("suite `{suite_name}` is sealed: it is measured only on a verified engine (--engine-url with --checkpoint-sha256), never through a gateway alias or a mock; a task of a suite read from a file is sealed unless it says `\"sealed\": false`");
+    }
+    if cfg.engine_url.is_some() {
+        sandbox.require_kernel()?;
     }
     let structured_schema = structured_reference_tools_schema();
     let minimal_schema = minimal_tools_json();
@@ -658,9 +679,10 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
     let stamp = Stamp {
         checkpoint_sha256: engine.as_ref().map(|e| e.base_model_sha256.clone()),
         engine_build: engine.as_ref().map(|e| e.build.clone()),
-        trainable: sealed::trainable(!cfg.mock, engine.is_some(), is_builtin(&cfg.suite), &tasks),
+        trainable: sealed::trainable(!cfg.mock, engine.is_some(), is_builtin(&cfg.suite), sandbox.is_kernel(), &tasks),
         pinned_model: engine.as_ref().map(|e| e.model_id.clone()),
         thresholds: if cfg.mock { HostContentionThresholds::functional_mock() } else { HostContentionThresholds::from_env() },
+        sandbox,
     };
     let mut run_budget = RunBudget::new(cfg.run_caps);
     let refresh_auth = !cfg.mock && engine.is_none() && cfg.token.is_none();
@@ -784,6 +806,7 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
         system_prompt_words: MINIMAL_SYSTEM_PROMPT.split_whitespace().count(),
         sealed,
         trainable,
+        confined: stamp.sandbox.is_kernel(),
         engine: EvalEngine {
             verified: engine.is_some(),
             checkpoint_sha256: stamp.checkpoint_sha256.clone(),

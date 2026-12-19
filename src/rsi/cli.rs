@@ -176,10 +176,10 @@ pub async fn run(cli: RsiCli) -> Result<()> {
         } => {
             let mut caps = RunCaps::default();
             if let Some(usd) = run_max_cost_usd {
-                caps.max_cost_usd = Some(budget::check_usd(usd, "--run-max-cost-usd")?);
+                caps.max_cost_usd = Some(budget::check_usd(usd, budget::HARD_RUN_MAX_COST_USD, "--run-max-cost-usd")?);
             }
             if let Some(tokens) = run_max_tokens {
-                caps.max_tokens = Some(tokens);
+                caps.max_tokens = Some(budget::check_tokens(tokens, budget::HARD_RUN_MAX_TOKENS, "--run-max-tokens")?);
             }
             if let Some(secs) = run_max_wall_secs {
                 caps.max_wall_secs = Some(budget::check_wall(secs, "--run-max-wall-secs")?);

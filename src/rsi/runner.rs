@@ -42,6 +42,9 @@ pub struct RsiTask {
     /// model writes in, before the verifier runs. The model cannot overwrite what grades it.
     #[serde(default)]
     pub verifier_files: Vec<String>,
+    /// Files written into the copy that is graded and nowhere else: the grader and what it knows.
+    #[serde(default)]
+    pub grader_files: BTreeMap<String, String>,
     /// Test-set content: the report is private and not trainable. A task is sealed unless it says `false`.
     #[serde(default = "sealed_unless_said_otherwise")]
     pub sealed: bool,
@@ -105,9 +108,12 @@ pub struct TrackArmSummary {
     pub track: RsiTrack,
     pub arm: AblationArm,
     pub wilson_95: WilsonCi95,
-    /// `None` when there is no labelled comparison; `comparison_refused` says why.
+    /// `None` when there is no comparison at all; `comparison_refused` says why. When it is there it is
+    /// the arms' own counts, p and interval, and `inconclusive` says whether they decide anything.
     pub mcnemar_vs_baseline: Option<McNemarResult>,
     pub comparison_refused: Option<String>,
+    /// Too few pairs disagreed to decide: the arm is out of the attribution and has no cost per point.
+    pub inconclusive: bool,
     /// Reported items the model never answered; not in the Wilson interval or the comparison.
     pub infra_errors: usize,
     /// Reported items that ran on a busy or unmeasured host; not in the interval or the comparison either.
@@ -310,7 +316,7 @@ pub fn analyze_outcomes(
             let passes = arm_map.values().filter(|o| o.passed).count();
             let wilson = wilson_ci_95(passes, total);
 
-            let (mcnemar, comparison_refused) = if arm == AblationArm::FrozenBaseline {
+            let (comparison, comparison_refused) = if arm == AblationArm::FrozenBaseline {
                 (None, None)
             } else {
                 let pairs: Vec<Pair> = arm_map
@@ -324,11 +330,12 @@ pub fn analyze_outcomes(
                     })
                     .collect();
                 match compare(&pairs) {
-                    Ok(m) => (Some(m), None),
+                    Ok(c) => (Some(c), None),
                     Err(why) => (None, Some(why.code().to_string())),
                 }
             };
-            let labelled = arm == AblationArm::FrozenBaseline || mcnemar.is_some();
+            let inconclusive = comparison.as_ref().is_some_and(|c| c.inconclusive);
+            let labelled = arm == AblationArm::FrozenBaseline || comparison.as_ref().is_some_and(|c| !c.inconclusive);
             if labelled {
                 track_arm_rates.insert(arm, wilson.rate);
                 let entry = global_pass_totals.entry(arm).or_insert((0, 0));
@@ -339,15 +346,17 @@ pub fn analyze_outcomes(
             }
 
             let (arm_usd, arm_kwh) = sum_usd_kwh(arm_map.values().copied());
-            let delta_pp = mcnemar.as_ref().map(|m| m.delta_pp).unwrap_or(0.0);
+            // Unknown is not zero: with no decided comparison there is no difference to price.
+            let delta_pp = comparison.as_ref().filter(|c| !c.inconclusive).map(|c| c.mcnemar.delta_pp);
             let efficiency = compute_efficiency(arm_usd, arm_kwh, base_usd, base_kwh, delta_pp);
 
             summaries.push(TrackArmSummary {
                 track,
                 arm,
                 wilson_95: wilson,
-                mcnemar_vs_baseline: mcnemar,
+                mcnemar_vs_baseline: comparison.map(|c| c.mcnemar),
                 comparison_refused,
+                inconclusive,
                 infra_errors,
                 contended,
                 efficiency,

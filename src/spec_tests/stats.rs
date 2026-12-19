@@ -38,13 +38,15 @@ fn mcnemar_matches_the_fixture() {
         assert!(close(m.chi2_corrected, c["chi2_corrected"].as_f64().unwrap()), "{c}");
         assert!(close(m.exact_p_value, c["exact_p_value"].as_f64().unwrap()), "{c} p {}", m.exact_p_value);
         assert!(close(m.delta_pp, c["delta_pp"].as_f64().unwrap()), "{c}");
+        assert!(close(m.delta_pp_lower, c["delta_pp_lower"].as_f64().unwrap()), "{c} lower {}", m.delta_pp_lower);
+        assert!(close(m.delta_pp_upper, c["delta_pp_upper"].as_f64().unwrap()), "{c} upper {}", m.delta_pp_upper);
     }
 }
 
 #[test]
 fn efficiency_matches_the_fixture_and_never_turns_unknown_into_zero() {
     for c in fixture("stats")["efficiency"].as_array().unwrap() {
-        let e = compute_efficiency(num(&c["arm_usd"]), num(&c["arm_kwh"]), num(&c["baseline_usd"]), num(&c["baseline_kwh"]), c["delta_pp"].as_f64().unwrap());
+        let e = compute_efficiency(num(&c["arm_usd"]), num(&c["arm_kwh"]), num(&c["baseline_usd"]), num(&c["baseline_kwh"]), num(&c["delta_pp"]));
         assert_eq!(e.usd_per_pp.is_some(), !c["usd_per_pp"].is_null(), "{c}");
         assert_eq!(e.kwh_per_pp.is_some(), !c["kwh_per_pp"].is_null(), "{c}");
         if let (Some(got), Some(want)) = (e.usd_per_pp, num(&c["usd_per_pp"])) {
@@ -92,12 +94,15 @@ fn comparisons_that_cannot_be_labelled_are_refused_as_the_fixture_says() {
             .collect();
         match (compare(&pairs), c["refused"].as_str()) {
             (Err(why), Some(code)) => assert_eq!(why.code(), code, "{}", c["name"]),
-            (Ok(m), None) => {
-                let want = &c["mcnemar"];
+            (Ok(got), None) => {
+                let (m, want) = (&got.mcnemar, &c["mcnemar"]);
                 assert_eq!((m.baseline_only_b, m.candidate_only_c), (u(&want["baseline_only_b"]), u(&want["candidate_only_c"])), "{}", c["name"]);
                 assert!(close(m.exact_p_value, want["exact_p_value"].as_f64().unwrap()), "{}", c["name"]);
+                assert!(close(m.delta_pp_lower, want["delta_pp_lower"].as_f64().unwrap()), "{} lower {}", c["name"], m.delta_pp_lower);
+                assert!(close(m.delta_pp_upper, want["delta_pp_upper"].as_f64().unwrap()), "{} upper {}", c["name"], m.delta_pp_upper);
+                assert_eq!(got.inconclusive, c["inconclusive"].as_bool().unwrap(), "{}", c["name"]);
             }
-            (got, want) => panic!("{}: got {:?}, fixture says {want:?}", c["name"], got.map(|m| m.exact_p_value)),
+            (got, want) => panic!("{}: got {:?}, fixture says {want:?}", c["name"], got.map(|m| m.mcnemar.exact_p_value)),
         }
     }
 }
