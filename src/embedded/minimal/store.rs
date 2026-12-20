@@ -224,6 +224,8 @@ impl SessionStore {
 /// Exponential backoff schedule for transient HTTP retries (500ms, 1s, 2s, 4s).
 /// Must stay synchronized with `spec/fixtures/retry.json`.
 pub const HTTP_RETRY_BACKOFFS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
+/// Extended rolling-deploy backoff (~60.5s) used for non-loopback remote gateways.
+pub const REMOTE_RETRY_BACKOFFS_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 
 /// Whether an HTTP status code represents a transient upstream fault that
 /// should be retried with bounded exponential backoff (never 400/401/403/404).
@@ -696,7 +698,12 @@ pub(super) async fn send_http_attempts(
                         attempt += 1;
                     }
                     Err(err) => {
-                        return Err(err).context("reading model response body");
+                        return Err(err).with_context(|| {
+                            format!(
+                                "reading model response body after {} attempt(s) from {url}",
+                                attempt + 1
+                            )
+                        });
                     }
                 }
             }

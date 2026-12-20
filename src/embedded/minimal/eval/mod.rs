@@ -391,10 +391,6 @@ pub(crate) async fn run_task_minimal(
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
     let ws = prepare_workspace(task, stamp.sandbox).await?;
-    let remote_eval = !matches!(
-        routing,
-        Route::Via(Routing::Gateway { api, .. }) if crate::native_repl::is_loopback_api(api)
-    );
     let policy = MinimalPolicy {
         max_steps: max_steps_override.unwrap_or(task.max_steps),
         default_command_timeout_secs: task.timeout_secs.min(60),
@@ -402,7 +398,6 @@ pub(crate) async fn run_task_minimal(
         approval: Approval::Auto,
         sandbox_mode: "workspace-write".to_string(),
         pinned_model: stamp.pinned_model.clone(),
-        retry_backoffs_ms: remote_eval.then(|| vec![500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000]),
         ..Default::default()
     };
 
