@@ -561,6 +561,10 @@ pub(crate) async fn run_with_project_memory(
         if let Some(u) = resp_json.get("usage") {
             accumulate_usage(&mut acc_usage, u);
         }
+        if let Err(err) = protocol::check_finish(&resp_json) {
+            protocol::emit(sink, NativeTurnEvent::Error { message: err.to_string() });
+            return Err(err);
+        }
 
         let msg = resp_json
             .pointer("/choices/0/message")

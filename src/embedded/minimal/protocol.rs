@@ -395,3 +395,14 @@ pub fn format_live_meter_with_cost(
         _ => base,
     }
 }
+
+/// A reply the provider cut at its output limit is not an answer, and a half-written
+/// tool call must never run, even when its arguments happen to parse.
+pub(super) fn check_finish(response: &Value) -> Result<()> {
+    match response.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+        Some(reason @ ("length" | "max_tokens" | "max_output_tokens" | "MAX_TOKENS")) => {
+            bail!("model output truncated at the token limit (finish_reason={reason})")
+        }
+        _ => Ok(()),
+    }
+}

@@ -802,3 +802,28 @@ fn cli_app_server_responds_over_stdio() {
         assert_eq!(lines[2]["id"], 3);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_cut_at_the_token_limit_fails_the_turn() {
+    let server = MockLlmServer::start(vec![MockReply::ok(json!({
+        "model": "zen7",
+        "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "{}"}}]
+    }))])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let out = base_gen_cmd(home.path(), ws.path())
+        .args(["exec", "--json", "--no-tools", "--model", "zen7", "Answer"])
+        .env("HANZO_API_URL", &server.base_url)
+        .env("HANZO_API_KEY", "hk-test-truncated")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stdout} {stderr}");
+    assert!(!stdout.contains("turn.completed"), "{stdout}");
+    assert!(format!("{stdout}{stderr}").contains("truncated at the token limit"), "{stdout} {stderr}");
+    assert_eq!(server.requests().len(), 1);
+}
+
