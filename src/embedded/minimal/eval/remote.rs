@@ -18,7 +18,6 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
-use std::io::IsTerminal;
 use std::time::Duration;
 
 use super::cloud::{check_cloud_egress_env, resolve_cloud_auth};
@@ -47,6 +46,7 @@ pub(crate) struct Ask {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Opts {
     pub wait: Option<bool>,
+    pub key: Option<String>,
     pub json: bool,
     pub api: Option<String>,
 }
@@ -116,6 +116,16 @@ pub(crate) fn parse(verb: &str, args: &[String]) -> Result<Cmd> {
             "--json" => opts.json = true,
             "--wait" => opts.wait = Some(true),
             "--no-wait" => opts.wait = Some(false),
+            "--idempotency-key" if verb == "run" => {
+                let key = value(&mut i)?;
+                if key.is_empty() || key.len() > 200 || key.trim() != key
+                    || !key.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                    || opts.key.is_some()
+                {
+                    bail!("supply one nonempty Idempotency-Key of at most 200 ASCII bytes");
+                }
+                opts.key = Some(key);
+            }
             "--api" => opts.api = Some(value(&mut i)?),
             "--model" if verb == "run" => model = Some(value(&mut i)?),
             "--arm" if verb == "run" => arms.push(word(&value(&mut i)?, "--arm", "._:/+-")?),
@@ -144,7 +154,7 @@ pub(crate) fn parse(verb: &str, args: &[String]) -> Result<Cmd> {
             },
             opts,
         )),
-        ("run", _) => bail!("usage: hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--wait|--no-wait] [--api <url>] [--json]"),
+        ("run", _) => bail!("usage: hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--idempotency-key <key>] [--wait|--no-wait] [--api <url>] [--json]"),
         ("show", [id]) => Ok(Cmd::Show(word(id, "run id", "._-")?, opts)),
         _ => bail!("usage: hanzo eval show <run id> [--api <url>] [--json]"),
     }
@@ -177,17 +187,25 @@ pub(crate) fn terminal(run: &Value) -> bool {
     run.get("status").and_then(Value::as_str).is_some_and(|s| TERMINAL.contains(&s))
 }
 
+fn valid_status(run: &Value) -> bool {
+    terminal(run) || matches!(run.get("status").and_then(Value::as_str), Some("queued" | "running"))
+}
+
 struct Cloud {
     http: reqwest::Client,
     api: String,
     token: String,
+    org: Option<String>,
+    key: Option<String>,
 }
 
 impl Cloud {
     async fn open(api: Option<&str>) -> Result<Self> {
         check_cloud_egress_env()?;
-        let (api, token, _org) = resolve_cloud_auth(api, None, None).await?;
-        Self::with(api, token)
+        let (api, token, org) = resolve_cloud_auth(api, None, None).await?;
+        let mut cloud = Self::with(api, token)?;
+        cloud.org = org;
+        Ok(cloud)
     }
 
     fn with(api: String, token: String) -> Result<Self> {
@@ -196,29 +214,58 @@ impl Cloud {
         if !loopback && url.scheme() != "https" {
             bail!("the api `{api}` is not https: a token is never sent in the clear off this host");
         }
-        let http = super::super::build_http_client(loopback, Duration::from_secs(30))?;
-        Ok(Self { http, api, token })
+        let http = super::super::transport::http_builder(loopback, Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building Eval client")?;
+        Ok(Self { http, api, token, org: None, key: None })
+    }
+
+    fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let request = request.bearer_auth(&self.token);
+        match &self.org {
+            Some(org) => request.header("X-Org-Id", org.as_str()),
+            None => request,
+        }
     }
 
     async fn start(&self, a: &Ask) -> Result<Value> {
         let url = format!("{}{RUNS}", self.api);
-        let resp = self.http.post(&url).bearer_auth(&self.token).json(&body(a)).send().await.with_context(|| format!("POST {url}"))?;
+        let mut request = self.authorized(self.http.post(&url)).json(&body(a));
+        if let Some(key) = &self.key {
+            request = request.header("Idempotency-Key", key.as_str());
+        }
+        let resp = request.send().await.with_context(|| {
+            format!("POST {url} outcome unknown, reconcile the original request before retry")
+        })?;
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if !(200..300).contains(&status) {
             return Err(refusal(status, reason(&text)));
         }
-        serde_json::from_str(&text).context("decoding the run the server started")
+        let run: Value = serde_json::from_str(&text)
+            .context("invalid start response, reconcile the original request before retry")?;
+        if !valid_status(&run) {
+            bail!("invalid start status, reconcile the original request before retry");
+        }
+        Ok(run)
     }
 
     /// The run as the server holds it, or the status and the server's own reason.
     async fn read(&self, id: &str) -> Result<(u16, Value)> {
+        word(id, "run id", "._-")?;
         let url = format!("{}{RUNS}/{id}", self.api);
-        let resp = self.http.get(&url).bearer_auth(&self.token).send().await.with_context(|| format!("GET {url}"))?;
+        let resp = self.authorized(self.http.get(&url)).send().await.with_context(|| format!("GET {url}"))?;
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if status == 200 {
-            return Ok((200, serde_json::from_str(&text).context("decoding the run")?));
+            let run: Value = serde_json::from_str(&text).context("decoding the run")?;
+            if run.get("id").and_then(Value::as_str) != Some(id)
+                || !valid_status(&run)
+            {
+                bail!("invalid or mismatched Eval receipt for {id}");
+            }
+            return Ok((200, run));
         }
         Ok((status, json!({"reason": reason(&text)})))
     }
@@ -391,8 +438,9 @@ pub async fn dispatch(verb: &str, args: &[String]) -> Result<()> {
     }
     match parse(verb, args)? {
         Cmd::Run(a, o) => {
-            let cloud = Cloud::open(o.api.as_deref()).await?;
-            let wait_for = o.wait.unwrap_or_else(|| std::io::stdout().is_terminal());
+            let mut cloud = Cloud::open(o.api.as_deref()).await?;
+            cloud.key = o.key;
+            let wait_for = o.wait.unwrap_or(false);
             let run = run_ask(&cloud, &a, wait_for, POLL, o.json).await?;
             show(&run, o.json)
         }
@@ -409,7 +457,7 @@ pub async fn dispatch(verb: &str, args: &[String]) -> Result<()> {
 
 pub(crate) const HELP: &str = "\
 hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>]
-               [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--wait | --no-wait] [--api <url>] [--json]
+               [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--idempotency-key <key>] [--wait | --no-wait] [--api <url>] [--json]
 hanzo eval show <run id> [--api <url>] [--json]
 
 The cloud runs the benchmark, grades it and records the result. This command names the benchmark and
@@ -442,6 +490,22 @@ mod tests {
         assert_eq!(ask.n, Some(40));
         assert!(opts.json);
         assert_eq!(opts.wait, Some(false));
+    }
+
+    #[test]
+    fn idempotency_key_is_a_single_start_header() {
+        let Cmd::Run(ask, opts) = parse("run", &a(&[
+            "gpqa-diamond", "--model", "zen7", "--idempotency-key=trial-1",
+        ])).unwrap() else { panic!() };
+        assert_eq!(opts.key.as_deref(), Some("trial-1"));
+        assert_eq!(body(&ask), json!({"benchmark":"gpqa-diamond","model":"zen7"}));
+        for invalid in ["", " bad", "bad\nkey", &"a".repeat(201)] {
+            assert!(parse("run", &a(&["gpqa-diamond", "--model", "zen7", "--idempotency-key", invalid])).is_err());
+        }
+        assert!(parse("run", &a(&[
+            "gpqa-diamond", "--model", "zen7", "--idempotency-key=a", "--idempotency-key=b",
+        ])).is_err());
+        assert!(parse("show", &a(&["ev_1", "--idempotency-key=a"])).is_err());
     }
 
     #[test]
@@ -561,9 +625,18 @@ mod tests {
                 let line = req.lines().next().unwrap_or("").to_string();
                 let auth = req.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).unwrap_or("").to_string();
                 let payload = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                let mut line = line;
+                for header in req.lines().take_while(|h| !h.is_empty()) {
+                    let lower = header.to_ascii_lowercase();
+                    if lower.starts_with("x-org-id:") || lower.starts_with("idempotency-key:") {
+                        line.push_str(&lower);
+                    }
+                }
                 log.lock().unwrap().push((line, auth, payload));
                 let (code, body) = script.next().unwrap_or((500, "{\"error\":\"script ended\"}".into()));
-                let resp = format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                if code == 0 { continue; }
+                let location = if code == 307 { "Location: /replayed\r\n" } else { "" };
+                let resp = format!("HTTP/1.1 {code} X\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = s.write_all(resp.as_bytes()).await;
             }
         });
@@ -572,6 +645,37 @@ mod tests {
 
     fn ask() -> Ask {
         Ask { benchmark: "gpqa-diamond".into(), model: "zen7".into(), arms: vec![], n: None, candidate: None, hypothesis: None, study: None }
+    }
+
+    #[tokio::test]
+    async fn redirect_does_not_replay_a_start() {
+        let (api, seen) = stub(vec![(307, String::new())]).await;
+        let cloud = Cloud::with(api, "token".into()).unwrap();
+        assert!(cloud.start(&ask()).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lost_start_never_posts_again_and_readback_checks_identity() {
+        let (api, seen) = stub(vec![
+            (0, String::new()),
+            (200, json!({"id":"ev_wrong","status":"done"}).to_string()),
+            (200, json!({"status":"done"}).to_string()),
+            (200, json!({"id":"ev_real","status":"done"}).to_string()),
+        ]).await;
+        let mut cloud = Cloud::with(api, "token".into()).unwrap();
+        cloud.org = Some("hanzo".into());
+        cloud.key = Some("trial-1".into());
+        assert!(cloud.start(&ask()).await.is_err());
+        assert!(cloud.read("ev_real").await.is_err());
+        assert!(cloud.read("ev_real").await.is_err());
+        assert_eq!(cloud.read("ev_real").await.unwrap().1["id"], "ev_real");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen[0].0.starts_with("POST "));
+        assert!(seen[0].0.contains("idempotency-key: trial-1"));
+        assert!(seen.iter().all(|r| r.0.contains("x-org-id: hanzo")));
+        assert!(seen[1..].iter().all(|r| r.0.starts_with("GET ") && !r.0.contains("idempotency-key:")));
     }
 
     #[tokio::test]
