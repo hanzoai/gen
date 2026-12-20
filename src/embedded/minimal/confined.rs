@@ -31,6 +31,10 @@ pub(crate) enum Sandbox {
     Kernel,
     /// Nothing but a cleared environment.
     Absent,
+    /// Full host toolchain environment (`--no-sandbox`) with API/engine secrets stripped.
+    /// `is_kernel()` is false, so receipts record `confined: false`, `trainable: false`,
+    /// and sealed `--engine-url` runs refuse it.
+    Host,
 }
 
 impl Sandbox {
@@ -263,8 +267,29 @@ pub(crate) async fn run_confined(
     let wrapped = match sandbox {
         Sandbox::Kernel => kernel_command(cwd, script).context("the kernel sandbox of this host could not be set up")?,
         Sandbox::Absent => Wrapped { command: unconfined(cwd, script), _keep: Vec::new() },
+        Sandbox::Host => Wrapped { command: host_unconfined(cwd, script), _keep: Vec::new() },
     };
     run(wrapped, stdin, timeout).await
+}
+
+fn host_unconfined(cwd: &Path, script: &str) -> std::process::Command {
+    let (shell, flag) = if cfg!(windows) {
+        (crate::exe::find("powershell").unwrap_or_else(|| "powershell".into()), "-Command")
+    } else {
+        (
+            crate::exe::find("bash")
+                .or_else(|| crate::exe::find("sh"))
+                .unwrap_or_else(|| "/bin/sh".into()),
+            "-c",
+        )
+    };
+    let mut cmd = crate::exe::command(shell);
+    super::shell::strip_secrets(&mut cmd);
+    if cfg!(windows) {
+        cmd.arg("-NoProfile");
+    }
+    cmd.args([flag, script]).current_dir(cwd);
+    cmd
 }
 
 fn unconfined(cwd: &Path, script: &str) -> std::process::Command {
@@ -409,8 +434,27 @@ mod tests {
     #[test]
     fn only_the_kernel_sandbox_passes_the_requirement() {
         assert!(Sandbox::Kernel.require_kernel().is_ok());
-        let why = Sandbox::Absent.require_kernel().unwrap_err().to_string();
-        assert!(why.contains("no kernel sandbox"), "{why}");
+        for s in [Sandbox::Absent, Sandbox::Host] {
+            let why = s.require_kernel().unwrap_err().to_string();
+            assert!(why.contains("no kernel sandbox"), "{s:?}: {why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn host_sandbox_preserves_host_home_and_strips_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, out, _) = run_in(
+            dir.path(),
+            "printf '%s|%s' \"$HOME\" \"${HANZO_API_KEY:-}\"",
+            Sandbox::Host,
+        )
+        .await;
+        assert_eq!(code, 0);
+        let (home, secret) = out.split_once('|').unwrap();
+        assert_eq!(secret, "", "secrets must stay stripped in Host sandbox");
+        if let Ok(expected_home) = std::env::var("HOME") {
+            assert_eq!(home, expected_home, "Host sandbox preserves host HOME for user toolchains");
+        }
     }
 
     /// Where the host has a kernel sandbox: a command writes in its own directory and nowhere

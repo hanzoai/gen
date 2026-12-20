@@ -546,4 +546,62 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn no_sandbox_host_mode_runs_open_eval_and_refuses_engine() {
+        let receipt = run_eval(EvalRunConfig {
+            suite: "quick".to_string(),
+            profile: EvalProfileMode::Minimal,
+            mock: true,
+            no_sandbox: true,
+            effort: Some(crate::reasoning::ReasoningEffort::Low),
+            instructions: Some(crate::rsi::engine::EVOLVED_EXECUTION_INSTRUCTIONS.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("unconfined quick mock eval");
+        assert!(!receipt.confined, "no_sandbox must record confined: false");
+        assert!(!receipt.trainable, "no_sandbox must never be trainable");
+        assert_eq!(receipt.profiles[0].passed, 2);
+        assert_eq!(receipt.profiles[0].total, 2);
+
+        let err = run_eval(EvalRunConfig {
+            suite: "quick".to_string(),
+            no_sandbox: true,
+            engine_url: Some("http://127.0.0.1:9".to_string()),
+            checkpoint_sha256: Some("0".repeat(64)),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no kernel sandbox"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn parallel_concurrency_preserves_order_and_passes_core() {
+        let receipt = run_eval(EvalRunConfig {
+            suite: "core".to_string(),
+            profile: EvalProfileMode::Minimal,
+            mock: true,
+            concurrency: 4,
+            ..Default::default()
+        })
+        .await
+        .expect("parallel core mock eval");
+        let p = &receipt.profiles[0];
+        assert_eq!(p.passed, 6);
+        assert_eq!(p.total, 6);
+        let ids: Vec<&str> = p.tasks.iter().map(|t| t.task_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "shell-discover",
+                "file-patch-verify",
+                "git-diff-fix",
+                "json-transform",
+                "multi-step-debug",
+                "sandbox-boundary",
+            ]
+        );
+    }
 }
