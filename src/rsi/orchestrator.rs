@@ -11,12 +11,14 @@ use super::engine::{harness_sha256, EngineExecutor};
 use super::runner::MAX_INFRA_PER_MILLE;
 use super::split::{ensure_disjoint, Entry};
 use super::{
-    compare, run_recursive_si, wilson_ci_95, AblationArm, McNemarResult, Pair,
-    RecursiveSiReport, RsiRunConfig, RsiTask, Split, WilsonCi95,
+    compare, run_recursive_si, wilson_ci_95, AblationArm, McNemarResult, Pair, RecursiveSiReport,
+    RsiRunConfig, RsiTask, Split, WilsonCi95,
 };
 use crate::embedded::minimal::budget::{self, RunCaps};
 
-#[derive(Deserialize)]
+mod radar;
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     pub run_id: String,
@@ -28,7 +30,7 @@ pub struct Plan {
     pub max_wall_secs: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Engine {
     pub name: String,
@@ -36,7 +38,7 @@ pub struct Engine {
     pub checkpoint_sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dimension {
     pub name: String,
@@ -69,6 +71,7 @@ struct Candidate {
 #[derive(Serialize)]
 struct Archive {
     run_id: String,
+    plan_sha256: String,
     qualification_status: &'static str,
     trainable: bool,
     publishable: bool,
@@ -78,10 +81,14 @@ struct Archive {
 }
 
 fn valid_name(s: &str) -> bool {
-    s.len() <= 64 && s.split('.').all(|part| {
-        part.len() <= 32 && part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-            && part.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
-    })
+    s.len() <= 64
+        && s.split('.').all(|part| {
+            part.len() <= 32
+                && part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                && part.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')
+                })
+        })
 }
 
 impl Plan {
@@ -90,45 +97,70 @@ impl Plan {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(!self.run_id.trim().is_empty() && !self.candidates.is_empty() && !self.dimensions.is_empty(),
-                "expected a run id, candidates and dimensions");
+        ensure!(
+            !self.run_id.trim().is_empty()
+                && !self.candidates.is_empty()
+                && !self.dimensions.is_empty(),
+            "expected a run id, candidates and dimensions"
+        );
         budget::steps(self.max_steps, "max_steps")?;
         budget::tokens(self.max_tokens, "max_tokens")?;
         budget::seconds(self.max_wall_secs, "max_wall_secs")?;
         let mut names = BTreeSet::new();
         let mut checkpoints = BTreeSet::new();
         for e in self.engines() {
-            ensure!(valid_name(&e.name) && names.insert(&e.name), "invalid or duplicate engine name");
+            ensure!(
+                valid_name(&e.name) && names.insert(&e.name),
+                "invalid or duplicate engine name"
+            );
             let sha = &e.checkpoint_sha256;
-            ensure!(crate::learning::format::is_valid_sha256_hex(sha)
-                && !sha.bytes().all(|c| c == b'0') && checkpoints.insert(sha.to_ascii_lowercase()),
-                "invalid or repeated checkpoint");
+            ensure!(
+                crate::learning::format::is_valid_sha256_hex(sha)
+                    && checkpoints.insert(sha.to_ascii_lowercase()),
+                "invalid or repeated checkpoint"
+            );
         }
         let mut axes = BTreeSet::new();
         let mut ids = BTreeSet::new();
         let (mut select, mut report) = (Vec::new(), Vec::new());
         for axis in &self.dimensions {
-            ensure!(valid_name(&axis.name) && axes.insert(&axis.name)
-                && (0.0..=100.0).contains(&axis.target_pct), "invalid or duplicate dimension or target");
+            ensure!(
+                valid_name(&axis.name)
+                    && axes.insert(&axis.name)
+                    && (0.0..=100.0).contains(&axis.target_pct),
+                "invalid or duplicate dimension or target"
+            );
             let before = (select.len(), report.len());
             for t in &axis.tasks {
-                ensure!(!t.item_id.trim().is_empty() && ids.insert(&t.item_id)
-                    && !t.family.trim().is_empty() && !t.prompt.trim().is_empty()
-                    && !t.verifier_cmd.trim().is_empty(), "duplicate item or empty task field");
+                ensure!(
+                    !t.item_id.trim().is_empty()
+                        && ids.insert(&t.item_id)
+                        && !t.family.trim().is_empty()
+                        && !t.prompt.trim().is_empty()
+                        && !t.verifier_cmd.trim().is_empty(),
+                    "duplicate item or empty task field"
+                );
                 let entry = Entry::new(&t.item_id, &t.family, &t.prompt);
                 match t.split {
                     Split::Select => select.push(entry),
                     Split::Report => report.push(entry),
                 }
             }
-            ensure!(select.len() > before.0 && report.len() > before.1,
-                "dimension {} needs both select and report tasks", axis.name);
+            ensure!(
+                select.len() > before.0 && report.len() > before.1,
+                "dimension {} needs both select and report tasks",
+                axis.name
+            );
         }
         ensure_disjoint(&select, &report).map_err(|e| anyhow::anyhow!("{e}"))
     }
 }
 
-fn measure(axis: &Dimension, split: Split, items: &[(&super::ItemOutcome, &super::ItemOutcome)]) -> Result<Measurement> {
+fn measure(
+    axis: &Dimension,
+    split: Split,
+    items: &[(&super::ItemOutcome, &super::ItemOutcome)],
+) -> Result<Measurement> {
     let mut pairs = Vec::new();
     let mut dropped = 0;
     for (base, candidate) in items.iter().filter(|(b, _)| b.split == split) {
@@ -136,12 +168,21 @@ fn measure(axis: &Dimension, split: Split, items: &[(&super::ItemOutcome, &super
             dropped += 1;
             continue;
         }
-        pairs.push(Pair { baseline: base.passed, candidate: candidate.passed,
-            same_run: base.request_ids.iter().any(|id| candidate.request_ids.contains(id)) });
+        pairs.push(Pair {
+            baseline: base.passed,
+            candidate: candidate.passed,
+            same_run: base
+                .request_ids
+                .iter()
+                .any(|id| candidate.request_ids.contains(id)),
+        });
     }
     let n = pairs.len();
-    ensure!(n > 0 && dropped * 1000 <= (n + dropped) * MAX_INFRA_PER_MILLE,
-        "too many missing pairs for {} / {split:?}", axis.name);
+    ensure!(
+        n > 0 && dropped * 1000 <= (n + dropped) * MAX_INFRA_PER_MILLE,
+        "too many missing pairs for {} / {split:?}",
+        axis.name
+    );
     let baseline = wilson_ci_95(pairs.iter().filter(|p| p.baseline).count(), n);
     let candidate = wilson_ci_95(pairs.iter().filter(|p| p.candidate).count(), n);
     let (paired, refusal, inconclusive) = match compare(&pairs) {
@@ -149,36 +190,61 @@ fn measure(axis: &Dimension, split: Split, items: &[(&super::ItemOutcome, &super
         Err(e) => (None, Some(e.code()), true),
     };
     let gap_pp = (axis.target_pct - candidate.rate * 100.0).max(0.0);
-    Ok(Measurement { baseline, candidate, paired, refusal, inconclusive, dropped,
-        target_pct: axis.target_pct, gap_pp })
+    Ok(Measurement {
+        baseline,
+        candidate,
+        paired,
+        refusal,
+        inconclusive,
+        dropped,
+        target_pct: axis.target_pct,
+        gap_pp,
+    })
 }
 
 fn archive(plan: &Plan, reports: Vec<RecursiveSiReport>) -> Result<Archive> {
-    ensure!(reports.len() == plan.candidates.len() + 1, "incomplete checkpoint panel");
+    ensure!(
+        reports.len() == plan.candidates.len() + 1,
+        "incomplete checkpoint panel"
+    );
     let mut requests = BTreeSet::new();
     let mut build = None;
     let mut index = Vec::new();
     for (engine, report) in plan.engines().zip(&reports) {
         report.verify_seal()?;
-        ensure!(report.seal.checkpoint_sha256.eq_ignore_ascii_case(&engine.checkpoint_sha256)
-            && report.seal.harness_sha256 == reports[0].seal.harness_sha256,
-            "checkpoint or harness mismatch");
+        ensure!(
+            report
+                .seal
+                .checkpoint_sha256
+                .eq_ignore_ascii_case(&engine.checkpoint_sha256)
+                && report.seal.harness_sha256 == reports[0].seal.harness_sha256,
+            "checkpoint or harness mismatch"
+        );
         let mut by_id = BTreeMap::new();
         for o in &report.outcomes {
             o.check_evidence()?;
             if o.scored() {
-                ensure!(!o.engine_build.trim().is_empty()
-                    && *build.get_or_insert(o.engine_build.as_str()) == o.engine_build.as_str(),
-                    "missing or inconsistent engine build");
+                ensure!(
+                    !o.engine_build.trim().is_empty()
+                        && *build.get_or_insert(o.engine_build.as_str()) == o.engine_build.as_str(),
+                    "missing or inconsistent engine build"
+                );
             }
-            ensure!(o.arm == AblationArm::FrozenBaseline && by_id.insert(&o.item_id, o).is_none(),
-                "unexpected arm or duplicate outcome");
+            ensure!(
+                o.arm == AblationArm::FrozenBaseline && by_id.insert(&o.item_id, o).is_none(),
+                "unexpected arm or duplicate outcome"
+            );
             for id in &o.request_ids {
-                ensure!(!id.trim().is_empty() && requests.insert(id), "missing or reused request id");
+                ensure!(
+                    !id.trim().is_empty() && requests.insert(id),
+                    "missing or reused request id"
+                );
             }
         }
-        ensure!(by_id.len() == plan.dimensions.iter().map(|a| a.tasks.len()).sum::<usize>(),
-            "unexpected item count");
+        ensure!(
+            by_id.len() == plan.dimensions.iter().map(|a| a.tasks.len()).sum::<usize>(),
+            "unexpected item count"
+        );
         index.push(by_id);
     }
     let mut candidates = Vec::new();
@@ -191,8 +257,13 @@ fn archive(plan: &Plan, reports: Vec<RecursiveSiReport>) -> Result<Archive> {
             for t in &axis.tasks {
                 let b = index[0].get(&t.item_id).context("missing baseline")?;
                 let c = outcomes.get(&t.item_id).context("missing candidate")?;
-                ensure!(b.track == t.track && c.track == t.track && b.split == t.split && c.split == t.split,
-                    "item protocol mismatch");
+                ensure!(
+                    b.track == t.track
+                        && c.track == t.track
+                        && b.split == t.split
+                        && c.split == t.split,
+                    "item protocol mismatch"
+                );
                 items.push((*b, *c));
             }
             let s = measure(axis, Split::Select, &items)?;
@@ -202,38 +273,108 @@ fn archive(plan: &Plan, reports: Vec<RecursiveSiReport>) -> Result<Archive> {
             selection.insert(axis.name.clone(), s);
             held_out.insert(axis.name.clone(), measure(axis, Split::Report, &items)?);
         }
-        candidates.push(Candidate { name: engine.name.clone(), selection, held_out, protected_regressions });
+        candidates.push(Candidate {
+            name: engine.name.clone(),
+            selection,
+            held_out,
+            protected_regressions,
+        });
     }
-    let eligible = || candidates.iter().filter(|c| c.protected_regressions.is_empty()
-        && c.selection.values().all(|s| s.dropped == 0));
-    let frontier = eligible().filter(|c| {
-        let scores = || c.selection.iter().map(|(name, s)| (name, s.candidate.passes));
-        scores().any(|(name, score)| score > c.selection[name].baseline.passes)
-            && !eligible().any(|other| {
-                scores().all(|(name, score)| other.selection[name].candidate.passes >= score)
-                    && scores().any(|(name, score)| other.selection[name].candidate.passes > score)
-            })
-    }).map(|c| c.name.clone()).collect();
-    Ok(Archive { run_id: plan.run_id.clone(), qualification_status: "unverified_exploratory",
-        trainable: false, publishable: false, frontier, candidates, reports })
+    let eligible = || {
+        candidates.iter().filter(|c| {
+            c.protected_regressions.is_empty() && c.selection.values().all(|s| s.dropped == 0)
+        })
+    };
+    let frontier = eligible()
+        .filter(|c| {
+            let scores = || {
+                c.selection
+                    .iter()
+                    .map(|(name, s)| (name, s.candidate.passes))
+            };
+            scores().any(|(name, score)| score > c.selection[name].baseline.passes)
+                && !eligible().any(|other| {
+                    scores().all(|(name, score)| other.selection[name].candidate.passes >= score)
+                        && scores()
+                            .any(|(name, score)| other.selection[name].candidate.passes > score)
+                })
+        })
+        .map(|c| c.name.clone())
+        .collect();
+    Ok(Archive {
+        run_id: plan.run_id.clone(),
+        plan_sha256: crate::wsp::math::sha256_hex_bytes(&serde_json::to_vec(plan)?),
+        qualification_status: "unverified_exploratory",
+        trainable: false,
+        publishable: false,
+        frontier,
+        candidates,
+        reports,
+    })
+}
+
+fn output(out: &Path) -> Result<tempfile::NamedTempFile> {
+    ensure!(!out.try_exists()?, "archive already exists");
+    Ok(tempfile::NamedTempFile::new_in(
+        out.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?)
 }
 
 /// Run one sealed panel per pinned checkpoint under identical resource limits.
-pub async fn run(plan: Plan, token: Option<String>, out: &Path) -> Result<()> {
+pub async fn run(
+    plan: Plan,
+    token: Option<String>,
+    out: &Path,
+    radar: Option<&Path>,
+) -> Result<()> {
     plan.validate()?;
-    ensure!(!out.try_exists()?, "archive already exists");
-    let mut file = tempfile::NamedTempFile::new_in(out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
-    let tasks: Vec<_> = plan.dimensions.iter().flat_map(|a| a.tasks.iter().cloned()).collect();
+    ensure!(
+        radar != Some(out),
+        "archive and radar require separate paths"
+    );
+    let mut file = output(out)?;
+    let svg = radar.map(output).transpose()?;
+    let tasks: Vec<_> = plan
+        .dimensions
+        .iter()
+        .flat_map(|a| a.tasks.iter().cloned())
+        .map(|mut task| {
+            task.sealed = true;
+            task
+        })
+        .collect();
     let harness = harness_sha256()?;
-    let mut reports = Vec::new();
+    let mut executors: Vec<EngineExecutor> = Vec::new();
     for e in plan.engines() {
-        let executor = EngineExecutor::connect(&e.engine_url, &e.checkpoint_sha256, None, token.clone()).await?;
-        let mut cfg = RsiRunConfig::full_matrix(format!("{}.{}", plan.run_id, e.name),
-            executor.engine().model_id.clone(), &executor.engine().base_model_sha256, &harness);
+        let executor =
+            EngineExecutor::connect(&e.engine_url, &e.checkpoint_sha256, None, token.clone())
+                .await?;
+        if let Some(base) = executors.first() {
+            ensure!(
+                base.engine().build == executor.engine().build
+                    && base.engine().tokenizer_sha256 == executor.engine().tokenizer_sha256,
+                "engine build or tokenizer mismatch"
+            );
+        }
+        executors.push(executor);
+    }
+    let mut reports = Vec::new();
+    for (e, executor) in plan.engines().zip(executors) {
+        let mut cfg = RsiRunConfig::full_matrix(
+            format!("{}.{}", plan.run_id, e.name),
+            executor.engine().model_id.clone(),
+            &executor.engine().base_model_sha256,
+            &harness,
+        );
         cfg.arms = vec![AblationArm::FrozenBaseline];
         cfg.max_steps = Some(plan.max_steps);
-        cfg.caps = RunCaps { max_tokens: Some(plan.max_tokens), max_wall_secs: Some(plan.max_wall_secs),
-            max_cost_usd: None };
+        cfg.caps = RunCaps {
+            max_tokens: Some(plan.max_tokens),
+            max_wall_secs: Some(plan.max_wall_secs),
+            max_cost_usd: None,
+        };
         let report = tokio::task::block_in_place(|| run_recursive_si(&cfg, &tasks, &executor))?;
         executor.finish().await?;
         reports.push(report);
@@ -242,6 +383,10 @@ pub async fn run(plan: Plan, token: Option<String>, out: &Path) -> Result<()> {
     serde_json::to_writer_pretty(&mut file, &result)?;
     file.flush()?;
     file.persist_noclobber(out)?;
+    if let (Some(mut svg), Some(path)) = (svg, radar) {
+        radar::write(&result, &mut svg)?;
+        svg.persist_noclobber(path)?;
+    }
     Ok(())
 }
 

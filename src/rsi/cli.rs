@@ -33,6 +33,9 @@ pub enum RsiSubcommand {
         /// Write a new private JSON archive. Existing files are never replaced.
         #[arg(long)]
         out: PathBuf,
+        /// Also write a private SVG of the held-out scores and targets.
+        #[arg(long)]
+        radar: Option<PathBuf>,
         #[arg(long, env = "HANZO_ENGINE_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
@@ -145,10 +148,10 @@ pub async fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
 
 pub async fn run(cli: RsiCli) -> Result<()> {
     match cli.command {
-        RsiSubcommand::Orchestrate { plan, out, token } => {
+        RsiSubcommand::Orchestrate { plan, out, radar, token } => {
             let input = std::fs::read(&plan).with_context(|| format!("reading {}", plan.display()))?;
             let plan = serde_json::from_slice(&input)?;
-            super::orchestrator::run(plan, token, &out).await
+            super::orchestrator::run(plan, token, &out, radar.as_deref()).await
         }
         RsiSubcommand::Matrix { json: as_json } => {
             let schema = matrix_schema();

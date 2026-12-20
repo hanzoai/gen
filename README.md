@@ -118,11 +118,13 @@ hanzo --gemini "summarize this repository"
 
 ## Compare checkpoints
 
-Run `gen rsi orchestrate --plan plan.json --out archive.json` inside a managed
+Run `gen rsi orchestrate --plan plan.json --out archive.json --radar scores.svg` inside a managed
 experiment. Each engine must serve its own pinned checkpoint on a direct engine
 URL. The command uses the same native harness, sandbox and per-checkpoint limits
 for every engine. It runs the existing frozen arm on each checkpoint, including
 previously edited or trained weights. It does not modify weights.
+The optional SVG plots paired held-out percentages in groups of up to eight
+axes. The table identifies each axis and its sample count. Small panels use bars.
 
 The JSON plan contains a `run_id`, a `baseline`, a nonempty `candidates` array,
 and positive integer `max_steps`, `max_tokens` and `max_wall_secs` limits.
