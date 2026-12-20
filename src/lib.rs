@@ -51,6 +51,7 @@ pub mod instructions;
 mod kit;
 pub mod learning;
 pub mod ledger;
+pub mod local;
 pub mod mcp;
 pub mod native;
 mod native_repl;

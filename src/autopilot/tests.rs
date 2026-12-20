@@ -1,10 +1,8 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use anyhow::Result;
-use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use serde_json::json;
 
 use crate::wsp::guard::{AtomicRollbackStore, DeltaPatch, DeltaPatchPolicy, TensorDelta};
 use crate::wsp::math::{sha256_hex_bytes, Matrix};
@@ -205,7 +203,6 @@ impl ReservedGateOracle for StaticReservedOracle {
             },
             p_value: 0.012,
             reason: format!("opaque P_reserved verdict {:?}", self.decision),
-            evidence_refs: Vec::new(),
         })
     }
 }
@@ -236,8 +233,8 @@ fn make_cfg(run_id: &str) -> AutopilotConfig {
     }
 }
 
-#[tokio::test]
-async fn autopilot_six_step_submit_watermark_and_negative_control_rollback() {
+#[test]
+fn autopilot_six_step_submit_watermark_and_negative_control_rollback() {
     let mut store = make_base_store();
     let mut cache = EvalCache::new();
     let dev_items: Vec<DevItem> = (0..6)
@@ -265,9 +262,7 @@ async fn autopilot_six_step_submit_watermark_and_negative_control_rollback() {
         &SlotEvaluator,
         &proposer,
         &oracle,
-        None,
     )
-    .await
     .unwrap();
 
     assert_eq!(rep.protocol, AUTOPILOT_PROTOCOL_VERSION);
@@ -282,62 +277,8 @@ async fn autopilot_six_step_submit_watermark_and_negative_control_rollback() {
     assert!(rep.cache_hits > 0);
 }
 
-#[tokio::test]
-async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http() {
-    // Spin up a real local TCP mock server implementing the 3 control-plane endpoints.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let seen_paths: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_clone = seen_paths.clone();
-
-    let server = tokio::spawn(async move {
-        for _ in 0..3 {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 65536];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
-            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
-            let parsed: Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
-            seen_clone.lock().unwrap().push((path.clone(), parsed));
-
-            let resp_body = match path.as_str() {
-                "/v1/research/expected-runs" => {
-                    json!({"run_id": "run-withdraw-1", "accepted": true, "server_ref": "er-1"})
-                }
-                "/v1/workflow/namespaces/gpu-jobs/activities" => {
-                    json!({"activity_id": "act-1", "queued": true, "when_idle_only": true})
-                }
-                "/v1/research/artifacts" => {
-                    json!({"artifact_id": "art-1", "uri": "hanzo://artifacts/art-1"})
-                }
-                _ => json!({"ok": true}),
-            };
-            let body_bytes = serde_json::to_vec(&resp_body).unwrap();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body_bytes.len()
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-            sock.write_all(&body_bytes).await.unwrap();
-        }
-    });
-
-    let client = ResearchPlaneClient::new(format!("http://{addr}"), Some("test-tok".into())).unwrap();
-
-    // Verify fail-closed refusal when when_idle_only=false.
-    let bad_dispatch = client
-        .dispatch_gpu_activity(GpuActivityDispatch {
-            run_id: "r".into(),
-            activity_type: "t".into(),
-            priority: "high".into(),
-            when_idle_only: false,
-            payload: json!({}),
-        })
-        .await;
-    assert!(bad_dispatch.is_err());
-
+#[test]
+fn autopilot_withdraw_rolls_back_to_baseline_and_labels_the_report_local() {
     let mut store = make_base_store();
     let baseline_sha = store.active_sha256();
     let mut cache = EvalCache::new();
@@ -361,26 +302,29 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
         &SlotEvaluator,
         &proposer,
         &oracle,
-        Some(&client),
     )
-    .await
     .unwrap();
-
-    server.await.unwrap();
 
     assert_eq!(rep.reserved_gate.decision, GateDecision::Withdraw);
     assert_eq!(rep.final_sha256, baseline_sha, "WITHDRAW must roll back to baseline");
-    assert_eq!(rep.evidence_refs.len(), 1);
-    assert_eq!(rep.evidence_refs[0].artifact_id, "art-1");
+    assert_eq!(rep.label, crate::local::UNVERIFIED);
+    let json = serde_json::to_value(&rep).unwrap();
+    assert_eq!(json["label"], "local, unverified");
+    assert!(json.get("evidence_refs").is_none(), "nothing is uploaded, so there is nothing to cite");
+    assert!(json["reserved_gate"].get("evidence_refs").is_none());
+}
 
-    let calls = seen_paths.lock().unwrap();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[0].0, "/v1/research/expected-runs");
-    assert_eq!(calls[1].0, "/v1/workflow/namespaces/gpu-jobs/activities");
-    assert_eq!(calls[1].1["when_idle_only"], json!(true));
-    assert_eq!(calls[2].0, "/v1/research/artifacts");
-    assert_eq!(calls[2].1["encoding"], json!("base64"));
-    assert_eq!(calls[2].1["immutable"], json!(true));
+#[test]
+fn the_autopilot_schema_names_no_cloud_door_and_says_where_a_result_comes_from() {
+    let schema = crate::autopilot::cli::autopilot_protocol_schema();
+    let text = schema.to_string();
+    for door in ["/v1/research", "expected-runs", "/v1/workflow", "artifacts"] {
+        assert!(!text.contains(door), "schema still names {door}");
+    }
+    assert!(schema.get("control_plane_endpoints").is_none());
+    assert_eq!(schema["filing"], "none");
+    assert_eq!(schema["result_label"], "local, unverified");
+    assert_eq!(schema["result"], "hanzo eval run (POST /v1/eval/runs)");
 }
 
 /// Counts how often each item is scored, so a test can see what the loop looked at.
@@ -396,8 +340,8 @@ impl DevEvaluator for Counting {
     }
 }
 
-#[tokio::test]
-async fn heldout_items_are_scored_twice_and_never_selected_on() {
+#[test]
+fn heldout_items_are_scored_twice_and_never_selected_on() {
     let mut store = make_base_store();
     let mut cache = EvalCache::new();
     let dev_items: Vec<DevItem> = (0..4).map(|i| DevItem::new(format!("dev-{i}"), format!("dev-family-{i}"), format!("prompt {i}"))).collect();
@@ -415,9 +359,7 @@ async fn heldout_items_are_scored_twice_and_never_selected_on() {
         &evaluator,
         &SlotProposer { sabotage_item: None },
         &oracle,
-        None,
     )
-    .await
     .unwrap();
 
     assert_eq!(rep.accepted_edits, 4);
@@ -431,8 +373,8 @@ async fn heldout_items_are_scored_twice_and_never_selected_on() {
     assert_eq!(rep.final_heldout_score, rep.baseline_heldout_score, "and says nothing about held-out items it did not generalise to");
 }
 
-#[tokio::test]
-async fn overlapping_or_empty_heldout_is_refused_before_anything_runs() {
+#[test]
+fn overlapping_or_empty_heldout_is_refused_before_anything_runs() {
     let dev_items = vec![DevItem::new("dev-0", "dev-0", "prompt 0"), DevItem::new("dev-1", "dev-1", "prompt 1")];
     let controls = vec![DevItem::new("ctrl-0", "ctrl-0", "control prompt 0")];
     let oracle = StaticReservedOracle { decision: GateDecision::Submit };
@@ -457,44 +399,37 @@ async fn overlapping_or_empty_heldout_is_refused_before_anything_runs() {
             &SlotEvaluator,
             &SlotProposer { sabotage_item: None },
             &oracle,
-            None,
         )
-        .await
         .unwrap_err();
         assert!(err.to_string().contains(needle), "{err} should contain {needle}");
         assert_eq!(store.active_sha256(), before);
     }
 }
 
-#[tokio::test]
-async fn a_prompt_digest_that_is_not_the_prompts_is_refused_and_a_renumbered_twin_is_a_twin() {
+#[test]
+fn a_prompt_digest_that_is_not_the_prompts_is_refused_and_a_renumbered_twin_is_a_twin() {
     let dev = vec![DevItem::new("dev-0", "fam-a", "Compute the sum of 12 and 7 and report it")];
     let oracle = StaticReservedOracle { decision: GateDecision::Submit };
     let refused = |heldout: Vec<DevItem>| {
-        let (dev, oracle) = (dev.clone(), &oracle);
-        async move {
-            run_surgical_autopilot(
-                &make_cfg("run-twin-1"),
-                &mut make_base_store(),
-                &mut EvalCache::new(),
-                &dev,
-                &[],
-                &heldout,
-                &SlotEvaluator,
-                &SlotProposer { sabotage_item: None },
-                oracle,
-                None,
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-        }
+        run_surgical_autopilot(
+            &make_cfg("run-twin-1"),
+            &mut make_base_store(),
+            &mut EvalCache::new(),
+            &dev,
+            &[],
+            &heldout,
+            &SlotEvaluator,
+            &SlotProposer { sabotage_item: None },
+            &oracle,
+        )
+        .unwrap_err()
+        .to_string()
     };
     // The file says another digest than the prompt's: refused, whatever it says.
     let mut forged = DevItem::new("held-0", "fam-b", "A different held-out question about tides");
     forged.prompt_digest = "f".repeat(64);
-    assert!(refused(vec![forged]).await.contains("prompt_digest"));
+    assert!(refused(vec![forged]).contains("prompt_digest"));
     // Honest digests, the same template with other numbers and other spacing: the same prompt.
     let twin = DevItem::new("held-1", "fam-b", "compute the SUM of 31 and 9   and report it");
-    assert!(refused(vec![twin]).await.contains("repeats a select-side prompt"));
+    assert!(refused(vec![twin]).contains("repeats a select-side prompt"));
 }

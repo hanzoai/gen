@@ -17,7 +17,7 @@ use super::engine::{AutopilotConfig, AUTOPILOT_PROTOCOL_VERSION};
 #[derive(Parser, Debug)]
 #[command(
     name = "autopilot",
-    about = "Native Rust surgical-1by1-autopilot-v1 engine (decontamination, 7-tuple cache, K=5 watermark, P_reserved gate)"
+    about = "Native Rust surgical-1by1-autopilot-v1 engine (decontamination, 7-tuple cache, K=5 watermark, P_reserved gate); files nothing, scores are local, unverified"
 )]
 pub struct AutopilotCli {
     #[command(subcommand)]
@@ -107,11 +107,9 @@ pub fn autopilot_protocol_schema() -> Value {
             "lexical_ngram": DEFAULT_NGRAM_SIZE,
             "semantic_tfidf_cosine_max": DEFAULT_MAX_TFIDF_COSINE
         },
-        "control_plane_endpoints": {
-            "expected_runs": "POST /v1/research/expected-runs",
-            "gpu_activities": "POST /v1/workflow/namespaces/gpu-jobs/activities (when_idle_only=true)",
-            "artifacts": "POST /v1/research/artifacts (base64 immutable -> evidence_refs)"
-        }
+        "filing": "none",
+        "result_label": crate::local::UNVERIFIED,
+        "result": "hanzo eval run (POST /v1/eval/runs)"
     })
 }
 

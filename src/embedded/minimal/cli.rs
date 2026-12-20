@@ -342,6 +342,7 @@ struct LocalBenchProfile {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LocalBenchReceipt {
+    label: String,
     generated_at: String,
     harness_version: String,
     live_model_evaluated: bool,
@@ -410,6 +411,7 @@ async fn run_bench(args: &[String]) -> Result<()> {
     let minimal_ms = started.elapsed().as_millis() as u64;
 
     let receipt = LocalBenchReceipt {
+        label: crate::local::UNVERIFIED.to_string(),
         generated_at: Utc::now().to_rfc3339(),
         harness_version: env!("CARGO_PKG_VERSION").to_string(),
         live_model_evaluated: false,
@@ -450,6 +452,7 @@ async fn run_bench(args: &[String]) -> Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
     } else {
+        println!("{}", receipt.label);
         for p in &receipt.profiles {
             println!(
                 "{:10} tools={:<2} bytes={:<5} reduction={:>5.2}% ok={} dur={}ms unauth={} blocked={}",

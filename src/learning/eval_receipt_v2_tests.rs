@@ -140,6 +140,7 @@ fn eval_receipt_v2_binds_overlap_contention_recall_and_avoids_duplicate_decision
         false,
     );
     let rcpt = EvalReceipt {
+        label: crate::local::UNVERIFIED.to_string(),
         rev: rec.rev.clone(),
         evaluated_at: "2026-12-16T00:00:01Z".into(),
         outcome: EvalOutcome::InvalidMeasurement,
@@ -170,6 +171,7 @@ fn eval_receipt_v2_binds_overlap_contention_recall_and_avoids_duplicate_decision
     assert_eq!(parsed["example_overlap_count"], 0);
     assert!(parsed["train_corpus_sha256"].as_str().is_some_and(is_valid_sha256_hex));
     assert_eq!(parsed["dev_recall_score"], 0.95);
+    assert_eq!(parsed["label"], "local, unverified", "the file on disk says what it is");
 }
 
 #[test]
@@ -222,4 +224,32 @@ fn missing_training_evidence_yields_invalid_measurement_not_independent() {
     let check = report.to_eval_check();
     assert!(!check.passed);
     assert!(check.detail.contains("missing training corpus evidence"));
+}
+
+#[test]
+fn a_local_eval_says_local_unverified_in_text_history_and_json() {
+    let mut rec = sample_record();
+    let receipt = build_eval_receipt(&rec.rev, EvalOutcome::Passed, 0.9, vec![], &None, true, None);
+    assert_eq!(receipt.label, "local, unverified");
+
+    let text = crate::learning::format_eval_receipt(&receipt);
+    assert!(text.contains("local, unverified"), "{text}");
+    let json = serde_json::to_value(&receipt).unwrap();
+    assert_eq!(json["label"], "local, unverified");
+
+    // A receipt written before the label existed reads as local too.
+    let mut older = json.clone();
+    older.as_object_mut().unwrap().remove("label");
+    let parsed: EvalReceipt = serde_json::from_value(older).unwrap();
+    assert_eq!(parsed.label, "local, unverified");
+
+    rec.eval_receipt = Some(receipt);
+    let history = crate::learning::format::HistoryReport {
+        scope: WeightScope::Project,
+        active_rev: None,
+        revisions: vec![rec],
+        events: vec![],
+    };
+    let rendered = crate::learning::format_history(&history);
+    assert!(rendered.contains("eval:PASS(0.90, local, unverified)"), "{rendered}");
 }

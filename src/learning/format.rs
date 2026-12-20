@@ -195,6 +195,9 @@ pub struct EvalCheck {
 /// Cryptographically hashed evaluation receipt gating promotion when `require_eval = true`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalReceipt {
+    /// Always [`crate::local::UNVERIFIED`]: this machine scored it and nothing was filed.
+    #[serde(default = "local_label")]
+    pub label: String,
     pub rev: String,
     pub evaluated_at: String,
     pub outcome: EvalOutcome,
@@ -208,6 +211,10 @@ pub struct EvalReceipt {
     pub checks: Vec<EvalCheck>,
     pub summary: String,
     pub receipt_sha256: String,
+}
+
+fn local_label() -> String {
+    crate::local::UNVERIFIED.to_string()
 }
 
 /// Alias matching `revision.toml` metadata terminology.

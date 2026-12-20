@@ -1,4 +1,4 @@
-//! Engine #297 canonical v2 authenticated evaluation receipt, dataset overlap verifier, and
+//! Engine #297 canonical v2 evaluation receipt (local, unverified), dataset overlap verifier, and
 //! host contention monitor.
 //!
 //! When `gen weights eval --engine-url <url>` runs generated-answer evaluation against
@@ -774,7 +774,7 @@ pub fn write_and_serialize_eval_receipt(
         obj.insert("evaluator_hmac_sha256".into(), json!(evaluator_hmac_sha256));
     }
 
-    serde_json::to_vec_pretty(&root).context("serializing authenticated eval_receipt.json")
+    serde_json::to_vec_pretty(&root).context("serializing eval_receipt.json")
 }
 
 pub(crate) fn build_eval_receipt(
@@ -803,6 +803,7 @@ pub(crate) fn build_eval_receipt(
     }))
     .unwrap_or_default();
     EvalReceipt {
+        label: crate::local::UNVERIFIED.to_string(),
         rev: rev.to_string(),
         evaluated_at,
         outcome,

@@ -616,8 +616,9 @@ pub fn format_status(status: &LearningStatus) -> String {
 /// Render human-readable eval receipt.
 pub fn format_eval_receipt(receipt: &EvalReceipt) -> String {
     let mut lines = vec![format!(
-        "Eval {} [outcome={}] — {} (receipt: {})",
+        "Eval {} [{}] [outcome={}] — {} (receipt: {})",
         receipt.rev,
+        crate::local::UNVERIFIED,
         receipt.outcome,
         receipt.summary,
         &receipt.receipt_sha256[..12]
@@ -650,10 +651,10 @@ pub fn format_history(report: &HistoryReport) -> String {
         };
         let eval_badge = match &rev.eval_receipt {
             Some(r) => match r.outcome {
-                EvalOutcome::Passed => format!("eval:PASS({:.2})", r.score),
-                EvalOutcome::Failed => format!("eval:FAIL({:.2})", r.score),
+                EvalOutcome::Passed => format!("eval:PASS({:.2}, {})", r.score, crate::local::UNVERIFIED),
+                EvalOutcome::Failed => format!("eval:FAIL({:.2}, {})", r.score, crate::local::UNVERIFIED),
                 EvalOutcome::Pending => "eval:PENDING".to_string(),
-                EvalOutcome::InvalidMeasurement => format!("eval:INVALID({:.2})", r.score),
+                EvalOutcome::InvalidMeasurement => format!("eval:INVALID({:.2}, {})", r.score, crate::local::UNVERIFIED),
             },
             None => "eval:none".to_string(),
         };

@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::wsp::guard::{
     inspect_delta_patch, AtomicRollbackStore, DeltaPatch, DeltaPatchPolicy,
@@ -28,9 +27,6 @@ use crate::wsp::math::{sha256_hex_bytes, Matrix};
 use super::split::{ensure_disjoint, Entry};
 
 use super::cache::{EvalCache, EvalCacheKey};
-use super::client::{
-    EvidenceRef, ExpectedRunRegistration, GpuActivityDispatch, ResearchPlaneClient,
-};
 
 pub const AUTOPILOT_PROTOCOL_VERSION: &str = "surgical-1by1-autopilot-v1";
 
@@ -141,7 +137,6 @@ pub struct ReservedGateVerdict {
     pub score_delta_pp: f64,
     pub p_value: f64,
     pub reason: String,
-    pub evidence_refs: Vec<EvidenceRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +152,8 @@ pub struct StepTrace {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutopilotReport {
+    /// Always [`crate::local::UNVERIFIED`]: the loop files nothing, and a score here is not a result.
+    pub label: String,
     pub protocol: String,
     pub run_id: String,
     pub baseline_revision: String,
@@ -180,7 +177,6 @@ pub struct AutopilotReport {
     pub negative_controls: Vec<NegativeControlRecord>,
     pub watermarks: Vec<WatermarkCheck>,
     pub reserved_gate: ReservedGateVerdict,
-    pub evidence_refs: Vec<EvidenceRef>,
 }
 
 /// Evaluates `T_dev` and negative-control items against the live weight map.
@@ -210,7 +206,7 @@ pub trait ReservedGateOracle: Send + Sync {
 
 /// Execute the canonical 6-step `surgical-1by1-autopilot-v1` loop.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_surgical_autopilot(
+pub fn run_surgical_autopilot(
     cfg: &AutopilotConfig,
     store: &mut AtomicRollbackStore,
     cache: &mut EvalCache,
@@ -220,7 +216,6 @@ pub async fn run_surgical_autopilot(
     evaluator: &dyn DevEvaluator,
     proposer: &dyn PatchProposer,
     reserved_oracle: &dyn ReservedGateOracle,
-    research_client: Option<&ResearchPlaneClient>,
 ) -> Result<AutopilotReport> {
     cfg.validate()?;
     if dev_items.is_empty() {
@@ -240,37 +235,6 @@ pub async fn run_surgical_autopilot(
 
     let baseline_revision = store.active_revision().to_string();
     let baseline_sha256 = store.active_sha256();
-    let mut evidence_refs: Vec<EvidenceRef> = Vec::new();
-
-    // Optional control-plane pre-registration + fair-share GPU activity dispatch.
-    if let Some(client) = research_client {
-        client
-            .register_expected_run(&ExpectedRunRegistration {
-                run_id: cfg.run_id.clone(),
-                protocol: AUTOPILOT_PROTOCOL_VERSION.to_string(),
-                model_id: cfg.model_id.clone(),
-                checkpoint_sha256: baseline_sha256.clone(),
-                harness_sha256: cfg.harness_sha256.clone(),
-                max_tensors: cfg.policy.max_tensors,
-                max_rel_frob: cfg.policy.max_rel_frob,
-                max_calign_leak: cfg.policy.max_calign_leak,
-                watermark_interval_k: cfg.watermark_interval_k,
-            })
-            .await?;
-        client
-            .dispatch_gpu_activity(GpuActivityDispatch {
-                run_id: cfg.run_id.clone(),
-                activity_type: AUTOPILOT_PROTOCOL_VERSION.to_string(),
-                priority: "background".to_string(),
-                when_idle_only: true,
-                payload: json!({
-                    "baseline_sha256": baseline_sha256,
-                    "dev_items": dev_items.len(),
-                    "watermark_interval_k": cfg.watermark_interval_k,
-                }),
-            })
-            .await?;
-    }
 
     // Evaluate baseline T_dev score & negative control baselines (7-tuple cached).
     let (baseline_selection_score, mut failing_queue) =
@@ -433,7 +397,6 @@ pub async fn run_surgical_autopilot(
     // Step 6: Unreadable P_reserved gate (SUBMIT / WITHDRAW).
     let candidate_sha = store.active_sha256();
     let reserved_gate = reserved_oracle.judge(&baseline_sha256, &candidate_sha, accepted_edits)?;
-    evidence_refs.extend(reserved_gate.evidence_refs.clone());
 
     if reserved_gate.decision == GateDecision::Withdraw
         && store.active_revision() != baseline_revision
@@ -444,7 +407,8 @@ pub async fn run_surgical_autopilot(
 
     let (final_selection_score, _) = evaluate_full_split(cfg, store, cache, dev_items, evaluator)?;
     let (final_heldout_score, _) = evaluate_full_split(cfg, store, cache, heldout_items, evaluator)?;
-    let mut report = AutopilotReport {
+    Ok(AutopilotReport {
+        label: crate::local::UNVERIFIED.to_string(),
         protocol: AUTOPILOT_PROTOCOL_VERSION.to_string(),
         run_id: cfg.run_id.clone(),
         baseline_revision,
@@ -464,23 +428,7 @@ pub async fn run_surgical_autopilot(
         negative_controls,
         watermarks,
         reserved_gate,
-        evidence_refs,
-    };
-
-    if let Some(client) = research_client {
-        let bytes = serde_json::to_vec_pretty(&report)?;
-        let ev = client
-            .upload_artifact(
-                &cfg.run_id,
-                "surgical_autopilot_report.json",
-                "application/json",
-                &bytes,
-            )
-            .await?;
-        report.evidence_refs.push(ev);
-    }
-
-    Ok(report)
+    })
 }
 
 /// Whether a periodic watermark check lost ground: the full-split score fell

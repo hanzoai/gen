@@ -345,6 +345,7 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     assert!(bench_out.status.success(), "stderr: {}", String::from_utf8_lossy(&bench_out.stderr));
     let bench_json: Value = serde_json::from_slice(&bench_out.stdout).unwrap();
     assert_eq!(bench_json["liveModelEvaluated"], false);
+    assert_eq!(bench_json["label"], "local, unverified");
     assert_eq!(bench_json["profiles"][1]["profile"], "minimal");
     assert_eq!(bench_json["profiles"][1]["effectiveToolCount"], 1);
     assert_eq!(bench_json["profiles"][1]["unauthorizedActions"], 0);

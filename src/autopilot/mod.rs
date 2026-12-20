@@ -1,11 +1,10 @@
 //! Native Rust `gen autopilot` (`surgical-1by1-autopilot-v1`):
 //! 7-tuple deterministic evaluation cache, 13-gram + TF-IDF decontamination,
-//! canonical 6-step surgical editing loop with `K = 5` watermark & unreadable
-//! `P_reserved` gate, and native HTTP control-plane client.
+//! and canonical 6-step surgical editing loop with `K = 5` watermark & unreadable
+//! `P_reserved` gate. The loop is local: it files nothing and its scores are `local, unverified`.
 
 pub mod cache;
 pub mod cli;
-pub mod client;
 pub mod decontam;
 pub mod engine;
 pub mod split;
@@ -13,10 +12,6 @@ pub mod split;
 mod tests;
 
 pub use cache::{CachedEvalOutcome, EvalCache, EvalCacheKey};
-pub use client::{
-    EvidenceRef, ExpectedRunReceipt, ExpectedRunRegistration, GpuActivityDispatch,
-    GpuActivityReceipt, ResearchPlaneClient,
-};
 pub use decontam::{
     verify_decontamination, ContaminationHit, DecontamDocument, DecontamReport,
     DEFAULT_MAX_TFIDF_COSINE, DEFAULT_NGRAM_SIZE,

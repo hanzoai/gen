@@ -102,7 +102,9 @@ fn gen_weights_cli_status_secret_rejection_pending_and_agent_isolation() {
         .output()
         .unwrap();
     assert!(!e1.status.success(), "eval on pending revision must not pass");
-    assert!(String::from_utf8_lossy(&e1.stderr).contains("outcome=pending"));
+    let e1_err = String::from_utf8_lossy(&e1.stderr);
+    assert!(e1_err.contains("outcome=pending"));
+    assert!(e1_err.contains("local, unverified"), "a local score says so: {e1_err}");
 
     let p1 = Command::new(gen_bin())
         .args(["weights", "promote", "--rev", &rev1, "--force"])

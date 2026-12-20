@@ -239,7 +239,9 @@ What the contract fixes, and the code enforces:
 - **A score is made by the cloud, never by a client.** Gen has no grader, no statistics, no
   receipt and no verb that posts a value, score, correct or confidence to a research, benchmark
   or eval door; `hanzo eval run` names a benchmark and a model and reads the answer back.
-  `hanzo wsp` and `hanzo autopilot` stay for weight-space work.
+  `hanzo wsp` and `hanzo autopilot` stay for weight-space work; they file nothing (autopilot has
+  no cloud client), and every score they or `hanzo weights eval` and `hanzo eval bench` print or
+  write carries `local::UNVERIFIED` (`local, unverified`). A result comes from `hanzo eval run`.
 
 ## Work
 

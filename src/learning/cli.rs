@@ -120,7 +120,7 @@ pub enum WeightsSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Evaluate a compiled revision via structural checks & Engine generated-answer probes
+    /// Evaluate a compiled revision on this machine via structural checks & Engine generated-answer probes (local, unverified; files nothing: a result comes from `hanzo eval run`)
     Eval {
         /// Revision ID to evaluate (defaults to latest revision)
         #[arg(long)]
