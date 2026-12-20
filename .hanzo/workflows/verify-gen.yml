@@ -1,0 +1,42 @@
+name: Gen release verification
+on:
+  push:
+    branches: [ci/gen-0.3.2-factory]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: [linux-amd64]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: build
+        run: |
+          set -euo pipefail
+          command -v cargo >/dev/null 2>&1 || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --locked
+          ./target/debug/gen --version
+          ./target/debug/gen --help >/dev/null
+      - name: test
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export PATH="$CARGO_HOME/bin:$PATH" RUSTC_WRAPPER=
+          unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
+          ro=$(mktemp -d); tmp=$(mktemp -d)
+          trap 'chmod u+w "$ro"; rm -rf "$ro" "$tmp"' EXIT
+          chmod 0555 "$ro"
+          HOME="$ro" cargo test --locked
+          env -u HOME cargo test --locked
+          HOME="$tmp" cargo test --locked
+          left=$(find "$tmp" -mindepth 1 | head -20)
+          [ -z "$left" ] || { echo "::error::the test suite wrote into HOME:"; echo "$left"; exit 1; }
+      - name: clippy
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo clippy --locked --all-targets -- -D warnings
