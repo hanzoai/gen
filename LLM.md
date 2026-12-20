@@ -227,16 +227,19 @@ What the contract fixes, and the code enforces:
   `infra_error`, never a failed item. A sample taken while the host was contended is
   `invalidated`. The task runner (`run_task_on_engine_with_instructions`) is the RSI
   executor's: no command of `hanzo eval` scores, files a run or writes a receipt.
-- **A score is made by the cloud.** `hanzo eval run <benchmark> --model <m> [--arm
-  <model>[@provider]]... [--n N] [--candidate sha256:..] [--hypothesis sha256:..]` is
-  `POST /v1/eval/runs` and, with `--wait` (the default on a terminal), `GET /v1/eval/runs/{id}`
-  until `complete`, `partial` or `failed`; `hanzo eval show <id>` is the GET (`eval/remote.rs`).
-  The body holds exactly the fields set; no flag takes a score, item, gold, answer or time, and
-  a test fails if one is accepted. The call is signed in as the caller (`resolve_cloud_auth`:
-  `HANZO_API_KEY` or `HANZO_TOKEN`, else the IAM account token) and goes only to an https
-  origin or to this host, and is refused under sovereign, air-gapped or local-only placement, and the table prints what the server sent: an absent field reads `-`,
-  never 0, and a reply's control characters are not printed. An arm's `served` is `{kind,
-  digest, identity?}`; render what is present.
+- **A score is made by the cloud.** `hanzo eval run <benchmark> --model <m> [--arm <model>]...
+  [--n N] [--candidate sha256:..] [--hypothesis sha256:..]` is `POST /v1/eval/runs` (202
+  `{eval, status, ...}`) and, with `--wait` (the default on a terminal), `GET /v1/eval/runs/{id}`
+  until `done`, `partial` or `failed`; `hanzo eval show <id>` is the GET (`eval/remote.rs`). An
+  arm is a catalog model name: the cloud's route table picks who serves it. The body holds
+  exactly the fields set; no flag takes a score, item, gold, answer or time, and a test fails if
+  one is accepted. The call is signed in as the caller (`resolve_cloud_auth`: `HANZO_API_KEY` or
+  `HANZO_TOKEN`, else the IAM account token), goes only to an https origin or to this host, and
+  is refused under sovereign, air-gapped or local-only placement. The table prints what the
+  server sent: an absent field reads `-`, never 0; an arm's `served` is the first twelve digits
+  of the digest it sent; a reply's control characters are not printed. A 401, 404 or 501 prints
+  the server's `reason` and nothing else, and ends the wait (501 is no registry, not a flaky
+  server).
 - **Served identity.** Identity is a fact the response states, not a mode of the run. A
   chat-completion response carries a top-level `served_identity`: `{"engine":{
   "checkpoint_sha256", "adapter_sha256"?, "binary_sha256"?}}` or `{"provider":{"provider",

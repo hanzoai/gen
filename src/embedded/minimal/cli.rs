@@ -58,7 +58,7 @@ const HELP: &str = "\
 hanzo eval — scored runs made by the cloud, plus Hanzo Gen results and profiles
 
 USAGE:
-  hanzo eval run <benchmark> --model <model> [--arm <model>[@provider]]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--wait | --no-wait] [--api <url>] [--json]
+  hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--wait | --no-wait] [--api <url>] [--json]
   hanzo eval show <run id> [--api <url>] [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
