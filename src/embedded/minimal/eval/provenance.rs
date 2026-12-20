@@ -50,7 +50,7 @@ pub struct Stamped {
     /// `None` is unknown (the route reports no cost), never zero.
     pub cost_usd: Option<f64>,
     /// What the engine said each call read and wrote, and the digest of what it answered, in call order.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<RunDigest>,
 }
 

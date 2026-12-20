@@ -150,7 +150,37 @@ pub fn from_eval(r: &EvalReceipt, tasks: &[EvalTaskSpec], builtin: bool, route: 
 #[cfg(test)]
 mod tests {
     use crate::embedded::minimal::eval::{run_eval_record, EvalRunConfig};
+    use crate::event::RunDigest;
     use crate::receipt::{verify, Inputs, State};
+    use serde_json::json;
+
+    fn result(request_ids: &[&str], runs: Vec<RunDigest>) -> crate::embedded::minimal::eval::EvalTaskResult {
+        serde_json::from_value(json!({
+            "taskId": "t1", "title": "t", "category": "c", "passed": true, "agentOk": true, "verifyExitCode": 0, "verifySummary": "ok", "toolCalls": 0, "turns": 1,
+            "inputTokens": 1, "outputTokens": 1, "cachedTokens": 0, "durationMs": 1, "policyViolationsBlocked": 0, "verifiedMinimal": true,
+            "outcome": "pass", "requestIds": request_ids, "checkpointSha256": null, "engineBuild": null, "hostContention": {"invalidated": false, "detail": ""}, "trainable": false, "costUsd": null,
+            "runs": runs,
+        }))
+        .expect("a task result")
+    }
+
+    fn digest(k: &str) -> RunDigest {
+        RunDigest { prompt_sha256: crate::receipt::hash::sha256(format!("p{k}").as_bytes()), output_sha256: crate::receipt::hash::sha256(format!("o{k}").as_bytes()), completion_sha256: crate::receipt::hash::sha256(format!("c{k}").as_bytes()) }
+    }
+
+    #[test]
+    fn a_sample_holds_the_engine_run_only_when_one_call_made_it() {
+        let d = super::Digests { input: "1".repeat(64), grader: "2".repeat(64) };
+        let one = super::sample(0, "minimal", &result(&["req-1"], vec![digest("1")]), &d);
+        assert_eq!(one["run"], json!({"prompt_sha256": digest("1").prompt_sha256, "output_sha256": digest("1").output_sha256}));
+        assert_eq!(one["completion_sha256"], digest("1").completion_sha256);
+        let two = super::sample(0, "minimal", &result(&["req-1", "req-2"], vec![digest("1"), digest("2")]), &d);
+        assert!(two["run"].is_null(), "several calls cannot be bound to one A-Chain request");
+        assert_eq!(two["completion_sha256"], digest("2").completion_sha256, "the last call's text is the answer");
+        let none = super::sample(0, "minimal", &result(&["req-1"], vec![]), &d);
+        assert!(none["run"].is_null());
+        assert_eq!(none["completion_sha256"], crate::receipt::hash::sha256(super::NOT_RECORDED));
+    }
 
     #[test]
     fn a_mock_run_is_a_schema_valid_smoke_receipt() {

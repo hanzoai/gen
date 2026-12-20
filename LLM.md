@@ -448,8 +448,8 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
 - **The audit's own run** (`spec/fixtures/acceptance.json`): 100 IFBench items on two arms through
   the gateway alias `zen7/api.hanzo.ai`, no checkpoint identity, no request ids, prompts or outputs,
   11 and 10 infra errors counted and not shown, no registered design. The fixture holds hashes,
-  pass flags and counts, rebuilt from the two files the audit left (their sha256 are in it); no
-  prompts, instruction ids or outputs, because the benchmark's redistribution licence was not
+  pass flags and counts, rebuilt from the two files the audit left (their sha256 are in it; item ids
+  are hashes of the files' keys); no prompts, instruction ids or outputs, because the benchmark's redistribution licence was not
   checked. The verifier answers `INVALID` on checks 2 and 6.
 - **Python mirror** (`hanzo_gen/{run_receipt,ledger,chain,verify,power}.py`): runs the same
   `verify.json` and `acceptance.json` (patch interpreter and `reseal` in `tests/test_verify.py`) and
