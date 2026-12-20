@@ -17,7 +17,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 ///   gen exec --json ...  native headless JSONL execution (`ThreadEvent` stream)
 ///   gen app-server       native JSON-RPC 2.0 stdio server (`gen serve` alias)
 ///   gen --claude         gen --codex     gen --cursor     gen --agy
-///   gen --runc           (bare metal host with GPU pass-through)
+///   gen --no-sandbox     (bare metal host with GPU pass-through)
 ///   gen --claude -- -c   (args after `--` go to the tool)
 ///
 /// A trailing task runs headless (`gen "fix the failing test"`); omit it for an

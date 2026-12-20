@@ -452,8 +452,8 @@ mod tests {
         assert_eq!(code, 0);
         let (home, secret) = out.split_once('|').unwrap();
         assert_eq!(secret, "", "secrets must stay stripped in Host sandbox");
-        if let Ok(expected_home) = std::env::var("HOME") {
-            assert_eq!(home, expected_home, "Host sandbox preserves host HOME for user toolchains");
+        if let Some(expected_home) = crate::root::host_home() {
+            assert_eq!(home, expected_home.to_string_lossy(), "Host sandbox preserves host HOME for user toolchains");
         }
     }
 

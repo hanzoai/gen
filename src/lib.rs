@@ -140,7 +140,7 @@ pub struct Options {
     /// Optional JSON Schema file describing the expected final response shape.
     pub output_schema: Option<std::path::PathBuf>,
     pub project_mcp: bool,
-    /// Opt OUT of auto-approve (`--ask` / `--safe`): the backend runs in its own
+    /// Opt OUT of auto-approve (`--ask`): the backend runs in its own
     /// ask-for-permission mode. Wins over `~/.hanzo/settings.json` `autoApprove`.
     pub ask: bool,
     /// Escalate PAST auto-approve to a full bypass that also drops the sandbox
@@ -161,7 +161,7 @@ pub struct Options {
     pub learn: bool,
     /// Bypass configured learning and recall for this session.
     pub skip_project_memory: bool,
-    /// Reasoning effort level (`--effort` / `--reasoning-effort`): `auto`,
+    /// Reasoning effort level (`--effort`): `auto`,
     /// `off` (`none`), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
     pub effort: Option<ReasoningEffort>,
     /// Harness execution profile (`--profile`): `adaptive` (default), `minimal`, or `structured`.
@@ -407,7 +407,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     }
 
     // Auto-approve: run the agent's actions without a per-action prompt by default
-    // (the confirmed default). `--ask`/`--safe` opt out; `--no-sandbox` escalates to
+    // (the confirmed default). `--ask` opts out; `--no-sandbox` escalates to
     // a full bypass; else `~/.hanzo/settings.json` `autoApprove` decides, ON by
     // default. This governs ONLY the backend's permission mode — never the trust
     // gate: the repo `.mcp.json`/settings stay untrusted (`--strict-mcp-config` +
