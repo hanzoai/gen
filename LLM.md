@@ -16,7 +16,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 |---|---|
 | `src/lib.rs`, `lifecycle.rs`, `routing.rs`, `stream.rs`, `render.rs`, `supervise/` | `run(host, opts)`: resolve route, link the cloud session, equip MCP + kit, launch, stream, supervise, finalize, print the summary. `Options`, `warn`. |
 | `src/a2ui/` | Native Google A2UI 1.0 protocol types (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`), Hanzo catalog (`https://hanzo.ai/a2ui/catalog/v1`), zero-trust validator, `render_ui` agent tool + `gen __a2ui` stdio MCP server, fenced ```` ```a2ui ```` extraction, and incoming `a2ui.action` user actions. |
-| `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process driver for `hanzod`, Hanzo Desktop, Mobile, and `hanzo eval` (`minimal/` single-tool `shell` loop: SSE streaming with `read_timeout(180s)`/`timeout(720s)` + truncated-stream retry, `100`-step default ceiling (hard `1000`), Stirrup-aligned `<=20` remaining-step budget warning, per-task & once-per-step mid-task HTTP `401` IAM token refresh, and `hanzo-gen-results` eval dataset collector). |
+| `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process driver for `hanzod`, Hanzo Desktop, Mobile, and `hanzo eval` (`minimal/` single-tool `shell` loop: SSE streaming with `read_timeout(180s)`/`timeout(720s)` + truncated-stream retry, no default step limit (an opt-in `--max-steps` bounds a turn), a repeated-failure note to the model, per-task & once-per-step mid-task HTTP `401` IAM token refresh, and `hanzo-gen-results` eval dataset collector). |
 | `src/wsp/`, `src/autopilot/`, `src/rsi/` | Native Rust weight-space projection primitives (`wsp`), surgical autopilot + decontam (`autopilot`), and `RecursiveSI v1` runner (`rsi`). |
 | `src/args.rs` | `Args` (the clap flags), `Args::dev(command)` (tool is a flag), `Args::into_options`, `expand` (`--<agent>` → `--backend <agent>`). |
 | `src/host.rs` | `Host` trait, `Account`, `Profile`, `Provider`, `BRAND`, `token(brand)`, `claim` (THE owner/name validator, the CLI's too), and `host::Command` (the standalone host). |
@@ -36,7 +36,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/summary.rs`, `savings.rs`, `ledger.rs` | end-of-session block; prices/tallies/meter rows/number formatting (the console uses them too); MCP tool-call ledger. |
 | `src/private.rs` | THE owner-only atomic file write (`write`, `create`). The CLI writes its credential store and config through it. |
 | `src/theme.rs`, `home.rs`, `tier.rs` | Claude theme + config home per route; model tiers. |
-| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (step ceiling, cost, token, wall, run caps, `Limits` flags, repeat-failure guard), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
+| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (opt-in step, cost, token, wall and run limits, `Limits` flags, repeat-failure note), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
 | `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`hanzo rsi`; the `gen` binary is the same code). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
 | `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
 | `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
@@ -150,20 +150,23 @@ fixture, write the new digest, copy `spec/` to python-sdk `pkg/hanzo-gen/hanzo_g
 
 What the contract fixes, and the code enforces:
 
-- **Steps and caps.** Default ceiling 100 (`DEFAULT_MAX_STEPS`), never above 1000
-  (`HARD_MAX_STEPS`); a suite names its own (`maxSteps` in the manifest, or `--max-steps`):
-  Terminal-Bench 4.1 runs at 500 and TB-Science at 1000, set by those suites, not here.
-  Defaults on every turn: `max_cost_usd` 20, wall clock 1800 s (ceiling 86400), 2,000,000
-  tokens, and a loop abort after 5 identical failing commands in a row (commands compare
-  after `normalise_command`: whitespace and trailing separators dropped). `gen exec`, the
-  REPL and the app-server raise or lower them with `--max-steps`, `--max-wall-secs`,
-  `--max-cost-usd`, `--max-tokens` or `-c max_steps=...` (`budget::Limits`); a value over
-  its ceiling is refused (turn: $1000 `HARD_MAX_COST_USD`, 100M tokens `HARD_MAX_TOKENS`;
-  run: $10000 and 2B tokens, `HARD_RUN_MAX_*`; `check_usd` and `check_tokens` take the ceiling). The cost cap trips only when the route reports a cost; an
-  unknown cost is `None`, never zero, so the token cap, the step ceiling, the wall clock
-  and the loop abort are what bound a route that reports none. A whole run (`run_eval`,
-  `run_recursive_si`) also has `RunCaps` (default $200, 50M tokens, 6 h; `--run-max-*`):
-  it is checked before each task and charged after, and a run that stops says which cap.
+- **Limits: none unless a caller sets one.** A turn, an eval task and an RSI task have no step
+  limit, no wall clock, no spend cap and no token cap by default, and nothing bounds any of
+  them from above; a long-horizon run may take a million steps. `--max-steps`,
+  `--max-wall-secs`, `--max-cost-usd`, `--max-tokens` or `-c max_steps=...` on `gen exec`, the
+  REPL and the app-server (`budget::Limits`), `maxSteps` in a manifest task, `--max-steps` on
+  `eval run` and `rsi run`, and `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
+  for a whole run (`RunCaps`) are opt-in: unset is unlimited, and one that is set is held only
+  to be at least 1 (a positive, finite number of dollars). An account's spend is bounded by the
+  platform's spend cap at the billing layer, not by the harness. The cost cap trips only when
+  the route reports a cost; an unknown cost is `None`, never zero. A run that stops on a limit
+  says which one. A command that keeps failing never ends a run: after the same command (as
+  `normalise_command` spells it: whitespace and trailing separators dropped) fails 5 times in
+  a row, and at every multiple of 5, the tool result carries a `note` to the model, and the
+  turn goes on. Receipts state the limits in force: an eval receipt has `limits` (`maxSteps`,
+  `runMaxCostUsd`, `runMaxTokens`, `runMaxWallSecs`) and a `maxSteps` on every task row, an
+  RSI report has `limits`; `null` is no limit. One command's own timeout is not a run limit
+  and stays (`HARD_MAX_COMMAND_TIMEOUT_SECS`).
 - **The grader is not the model's.** A manifest task may name `verifierFiles` (setup files
   put back from `setupFiles` before grading; one with no setup text is refused) and
   `graderFiles` (path to text, written only into the grading copy, never the model's
@@ -293,8 +296,7 @@ What the contract fixes, and the code enforces:
   reactive completion) and coordinate across sibling agents via `hanzo team` channels
   and the private Science Ledger (`hanzo-research` / `hanzo science`).
 - Always name eval outputs **Hanzo Gen results** (`hanzo-gen-results`, `hanzo eval run/results`) —
-  never "freehand" or "harness". Default step ceiling is `1000` across `shell.rs`, `eval/mod.rs`,
-  and built-in eval suites. First-class Harbor adapter lives in `hanzoai/harbor` (`AgentName.HANZO = "hanzo"`).
+  never "freehand" or "harness". There is no default step limit anywhere. First-class Harbor adapter lives in `hanzoai/harbor` (`AgentName.HANZO = "hanzo"`).
 - **Native Rust only for all benchmarks, RSI, and training runners:** never write ad-hoc Python
   benchmark or RSI wrapper scripts. All suites, ablation arms, verification loops, and sealed
   statistical reports live natively in Rust inside `hanzoai/gen` (`hanzo eval`, `hanzo rsi`,
