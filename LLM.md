@@ -358,3 +358,7 @@ it finds. The fix belongs in hanzoai/ci and the store (server-side per-repo
 scoping).
 
 After a release: bump hanzoai/cli's `hanzo-gen` rev to the tag's commit.
+
+## Eval receipts
+
+`feat/run-receipt` is superseded by `POST /v1/eval/runs` (the cloud picks the items, grades, and files the run) and must not merge. Clients here read the run; they never post a score.
