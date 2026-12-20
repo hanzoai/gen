@@ -241,6 +241,9 @@ pub struct EvalTaskResult {
     pub verify_summary: String,
     pub tool_calls: u64,
     pub turns: u64,
+    /// Model/tool iterations the agent took to reach its answer.
+    #[serde(default)]
+    pub steps: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
@@ -275,6 +278,9 @@ pub struct EvalProfileResult {
     pub infra_errors: usize,
     /// Tasks that ran on a busy or unmeasured host; left out of `passed`, `total` and `pass_rate` too.
     pub contended: usize,
+    /// Sum of per-task steps: the number the step budget is tuned against.
+    #[serde(default)]
+    pub total_steps: u64,
     pub total_tool_calls: u64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
@@ -510,6 +516,7 @@ pub(crate) async fn run_task_minimal_with_options(
             verify_summary,
             tool_calls: res.tool_calls,
             turns: res.usage.num_turns.unwrap_or(1),
+            steps: res.steps,
             input_tokens: res.usage.input_tokens.unwrap_or(0),
             output_tokens: res.usage.output_tokens.unwrap_or(0),
             cached_tokens: res.usage.cache_read_tokens.unwrap_or(0),
@@ -539,6 +546,7 @@ pub(crate) async fn run_task_minimal_with_options(
             verify_summary,
             tool_calls: 0,
             turns: 0,
+            steps: 0,
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
@@ -651,6 +659,7 @@ fn aggregate_profile(
         pass_rate,
         infra_errors,
         contended,
+        total_steps: tasks.iter().map(|t| u64::from(t.steps)).sum(),
         total_tool_calls: tasks.iter().map(|t| t.tool_calls).sum(),
         total_input_tokens: tasks.iter().map(|t| t.input_tokens).sum(),
         total_output_tokens: tasks.iter().map(|t| t.output_tokens).sum(),

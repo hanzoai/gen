@@ -291,6 +291,7 @@ pub(crate) async fn run_with_project_memory(
                        usage: Usage,
                        profile_status: HarnessProfileStatus,
                        policy_violations: u64,
+                       steps: u32,
                        profile_events: Vec<Value>| {
         EmbeddedTurnResult {
             ok,
@@ -306,6 +307,7 @@ pub(crate) async fn run_with_project_memory(
             usage,
             error,
             profile_status: Some(profile_status),
+            steps,
             policy_violations,
             profile_events,
         }
@@ -326,6 +328,7 @@ pub(crate) async fn run_with_project_memory(
                 acc_usage,
                 latest_status,
                 policy_violations,
+                step,
                 profile_events,
             ));
         }
@@ -353,6 +356,7 @@ pub(crate) async fn run_with_project_memory(
                 acc_usage,
                 latest_status,
                 policy_violations,
+                step,
                 profile_events,
             ));
         }
@@ -619,6 +623,7 @@ pub(crate) async fn run_with_project_memory(
                         acc_usage,
                         latest_status,
                         policy_violations,
+                        step,
                         profile_events,
                     ));
                 }
@@ -672,6 +677,7 @@ pub(crate) async fn run_with_project_memory(
                 acc_usage,
                 latest_status,
                 policy_violations,
+                step,
                 profile_events,
             ));
         }
@@ -714,6 +720,7 @@ pub(crate) async fn run_with_project_memory(
                 acc_usage,
                 latest_status,
                 policy_violations,
+                step,
                 profile_events,
             ));
         }
