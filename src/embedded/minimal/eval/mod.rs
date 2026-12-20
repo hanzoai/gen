@@ -242,7 +242,7 @@ pub struct EvalTaskResult {
     pub tool_calls: u64,
     pub turns: u64,
     /// Model/tool iterations the agent took to reach its answer.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub steps: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -279,7 +279,7 @@ pub struct EvalProfileResult {
     /// Tasks that ran on a busy or unmeasured host; left out of `passed`, `total` and `pass_rate` too.
     pub contended: usize,
     /// Sum of per-task steps: the number the step budget is tuned against.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub total_steps: u64,
     pub total_tool_calls: u64,
     pub total_input_tokens: u64,
@@ -952,4 +952,13 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
 
     Ok(receipt)
 }
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 
