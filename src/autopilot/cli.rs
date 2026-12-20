@@ -109,7 +109,7 @@ pub fn autopilot_protocol_schema() -> Value {
         },
         "control_plane_endpoints": {
             "expected_runs": "POST /v1/research/expected-runs",
-            "gpu_activities": "POST /v1/workflow/namespaces/gpu-jobs/activities (when_idle_only=true)",
+            "gpu_activities": "POST /v1/flow/namespaces/gpu-jobs/activities (when_idle_only=true)",
             "artifacts": "POST /v1/research/artifacts (base64 immutable -> evidence_refs)"
         }
     })

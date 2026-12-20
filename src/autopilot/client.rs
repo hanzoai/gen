@@ -1,6 +1,6 @@
 //! Native Rust HTTP client for the research & GPU workflow control plane:
 //! - `POST /v1/research/expected-runs` (pre-register surgical run)
-//! - `POST /v1/workflow/namespaces/gpu-jobs/activities` (`when_idle_only: true`)
+//! - `POST /v1/flow/namespaces/gpu-jobs/activities` (`when_idle_only: true`)
 //! - `POST /v1/research/artifacts` (base64 immutable artifact upload -> `EvidenceRef`)
 
 use std::time::Duration;
@@ -124,7 +124,7 @@ impl ResearchPlaneClient {
     }
 
     /// Dispatch a fair-share GPU job activity to
-    /// `POST /v1/workflow/namespaces/gpu-jobs/activities` enforcing `when_idle_only: true`.
+    /// `POST /v1/flow/namespaces/gpu-jobs/activities` enforcing `when_idle_only: true`.
     pub async fn dispatch_gpu_activity(
         &self,
         mut req_body: GpuActivityDispatch,
@@ -134,7 +134,7 @@ impl ResearchPlaneClient {
         }
         req_body.when_idle_only = true;
         let url = format!(
-            "{}/v1/workflow/namespaces/gpu-jobs/activities",
+            "{}/v1/flow/namespaces/gpu-jobs/activities",
             self.base_url
         );
         let resp = self
