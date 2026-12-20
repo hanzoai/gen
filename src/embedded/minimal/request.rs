@@ -8,6 +8,7 @@ use crate::contract::{
     HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus, PLATFORM_SHELL_TOOL_NAME,
 };
 use crate::event::Usage;
+use crate::policy::InferencePolicy;
 use crate::reasoning::ReasoningEffort;
 
 use super::minimal_tools_json;
@@ -25,6 +26,29 @@ pub fn build_verified_minimal_request(
     provider: &str,
     sandbox_mode: &str,
 ) -> Result<(String, HarnessProfileStatus)> {
+    build_verified_minimal_request_with_policy(
+        requested_profile,
+        model,
+        messages,
+        effort,
+        None,
+        provider,
+        sandbox_mode,
+    )
+}
+
+/// Variant of [`build_verified_minimal_request`] that attaches `"inference_policy"`
+/// when `inference_policy` is present and non-empty (validated fail-closed).
+#[allow(clippy::too_many_arguments)]
+pub fn build_verified_minimal_request_with_policy(
+    requested_profile: HarnessProfile,
+    model: &str,
+    messages: &[Value],
+    effort: Option<ReasoningEffort>,
+    inference_policy: Option<&InferencePolicy>,
+    provider: &str,
+    sandbox_mode: &str,
+) -> Result<(String, HarnessProfileStatus)> {
     let tools = minimal_tools_json();
     let mut body = json!({
         "model": model,
@@ -34,6 +58,9 @@ pub fn build_verified_minimal_request(
     });
     if let Some(level) = effort.and_then(ReasoningEffort::codex_wire) {
         body["reasoning_effort"] = json!(level);
+    }
+    if let Some(pol) = inference_policy {
+        pol.attach_to_request(&mut body)?;
     }
 
     let serialized = serde_json::to_string(&body).context("serializing minimal model request")?;

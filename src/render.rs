@@ -205,6 +205,7 @@ mod tests {
             effort: None,
             profile: None,
             limits: Default::default(),
+            inference_policy: Default::default(),
             passthrough: vec![],
             root: crate::root::scratch(),
         };
@@ -265,6 +266,7 @@ mod tests {
             effort: Some(crate::reasoning::ReasoningEffort::XHigh),
             profile: None,
             limits: Default::default(),
+            inference_policy: Default::default(),
             passthrough: vec![],
             root: crate::root::scratch(),
         };

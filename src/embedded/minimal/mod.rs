@@ -46,9 +46,9 @@ mod request;
 mod transport;
 
 pub use protocol::{
-    build_native_request, build_native_system_prompt, extract_served_model, load_output_schema,
-    validate_output_against_schema, EventSink, NativeTurnEvent, MAX_SCHEMA_RETRIES,
-    NO_TOOLS_SYSTEM_PROMPT,
+    build_native_request, build_native_request_with_policy, build_native_system_prompt,
+    extract_served_model, load_output_schema, validate_output_against_schema, EventSink,
+    NativeTurnEvent, MAX_SCHEMA_RETRIES, NO_TOOLS_SYSTEM_PROMPT,
 };
 pub use shell::{
     bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
@@ -58,10 +58,10 @@ pub use shell::{
 };
 pub use budget::Limits;
 pub use store::{format_live_meter, SessionStore, WorkingContext};
-pub use request::build_verified_minimal_request;
+pub use request::{build_verified_minimal_request, build_verified_minimal_request_with_policy};
 pub(crate) use request::accumulate_usage;
 use request::inject_http_stream_fields;
-pub(super) use transport::build_http_client;
+pub(crate) use transport::build_http_client;
 use events::{emit_profile_event, record_policy_denial};
 use transport::{resolve_endpoint, InferenceTransport};
 
@@ -121,6 +121,7 @@ pub(crate) async fn run_with_project_memory(
     // pass Some(false) so local project state cannot influence blind runs.
     recall: Option<bool>,
 ) -> Result<EmbeddedTurnResult> {
+    let inference_policy = params.policy.inference_policy.as_ref().map(|p| p.normalized()).transpose()?.flatten();
     let mut endpoint = resolve_endpoint(params.root, params.routing, &params.policy)?;
     let fresh_local = endpoint.is_loopback_http() && params.resume_session_id.is_none();
     if recall == Some(true) && !fresh_local {
@@ -371,11 +372,12 @@ pub(crate) async fn run_with_project_memory(
         } else {
             None
         };
-        let request = build_native_request(
+        let request = build_native_request_with_policy(
             params.requested_profile,
             params.model,
             &ctx.messages,
             params.effort,
+            inference_policy.as_ref(),
             &endpoint.provider,
             &params.policy.sandbox_mode,
             params.policy.no_tools,

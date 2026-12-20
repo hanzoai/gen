@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::event::Usage;
+use crate::policy::InferencePolicy;
 use crate::reasoning::ReasoningEffort;
 
-use super::build_verified_minimal_request;
+use super::request::build_verified_minimal_request_with_policy;
 
 /// Maximum corrective retries when the model returns output that does not
 /// conform to `--output-schema`. Bounded so schema enforcement can never hang.
@@ -193,6 +194,35 @@ pub fn build_native_request(
     output_schema: Option<&Value>,
     attach_response_format: bool,
 ) -> Result<(String, HarnessProfileStatus)> {
+    build_native_request_with_policy(
+        requested_profile,
+        model,
+        messages,
+        effort,
+        None,
+        provider,
+        sandbox_mode,
+        no_tools,
+        output_schema,
+        attach_response_format,
+    )
+}
+
+/// Variant of [`build_native_request`] that attaches `"inference_policy"` when
+/// `inference_policy` is present and non-empty (omitted when default/empty).
+#[allow(clippy::too_many_arguments)]
+pub fn build_native_request_with_policy(
+    requested_profile: HarnessProfile,
+    model: &str,
+    messages: &[Value],
+    effort: Option<ReasoningEffort>,
+    inference_policy: Option<&InferencePolicy>,
+    provider: &str,
+    sandbox_mode: &str,
+    no_tools: bool,
+    output_schema: Option<&Value>,
+    attach_response_format: bool,
+) -> Result<(String, HarnessProfileStatus)> {
     if no_tools {
         let mut body = json!({
             "model": model,
@@ -200,6 +230,9 @@ pub fn build_native_request(
         });
         if let Some(level) = effort.and_then(ReasoningEffort::codex_wire) {
             body["reasoning_effort"] = json!(level);
+        }
+        if let Some(pol) = inference_policy {
+            pol.attach_to_request(&mut body)?;
         }
         if attach_response_format {
             if let Some(schema) = output_schema {
@@ -217,11 +250,12 @@ pub fn build_native_request(
         return Ok((serialized, status));
     }
 
-    let (base_serialized, status) = build_verified_minimal_request(
+    let (base_serialized, status) = build_verified_minimal_request_with_policy(
         requested_profile,
         model,
         messages,
         effort,
+        inference_policy,
         provider,
         sandbox_mode,
     )?;

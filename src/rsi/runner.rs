@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::embedded::minimal::budget::{RunBudget, RunCaps};
+use crate::policy::{is_empty_opt, InferencePolicy};
 
 use super::spec::{
     AblationArm, AntiTamperSeal, ItemOutcome, RsiTrack, SandboxIsolationPolicy,
@@ -69,6 +70,9 @@ pub struct RsiRunConfig {
     /// Spend, token and wall-clock limits for the whole run. `None` is no limit.
     #[serde(default)]
     pub caps: RunCaps,
+    /// Optional inference policy knobs forwarded to the engine and recorded on the report.
+    #[serde(default, skip_serializing_if = "is_empty_opt")]
+    pub inference_policy: Option<InferencePolicy>,
 }
 
 impl RsiRunConfig {
@@ -83,6 +87,9 @@ impl RsiRunConfig {
             if !crate::learning::format::is_valid_sha256_hex(sha) || sha.bytes().all(|b| b == b'0') {
                 bail!("{what} `{sha}` is not a real 64-hex SHA-256");
             }
+        }
+        if let Some(pol) = &self.inference_policy {
+            pol.validate()?;
         }
         Ok(())
     }
@@ -103,6 +110,7 @@ impl RsiRunConfig {
             sandbox: SandboxIsolationPolicy::default(),
             max_steps: None,
             caps: RunCaps::default(),
+            inference_policy: None,
         }
     }
 }
@@ -145,6 +153,9 @@ pub struct RecursiveSiReport {
     /// The limits the run was held to. `None` is no limit.
     #[serde(default)]
     pub limits: RsiLimits,
+    /// Active inference policy knobs used for this run; omitted when default/empty.
+    #[serde(default, skip_serializing_if = "is_empty_opt")]
+    pub inference_policy: Option<InferencePolicy>,
     pub summaries: Vec<TrackArmSummary>,
     pub per_track_attribution: BTreeMap<String, WeightVsSystemAttribution>,
     pub global_attribution: Option<WeightVsSystemAttribution>,
@@ -412,6 +423,7 @@ pub fn analyze_outcomes(
             run_max_tokens: cfg.caps.max_tokens,
             run_max_wall_secs: cfg.caps.max_wall_secs,
         },
+        inference_policy: cfg.inference_policy.filter(|p| !p.is_empty()),
         summaries,
         per_track_attribution,
         global_attribution,

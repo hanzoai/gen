@@ -25,6 +25,7 @@ use crate::embedded::minimal::{
 };
 use crate::host::{self, Host};
 use crate::native_repl::resolve_native_route;
+use crate::policy::{is_policy_flag, InferencePolicy};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::routing::{resolve_approval, resolve_effort, resolve_profile, resolve_routing};
@@ -51,6 +52,7 @@ pub struct ExecArgs {
     pub instructions: Option<String>,
     pub config_overrides: Vec<String>,
     pub limits: Limits,
+    pub inference_policy: InferencePolicy,
     pub prompt: Option<String>,
 }
 
@@ -65,6 +67,7 @@ pub struct ConfigOverrides {
     pub developer_instructions: Option<String>,
     pub base_url: Option<String>,
     pub limits: Limits,
+    pub inference_policy: InferencePolicy,
 }
 
 pub fn parse_config_overrides(entries: &[String]) -> Result<ConfigOverrides> {
@@ -98,6 +101,9 @@ pub fn parse_config_overrides(entries: &[String]) -> Result<ConfigOverrides> {
             }
             "model_provider" if !val.is_empty() => selected_provider = Some(val),
             other => {
+                if out.inference_policy.set(other, &val)? {
+                    continue;
+                }
                 if let Some(rest) = other.strip_prefix("model_providers.") {
                     if let Some(name) = rest.strip_suffix(".base_url") {
                         if !val.is_empty() {
@@ -156,6 +162,11 @@ OPTIONS:
       --max-wall-secs <N>            Most seconds the turn may run (unset: no limit)
       --max-cost-usd <N>             Most dollars the turn may spend when the route reports cost (unset: no limit)
       --max-tokens <N>               Most tokens the turn may use, input and output (unset: no limit)
+      --loop-passes <N>              Recurrent loop pass count (1..=9)
+      --early-halt-rms <FLOAT>       Early-halt relative RMS threshold ([0.0, 1.0])
+      --qsa-top-k <TOKENS>           Sparse-attention top-k budget (power of 2 in 256..=65536)
+      --router-temp <FLOAT>          MoE router logit temperature ([0.5, 2.0])
+      --effort-gate <FLOAT>          Continuous reasoning-effort gate ([0.0, 1.0])
       --resume <SESSION_ID>          Resume a previous native session
       --api <URL>                    Override Hanzo gateway / OpenAI-compatible API URL
       --brand <BRAND>                Auth brand (default: hanzo)
@@ -229,6 +240,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                 let value = next_val(&mut i, a)?;
                 out.limits.set(a, &value)?;
             }
+            flag if is_policy_flag(flag) => {
+                let value = next_val(&mut i, flag)?;
+                out.inference_policy.set(flag, &value)?;
+            }
             "--resume" => out.resume = Some(next_val(&mut i, a)?),
             "--api" => out.api = Some(next_val(&mut i, a)?),
             "--brand" => out.brand = next_val(&mut i, a)?,
@@ -264,6 +279,8 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                     out.config_overrides.push(v.to_string());
                 } else if other.split_once('=').map(|(k, v)| out.limits.set(k, v)).transpose()?.unwrap_or(false) {
                     // a limit given as --max-steps=300
+                } else if other.split_once('=').map(|(k, v)| out.inference_policy.set(k, v)).transpose()?.unwrap_or(false) {
+                    // an inference policy knob given as --loop-passes=3
                 } else if other.starts_with('-') && other != "-" {
                     bail!("unexpected flag `{other}` to `gen exec`");
                 } else {
@@ -522,12 +539,17 @@ pub async fn run_exec(
         None
     };
 
+    let merged_policy = args
+        .inference_policy
+        .merge_with_default(&overrides.inference_policy)
+        .normalized()?;
     let mut policy = MinimalPolicy {
         sandbox_mode,
         approval,
         no_tools,
         output_schema,
         event_sink,
+        inference_policy: merged_policy,
         ..Default::default()
     };
     args.limits.or(overrides.limits).apply(&mut policy)?;

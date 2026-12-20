@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 
 use crate::backend::{effective_sandbox_mode, resolve, Approval, BackendKind, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
+use crate::policy::{is_policy_flag, InferencePolicy};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::settings::Settings;
@@ -64,7 +65,7 @@ const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
@@ -243,6 +244,12 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                 )
             }
             "--out" => cfg.out = Some(PathBuf::from(next(&mut i, "--out")?)),
+            flag if is_policy_flag(flag) => {
+                let val = next(&mut i, flag)?;
+                cfg.inference_policy
+                    .get_or_insert_with(InferencePolicy::default)
+                    .set(flag, &val)?;
+            }
             "-h" | "--help" => {
                 print_help();
                 return Ok(());
@@ -280,6 +287,10 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     cfg.study = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     cfg.out = Some(PathBuf::from(v));
+                } else if let Some((k, v)) = other.split_once('=').filter(|(k, _)| is_policy_flag(k)) {
+                    cfg.inference_policy
+                        .get_or_insert_with(InferencePolicy::default)
+                        .set(k, v)?;
                 } else {
                     bail!("unexpected argument `{other}` to `hanzo eval run`");
                 }

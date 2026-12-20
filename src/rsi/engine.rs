@@ -11,10 +11,11 @@ use crate::embedded::minimal::confined::Sandbox;
 use crate::embedded::minimal::eval::suites::check_task;
 use crate::embedded::minimal::eval::sealed::conceal;
 use crate::embedded::minimal::eval::{
-    run_task_on_engine_with_instructions, EvalTaskResult, EvalTaskSpec, TaskOutcome,
+    run_task_on_engine_with_policy, EvalTaskResult, EvalTaskSpec, TaskOutcome,
 };
 use crate::learning::engine_identity::{verify, VerifiedEngine};
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
+use crate::policy::InferencePolicy;
 use crate::wsp::math::sha256_hex_bytes;
 
 use super::runner::{RsiRunConfig, RsiTask, RsiTaskExecutor};
@@ -43,6 +44,8 @@ pub struct EngineExecutor {
     token: String,
     thresholds: HostContentionThresholds,
     sandbox: Sandbox,
+    inference_policy: Option<InferencePolicy>,
+    evolved_inference_policy: Option<InferencePolicy>,
 }
 
 /// SHA-256 of the running executable: the harness that produced a report, not a version string.
@@ -76,13 +79,32 @@ impl EngineExecutor {
     ) -> Result<Self> {
         sandbox.require_kernel()?;
         let engine = verify(engine_url, checkpoint_sha256, model, token.clone()).await?;
-        Ok(Self { engine, token: token.unwrap_or_default(), thresholds: HostContentionThresholds::from_env(), sandbox })
+        Ok(Self {
+            engine,
+            token: token.unwrap_or_default(),
+            thresholds: HostContentionThresholds::from_env(),
+            sandbox,
+            inference_policy: None,
+            evolved_inference_policy: None,
+        })
     }
 
     /// Hold host contention to `thresholds` instead of the environment's.
     pub fn with_thresholds(mut self, thresholds: HostContentionThresholds) -> Self {
         self.thresholds = thresholds;
         self
+    }
+
+    /// Set default inference policy knobs applied to every arm executed by this executor.
+    pub fn with_inference_policy(mut self, policy: InferencePolicy) -> Result<Self> {
+        self.inference_policy = policy.normalized()?;
+        Ok(self)
+    }
+
+    /// Set inference policy overrides applied specifically to the `harness_evolution` arm.
+    pub fn with_evolved_inference_policy(mut self, policy: InferencePolicy) -> Result<Self> {
+        self.evolved_inference_policy = policy.normalized()?;
+        Ok(self)
     }
 
     pub fn engine(&self) -> &VerifiedEngine {
@@ -134,14 +156,22 @@ impl RsiTaskExecutor for EngineExecutor {
         }))
         .context("building the task for the turn loop")?;
         check_task(&spec, "rsi tasks")?;
-        let arm_instructions = match arm {
-            AblationArm::FrozenBaseline => None,
-            AblationArm::HarnessEvolution => Some(EVOLVED_EXECUTION_INSTRUCTIONS),
+        let (arm_instructions, arm_policy_override) = match arm {
+            AblationArm::FrozenBaseline => (None, None),
+            AblationArm::HarnessEvolution => (
+                Some(EVOLVED_EXECUTION_INSTRUCTIONS),
+                self.evolved_inference_policy,
+            ),
             _ => bail!("arm `{arm}` has no live executor in this build"),
         };
+        let effective_policy = arm_policy_override
+            .unwrap_or_default()
+            .merge_with_default(&cfg.inference_policy.unwrap_or_default())
+            .merge_with_default(&self.inference_policy.unwrap_or_default())
+            .normalized()?;
         let result = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                let result = run_task_on_engine_with_instructions(
+                let result = run_task_on_engine_with_policy(
                     &spec,
                     &self.engine,
                     &self.token,
@@ -149,6 +179,7 @@ impl RsiTaskExecutor for EngineExecutor {
                     self.thresholds.clone(),
                     self.sandbox,
                     arm_instructions,
+                    effective_policy,
                 )
                 .await?;
                 // After every task: still the engine the run was pinned to?

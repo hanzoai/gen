@@ -35,17 +35,24 @@ pub(super) fn build_research_run_payload(receipt: &EvalReceipt, study: &str) -> 
         0.0
     };
     let profile_name = primary.map(|p| p.profile.as_str()).unwrap_or("minimal");
-    let by = json!({
+    let active_policy = receipt.inference_policy.filter(|p| !p.is_empty());
+    let mut by_obj = json!({
         "schema": "scientist/v1",
         "source": receipt.source,
         "harness_version": receipt.harness_version,
         "profile": profile_name,
         "confined": receipt.confined,
         "sealed": receipt.sealed,
-    })
-    .to_string();
+    });
+    if let Some(pol) = active_policy {
+        by_obj["inference_policy"] = serde_json::to_value(pol).unwrap_or(Value::Null);
+    }
+    let by = by_obj.to_string();
+    let policy_note = active_policy
+        .map(|pol| format!(" inference_policy={}", serde_json::to_string(&pol).unwrap_or_default()))
+        .unwrap_or_default();
 
-    json!({
+    let mut payload = json!({
         "id": receipt.run_id,
         "benchmark": receipt.suite,
         "split": format!("{profile_name}-{}", if receipt.confined { "confined" } else { "host" }),
@@ -68,11 +75,15 @@ pub(super) fn build_research_run_payload(receipt: &EvalReceipt, study: &str) -> 
             { "category": receipt.suite, "metric": "infra_errors", "value": infra_errors as f64 }
         ],
         "notes": format!(
-            "Auto-filed by native `hanzo eval run --study {study}`: {passed}/{total} ({:.1}%), {turns} turns, {tool_calls} calls, {:.1}% cache hit, {infra_errors} infra errors.",
+            "Auto-filed by native `hanzo eval run --study {study}`: {passed}/{total} ({:.1}%), {turns} turns, {tool_calls} calls, {:.1}% cache hit, {infra_errors} infra errors.{policy_note}",
             pass_rate * 100.0,
             cache_rate * 100.0
         )
-    })
+    });
+    if let Some(pol) = active_policy {
+        payload["inference_policy"] = serde_json::to_value(pol).unwrap_or(Value::Null);
+    }
+    payload
 }
 
 /// File `receipt` privately into `POST /v1/research/runs` under `study`.
@@ -141,6 +152,7 @@ mod tests {
             trainable: false,
             confined: false,
             limits: EvalLimits::default(),
+            inference_policy: None,
             engine: EvalEngine { verified: false, checkpoint_sha256: None, engine_build: None },
             profiles: vec![EvalProfileResult {
                 profile: "minimal".into(),
@@ -174,5 +186,20 @@ mod tests {
         assert_eq!(body["measures"][0]["value"], 0.8);
         assert_eq!(body["measures"][3]["value"], 0.8);
         assert!(body["by"].as_str().unwrap().contains("scientist/v1"));
+        assert!(body.get("inference_policy").is_none());
+
+        let mut with_pol = receipt;
+        with_pol.inference_policy = Some(crate::policy::InferencePolicy {
+            loop_passes: Some(3),
+            early_halt_rms: Some(0.04),
+            qsa_top_k: Some(4096),
+            router_temp: Some(0.85),
+            effort_gate: Some(0.75),
+        });
+        let body2 = build_research_run_payload(&with_pol, "zen7-coding-replication");
+        assert_eq!(body2["inference_policy"]["loop_passes"], 3);
+        assert_eq!(body2["inference_policy"]["qsa_top_k"], 4096);
+        assert!(body2["by"].as_str().unwrap().contains("\"loop_passes\":3"));
+        assert!(body2["notes"].as_str().unwrap().contains("inference_policy="));
     }
 }

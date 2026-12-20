@@ -787,6 +787,7 @@ mod tests {
             engine: EvalEngine { verified: false, checkpoint_sha256: None, engine_build: None },
             confined: false,
             limits: Default::default(),
+            inference_policy: None,
             profiles: vec![
                 EvalProfileResult {
                     profile: "minimal".to_string(),

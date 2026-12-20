@@ -756,7 +756,8 @@ fn cli_app_server_responds_over_stdio() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    for subcmd in ["app-server"] {
+    {
+        let subcmd = "app-server";
         let mut child = base_gen_cmd(home.path(), ws.path())
             .args([subcmd, "-c", "thread_unload_delay_secs=0"])
             .stdin(Stdio::piped())
