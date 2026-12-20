@@ -1,13 +1,16 @@
 //! Native Rust `gen autopilot` (`surgical-1by1-autopilot-v1`):
 //! 7-tuple deterministic evaluation cache, 13-gram + TF-IDF decontamination,
 //! canonical 6-step surgical editing loop with `K = 5` watermark & unreadable
-//! `P_reserved` gate, and native HTTP control-plane client.
+//! `P_reserved` gate, native HTTP control-plane client, and the improvement loop's two
+//! commands: `propose` (file a candidate, pre-register its runs) and `gate` (judge them).
 
 pub mod cache;
 pub mod cli;
 pub mod client;
 pub mod decontam;
 pub mod engine;
+pub mod gate;
+pub mod propose;
 #[cfg(test)]
 mod tests;
 

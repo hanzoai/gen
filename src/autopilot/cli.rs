@@ -17,7 +17,7 @@ use super::engine::{AutopilotConfig, AUTOPILOT_PROTOCOL_VERSION};
 #[derive(Parser, Debug)]
 #[command(
     name = "autopilot",
-    about = "Native Rust surgical-1by1-autopilot-v1 engine (decontamination, 7-tuple cache, K=5 watermark, P_reserved gate)"
+    about = "Native Rust surgical-1by1-autopilot-v1 engine (decontamination, 7-tuple cache, K=5 watermark, P_reserved gate) and the improvement loop (propose, gate)"
 )]
 pub struct AutopilotCli {
     #[command(subcommand)]
@@ -72,6 +72,49 @@ pub enum AutopilotSubcommand {
     },
     /// Emit canonical `surgical-1by1-autopilot-v1` protocol schema JSON
     Schema,
+    /// File a change as an EvolutionCandidate and pre-register the runs that will judge it
+    Propose {
+        /// harness.policy, engine.strategy, router.cascade, model.adapter or research.protocol
+        #[arg(long)]
+        surface: String,
+        /// The candidate promoted on that surface, or `root`
+        #[arg(long)]
+        parent: String,
+        /// The benchmark or suite version that gates the candidate
+        #[arg(long)]
+        gate_ref: String,
+        /// The change as a patch against the parent
+        #[arg(long)]
+        diff: String,
+        /// The changed artifact (binary, adapter, config) the runs measure
+        #[arg(long)]
+        artifact: String,
+        #[arg(long)]
+        study: Option<String>,
+        /// `<run_id>=<benchmark>`, once per run that will judge the candidate
+        #[arg(long)]
+        expect: Vec<String>,
+        #[arg(long)]
+        api: Option<String>,
+    },
+    /// Judge a candidate's receipts; file the decision; with --qualify, ask the server to qualify it
+    Gate {
+        #[arg(long)]
+        candidate: String,
+        #[arg(long)]
+        study: String,
+        /// The report run of the registered effect: a receipt file or `sha256:<hex>` in the ledger
+        #[arg(long)]
+        primary: String,
+        /// A guard run (another benchmark, or the sealed held-out set), once each
+        #[arg(long)]
+        guard: Vec<String>,
+        /// On a pass, `POST /v1/science/review` with action `qualify`
+        #[arg(long)]
+        qualify: bool,
+        #[arg(long)]
+        api: Option<String>,
+    },
 }
 
 pub fn autopilot_protocol_schema() -> Value {
@@ -132,11 +175,17 @@ pub async fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
         }
         Err(err) => return Err(err.into()),
     };
-    run(cli)
+    run(cli).await
 }
 
-pub fn run(cli: AutopilotCli) -> Result<()> {
+pub async fn run(cli: AutopilotCli) -> Result<()> {
     match cli.command {
+        AutopilotSubcommand::Propose { surface, parent, gate_ref, diff, artifact, study, expect, api } => {
+            super::propose::run(super::propose::Args { surface, parent, gate_ref, diff, artifact, study, expect, api }).await
+        }
+        AutopilotSubcommand::Gate { candidate, study, primary, guard, qualify, api } => {
+            super::gate::run(super::gate::Args { candidate, study, primary, guards: guard, qualify, api }).await
+        }
         AutopilotSubcommand::Decontam {
             dev,
             reserved,

@@ -17,7 +17,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/lib.rs`, `lifecycle.rs`, `routing.rs`, `stream.rs`, `render.rs`, `supervise/` | `run(host, opts)`: resolve route, link the cloud session, equip MCP + kit, launch, stream, supervise, finalize, print the summary. `Options`, `warn`. |
 | `src/a2ui/` | Native Google A2UI 1.0 protocol types (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`), Hanzo catalog (`https://hanzo.ai/a2ui/catalog/v1`), zero-trust validator, `render_ui` agent tool + `gen __a2ui` stdio MCP server, fenced ```` ```a2ui ```` extraction, and incoming `a2ui.action` user actions. |
 | `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process driver for `hanzod`, Hanzo Desktop, Mobile, and `hanzo eval` (`minimal/` single-tool `shell` loop: SSE streaming with `read_timeout(180s)`/`timeout(720s)` + truncated-stream retry, no default step limit (an opt-in `--max-steps` bounds a turn), a repeated-failure note to the model, per-task & once-per-step mid-task HTTP `401` IAM token refresh, and `hanzo-gen-results` eval dataset collector). |
-| `src/wsp/`, `src/autopilot/`, `src/rsi/` | Native Rust weight-space projection primitives (`wsp`), surgical autopilot + decontam (`autopilot`), and `RecursiveSI v1` runner (`rsi`). |
+| `src/wsp/`, `src/autopilot/`, `src/rsi/` | Native Rust weight-space projection primitives (`wsp`), surgical autopilot + decontam + the loop's `propose` and `gate` (`autopilot`), and `RecursiveSI v1` runner (`rsi`). |
 | `src/args.rs` | `Args` (the clap flags), `Args::dev(command)` (tool is a flag), `Args::into_options`, `expand` (`--<agent>` → `--backend <agent>`). |
 | `src/host.rs` | `Host` trait, `Account`, `Profile`, `Provider`, `BRAND`, `token(brand)`, `claim` (THE owner/name validator, the CLI's too), and `host::Command` (the standalone host). |
 | `src/root.rs` | `Root`: every path Gen writes under a home, from one value the launcher picks (`Root::user()` / `Root::need()` in a `main`, `Root::at(dir)` in tests). Reads `$HOME` itself: an unset, empty or relative home is no home. |
@@ -394,6 +394,36 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
 - **Python mirror** (`hanzo_gen/{run_receipt,chain,verify,power}.py`): runs the same `verify.json`
   (patch interpreter and `reseal` in `tests/test_verify.py`) and the stats, sign-test and Keccak vectors.
   `hanzo_gen/chain.py` carries a pure-Python Keccak-f[1600].
+
+## The loop: propose, register, run, verify, gate
+
+One path for every surface the server lets change (`harness.policy`, `engine.strategy`,
+`router.cascade`, `model.adapter`, `research.protocol`), each step a command that exists, each
+done by its own principal:
+
+1. `hanzo autopilot propose --surface S --parent <promoted id|root> --gate-ref G --diff F --artifact F
+   --study S --expect <run_id>=<benchmark>...` (`autopilot/propose.rs`): the bytes go to
+   `/v1/research/artifacts` (the server's hash is the ref), the candidate to `/v1/research/candidates`
+   (the server hashes it into `candidate_id` and stamps the filer), each run to
+   `/v1/research/expected-runs` before it exists.
+2. `hanzo eval register <design.json>` per benchmark: the primary design (`direction: greater`, power
+   from `n_required`), one guard design per other benchmark and one for the sealed held-out set
+   (`direction: two_sided`; `min_effect_ppt` is the regression it may not exceed).
+3. Each run through the managed queue (`hanzo-research dispatch --target <machine> --study S
+   --hypothesis H --command "hanzo eval run --design <lock> --engine-url <engine> --checkpoint-sha256
+   <digest> --out r.json --study S"`), against the engine, never an alias.
+4. `hanzo autopilot gate --candidate C --study S --primary <receipt> --guard <receipt>... [--qualify]`
+   (`autopilot/gate.rs`): each receipt is filed in the ledger and judged by the server's hash; the
+   verifier runs on it with the ledger's registration; `decide` (`spec/fixtures/gate.json`) requires
+   a `CONSISTENT` or `VERIFIED` primary whose contrasts go up, and guards that pass every check, are
+   powered, are registered `two_sided`, and whose 95% lower bound stays within their margin; at least
+   one guard is sealed and shares no item with the primary; all runs measure one model and the same
+   two arms. The decision, pass or refusal, is filed as evidence. `--qualify` on a pass asks
+   `/v1/science/review` (action `qualify`), which checks again on the server.
+5. Promotion is `/v1/research/candidates/<id>/promote`: an org admin signed in as themselves, never
+   the proposer; the qualifier shares no identity with the filer. The promoted candidate is the next
+   proposal's parent. A model candidate is served only through hanzod/engine and stays Candidate
+   until quiet-host receipts pass; code merges to main and deploys only through CD.
 
 ## Rules
 

@@ -5,7 +5,7 @@
 //! that need one answer unknown, and unknown is never a pass. The ledger is read from
 //! `--ledger <file>`, or from the cloud route in LLM.md ("the server half") unless `--offline`.
 
-mod ledger;
+pub(crate) mod ledger;
 mod register;
 mod verify;
 
