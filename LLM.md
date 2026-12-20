@@ -295,6 +295,10 @@ What the contract fixes, and the code enforces:
 - Always name eval outputs **Hanzo Gen results** (`hanzo-gen-results`, `hanzo eval run/results`) —
   never "freehand" or "harness". Default step ceiling is `1000` across `shell.rs`, `eval/mod.rs`,
   and built-in eval suites. First-class Harbor adapter lives in `hanzoai/harbor` (`AgentName.HANZO = "hanzo"`).
+- **Native Rust only for all benchmarks, RSI, and training runners:** never write ad-hoc Python
+  benchmark or RSI wrapper scripts. All suites, ablation arms, verification loops, and sealed
+  statistical reports live natively in Rust inside `hanzoai/gen` (`hanzo eval`, `hanzo rsi`,
+  `hanzo wsp`, `hanzo autopilot`).
 
 ## Work
 
