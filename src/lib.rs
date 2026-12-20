@@ -290,7 +290,7 @@ pub(crate) fn cloud_resume_block(
             "session belongs to {other}; you are now {active}. A cloud session cannot move \
              between orgs, so your local conversation resumes with full context and a NEW cloud \
              session is registered, billed to {} from the first turn. \
-             (`hanzo auth use {other}` to go back to the original session.)",
+             (`hanzo auth switch {other}` to go back to the original session.)",
             active.owner
         ),
     })
