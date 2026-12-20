@@ -174,3 +174,112 @@ pub(super) fn resolve_endpoint(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::store::{
+        is_retryable_http_status, is_transient_zen_403, judge_response,
+        send_http_with_backoff_headers,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn transient_zen_403_matches_only_reload_error_never_generic_forbidden() {
+        assert!(!is_retryable_http_status(403));
+        let zen_reload =
+            r#"{"error":{"type":"zen_error","message":"The model could not serve this request"}}"#;
+        assert!(is_transient_zen_403(403, zen_reload));
+        assert!(judge_response(403, &[], zen_reload).transient);
+
+        for non_retryable in [
+            "Forbidden",
+            r#"{"error":{"type":"forbidden","message":"Forbidden"}}"#,
+            r#"{"error":{"type":"zen_error","message":"invalid api key"}}"#,
+            r#"{"error":{"type":"auth_error","message":"The model could not serve this request"}}"#,
+        ] {
+            assert!(!is_transient_zen_403(403, non_retryable), "{non_retryable}");
+            assert!(
+                !judge_response(403, &[], non_retryable).transient,
+                "{non_retryable}"
+            );
+        }
+        assert!(!is_transient_zen_403(401, zen_reload));
+    }
+
+    #[tokio::test]
+    async fn send_http_retries_403_zen_error_but_fails_immediately_on_normal_403() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            let responses = [
+                (
+                    "403 Forbidden",
+                    r#"{"error":{"type":"zen_error","message":"the model could not serve this request"}}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"role":"assistant","content":"recovered"}}]}"#,
+                ),
+                (
+                    "403 Forbidden",
+                    r#"{"error":{"type":"forbidden","message":"Forbidden"}}"#,
+                ),
+            ];
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+
+        // Transient 403 zen_error retries and recovers on attempt 2.
+        let (code, text, _) = send_http_with_backoff_headers(
+            &client,
+            &url,
+            "tok",
+            None,
+            &[],
+            r#"{"model":"zen7"}"#,
+            &[1, 1],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+        assert!(text.contains("recovered"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Normal 403 Forbidden returns immediately on the first attempt without retry.
+        let (code, text, _) = send_http_with_backoff_headers(
+            &client,
+            &url,
+            "tok",
+            None,
+            &[],
+            r#"{"model":"zen7"}"#,
+            &[1, 1],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 403);
+        assert!(text.contains("Forbidden"));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+}
