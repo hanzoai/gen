@@ -13,6 +13,14 @@ use super::shell::MinimalPolicy;
 /// `rustls-tls-native-roots`), Hanzo's local dev Root CA (`~/.hanzo/up/pki/ca.crt`),
 /// and optional `HANZO_CA_BUNDLE` / `SSL_CERT_FILE` PEM bundles.
 pub(crate) fn build_http_client(no_proxy: bool, timeout: Duration) -> Result<reqwest::Client> {
+    http_builder(no_proxy, timeout)
+        .build()
+        .context("building HTTP client for native engine")
+}
+
+// Share the CA bundle and proxy configuration. The Eval client additionally
+// prohibits redirects so a 307/308 cannot replay a start request.
+pub(super) fn http_builder(no_proxy: bool, timeout: Duration) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(timeout)
@@ -47,8 +55,6 @@ pub(crate) fn build_http_client(no_proxy: bool, timeout: Duration) -> Result<req
         }
     }
     builder
-        .build()
-        .context("building HTTP client for native engine")
 }
 
 pub(super) enum InferenceTransport {

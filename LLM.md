@@ -174,9 +174,11 @@ What the contract fixes, and the code enforces:
   `HANZO_ENGINE_TOKEN`, `HANZO_LOCAL_ENGINE_TOKEN`, `ENGINE_GATEWAY_SHARED_SECRET`,
   `HANZO_GATEWAY_SHARED_SECRET`, one list).
 - **A score is made by the cloud.** `hanzo eval run <benchmark> --model <m> [--arm <model>]...
-  [--n N] [--candidate sha256:..] [--hypothesis sha256:..] [--study <slug>]` is `POST
-  /v1/eval/runs` (202 `{id, status, ...}`) and, with `--wait` (the default on a terminal), `GET /v1/eval/runs/{id}`
-  until `done`, `partial` or `failed`; `hanzo eval show <id>` is the GET (`eval/remote.rs`). `--model`
+  [--n N] [--candidate sha256:..] [--hypothesis sha256:..] [--study <slug>] [--idempotency-key <key>]` is `POST
+  /v1/eval/runs` (202 `{id, status, ...}`) and, only with explicit `--wait`, `GET /v1/eval/runs/{id}`
+  until `done`, `partial` or `failed`. By default capture the ID immediately and use
+  `hanzo eval show <id>` for one verified read (`eval/remote.rs`). The optional key travels
+  in the start header only. Reconcile an uncertain start before any new submission. `--model`
   is the matched baseline (a), the first `--arm` the contrast (b), the rest ablations; an arm is a
   catalog model name and the cloud's route table picks who serves it. The body holds
   exactly the fields set; no flag takes a score, item, gold, answer or time, and a test fails if
