@@ -7,9 +7,11 @@ use serde_json::{json, Value};
 
 use crate::receipt::build;
 use crate::receipt::chain::{encode, hex, proof_of, receipt_hash, root_of};
-use crate::receipt::hash::{canon_sha256, list_sha256, sha256};
+use crate::receipt::hash::{canon_sha256, list_sha256, output_hash, prompt_hash, sha256};
 
 pub const HYPOTHESIS: &str = "hyp-0001";
+/// The principal the cloud stamped on the hypothesis, and the A-Chain account it registered for.
+pub const REGISTRANT: &str = "did:hanzo:fixture-registrant";
 pub const N: usize = 20;
 const MODEL: &str = "zen7-35b-fixture";
 const BUILD: &str = "1.7.118@0123456789abcdef0123456789abcdef01234567";
@@ -21,13 +23,26 @@ pub fn h(label: &str) -> String {
     sha256(label.as_bytes())
 }
 
-/// A run as the verifier is given it: the receipt, the ledger's snapshot and the A-Chain's (null when
-/// the run is not planned on the chain).
+/// An arm of a fixture run: its id, the control it is compared to (none for a control), its lineage
+/// and the seed its config holds. A control and the treatment compared to it share a seed.
+pub type ArmSpec = (String, Option<String>, Value, u64);
+
+fn prompt_of(a: &ArmSpec) -> String {
+    if a.1.is_none() { "prompt-control".to_string() } else { format!("prompt-{}", a.0) }
+}
+
+fn config_of(a: &ArmSpec) -> Value {
+    config(&prompt_of(a), a.3)
+}
+
+/// A run as the verifier is given it: the receipt, the ledger's snapshot, the A-Chain's and the
+/// grader's reruns (null when the run is not planned on the chain).
 #[derive(Clone)]
 pub struct World {
     pub receipt: Value,
     pub ledger: Value,
     pub chain: Value,
+    pub regrade: Value,
 }
 
 pub fn item(i: usize) -> String {
@@ -42,10 +57,10 @@ fn select_rows() -> Vec<(String, String)> {
     (0..SELECT).map(|i| (format!("sel-{i:02}"), h(&format!("input-sel-{i:02}")))).collect()
 }
 
-fn config(prompt: &str) -> Value {
+fn config(prompt: &str, seed: u64) -> Value {
     json!({
         "system_prompt_sha256": h(prompt),
-        "sampling": {"temperature": "0", "top_p": null, "seed": 7, "reasoning_effort": null},
+        "sampling": {"temperature": "0", "top_p": null, "seed": seed, "reasoning_effort": null},
         "output_limit": {"max_tokens": 1024},
         "passes": 1,
     })
@@ -63,6 +78,7 @@ fn sample(arm: &str, control: bool, item_id: String, input: String, split: &str,
         "norm_prompt_sha256": h(&format!("norm-{split}-{i}")), "split": split, "repeat": 0,
         "outcome": if pass { "pass" } else { "fail" }, "score_micros": if pass { 1_000_000 } else { 0 }, "native_score_micros": if pass { 1_000_000 } else { 0 },
         "infra": null, "limit_hit": null, "calls": {"n": 1, "request_ids": [format!("req-{k}")]},
+        "run": {"prompt_sha256": h(&format!("run-prompt {arm} {item_id}")), "output_sha256": h(&format!("run-output {arm} {item_id}"))},
         "completion_sha256": h(&format!("answer {arm} {item_id}")), "grader_out_sha256": h(&format!("grader {arm} {item_id}")),
         "tokens": {"in": 50, "out": 64, "cached": 0}, "cost_usd_micros": null, "duration_ms": 2000,
         "checkpoint_sha256": h("checkpoint"), "engine_build": BUILD, "host_contention": {"invalidated": false, "detail": "cpu_cores=16 load1=0.52"},
@@ -70,17 +86,18 @@ fn sample(arm: &str, control: bool, item_id: String, input: String, split: &str,
     })
 }
 
-fn receipt(arms: &[(String, bool, Value)], design: Value) -> Value {
+fn receipt(arms: &[ArmSpec], design: Value) -> Value {
     let list = list_sha256(&rows());
     let mut samples = Vec::new();
-    for (id, control, _) in arms {
+    for (id, versus, _, _) in arms {
+        let control = versus.is_none();
         for i in 0..N {
             let k = samples.len();
-            samples.push(sample(id, *control, item(i), rows()[i].1.clone(), "report", i, k));
+            samples.push(sample(id, control, item(i), rows()[i].1.clone(), "report", i, k));
         }
         for (i, (sid, input)) in select_rows().into_iter().enumerate() {
             let k = samples.len();
-            samples.push(sample(id, *control, sid, input, "select", i, k));
+            samples.push(sample(id, control, sid, input, "select", i, k));
         }
     }
     let probe = json!({"model_id": MODEL, "base_model_sha256": h("checkpoint"), "tokenizer_sha256": h("tokenizer"), "engine_build": BUILD});
@@ -98,9 +115,9 @@ fn receipt(arms: &[(String, bool, Value)], design: Value) -> Value {
         "engine": {"verified": true, "url_class": "loopback", "model_id": MODEL, "base_model_sha256": h("checkpoint"), "tokenizer_sha256": h("tokenizer"), "engine_build": BUILD, "probes": [probe.clone(), probe]},
         "harness": {"name": "ifbench", "version": "0.3.0", "binary_sha256": h("harness"), "source_commit": "2222222222222222222222222222222222222222", "source_dirty": false, "agent": {"name": "hanzo"}},
         "limits": {"max_steps": null, "max_wall_secs": null, "max_cost_usd_micros": null, "max_turn_tokens": null, "run_max_cost_usd_micros": null, "run_max_tokens": null, "run_max_wall_secs": null, "max_output_tokens": null, "harness_imposed": []},
-        "arms": arms.iter().map(|(id, control, lineage)| json!({
-            "id": id, "role": if *control { "control" } else { "treatment" }, "treatment": if *control { Value::Null } else { json!("prompt") },
-            "config": config(&format!("prompt-{id}")), "config_hash": h("x"), "lineage": lineage,
+        "arms": arms.iter().map(|a| json!({
+            "id": a.0, "role": if a.1.is_none() { "control" } else { "treatment" }, "treatment": if a.1.is_none() { Value::Null } else { json!("prompt") },
+            "config": config_of(a), "config_hash": h("x"), "lineage": a.2,
         })).collect::<Vec<_>>(),
         "samples": samples,
         "chain": {"genesis_sha256": h("x"), "samples_head_sha256": h("x"), "receipt_sha256": h("x")},
@@ -109,16 +126,15 @@ fn receipt(arms: &[(String, bool, Value)], design: Value) -> Value {
     })
 }
 
-fn design(arms: &[(String, bool, Value)]) -> Value {
-    let control = arms.iter().find(|a| a.1).map(|a| a.0.clone()).unwrap_or_default();
+fn design(arms: &[ArmSpec]) -> Value {
     json!({
-        "arms": arms.iter().map(|(id, c, _)| json!({
-            "id": id, "role": if *c { "control" } else { "treatment" }, "config": config(&format!("prompt-{id}")),
-            "treatment_paths": if *c { json!([]) } else { json!(["/config/system_prompt_sha256"]) },
+        "arms": arms.iter().map(|a| json!({
+            "id": a.0, "role": if a.1.is_none() { "control" } else { "treatment" }, "config": config_of(a),
+            "treatment_paths": if a.1.is_none() { json!([]) } else { json!(["/config/system_prompt_sha256"]) },
         })).collect::<Vec<_>>(),
         "items": {"report": {"list_sha256": list_sha256(&rows()), "n": N}},
         "repeats": 1,
-        "contrasts": arms.iter().filter(|a| !a.1).map(|(id, _, _)| json!({"treatment": id, "control": control, "alpha_ppm": 50000, "direction": "greater", "min_effect_ppt": 0})).collect::<Vec<_>>(),
+        "contrasts": arms.iter().filter_map(|a| a.1.as_ref().map(|control| json!({"treatment": a.0, "control": control, "alpha_ppm": 50000, "direction": "greater", "min_effect_ppt": 50}))).collect::<Vec<_>>(),
         "power": {"delta_ppt": 50, "discordance_ppm": 500000, "target_ppm": 800000},
         "multiplicity": {"declared_m": 1},
         "compute_matched": true,
@@ -128,7 +144,7 @@ fn design(arms: &[(String, bool, Value)]) -> Value {
 
 fn ledger() -> Value {
     json!({
-        "hypotheses": {HYPOTHESIS: {"design_hash": h("x"), "registered_at": "2026-12-01T10:00:00Z"}},
+        "hypotheses": {HYPOTHESIS: {"dataset_refs": [format!("sha256:{}", h("x"))], "registered_at": "2026-12-01T10:00:00Z", "proposer": REGISTRANT}},
         "reports": {"ifbench": []},
         "receipts": {},
     })
@@ -144,19 +160,20 @@ fn select_receipt(passes: u64) -> Value {
 
 /// The two-arm report run: a control `R0` and a treatment `R1`, an honest ledger.
 pub fn golden() -> World {
-    let arms = vec![("R0".to_string(), true, Value::Null), ("R1".to_string(), false, Value::Null)];
-    let mut w = World { receipt: receipt(&arms, design(&arms)), ledger: ledger(), chain: Value::Null };
+    let arms: Vec<ArmSpec> = vec![("R0".to_string(), None, Value::Null, 7), ("R1".to_string(), Some("R0".to_string()), Value::Null, 7)];
+    let mut w = World { receipt: receipt(&arms, design(&arms)), ledger: ledger(), chain: Value::Null, regrade: Value::Null };
     reseal(&mut w);
     w
 }
 
-/// The method run: a control and six lineages, each reporting generation 2 of two tried.
+/// The method run: six controls, each with its own seed, and six lineages, one compared to each
+/// control, each reporting generation 2 of two tried.
 pub fn golden_method() -> World {
-    let mut arms = vec![("C".to_string(), true, Value::Null)];
+    let mut arms: Vec<ArmSpec> = (1..=LINEAGES).map(|k| (format!("C{k}"), None, Value::Null, k as u64)).collect();
     let mut receipts = serde_json::Map::new();
     for k in 1..=LINEAGES {
         let id = format!("L{k}");
-        let hash = canon_sha256(&config(&format!("prompt-{id}")));
+        let hash = canon_sha256(&config(&format!("prompt-{id}"), k as u64));
         let (r1, r2) = (h(&format!("select-{id}-1")), h(&format!("select-{id}-2")));
         receipts.insert(r1.clone(), select_receipt(6));
         receipts.insert(r2.clone(), select_receipt(8));
@@ -167,14 +184,14 @@ pub fn golden_method() -> World {
                 {"generation": 2, "config_hash": hash, "select_receipt_sha256": r2, "select_passes": 8, "select_total": 10},
             ],
         });
-        arms.push((id, false, lineage));
+        arms.push((id, Some(format!("C{k}")), lineage, k as u64));
     }
     let mut d = design(&arms);
     d["claim_class"] = json!("method");
     d["selection_rule"] = json!("best_select_score");
     let mut ledger = ledger();
     ledger["receipts"] = Value::Object(receipts);
-    let mut w = World { receipt: receipt(&arms, d), ledger, chain: Value::Null };
+    let mut w = World { receipt: receipt(&arms, d), ledger, chain: Value::Null, regrade: Value::Null };
     reseal(&mut w);
     w
 }
@@ -186,39 +203,60 @@ pub fn reseal(w: &mut World) {
     let design_hash = w.receipt["claim"]["design_hash"].as_str().unwrap_or_default().to_string();
     if let Some(hid) = w.receipt["claim"]["hypothesis_id"].as_str() {
         if w.ledger["hypotheses"].get(hid).is_some() {
-            w.ledger["hypotheses"][hid]["design_hash"] = json!(design_hash);
+            w.ledger["hypotheses"][hid]["dataset_refs"] = json!([format!("sha256:{design_hash}")]);
         }
     }
-}
-
-pub fn prompt_hash(arm: &str, item: &str) -> String {
-    h(&format!("prompt-{arm}-{item}"))
 }
 
 fn word(hex_digest: &str) -> String {
     format!("0x{hex_digest}")
 }
 
-/// The report run planned on the A-Chain: one request per arm, item and repeat, each settled once
-/// for the registered model under one root, the hardware attested at every settle height.
-pub fn golden_chain() -> World {
+fn nonce(arm: &str, item: &str) -> String {
+    h(&format!("nonce-{arm}-{item}"))
+}
+
+/// The prompt hash of the request a plan entry names: derived as the spec says, from the entry's nonce
+/// and the sample's engine run record.
+fn derived_prompt(receipt: &Value, p: &Value) -> String {
+    let sample = receipt["samples"].as_array().into_iter().flatten().find(|s| s["arm"] == p["arm"] && s["item_id"] == p["item"] && s["repeat"] == p["repeat"]).expect("a planned request has its sample");
+    prompt_hash(p["nonce"].as_str().unwrap_or_default(), sample["run"]["prompt_sha256"].as_str().unwrap_or_default()).expect("fixture digests are hex")
+}
+
+/// What the pinned grader gives on every sample the harness graded: the rerun the verifier is shown.
+fn regrade_of(receipt: &Value) -> Value {
+    let mut by_item: serde_json::Map<String, Value> = serde_json::Map::new();
+    for s in receipt["samples"].as_array().into_iter().flatten().filter(|s| matches!(s["outcome"].as_str(), Some("pass" | "fail"))) {
+        let item = by_item.entry(s["item_input_sha256"].as_str().unwrap_or_default().to_string()).or_insert_with(|| json!({}));
+        item[s["completion_sha256"].as_str().unwrap_or_default()] = json!({"score_micros": s["score_micros"], "out_sha256": s["grader_out_sha256"]});
+    }
+    json!({"graders": {h("grader"): by_item}})
+}
+
+/// The report run planned on the A-Chain: one request per arm, item and repeat, with its own nonce and
+/// the prompt hash the spec derives; each settled once for the registered model by the registrant's
+/// account, at a time after the registration, with the output the spec derives from the sample's
+/// completion, all under one root, the hardware attested at every settle height. `failed` is the one
+/// receipt the chain settled to no output. The grader's reruns agree with every sample.
+fn chain_world(failed: Option<usize>) -> World {
     let mut w = golden();
     let (model, weight) = (h("model-spec"), h("weights"));
-    let plan: Vec<Value> = ["R0", "R1"]
-        .iter()
-        .flat_map(|arm| (0..N).map(move |i| json!({"arm": arm, "item": item(i), "repeat": 0, "prompt_hash": prompt_hash(arm, &item(i))})))
-        .collect();
+    let plan: Vec<Value> = ["R0", "R1"].iter().flat_map(|arm| (0..N).map(move |i| json!({"arm": arm, "item": item(i), "repeat": 0, "nonce": nonce(arm, &item(i))}))).collect();
     w.receipt["claim"]["design"]["requests"] = json!(plan);
-    w.receipt["claim"]["design"]["chain"] = json!({"model_spec_hash": model, "weight_hash": weight});
+    w.receipt["claim"]["design"]["chain"] = json!({"model_spec_hash": model, "weight_hash": weight, "requester": hex(&[5u8; 20]), "registrant": REGISTRANT});
     reseal(&mut w);
+    let prompts: Vec<String> = plan.iter().map(|p| derived_prompt(&w.receipt, p)).collect();
     let receipts: Vec<Value> = plan
         .iter()
+        .zip(&prompts)
         .enumerate()
-        .map(|(k, p)| {
+        .map(|(k, (p, prompt))| {
+            let sample = w.receipt["samples"].as_array().into_iter().flatten().find(|s| s["arm"] == p["arm"] && s["item_id"] == p["item"]).expect("a planned request has its sample");
+            let output = if failed == Some(k) { "0".repeat(64) } else { output_hash(sample["completion_sha256"].as_str().unwrap_or_default(), sample["run"]["output_sha256"].as_str().unwrap_or_default()).expect("fixture digests are hex") };
             json!({
                 "version": 1, "intentId": word(&h(&format!("intent-{k}"))), "taskId": word(&h(&format!("task-{k}"))), "cChainId": word(&h("c")), "aChainId": word(&h("a")),
-                "requester": format!("0x{}", hex(&[5u8; 20])), "modelSpecHash": word(&model), "promptHash": word(p["prompt_hash"].as_str().unwrap_or_default()),
-                "canonicalOutputHash": word(&h(&format!("output-{k}"))), "status": 2, "n": 5, "threshold": 3, "winnersRoot": word(&h("winners")), "operatorsRoot": word(&h("operators")),
+                "requester": format!("0x{}", hex(&[5u8; 20])), "modelSpecHash": word(&model), "promptHash": word(prompt),
+                "canonicalOutputHash": word(&output), "status": if failed == Some(k) { 3 } else { 2 }, "n": 5, "threshold": 3, "winnersRoot": word(&h("winners")), "operatorsRoot": word(&h("operators")),
                 "feePaid": "1000", "settledAtHeight": 100 + k,
             })
         })
@@ -235,6 +273,24 @@ pub fn golden_chain() -> World {
         "weights": {model.clone(): weight},
         "roots": [root],
         "attested": (0..plan.len()).map(|k| ((100 + k).to_string(), json!(true))).collect::<serde_json::Map<_, _>>(),
+        "times": (0..plan.len()).map(|k| ((100 + k).to_string(), json!(format!("2026-12-01T10:10:{k:02}Z")))).collect::<serde_json::Map<_, _>>(),
     });
+    w.regrade = regrade_of(&w.receipt);
     w
+}
+
+pub fn golden_chain() -> World {
+    chain_world(None)
+}
+
+/// The same run with its first request settled by the chain to no output: a failed task.
+pub fn golden_chain_failed() -> World {
+    chain_world(Some(0))
+}
+
+/// The prompt hash the spec derives for the request of arm `arm` and item `i` of a run planned on the
+/// chain: for a case that names one request.
+pub fn request_prompt(w: &World, arm: &str, i: usize) -> String {
+    let plan = w.receipt["claim"]["design"]["requests"].as_array().into_iter().flatten().find(|p| p["arm"] == arm && p["item"] == item(i).as_str()).expect("a planned request");
+    derived_prompt(&w.receipt, plan)
 }

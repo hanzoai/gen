@@ -1,16 +1,19 @@
 //! `hanzo eval run`: its own record as a `hanzo-run-receipt/v1`.
 //!
 //! The harness measured itself and nothing stands between it and the model: the receipt is its own
-//! record, role `smoke`.
+//! record, role `smoke`, unless the run was given a registered design (`--design <lock>`), which makes
+//! it that design's report under the hypothesis the lock names. Against an engine it records the two
+//! identity probes it took, at the start and at the end.
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
 use super::{micros, Reach, NOT_RECORDED};
+use crate::embedded::minimal::eval::{EvalReceipt, EvalTaskResult, EvalTaskSpec, TaskOutcome};
+use crate::learning::engine_identity::VerifiedEngine;
 use crate::receipt::build::finish;
 use crate::receipt::hash::{canon_sha256, list_sha256, sha256};
-use crate::embedded::minimal::eval::{EvalReceipt, EvalTaskResult, EvalTaskSpec, TaskOutcome};
 
 /// The digests of one task: the input the model is given, and what grades it.
 pub struct Digests {
@@ -37,17 +40,20 @@ fn sample(seq: usize, arm: &str, t: &EvalTaskResult, d: &Digests) -> Value {
         TaskOutcome::InfraError => "infra_error",
     };
     let none = sha256(NOT_RECORDED);
+    // The engine's record binds a sample to one A-Chain request only when one call made it.
+    let run = (s.runs.len() == 1 && s.request_ids.len() == 1).then(|| json!({"prompt_sha256": s.runs[0].prompt_sha256, "output_sha256": s.runs[0].output_sha256}));
     json!({
         "seq": seq, "arm": arm, "item_id": t.task_id, "item_input_sha256": d.input, "family": null, "norm_prompt_sha256": null,
         "split": "report", "repeat": 0, "outcome": outcome,
         "score_micros": match s.outcome { TaskOutcome::Pass => json!(1_000_000), TaskOutcome::Fail => json!(0), TaskOutcome::InfraError => Value::Null },
         "native_score_micros": null,
         "infra": if s.outcome == TaskOutcome::InfraError {
-            json!({"class": "transport", "detail_sha256": sha256(t.error.as_deref().unwrap_or("the model never answered").as_bytes()), "detail": null})
+            { let why = t.error.as_deref().unwrap_or("the model never answered"); json!({"class": "transport", "detail_sha256": sha256(why.as_bytes()), "detail": why}) }
         } else { Value::Null },
         "limit_hit": null,
         "calls": {"n": s.request_ids.len(), "request_ids": s.request_ids},
-        "completion_sha256": none,
+        "run": run,
+        "completion_sha256": s.runs.last().map_or_else(|| none.clone(), |r| r.completion_sha256.clone()),
         "grader_out_sha256": sha256(t.verify_summary.as_bytes()),
         "tokens": {"in": t.input_tokens, "out": t.output_tokens, "cached": t.cached_tokens},
         "cost_usd_micros": s.cost_usd.map(micros),
@@ -60,16 +66,32 @@ fn sample(seq: usize, arm: &str, t: &EvalTaskResult, d: &Digests) -> Value {
     })
 }
 
+/// The registered design a run is given: `hanzo eval register`'s lock, held to what it says it is.
+pub fn read_lock(path: &std::path::Path) -> Result<Value, String> {
+    let lock: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?).map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
+    let (design, id) = (&lock["design"], lock["hypothesis_id"].as_str().unwrap_or_default());
+    if lock["design_hash"].as_str() != Some(canon_sha256(design).as_str()) || id.is_empty() {
+        return Err(format!("{} is not a lock `hanzo eval register` wrote: its design_hash is not its design's or it names no hypothesis", path.display()));
+    }
+    if design["role"] != "report" || design["repeats"] != 1 {
+        return Err("hanzo eval run runs a report design once per item: the design is not role report with one repeat".to_string());
+    }
+    Ok(lock)
+}
+
 /// The receipt of an eval run: its arms are the profiles, its samples the tasks.
-pub fn from_eval(r: &EvalReceipt, tasks: &[EvalTaskSpec], builtin: bool, route: Reach, harness_sha256: &str, started_at: &str) -> Result<Value, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn from_eval(r: &EvalReceipt, tasks: &[EvalTaskSpec], builtin: bool, route: Reach, harness_sha256: &str, started_at: &str, probes: &[VerifiedEngine], lock: Option<&Value>) -> Result<Value, String> {
     let dig = digests(tasks);
     let first = r.profiles.first().ok_or("a run with no profile")?;
     let rows: Vec<(String, String)> = first.tasks.iter().map(|t| Ok((t.task_id.clone(), dig.get(&t.task_id).ok_or("a result names a task the suite lacks")?.input.clone()))).collect::<Result<_, &str>>()?;
     let graders: Vec<(String, String)> = first.tasks.iter().filter_map(|t| dig.get(&t.task_id).map(|d| (t.task_id.clone(), d.grader.clone()))).collect();
     let list = json!({"list_sha256": list_sha256(&rows), "n": rows.len()});
+    let tokenizer = probes.first().map(|p| json!(p.tokenizer_sha256)).unwrap_or(Value::Null);
     let engine = json!({
-        "verified": r.engine.verified, "url_class": route.name(), "model_id": r.model_id, "base_model_sha256": r.engine.checkpoint_sha256, "tokenizer_sha256": null,
-        "engine_build": r.engine.engine_build, "probes": [],
+        "verified": r.engine.verified, "url_class": route.name(), "model_id": r.model_id, "base_model_sha256": r.engine.checkpoint_sha256, "tokenizer_sha256": tokenizer,
+        "engine_build": r.engine.engine_build,
+        "probes": probes.iter().map(|p| json!({"model_id": p.model_id, "base_model_sha256": p.base_model_sha256, "tokenizer_sha256": p.tokenizer_sha256, "engine_build": p.build})).collect::<Vec<_>>(),
     });
     let arm_config = |p: &crate::embedded::minimal::eval::EvalProfileResult| {
         json!({"profile": p.profile, "effective_tool_count": p.effective_tool_count, "tool_schema_bytes": p.tool_schema_bytes, "system_prompt_words": r.system_prompt_words, "output_limit": {"max_steps": r.limits.max_steps}})
@@ -87,15 +109,19 @@ pub fn from_eval(r: &EvalReceipt, tasks: &[EvalTaskSpec], builtin: bool, route: 
         }
     }
     let lim = &r.limits;
+    let built = super::built_from();
     let mut receipt = json!({
         "schema": crate::receipt::SCHEMA_ID, "run_id": r.run_id, "kind": "eval", "created_at": r.generated_at, "started_at": started_at,
-        "claim": {"role": "smoke", "hypothesis_id": null, "study_id": format!("eval-{}", r.suite), "design_hash": sha256(NOT_RECORDED), "design": {
-            "arms": arms_design, "items": {"report": list.clone()}, "repeats": 1, "contrasts": [], "power": null, "multiplicity": {"declared_m": 0},
-            "compute_matched": false, "engine": {"model_id": r.model_id, "base_model_sha256": r.engine.checkpoint_sha256, "tokenizer_sha256": null},
-        }},
+        "claim": match lock {
+            Some(l) => json!({"role": "report", "hypothesis_id": l["hypothesis_id"], "study_id": format!("eval-{}", r.suite), "design_hash": sha256(NOT_RECORDED), "design": l["design"]}),
+            None => json!({"role": "smoke", "hypothesis_id": null, "study_id": format!("eval-{}", r.suite), "design_hash": sha256(NOT_RECORDED), "design": {
+                "arms": arms_design, "items": {"report": list.clone()}, "repeats": 1, "contrasts": [], "power": null, "multiplicity": {"declared_m": 1},
+                "compute_matched": false, "engine": {"model_id": r.model_id, "base_model_sha256": r.engine.checkpoint_sha256, "tokenizer_sha256": tokenizer},
+            }}),
+        },
         "benchmark": {
             "id": r.suite,
-            "source": {"repo": "github.com/hanzoai/gen", "commit": null, "dirty": null, "upstream_commit": null},
+            "source": {"repo": "github.com/hanzoai/gen", "commit": built.0, "dirty": built.1, "upstream_commit": null},
             "dataset": {"name": r.suite, "revision": r.harness_version, "license": if builtin { "Apache-2.0" } else { "unknown" }, "sealed": r.sealed},
             "grader": {"id": "verify_command", "digest": list_sha256(&graders), "kind": "program", "pass_rule": "verifier exit code 0 and its expected stdout"},
             "items": list.clone(),
@@ -103,7 +129,7 @@ pub fn from_eval(r: &EvalReceipt, tasks: &[EvalTaskSpec], builtin: bool, route: 
         },
         "engine": engine,
         "harness": {
-            "name": "hanzo-gen", "version": r.harness_version, "binary_sha256": harness_sha256, "source_commit": null, "source_dirty": null,
+            "name": "hanzo-gen", "version": r.harness_version, "binary_sha256": harness_sha256, "source_commit": built.0, "source_dirty": built.1,
             "agent": {"name": "hanzo-gen", "profile_mode": r.profile_mode, "system_prompt_words": r.system_prompt_words, "confined": r.confined},
         },
         "limits": {
@@ -132,7 +158,7 @@ mod tests {
         let (_, receipt) = rt.block_on(run_eval_record(EvalRunConfig { suite: "quick".to_string(), mock: true, ..Default::default() })).unwrap();
         assert_eq!(receipt["claim"]["role"], "smoke");
         assert_eq!(receipt["engine"]["url_class"], "mock");
-        let (checks, verdict) = verify(&receipt, &Inputs { ledger: None, chain: None });
+        let (checks, verdict) = verify(&receipt, &Inputs { ledger: None, chain: None, regrade: None });
         assert_eq!(checks[0].state, State::Pass, "the schema and every hash: {:?}", checks[0]);
         assert_eq!(checks[1].state, State::Fail, "a mock answered: {:?}", checks[1]);
         assert_eq!(verdict.verdict, "INVALID", "a self-measured mock run is never verified: {verdict:?}");

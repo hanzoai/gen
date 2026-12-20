@@ -3,9 +3,9 @@
 
 use serde_json::{json, Value};
 
-use super::verify_world::{golden, golden_chain, golden_method, h, item, prompt_hash, World, LINEAGES};
+use super::verify_world::{golden, golden_chain, golden_chain_failed, golden_method, h, item, request_prompt, World, LINEAGES};
 use crate::receipt::hash::receipt_hash;
-use crate::receipt::{report, verify, ChainSnapshot, Inputs, Snapshot};
+use crate::receipt::{report, verify, ChainSnapshot, Inputs, RegradeSnapshot, Snapshot};
 
 fn set(on: &str, path: &str, value: Value) -> Value {
     json!({"on": on, "op": "set", "path": path, "value": value})
@@ -37,11 +37,20 @@ impl Case {
         self.0["no_chain"] = json!(true);
         self
     }
+    fn without_regrade(mut self) -> Self {
+        self.0["no_regrade"] = json!(true);
+        self
+    }
+    /// The named inputs were files the caller supplied, not read from the network.
+    fn local(mut self, inputs: &[&str]) -> Self {
+        self.0["local"] = json!(inputs);
+        self
+    }
 }
 
 /// Both golden runs claim the statistics their samples give, as integers.
 fn with_stats(mut w: World) -> World {
-    let (checks, _) = verify(&w.receipt, &Inputs { ledger: None, chain: None });
+    let (checks, _) = verify(&w.receipt, &Inputs { ledger: None, chain: None, regrade: None });
     let checks: Vec<_> = checks.into_iter().filter(|c| c.id == 10).collect();
     let ev = checks.last().map(|c| c.evidence.clone()).unwrap_or(Value::Null);
     w.receipt["stats"] = json!({"arms": ev["arms"], "contrasts": ev["contrasts"]});
@@ -50,7 +59,7 @@ fn with_stats(mut w: World) -> World {
 }
 
 fn world(w: &World) -> Value {
-    json!({"receipt": w.receipt, "ledger": w.ledger, "chain": w.chain})
+    json!({"receipt": w.receipt, "ledger": w.ledger, "chain": w.chain, "regrade": w.regrade})
 }
 
 /// Arm `arm`'s report samples all fail, as an arm that never followed an instruction.
@@ -59,32 +68,72 @@ fn all_fail(arm: &str) -> Vec<Value> {
     vec![set_where(at.clone(), "/outcome", json!("fail")), set_where(at.clone(), "/score_micros", json!(0)), set_where(at, "/native_score_micros", json!(0))]
 }
 
-fn infra_on(arm: &str, items: std::ops::Range<usize>) -> Vec<Value> {
+/// The samples of `arm` on these items end in an infra error. `shown` keeps the error text the harness
+/// hashed; without it the sample made its call and the error is only a claim.
+fn infra_on(arm: &str, items: std::ops::Range<usize>, shown: bool) -> Vec<Value> {
     let mut p = vec![set("receipt", "/stats", Value::Null)];
     for i in items {
         let at = json!({"/item_id": item(i), "/arm": arm});
         p.push(set_where(at.clone(), "/outcome", json!("infra_error")));
         p.push(set_where(at.clone(), "/score_micros", Value::Null));
         p.push(set_where(at.clone(), "/native_score_micros", Value::Null));
-        p.push(set_where(at, "/infra", json!({"class": "engine", "detail_sha256": h("engine failed"), "detail": null})));
+        p.push(set_where(at, "/infra", json!({"class": "engine", "detail_sha256": h("engine failed"), "detail": if shown { json!("engine failed") } else { Value::Null }})));
     }
     p
+}
+
+fn busy_on(arm: &str, items: std::ops::Range<usize>) -> Vec<Value> {
+    items.map(|i| set_where(json!({"/item_id": item(i), "/arm": arm}), "/host_contention/invalidated", json!(true))).collect()
+}
+
+/// Every item of the report is a look an earlier run took.
+fn looks(runs: usize, items: Vec<String>) -> Value {
+    json!((0..runs).map(|k| json!({"run": format!("run-prior-{k}"), "items": items})).collect::<Vec<_>>())
+}
+
+fn inputs(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| h(&format!("input-{}", item(i)))).collect()
+}
+
+/// Arm 1 of the plain run trains: its config holds the weights it trained, a declared treatment.
+fn trains(weights: Value) -> Vec<Value> {
+    let paths = json!(["/config/system_prompt_sha256", "/config/weights"]);
+    vec![
+        set("receipt", "/claim/design/arms/1/config/weights", weights.clone()),
+        set("receipt", "/arms/1/config/weights", weights),
+        set("receipt", "/claim/design/arms/1/treatment_paths", paths),
+    ]
 }
 
 pub fn fixture() -> Value {
     let plain = with_stats(golden());
     let method = with_stats(golden_method());
-    let chain = with_stats(golden_chain());
-    let r00 = prompt_hash("R0", &item(0));
+    let served = golden_chain();
+    let chain = with_stats(served.clone());
+    let failed = with_stats(golden_chain_failed());
+    let r00 = request_prompt(&served, "R0", 0);
     let r1 = json!({"/arm": "R1", "/split": "report"});
     let first_lineage = json!({"/arm": "L1", "/split": "report"});
+    let mine = inputs(0..20);
+    // A request plan whose every entry carries one nonce: one receipt could stand for all of them.
+    let one_nonce: Vec<Value> = (0..40).map(|k| set("receipt", &format!("/claim/design/requests/{k}/nonce"), json!(h("one nonce")))).collect();
+    // What the rerun grader holds for one sample: its entry under the grader, the item input and the completion.
+    let rerun = |arm: &str, i: usize, field: &str| format!("/graders/{}/{}/{}/{field}", h("grader"), h(&format!("input-{}", item(i))), h(&format!("answer {arm} {}", item(i))));
+    let rerun_entry = |arm: &str, i: usize| rerun(arm, i, "").trim_end_matches('/').to_string();
+    let trained = json!({"checkpoint_sha256": h("trained weights")});
+    let gate = json!({"gate_receipt_sha256": h("decontam gate receipt"), "manifest": "gpqa-exclusion-manifest-v1", "methods": ["13gram", "embedding"]});
     let mut cases: Vec<Case> = vec![
-        Case::new("golden", "plain", vec![], "", expect("VERIFIED@L1", &[], &[])),
-        Case::new("golden_method", "method", vec![], "", expect("VERIFIED@L1", &[], &[])),
-        Case::new("golden_chain", "chain", vec![], "", expect("VERIFIED@L2", &[], &[])),
-        // the A-Chain
-        Case::new("chain_unreadable", "chain", vec![], "", expect("VERIFIED@L1", &[], &[])).without_chain(),
-        Case::new("chain_lacks_a_receipt", "chain", vec![json!({"on": "chain", "op": "delete", "path": format!("/receipts/{r00}")})], "", expect("VERIFIED@L1", &[], &[])),
+        // what the harness alone can reach: consistent, never verified
+        Case::new("golden", "plain", vec![], "", expect("CONSISTENT", &[], &[])),
+        Case::new("golden_method", "method", vec![], "", expect("CONSISTENT", &[], &[])),
+        // what outside records add: the A-Chain and the cloud, both read over the network
+        Case::new("golden_chain", "chain", vec![], "", expect("VERIFIED", &[], &[])),
+        Case::new("ledger_from_a_file", "chain", vec![], "", expect("CONSISTENT", &[], &[])).local(&["ledger"]),
+        Case::new("chain_from_a_file", "chain", vec![], "", expect("CONSISTENT", &[], &[])).local(&["chain"]),
+        Case::new("chain_unreadable", "chain", vec![], "", expect("CONSISTENT", &[], &[])).without_chain(),
+        Case::new("chain_without_a_ledger", "chain", vec![], "", expect("INCONCLUSIVE", &[], &[3, 9])).without_ledger(),
+        Case::new("chain_lacks_a_receipt", "chain", vec![json!({"on": "chain", "op": "delete", "path": format!("/receipts/{r00}")})], "", expect("CONSISTENT", &[], &[])),
+        Case::new("chain_block_times_unread", "chain", vec![json!({"on": "chain", "op": "delete", "path": "/times"})], "", expect("CONSISTENT", &[], &[])),
         Case::new("chain_extra_attempt", "chain", vec![json!({"on": "chain", "op": "append", "path": format!("/receipts/{r00}"), "from": format!("/receipts/{r00}/0")})], "", expect("INVALID", &[11], &[])),
         Case::new("chain_other_model", "chain", vec![set("chain", &format!("/receipts/{r00}/0/receipt/modelSpecHash"), json!(format!("0x{}", h("another model"))))], "", expect("INVALID", &[11], &[])),
         Case::new("chain_weight_hash_differs", "chain", vec![set("chain", &format!("/weights/{}", h("model-spec")), json!(h("other weights")))], "", expect("INVALID", &[11], &[])),
@@ -92,17 +141,64 @@ pub fn fixture() -> Value {
         Case::new("chain_root_not_committed", "chain", vec![set("chain", "/roots", json!([]))], "", expect("INVALID", &[11], &[])),
         Case::new("chain_not_attested", "chain", vec![set("chain", "/attested/100", json!(false))], "", expect("INVALID", &[11], &[])),
         Case::new("chain_plan_is_not_the_run", "chain", vec![json!({"on": "receipt", "op": "delete", "path": "/claim/design/requests/39"})], "all", expect("INVALID", &[11], &[])),
+        // the chain's numbers are read as the chain writes them, and as no other reader would
+        Case::new("chain_fee_in_hex", "chain", vec![set("chain", &format!("/receipts/{r00}/0/receipt/feePaid"), json!("0x3e8"))], "", expect("VERIFIED", &[], &[])),
+        Case::new("chain_fee_with_a_sign", "chain", vec![set("chain", &format!("/receipts/{r00}/0/receipt/feePaid"), json!("+1000"))], "", expect("INVALID", &[11], &[])),
+        Case::new("chain_fee_with_two_prefixes", "chain", vec![set("chain", &format!("/receipts/{r00}/0/receipt/feePaid"), json!("0x0x3e8"))], "", expect("INVALID", &[11], &[])),
+        Case::new("chain_status_is_a_boolean", "chain", vec![set("chain", &format!("/receipts/{r00}/0/receipt/status"), json!(true))], "", expect("INVALID", &[11], &[])),
+        // each request bound to its own receipt
+        Case::new("chain_one_nonce_for_every_request", "chain", one_nonce, "all", expect("INVALID", &[11], &[])),
+        Case::new("chain_nonce_is_not_the_registered_one", "chain", vec![set("receipt", "/claim/design/requests/0/nonce", json!(h("a nonce the request was not made with")))], "all", expect("CONSISTENT", &[], &[])),
+        Case::new("chain_output_is_not_the_completion", "chain", vec![set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/completion_sha256", json!(h("another answer")))], "all", expect("INVALID", &[11], &[])),
+        Case::new("chain_engine_output_differs", "chain", vec![set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/run/output_sha256", json!(h("other token ids")))], "all", expect("INVALID", &[11], &[])),
+        Case::new("chain_engine_prompt_differs", "chain", vec![set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/run/prompt_sha256", json!(h("other token ids")))], "all", expect("CONSISTENT", &[], &[])),
+        Case::new("chain_sample_has_no_engine_run_record", "chain", vec![set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/run", Value::Null)], "all", expect("INVALID", &[11], &[])),
+        Case::new("chain_completion_not_recorded", "chain", vec![set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/completion_sha256", json!(h("not recorded")))], "all", expect("INVALID", &[11], &[])),
+        Case::new("chain_task_failed_sample_passed", "failed", vec![], "", expect("INVALID", &[11], &[])),
+        Case::new(
+            "chain_task_failed_sample_failed", "failed",
+            vec![set("receipt", "/stats", Value::Null), set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/outcome", json!("fail")), set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/score_micros", json!(0)), set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/native_score_micros", json!(0)), set("regrade", &rerun("R0", 0, "score_micros"), json!(0))],
+            "all", expect("VERIFIED", &[], &[]),
+        ),
+        Case::new("chain_requested_by_another_account", "chain", vec![set("receipt", "/claim/design/chain/requester", json!(format!("{:0>40}", "6")))], "all", expect("INVALID", &[11], &[])),
+        Case::new("chain_registrant_is_not_the_proposer", "chain", vec![set("ledger", "/hypotheses/hyp-0001/proposer", json!("did:hanzo:someone-else"))], "", expect("INVALID", &[11], &[])),
+        Case::new("chain_settled_before_registration", "chain", vec![set("chain", "/times/100", json!("2026-12-01T09:00:00Z"))], "", expect("INVALID", &[11], &[])),
+        Case::new(
+            "chain_registered_after_the_run_start_rewritten", "chain",
+            vec![set("ledger", "/hypotheses/hyp-0001/registered_at", json!("2026-12-01T10:20:00Z")), set("receipt", "/started_at", json!("2026-12-01T10:20:01Z"))],
+            "all", expect("INVALID", &[11], &[]),
+        ),
+        Case::new(
+            "chain_sample_made_two_calls", "chain",
+            vec![set_where(json!({"/arm": "R0", "/item_id": item(0)}), "/calls", json!({"n": 2, "request_ids": ["req-0", "req-0b"]}))],
+            "all", expect("INVALID", &[11], &[]),
+        ),
+        // the grader run again: a program's verdict is reproduced, a judge's is not
+        Case::new("regrade_from_a_file", "chain", vec![], "", expect("CONSISTENT", &[], &[])).local(&["regrade"]),
+        Case::new("regrade_unread", "chain", vec![], "", expect("CONSISTENT", &[], &[])).without_regrade(),
+        Case::new("regrade_unreachable", "chain", vec![json!({"on": "regrade", "op": "delete", "path": "/graders"})], "", expect("CONSISTENT", &[], &[])),
+        Case::new("regrade_holds_no_run_of_a_sample", "chain", vec![json!({"on": "regrade", "op": "delete", "path": rerun_entry("R1", 3)})], "", expect("CONSISTENT", &[], &[])),
+        Case::new("regrade_score_differs", "chain", vec![set("regrade", &rerun("R1", 3, "score_micros"), json!(0))], "", expect("INVALID", &[12], &[])),
+        Case::new("regrade_output_differs", "chain", vec![set("regrade", &rerun("R1", 3, "out_sha256"), json!(h("another grader output")))], "", expect("INVALID", &[12], &[])),
+        Case::new("regrade_failed_sample_passes", "chain", vec![set("regrade", &rerun("R0", 10, "score_micros"), json!(1_000_000))], "", expect("INVALID", &[12], &[])),
+        Case::new("grader_is_a_judge", "chain", vec![set("receipt", "/benchmark/grader/kind", json!("llm_judge"))], "all", expect("CONSISTENT", &[], &[])),
+        Case::new("plain_run_has_no_regrader", "plain", vec![], "", expect("CONSISTENT", &[], &[])).without_regrade(),
         // the audit's failures
         Case::new("alias_engine", "plain", vec![set("receipt", "/engine/model_id", json!("zen7/api.hanzo.ai")), set("receipt", "/engine/url_class", json!("gateway"))], "receipt", expect("INVALID", &[2], &[])),
         Case::new("mock_engine", "plain", vec![set("receipt", "/engine/url_class", json!("mock"))], "receipt", expect("INVALID", &[2], &[])),
         Case::new("drift_mid_run", "plain", vec![set("receipt", "/engine/probes/1/base_model_sha256", json!(h("another checkpoint")))], "receipt", expect("INVALID", &[2], &[])),
         Case::new("one_probe", "plain", vec![json!({"on": "receipt", "op": "delete", "path": "/engine/probes/1"})], "receipt", expect("INCONCLUSIVE", &[], &[2])),
-        Case::new("no_hypothesis_report", "plain", vec![set("receipt", "/claim/hypothesis_id", Value::Null)], "all", expect("INVALID", &[1, 3], &[])),
+        Case::new("no_hypothesis_report", "plain", vec![set("receipt", "/claim/hypothesis_id", Value::Null)], "all", expect("INVALID", &[1], &[])),
         Case::new("hypothesis_after_start", "plain", vec![set("ledger", "/hypotheses/hyp-0001/registered_at", json!("2026-12-01T10:07:00Z"))], "", expect("INVALID", &[3], &[])),
-        Case::new("hypothesis_of_another_design", "plain", vec![set("ledger", "/hypotheses/hyp-0001/design_hash", json!(h("another design")))], "", expect("INVALID", &[3], &[])),
+        Case::new("hypothesis_registered_after_start_rewritten", "plain", vec![set("ledger", "/hypotheses/hyp-0001/registered_at", json!("2026-12-01T10:07:00Z")), set("receipt", "/started_at", json!("2026-12-01T10:07:01Z"))], "all", expect("CONSISTENT", &[], &[])),
+        Case::new("hypothesis_of_another_design", "plain", vec![set("ledger", "/hypotheses/hyp-0001/dataset_refs", json!([format!("sha256:{}", h("another design"))]))], "", expect("INVALID", &[3], &[])),
         Case::new("infra_counted_as_fail", "plain", vec![set_where(json!({"/item_id": item(10), "/arm": "R0"}), "/calls", json!({"n": 0, "request_ids": []}))], "all", expect("INVALID", &[6], &[])),
-        Case::new("infra_over_5pct", "plain", infra_on("R1", 0..3), "all", expect("INVALID", &[6], &[])),
-        Case::new("busy_host_over_5pct", "plain", [vec![set("receipt", "/stats", Value::Null)], (0..3).map(|i| set_where(json!({"/item_id": item(i), "/arm": "R1"}), "/host_contention/invalidated", json!(true))).collect()].concat(), "all", expect("INVALID", &[6], &[])),
+        // infra errors and a busy host leave samples out of the result: together, with evidence, under one cap
+        Case::new("infra_over_5pct", "plain", infra_on("R1", 0..3, true), "all", expect("INVALID", &[6], &[])),
+        Case::new("infra_and_busy_host_over_5pct_together", "plain", [infra_on("R1", 0..1, true), busy_on("R1", 1..2)].concat(), "all", expect("INVALID", &[6], &[])),
+        Case::new("busy_host_over_5pct", "plain", [vec![set("receipt", "/stats", Value::Null)], busy_on("R1", 0..3)].concat(), "all", expect("INVALID", &[6], &[])),
+        Case::new("infra_errors_counted_but_not_shown", "plain", vec![set("receipt", "/arms/1/infra_reported", json!(3))], "all", expect("INVALID", &[6], &[])),
+        Case::new("infra_error_without_evidence_is_an_outcome", "plain", infra_on("R1", 17..18, false), "all", expect("CONSISTENT", &[], &[])),
         Case::new("native_score_differs", "plain", vec![set_where(json!({"/item_id": item(2), "/arm": "R0"}), "/native_score_micros", json!(0))], "all", expect("INVALID", &[6], &[])),
         Case::new(
             "token_cap_differs", "plain",
@@ -136,16 +232,33 @@ pub fn fixture() -> Value {
         Case::new("request_id_claimed_twice", "plain", vec![set_where(json!({"/item_id": "item-02", "/arm": "R0"}), "/calls/request_ids", json!(["req-0"]))], "all", expect("INVALID", &[1], &[])),
         Case::new("no_grader_digest", "plain", vec![set("receipt", "/benchmark/grader/digest", Value::Null)], "all", expect("INVALID", &[1], &[])),
         Case::new("sealed_but_trainable", "plain", vec![set("receipt", "/benchmark/dataset/sealed", json!(true)), set_where(json!({"/item_id": "item-02", "/arm": "R0"}), "/trainable", json!(true))], "all", expect("INVALID", &[1], &[])),
+        // a design is a schema: a field of the wrong type or range is no design, and nothing else reads it
+        Case::new("design_without_power", "plain", vec![json!({"on": "receipt", "op": "delete", "path": "/claim/design/power"})], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_power_is_empty", "plain", vec![set("receipt", "/claim/design/power", json!({}))], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_power_claims_a_99_point_effect", "plain", vec![set("receipt", "/claim/design/power", json!({"delta_ppt": 99, "discordance_ppm": 990_000, "target_ppm": 999_000}))], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_repeats_is_true", "plain", vec![set("receipt", "/claim/design/repeats", json!(true))], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_alpha_is_null", "plain", vec![set("receipt", "/claim/design/contrasts/0/alpha_ppm", Value::Null)], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_alpha_is_a_quarter", "plain", vec![set("receipt", "/claim/design/contrasts/0/alpha_ppm", json!(250_000))], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_without_items", "plain", vec![json!({"on": "receipt", "op": "delete", "path": "/claim/design/items"})], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_declared_m_is_a_string", "plain", vec![set("receipt", "/claim/design/multiplicity/declared_m", json!("3"))], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_declared_m_is_zero", "plain", vec![set("receipt", "/claim/design/multiplicity/declared_m", json!(0))], "all", expect("INVALID", &[1], &[])),
+        Case::new("design_effect_below_the_power_gate", "plain", vec![set("receipt", "/claim/design/contrasts/0/min_effect_ppt", json!(10))], "all", expect("INVALID", &[10], &[])),
         // select / report split
         Case::new("numeric_twin_in_report", "plain", vec![set_where(json!({"/item_id": "item-05"}), "/norm_prompt_sha256", json!(h("norm-select-0")))], "all", expect("INVALID", &[7], &[])),
         Case::new("family_shared", "plain", vec![set_where(json!({"/item_id": "item-05"}), "/family", json!("select-fam-00"))], "all", expect("INVALID", &[7], &[])),
         Case::new("item_on_both_sides", "plain", vec![set_where(json!({"/item_id": "sel-01"}), "/item_id", json!("item-05"))], "all", expect("INVALID", &[7], &[])),
-        // report touches
-        Case::new("report_reused_undeclared", "plain", vec![set("ledger", "/reports/ifbench", json!([{"design_hash": h("another design"), "items": (0..20).map(|i| h(&format!("input-{}", item(i)))).collect::<Vec<_>>()}]))], "", expect("INVALID", &[9], &[])),
+        // report touches: every look at a report item counts, whole or in part, by whichever design
+        Case::new("report_reused_undeclared", "plain", vec![set("ledger", "/reports/ifbench", looks(1, mine.clone()))], "", expect("INVALID", &[9], &[])),
+        Case::new("report_partly_looked_at", "plain", vec![set("ledger", "/reports/ifbench", looks(1, inputs(0..3)))], "", expect("INVALID", &[9], &[])),
+        Case::new("report_looked_at_in_thirds", "plain", vec![set("ledger", "/reports/ifbench", json!([{"run": "run-a", "items": inputs(0..7)}, {"run": "run-b", "items": inputs(7..14)}, {"run": "run-c", "items": inputs(14..20)}]))], "", expect("INVALID", &[9], &[])),
+        Case::new("report_looked_at_nineteen_times_by_one_design", "plain", vec![set("ledger", "/reports/ifbench", looks(19, mine.clone()))], "", expect("INVALID", &[9], &[])),
+        Case::new("report_look_of_unknown_extent", "plain", vec![set("ledger", "/reports/ifbench", json!([{"run": "run-partial", "items": null}]))], "", expect("INVALID", &[9], &[])),
+        Case::new("report_look_elsewhere_is_no_look", "plain", vec![set("ledger", "/reports/ifbench", looks(1, vec![h("an item of another set")]))], "", expect("CONSISTENT", &[], &[])),
+        Case::new("report_own_run_is_no_look", "plain", vec![set("ledger", "/reports/ifbench", json!([{"run": "run-0001", "items": mine}]))], "", expect("CONSISTENT", &[], &[])),
         Case::new(
             "report_reused_declared_m", "plain",
-            vec![set("ledger", "/reports/ifbench", json!([{"design_hash": h("another design"), "items": (0..20).map(|i| h(&format!("input-{}", item(i)))).collect::<Vec<_>>()}])), set("receipt", "/claim/design/multiplicity/declared_m", json!(2))],
-            "all", expect("VERIFIED@L1", &[], &[]),
+            vec![set("ledger", "/reports/ifbench", looks(1, inputs(0..20))), set("receipt", "/claim/design/multiplicity/declared_m", json!(2))],
+            "all", expect("CONSISTENT", &[], &[]),
         ),
         // what may be claimed
         Case::new("underpowered", "plain", vec![set("receipt", "/claim/design/power/target_ppm", json!(999_000))], "all", expect("SMOKE-ONLY", &[], &[])),
@@ -161,29 +274,49 @@ pub fn fixture() -> Value {
             p
         }, "all", expect("INCONCLUSIVE", &[], &[])),
         Case::new("no_ledger", "plain", vec![], "", expect("INCONCLUSIVE", &[], &[3, 9])).without_ledger(),
+        // an arm that trains: the weights it trained and the gate its data passed
+        Case::new("trained_arm_without_a_weights_digest", "plain", vec![set("receipt", "/claim/design/arms/1/config/modifies_weights", json!(true)), set("receipt", "/arms/1/config/modifies_weights", json!(true)), set("receipt", "/claim/design/arms/1/treatment_paths", json!(["/config/system_prompt_sha256", "/config/modifies_weights"]))], "all", expect("INVALID", &[8], &[])),
+        Case::new("trained_arm_without_a_decontamination_gate", "plain", [trains(trained.clone()), vec![set_where(json!({"/arm": "R1"}), "/checkpoint_sha256", json!(h("trained weights")))]].concat(), "all", expect("INCONCLUSIVE", &[], &[8])),
+        Case::new(
+            "trained_arm_with_a_gate", "plain",
+            [trains(trained.clone()), vec![set_where(json!({"/arm": "R1"}), "/checkpoint_sha256", json!(h("trained weights"))), set("receipt", "/claim/design/decontam", gate.clone())]].concat(),
+            "all", expect("CONSISTENT", &[], &[]),
+        ),
+        Case::new(
+            "trained_arm_gate_is_another_manifest", "plain",
+            [trains(trained.clone()), vec![set_where(json!({"/arm": "R1"}), "/checkpoint_sha256", json!(h("trained weights"))), set("receipt", "/claim/design/decontam", json!({"gate_receipt_sha256": h("decontam gate receipt"), "manifest": "another-manifest", "methods": ["13gram", "embedding"]}))]].concat(),
+            "all", expect("INVALID", &[8], &[]),
+        ),
+        Case::new(
+            "trained_arm_samples_copy_the_base_checkpoint", "plain",
+            [trains(trained), vec![set("receipt", "/claim/design/decontam", gate)]].concat(),
+            "all", expect("INVALID", &[2], &[]),
+        ),
         // recursive runs
         Case::new("method_with_one_lineage", "plain", vec![set("receipt", "/claim/design/claim_class", json!("method"))], "all", expect("SMOKE-ONLY", &[], &[])),
         Case::new(
             "method_with_five_lineages", "method",
             vec![
-                json!({"on": "receipt", "op": "delete", "path": "/claim/design/arms/6"}),
+                json!({"on": "receipt", "op": "delete", "path": "/claim/design/arms/11"}),
                 json!({"on": "receipt", "op": "delete", "path": "/claim/design/contrasts/5"}),
-                json!({"on": "receipt", "op": "delete", "path": "/arms/6"}),
+                json!({"on": "receipt", "op": "delete", "path": "/arms/11"}),
                 remove_where(json!({"/arm": format!("L{LINEAGES}")})),
                 set("receipt", "/stats", Value::Null),
             ],
-            "all", expect("INCONCLUSIVE", &[], &[]),
+            "all", expect("SMOKE-ONLY", &[], &[]),
         ),
+        Case::new("method_lineages_share_an_id", "method", vec![set("receipt", "/arms/7/lineage/lineage_id", json!("lineage-1"))], "all", expect("INVALID", &[10], &[])),
+        Case::new("method_lineages_share_a_control", "method", vec![set("receipt", "/claim/design/contrasts/1/control", json!("C1"))], "all", expect("INVALID", &[5, 10], &[])),
         Case::new("method_lineage_loses", "method", [vec![set("receipt", "/stats", Value::Null)], all_fail("L1")].concat(), "all", expect("INCONCLUSIVE", &[], &[])),
-        Case::new("cherry_picked_generation", "method", vec![set("receipt", "/arms/1/lineage/tried/1/select_passes", json!(5))], "all", expect("INVALID", &[8], &[])),
-        Case::new("lineage_omits_a_generation", "method", vec![json!({"on": "receipt", "op": "delete", "path": "/arms/1/lineage/tried/0"})], "all", expect("INCONCLUSIVE", &[], &[8])),
+        Case::new("cherry_picked_generation", "method", vec![set("receipt", "/arms/6/lineage/tried/1/select_passes", json!(5))], "all", expect("INVALID", &[8], &[])),
+        Case::new("lineage_omits_a_generation", "method", vec![json!({"on": "receipt", "op": "delete", "path": "/arms/6/lineage/tried/0"})], "all", expect("INCONCLUSIVE", &[], &[8])),
         Case::new("select_receipt_read_report_items", "method", vec![set("ledger", &format!("/receipts/{}/samples/0/item_input_sha256", h("select-L1-2")), json!(h("input-item-00")))], "", expect("INVALID", &[8], &[])),
-        Case::new("law_from_a_report_family", "method", vec![set("receipt", "/arms/1/lineage/laws", json!([{"sha256": h("law"), "source_families": ["report-fam-03"]}]))], "all", expect("INVALID", &[8], &[])),
+        Case::new("law_from_a_report_family", "method", vec![set("receipt", "/arms/6/lineage/laws", json!([{"sha256": h("law"), "source_families": ["report-fam-03"]}]))], "all", expect("INVALID", &[8], &[])),
         Case::new("first_lineage_all_fail_but_listed", "method", [vec![set("receipt", "/stats", Value::Null)], all_fail("L1"), vec![set_where(first_lineage, "/split", json!("report"))]].concat(), "all", expect("INCONCLUSIVE", &[], &[])),
     ];
     json!({
-        "version": 1,
-        "bases": {"plain": world(&plain), "method": world(&method), "chain": world(&chain)},
+        "version": 2,
+        "bases": {"plain": world(&plain), "method": world(&method), "chain": world(&chain), "failed": world(&failed)},
         "cases": cases.drain(..).map(|c| c.0).collect::<Vec<_>>(),
     })
 }

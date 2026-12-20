@@ -1,15 +1,17 @@
-//! `hanzo eval verify <receipt|run id|sha256:...> [--ledger <file>] [--offline] [--api <url>] [--json]`.
+//! `hanzo eval verify <receipt.json | sha256:...> [--offline] [--api <url>] [--json]`, and for fixtures
+//! `[--ledger <file>] [--chain <file>] [--regrade <file>]`. A file is not an outside source: it caps the verdict below
+//! VERIFIED, and the report says where every outside fact was read from.
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use super::ledger;
-use crate::receipt::{report, verify, Chain, ChainSnapshot, Inputs, Ledger, Snapshot};
+use crate::receipt::{report, verify, Chain, ChainSnapshot, Inputs, Ledger, Origin, RegradeSnapshot, Regrader, Snapshot};
 
-const USAGE: &str = "usage: hanzo eval verify <receipt.json | run id | sha256:...> [--ledger <file> | --offline] [--chain <file>] [--api <url>] [--json]";
+const USAGE: &str = "usage: hanzo eval verify <receipt.json | sha256:...> [--offline] [--api <url>] [--json]   (fixtures: [--ledger <file>] [--chain <file>] [--regrade <file>], which cap the verdict below VERIFIED)";
 
 pub async fn run(args: &[String]) -> Result<()> {
-    let (mut target, mut ledger_file, mut chain_file, mut api) = (None, None, None, None);
+    let (mut target, mut ledger_file, mut chain_file, mut regrade_file, mut api) = (None, None, None, None, None);
     let (mut offline, mut as_json) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -19,6 +21,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             "--offline" => offline = true,
             "--ledger" => ledger_file = Some(value("--ledger")?),
             "--chain" => chain_file = Some(value("--chain")?),
+            "--regrade" => regrade_file = Some(value("--regrade")?),
             "--api" => api = Some(value("--api")?),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -33,25 +36,32 @@ pub async fn run(args: &[String]) -> Result<()> {
     let receipt: Value = if std::path::Path::new(&target).is_file() {
         serde_json::from_slice(&std::fs::read(&target).with_context(|| format!("reading {target}"))?).with_context(|| format!("{target} is not JSON"))?
     } else {
-        ledger::receipt(&target, api.as_deref()).await.with_context(|| format!("{target} is neither a file nor a receipt the ledger holds"))?
+        ledger::receipt(&target, api.as_deref()).await.with_context(|| format!("{target} is neither a file nor a receipt the cloud holds"))?
     };
     let mut notes: Vec<String> = Vec::new();
+    let file = |f: &String| -> Result<(Value, Origin)> { Ok((serde_json::from_slice(&std::fs::read(f).with_context(|| format!("reading {f}"))?).with_context(|| format!("{f} is not JSON"))?, Origin::Local(f.clone()))) };
     let snapshot: Option<Snapshot> = match (&ledger_file, offline) {
-        (Some(f), _) => Some(Snapshot(serde_json::from_slice(&std::fs::read(f).with_context(|| format!("reading {f}"))?).with_context(|| format!("{f} is not JSON"))?)),
+        (Some(f), _) => file(f).map(|(data, origin)| Some(Snapshot { data, origin }))?,
         (None, true) => None,
         (None, false) => match ledger::fetch(&receipt, api.as_deref()).await {
-            Ok(v) => Some(Snapshot(v)),
+            Ok((s, why)) => {
+                notes.extend(why);
+                Some(s)
+            }
             Err(e) => {
                 notes.push(format!("the ledger was not read ({e:#}): what it would show is unknown"));
                 None
             }
         },
     };
-    let chain: Option<ChainSnapshot> = chain_file.as_ref().map(|f| -> Result<ChainSnapshot> { Ok(ChainSnapshot(serde_json::from_slice(&std::fs::read(f).with_context(|| format!("reading {f}"))?).with_context(|| format!("{f} is not JSON"))?)) }).transpose()?;
-    let inputs = Inputs { ledger: snapshot.as_ref().map(|s| s as &dyn Ledger), chain: chain.as_ref().map(|c| c as &dyn Chain) };
+    let chain: Option<ChainSnapshot> = chain_file.as_ref().map(file).transpose()?.map(|(data, origin)| ChainSnapshot { data, origin });
+    let regrade: Option<RegradeSnapshot> = regrade_file.as_ref().map(file).transpose()?.map(|(data, origin)| RegradeSnapshot { data, origin });
+    let inputs = Inputs { ledger: snapshot.as_ref().map(|s| s as &dyn Ledger), chain: chain.as_ref().map(|c| c as &dyn Chain), regrade: regrade.as_ref().map(|g| g as &dyn Regrader) };
     let (checks, v) = verify(&receipt, &inputs);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report(&checks, &v))?);
+        let mut out = report(&checks, &v);
+        out["notes"] = serde_json::json!(notes);
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!("{}", v.verdict);
         for c in &checks {
@@ -66,12 +76,14 @@ pub async fn run(args: &[String]) -> Result<()> {
         if !v.scope.is_empty() {
             println!("{}", v.scope);
         }
-        if v.level == "L1" && !v.l2.is_empty() {
-            println!("L2 not reached:");
-            for r in v.l2.iter().take(8) {
+        if !v.unattested.is_empty() {
+            println!("not verified:");
+            for r in v.unattested.iter().take(8) {
                 println!("  - {r}");
             }
         }
+        let from = |k: &str| v.sources[k]["at"].as_str().unwrap_or("nothing").to_string();
+        println!("read from: ledger {}, A-Chain {}, grader rerun {}", from("ledger"), from("chain"), from("regrade"));
     }
     let code = v.exit_code();
     if code != 0 {

@@ -39,7 +39,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (opt-in step, cost, token, wall and run limits, `Limits` flags, repeat-failure note), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
 | `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`hanzo rsi`; the `gen` binary is the same code). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
 | `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
-| `src/receipt/`, `src/audit/` | the run receipt and `hanzo eval verify|register`: `build.rs` (derives every hash), `hash.rs`, `schema.rs`, `emit/` (`eval` and `rsi` write the record), `verify/` (the eleven checks), `chain.rs` (the A-Chain receipt reader), `ledger.rs`, `power.rs`; `audit/` is the CLI side (`verify`, `register`, the ledger routes). |
+| `src/receipt/`, `src/audit/` | the run receipt and `hanzo eval verify|register`: `build.rs` (derives every hash), `hash.rs`, `schema.rs`, `emit/` (`eval` and `rsi` write the record), `verify/` (the twelve checks), `chain.rs` (the A-Chain receipt reader), `regrade.rs` (the grader's rerun), `ledger.rs`, `power.rs`; `audit/` is the CLI side (`verify`, `register`, the ledger routes). |
 | `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
 | `src/testmock.rs`, `tests/filesize.rs`, `tests/signals.rs` | `#[cfg(test)]` hand-rolled cloud over TCP; `<= 1,000`-line file size gate; signal relay integration suite. |
 
@@ -304,96 +304,157 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   a hypothesis is registered under. The harness fills facts; `receipt::build::finish` derives every
   hash, the verifier recomputes the same ones. A sample carries `calls {n, request_ids[]}` (every
   engine request id of its calls). `started_at` is the harness's own clock when the run began; the
-  registration check compares the ledger's `registered_at` with it, so nothing at L1 vouches for it.
-- **Verdict.** Eleven ordered checks, each `pass`, `fail`, `unknown` or `skip`; unknown never
+  registration check compares the ledger's `registered_at` with it, so only the chain's clock vouches for it.
+- **Verdict.** Twelve ordered checks, each `pass`, `fail`, `unknown` or `skip`; unknown never
   passes. `INVALID` (any fail, exit 12) > `INCONCLUSIVE` (any unknown, or an insignificant
   contrast; exit 11) > `SMOKE-ONLY` (underpowered, a smoke role, or a method claim with fewer than
-  five lineages; exit 10) > `VERIFIED@L1` or `VERIFIED@L2` (exit 0); 2 is usage. The verifier
-  re-derives the level and never reads the one a receipt claims. `--json` prints the verdict,
-  failing `codes`, `reasons`, recomputed `stats` and every check; a verified run adds its `level`,
-  its `scope` (what the level holds against) and `l2` (what keeps it off L2). More than twenty reasons
-  in one check end in "and N more".
+  six lineages; exit 10) > `CONSISTENT` (exit 9: every hash recomputes and the statistics follow
+  from the samples the harness recorded; nothing outside the harness vouches for them) >
+  `VERIFIED` (exit 0). Only an outside source reaches `VERIFIED`: check 11 passes against an
+  A-Chain read over the network, check 12 passes against the pinned grader run again over the
+  network, and the cloud's record of the registration was read over the network (`Origin::Network`,
+  https). A file (`--ledger`, `--chain`, `--regrade`) or an unsecured address is
+  `Origin::Local` and caps the run at `CONSISTENT`. 2 is usage. `--json` prints `verdict`, failing
+  `codes`, `reasons`, recomputed `stats`, every check, the `scope` of a consistent or verified run,
+  `unattested` (why a consistent run is not verified) and `sources` (`{ledger, chain, regrade}`, each
+  `{kind: network|local|none, at}`). More than twenty reasons in one check end in "and N more".
+  A receipt that does not have the form of a run receipt (schema, 64-hex digests, no float) is read
+  by no check but the first: the report holds check 1 failing, nothing else.
 - **The checks.** 1 receipt (schema, every hash and the sample chain recomputed; each sample's
   `calls.n` equals its request ids and no request id belongs to two samples; a sealed dataset has no
   trainable sample; a report names its grader id and digest and a clean benchmark commit);
   2 engine identity (`verified`, `url_class` loopback or lan, never the gateway alias or the mock;
-  at least two probes that agree; samples carry the pinned checkpoint and build; the design's
+  at least two probes that agree; each sample carries the checkpoint its arm ran (the arm's own
+  `config.weights.checkpoint_sha256`, else the engine's base) and the pinned build; the design's
   engine pin); 3 pre-registration (report role only: the hypothesis is named, its arms, configs,
-  report list and repeats are the design's, the ledger's hypothesis carries this `design_hash` and
-  was registered before `started_at`; no ledger is unknown); 4 completeness (every registered item
-  and repeat, nothing dropped, the list hashes); 5 arm parity (configs differ only on the declared
-  treatment paths; a different `config.passes` without `compute_matched` is "no equal-compute
-  control"; limit-hit rates within 5 points; with `compute_matched`, tokens and call counts within
-  [0.8, 1.25]); 6 infra errors (at most 5% per arm, `infra_reported` counted, busy-host samples at
-  most 5%, a fail with no call or an empty answer is infra counted as a fail, the native score
-  equals the recorded one, at most 5% of contrast pairs lost); 7 select/report split (no shared id,
-  family or normalised prompt digest); 8 selection (a lineage lists every generation it tried; its
-  rule is `last_generation` or `best_select_score`; laws are not drawn from report families; ledger
-  select receipts are role `select`, did not read report items and carry the stated scores);
-  9 touches (the ledger's `reports` count against the benchmark's report set; a reuse is declared
-  in the multiplicity or fails); 10 statistics (Wilson per arm, exact McNemar and Newcombe per
-  contrast, Bonferroni, power; integers within 1 of the claim; a `claim_class: "method"` needs at
-  least five lineages and is judged by the exact two-sided sign test over lineage deltas);
-  11 chain receipts (the level slot, below).
-- **Level 2, from the A-Chain** (`receipt/chain.rs`, `verify/level.rs`; the reader is unverified
-  until the engine to hanzod to A-Chain wiring on `feat/attest-achain` lands, and nothing here signs
-  or logs). L1 is the harness's own record: nothing but the harness vouches that the model calls
-  were made. L2 holds only when every request of the pre-registered plan (`design.requests`, one
-  `{arm, item, repeat, prompt_hash}` each) has exactly one `AInferenceReceipt`
-  (`lux/chains/aivm/receipts.go`) whose `modelSpecHash` is the design's `chain.model_spec_hash` and
-  whose registry `WeightHash` is `chain.weight_hash`, the Merkle proof (`export.go`,
-  `quorum_merkle.go`) verifies against a committed `receipt_root`, and the hardware attestation is
-  valid at `settledAtHeight`. An extra receipt for a planned prompt is an attempt and fails; a plan
-  that is not the run's samples, another model, a different weight hash, a proof that fails, a root
-  never committed or an attestation not valid at the settle height fail (`INVALID [11]`). No plan, no
-  reader, a receipt the chain lacks or a chain that cannot be reached skip: the run stays L1 and the
-  reasons are listed in `l2`. L2 holds against a cheating client or harness; it does not hold
-  against an A-Chain that settles wrong answers. The reader is the `Chain` trait (`receipts`,
-  `weight_hash`, `root_committed`, `attested_at`, each found, missing or unreachable);
-  `ChainSnapshot` reads a file (`--chain <file>`: `receipts` by prompt hash with `proof {index,
-  siblings}` and `root`, `weights`, `roots`, `attested` by height; an absent section is unreachable).
-  The encoding is the one pinned in receipts.go: version, ids, requester, the three hashes, status,
-  `n`, `threshold`, the two roots, fee and height in 355 bytes; receipt hash `keccak256("lux/
-  aivmbridge/receipt/v1" || encoding)`; leaf `keccak256(receipt hash)`, nodes `keccak256(left ||
-  right)`, an odd tail duplicated. Fixtures come from that documented encoding and were not run
-  against Go output. Open: the hardware `Attestation` (`TEEQuoteDigest`, `Measurement`, expiry) to
-  a height, whether the registry `WeightHash` is the engine's `base_model_sha256`, and the join of a
-  sample's completion to `CanonicalOutputHash`.
+  report list and repeats are the design's, the ledger's hypothesis `dataset_refs` hold
+  `sha256:<design_hash>` and it was registered before `started_at`; no ledger is unknown);
+  4 completeness (every registered item and repeat, nothing dropped, the list hashes); 5 arm parity
+  (configs differ only on the declared treatment paths; a different `config.passes` without
+  `compute_matched` is "no equal-compute control"; limit-hit rates within 5 points; with
+  `compute_matched`, tokens and call counts within [0.8, 1.25]); 6 infra errors (an infra error
+  needs evidence: no call, or the error text whose sha256 the sample names; one without is an
+  outcome and counts as the fail it is; the shown infra errors, the arm's `infra_reported` and the
+  busy-host samples are one cap, 5% per arm and per contrast pair; a fail with no call or an empty
+  answer is infra counted as a fail; the native score equals the recorded one); 7 select/report
+  split (no shared id, family or normalised prompt digest); 8 selection (a lineage lists every
+  generation it tried; its rule is `last_generation` or `best_select_score`; laws are not drawn
+  from report families; ledger select receipts are role `select`, did not read report items and
+  carry the stated scores; an arm that trains, `config.modifies_weights` true or a `config.weights`
+  object, records the digest of the weights it trained, and the design cites the decontamination
+  gate, `decontam {gate_receipt_sha256, manifest: "gpqa-exclusion-manifest-v1", methods: [13gram,
+  embedding]}`, else unknown); 9 touches (every look at the benchmark's report items counts, whoever
+  made it, this design again and a partial look included, or one of unknown extent; `m = 1 + looks`
+  less the one record that is this run, and `declared_m < m` fails); 10 statistics (Wilson per arm,
+  exact McNemar and Newcombe per contrast, Bonferroni, power; integers within 1 of the claim; a
+  contrast whose `min_effect_ppt` is under the design's power `delta_ppt` fails; a `claim_class:
+  "method"` needs six independent lineages (own lineage id and config, own control with its own
+  config) and is judged by the exact two-sided sign test over lineage deltas); 11 chain receipts
+  and 12 regrade (the top level, below).
+- **The design is a schema** (`$defs.design` of the receipt schema): `repeats` an integer 1..99,
+  `contrasts[] {treatment, control, alpha_ppm 1..50000, direction greater|two_sided,
+  min_effect_ppt 0..100}`, `power {delta_ppt 1..50, discordance_ppm, target_ppm 500000..999999}`
+  (a report has one), `multiplicity.declared_m 1..1000`, `requests`, `chain`, `decontam`. A design
+  of the wrong type or range is no design: check 1 fails and no other check reads it.
+- **Top level, from the A-Chain** (`receipt/chain.rs`, `verify/level.rs`; nothing here signs or
+  logs). Every request of the pre-registered plan (`design.requests`, one `{arm, item, repeat,
+  nonce}` each; `design.chain {model_spec_hash, weight_hash, requester, registrant}`)
+  has exactly one `AInferenceReceipt` (`lux/chains/aivm/receipts.go`), bound to it: the plan is the
+  samples that ran, one to one, each sample one model call with the engine's run record
+  (`sample.run {prompt_sha256, output_sha256}`, the engine's `usage.run`); the prompt hash is
+  derived (below) from the request's registered nonce and `run.prompt_sha256`, the output hash from
+  the sample's `completion_sha256` and `run.output_sha256`, and no two requests share a prompt hash
+  or a nonce (a sample with no run record, or the record of another request, has no receipt: the
+  first fails, the second leaves the run unattested); the receipt's `modelSpecHash` is the pinned model and its registry
+  `WeightHash` the pinned one; its `requester` is the pinned account and the design's `registrant`
+  is the `proposer` the cloud stamped on the hypothesis; a `COMPLETED` (2) receipt's
+  `canonicalOutputHash` is the derived output hash, a `FAILED` (3) receipt contradicts a
+  sample that passed; the Merkle proof (`export.go`, `quorum_merkle.go`) verifies against a committed
+  `receipt_root`; the hardware attestation is valid at `settledAtHeight`; and the block at that
+  height is later than the hypothesis's `registered_at` (the chain's clock against the cloud's, not
+  the harness's `started_at`). An extra receipt for a planned prompt is an attempt and fails. No
+  plan, no reader, a receipt the chain lacks or a fact the chain does not show skip the check: the
+  run is `CONSISTENT` and `unattested` says what is missing. The reader is the `Chain` trait
+  (`receipts`, `weight_hash`, `root_committed`, `attested_at`, `block_time`, `origin`, each found,
+  missing or unreachable); `ChainSnapshot` reads a file (`--chain <file>`, always `Origin::Local`:
+  `receipts` by prompt hash with `proof {index, siblings}` and `root`, `weights`, `roots`, `attested`
+  and `times` by height; an absent section is unreachable). Numbers are read as the chain writes
+  them: a `uint256` is decimal digits or `0x` and hex digits, nothing else. The encoding is the one
+  pinned in receipts.go (355 bytes); receipt hash `keccak256("lux/aivmbridge/receipt/v1" ||
+  encoding)`; leaf `keccak256(receipt hash)`, nodes `keccak256(left || right)`, an odd tail
+  duplicated. Fixtures come from that documented encoding and were not run against Go output.
+  **What remains for `VERIFIED` from the CLI**: aivm serves no route that exports a receipt, a
+  root or a block time (`ExportReceipt` has no caller outside its package), so there is no network
+  `Chain` reader and `VERIFIED` is reachable only through a reader of the chain's own, a test
+  double that claims `Origin::Network`. The engine to hanzod to A-Chain wiring has to place the
+  request's prompt hash (below) in the chain's `PromptHash` and its output hash in
+  `CanonicalOutputHash`; the harness records `usage.run` per call and the sample's `run` only when
+  exactly one call made it, so an agent turn of several calls cannot be bound to one request. The
+  harness does not yet send the request nonce (`X-Hanzo-Request-Nonce`); the RSI emitter records no
+  run record.
+- **Regrade** (check 12; `receipt/regrade.rs`, `verify/regrade.rs`). A deterministic grader
+  (`benchmark.grader.kind == "program"`) is run again by the `Regrader` on every sample's item input
+  and recorded completion (`grade(grader digest, item_input_sha256, completion_sha256)` gives
+  `score_micros` and `out_sha256`); a score or grader output other than the sample's, or an outcome
+  that is not "score is 1000000", fails. No signed grader receipts. A judge or a rubric
+  (`llm_judge`, `rubric`) cannot be run again and caps the run below `VERIFIED`; so does a sample
+  with no recorded completion, no regrader, or a regrader that holds no run for the sample.
+  `RegradeSnapshot` reads a file (`--regrade <file>`, always `Origin::Local`: `{graders: {<grader
+  digest>: {<item input sha256>: {<completion sha256>: {score_micros, out_sha256}}}}}`). No network
+  regrader exists: it would fetch the grader, the item input and the completion by digest from
+  `/v1/research/artifacts/<sha256>` and run the grader in `run_confined`; the harness's own tasks
+  are workspace tasks whose verdict is a function of the final workspace, not the completion text,
+  and sealed items cannot be uploaded, so `VERIFIED` is out of reach of the CLI today.
+- **The preimages** live in `spec/fixtures/preimage.json`, once. The engine layer is the engine's:
+  `usage.run.{prompt,output}_sha256` is `SHA-256(tag || u64le(n) || n x u32le token id)` with tag
+  `hanzo/run/prompt/v1` (ids read) or `hanzo/run/output/v1` (ids committed), several choices or
+  rounds folded as `SHA-256("hanzo/run/fold/v1" || u64le(n) || n x 32 bytes)` (one part stands for
+  itself). The chain layer is the verifier's: `PromptHash = SHA-256("hanzo/attest/prompt/v1" || 0x00
+  || nonce || run_prompt_sha256)` and `CanonicalOutputHash = SHA-256("hanzo/attest/output/v1" || 0x00
+  || completion_sha256 || run_output_sha256)`, each digest as its 32 bytes
+  (`receipt::hash::{prompt_hash, output_hash}`, `hanzo_gen.run_receipt`). The nonce is the plan's, sent on
+  the request as `X-Hanzo-Request-Nonce`; `completion_sha256` is the sha256 of the response's
+  `choices[0].message.content` as received. Engine, hanzod, harness and verifier derive them from
+  there and nowhere else.
 - **Registration** (`hanzo eval register <design.json> [--out <lock>] [--api <url>]`,
   `audit/register.rs`). `design.json` is the `claim.design` object plus `role`, `statement`,
-  `null_hypothesis`, `gate_ref`. It refuses a missing field, a role other than report or select,
-  even or zero repeats, a report with no contrasts or no `power {delta_ppt, discordance_ppm,
-  target_ppm}`, and a report list smaller than `n_required` for that power. It POSTs
-  `/v1/science/hypotheses` (`{statement, null_hypothesis, gate_ref, dataset_refs, design}`),
-  expects `{id, registered_at}` and writes `design.lock.json`. Not built: `hanzo eval run --design
-  <lock>`, so the harness's own receipts stay role `smoke` and check 3 applies to a receipt that
-  carries a design from elsewhere.
+  `null_hypothesis`, `gate_ref`. It validates the design against the schema, refuses a role other
+  than report or select, even or zero repeats, a report with no contrasts or no power, and a report
+  list smaller than `n_required` for that power. It POSTs `/v1/research/hypotheses` (`HypothesisRecord`:
+  the statement and `dataset_refs` of the report list's digest and `sha256:<design_hash>`), reads
+  `hypothesis_id`, `registered_at` and `proposer` the server stamped, and writes `design.lock.json`.
+  `hanzo eval run --design <lock>` runs that design: the lock's `design_hash` must be its design's,
+  role report, repeats 1; the receipt is the design's report under the lock's hypothesis, the
+  harness records the engine probes at the start and the end, and `--mock` is refused. `build.rs`
+  records the build's commit (`HANZO_GEN_COMMIT`, else `git rev-parse HEAD`; `HANZO_GEN_DIRTY`, else
+  `git status`) as `benchmark.source.commit` and `harness.source_commit`; a build from a source archive
+  or a git dependency's checkout (the `hanzo` CLI links gen so) has none unless CI sets them, and a
+  report receipt then fails check 1. Each model call's `usage.run` and the digest of its response text
+  are recorded (`event::RunDigest`); the sample's `run` and `completion_sha256` come from them.
 - **RSI rules** (`verify/rsi.rs`): a lineage lists every generation it tried and the one it selected
-  by a stated rule that reads select scores only; a law is not drawn from a report family; the
-  report set is touched once unless the reuse is declared and counted in the multiplicity; an arm
-  that spends more than the control needs an equal-compute control; a method claim needs five
-  lineages.
-- **Where the ledger is read** (`audit/ledger.rs`; unverified against a live server): `GET
-  /v1/research/verify-input?hypothesis_id=&benchmark=&receipts=` returns a snapshot with sections
-  `hypotheses` (id, `design_hash`, `registered_at`), `reports` (touches of the benchmark's report
-  set) and `receipts` (stored select receipts by sha256); an absent section is unreachable (check
-  unknown), an absent key is missing. `GET /v1/research/receipts/<id|sha256>` returns a stored
-  receipt. `--ledger <file>` supplies a snapshot, `--offline` supplies none.
-- **Server contract, not implemented here** (`/v1/science/review`, hanzo-inc/cloud): given a receipt
-  artifact (sha256) it recomputes in Go checks 1, 3, 4, 6, 9 and 10 from the artifact and the ledger;
-  the ledger-only facts (3, 9) are authoritative there. Checks 2, 5, 7, 8 and 11 are recomputed by
-  `hanzo eval verify`, whose `--json` output is stored as an artifact keyed to the receipt; the
-  server accepts a stored client verdict only when its overlapping checks (1, 3, 4, 6, 9, 10) equal
-  its own. It returns `checks[]` (`code, detail, run_id, benchmark_id, check, state`) and `verdict`.
-  `POST /v1/science/hypotheses` hashes the `design` into the hypothesis hash, answers `{id,
-  registered_at}`, and refuses an underpowered report design. Qualify and promote need `VERIFIED@L2`
-  and a replication receipt by a different principal with the same `design_hash`. The five-rule gate
-  takes derived values, not posted booleans: evidence refs are the receipt artifact, `holdout_blind`
-  is checks 7, 8 and 9 passing, `provenance_clean` is check 1 passing, `was_replicated` is a second
-  VERIFIED receipt of another `recordedBy` with the same design hash.
-- **Python mirror** (`hanzo_gen/{run_receipt,chain,verify,power}.py`): runs the same `verify.json`
-  (patch interpreter and `reseal` in `tests/test_verify.py`) and the stats, sign-test and Keccak vectors.
-  `hanzo_gen/chain.py` carries a pure-Python Keccak-f[1600].
+  by a stated rule that reads select scores only; a law is not drawn from a report family; every look
+  at the report items is counted in the multiplicity; an arm that spends more than the control needs
+  an equal-compute control; a method claim needs six independent lineages; a sample's
+  `checkpoint_sha256` is what the engine reported for that request (`ItemOutcome.checkpoint_sha256`),
+  never copied from the config.
+- **Where the ledger is read** (`audit/ledger.rs`): the documented routes of `/v1/research`,
+  `GET /v1/research/hypotheses?id=` (`registered_at`, `proposer`, `dataset_refs`), `GET
+  /v1/research/runs?benchmark=` (the looks at the benchmark's report items: every run on it), and
+  `GET /v1/research/artifacts/<sha256>` (a stored select receipt, its digest checked); an absent
+  section is unreachable (check unknown), an absent key is missing. The output records where each
+  outside fact came from. `--ledger <file>` supplies a snapshot (`Origin::Local`), `--offline`
+  supplies none. `--regrade <file>` supplies the grader's reruns (`Origin::Local`). The cloud's own science gates (server-stamped registration, server-counted looks)
+  are the source this reads; field names beyond `HypothesisRecord` are not assumed.
+- **The audit's own run** (`spec/fixtures/acceptance.json`): 100 IFBench items on two arms through
+  the gateway alias `zen7/api.hanzo.ai`, no checkpoint identity, no request ids, prompts or outputs,
+  11 and 10 infra errors counted and not shown, no registered design. The fixture holds hashes,
+  pass flags and counts, rebuilt from the two files the audit left (their sha256 are in it); no
+  prompts, instruction ids or outputs, because the benchmark's redistribution licence was not
+  checked. The verifier answers `INVALID` on checks 2 and 6.
+- **Python mirror** (`hanzo_gen/{run_receipt,ledger,chain,verify,power}.py`): runs the same
+  `verify.json` and `acceptance.json` (patch interpreter and `reseal` in `tests/test_verify.py`) and
+  the stats, sign-test, preimage (engine and chain layers) and Keccak vectors. `hanzo_gen/chain.py` carries a pure-Python
+  Keccak-f[1600].
 
 ## Rules
 

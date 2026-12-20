@@ -7,7 +7,39 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use super::super::ledger::Lookup;
+use super::identity::is_hex64;
 use super::{list, num, st, Check, Ctx, Out};
+
+/// The exclusion manifest the decontamination gate holds training to: the sealed benchmarks' items.
+const EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
+
+/// An arm that changes the weights the model answers with.
+fn trains(arm: &Value) -> bool {
+    arm["config"]["modifies_weights"].as_bool() == Some(true) || arm["config"]["weights"].is_object()
+}
+
+/// A run that trained names the weights it trained and the decontamination gate it passed: the gate's
+/// receipt (13-gram and embedding match against the exclusion manifest) is cited, never assumed.
+fn training(c: &Ctx, trainers: &[&Value], o: &mut Out) {
+    if trainers.is_empty() {
+        return;
+    }
+    for a in trainers {
+        let w = st(&a["config"]["weights"]["checkpoint_sha256"]);
+        if !is_hex64(w) || w == st(&c.r["engine"]["base_model_sha256"]) {
+            o.fail(format!("arm {}: it trains, and records no digest of the weights it trained", st(&a["id"])));
+        }
+    }
+    match &c.design["decontam"] {
+        d if d.is_object() => {
+            let methods: Vec<&str> = list(&d["methods"]).iter().map(st).collect();
+            if st(&d["manifest"]) != EXCLUSION_MANIFEST || !["13gram", "embedding"].iter().all(|m| methods.contains(m)) {
+                o.fail(format!("the decontamination gate cited is not a 13-gram and embedding match against {EXCLUSION_MANIFEST}"));
+            }
+        }
+        _ => o.unknown("an arm trains and the design cites no decontamination gate receipt: leakage of sealed items into training is not excluded"),
+    }
+}
 
 /// One item as the split sees it, from a sample row.
 struct Row<'a> {
@@ -53,12 +85,14 @@ pub(super) fn split(c: &Ctx) -> Check {
 }
 
 pub(super) fn selection(c: &Ctx) -> Check {
-    let mut o = Out::new(8, "selection", "every generation is listed; the one reported is the rule's pick on select scores read from select receipts of the select items");
+    let mut o = Out::new(8, "selection", "every generation is listed; the one reported is the rule's pick on select scores read from select receipts of the select items; an arm that trains names its weights and the decontamination gate");
     let lineages: Vec<&Value> = c.arms().iter().filter(|a| a["lineage"].is_object()).collect();
     let rule = st(&c.design["selection_rule"]);
-    if lineages.is_empty() && rule.is_empty() {
-        return o.skip("no lineage and no selection rule");
+    let trainers: Vec<&Value> = c.arms().iter().filter(|a| trains(a)).collect();
+    if lineages.is_empty() && rule.is_empty() && trainers.is_empty() {
+        return o.skip("no lineage, no selection rule and no arm that trains");
     }
+    training(c, &trainers, &mut o);
     let report_items: BTreeSet<&str> = c.samples.iter().filter(|s| st(&s["split"]) == "report").map(|s| st(&s["item_input_sha256"])).collect();
     let report_families: BTreeSet<&str> = c.samples.iter().filter(|s| st(&s["split"]) == "report").filter_map(|s| s["family"].as_str()).collect();
     for arm in lineages {
@@ -118,7 +152,7 @@ pub(super) fn selection(c: &Ctx) -> Check {
 }
 
 pub(super) fn touches(c: &Ctx) -> Check {
-    let mut o = Out::new(9, "touches and multiplicity", "the report items were not read by another registered design, or the extra looks were declared");
+    let mut o = Out::new(9, "touches and multiplicity", "every other look at the report items, whoever made it and however partial, is declared in the multiplicity");
     if c.role != "report" {
         return o.skip("only a report run spends the report items");
     }
@@ -128,21 +162,19 @@ pub(super) fn touches(c: &Ctx) -> Check {
     };
     let mine: BTreeSet<&str> = c.samples.iter().filter(|s| st(&s["split"]) == "report").map(|s| st(&s["item_input_sha256"])).collect();
     match ledger.reports(st(&c.r["benchmark"]["id"])) {
-        Lookup::Found(others) => {
-            let own = st(&c.r["claim"]["design_hash"]);
-            let prior: BTreeSet<&str> = others
-                .iter()
-                .filter(|t| t.design_hash != own)
-                .filter(|t| t.items.iter().filter(|i| mine.contains(i.as_str())).count() * 2 >= mine.len())
-                .map(|t| t.design_hash.as_str())
-                .collect();
-            let m = 1 + prior.len() as u64;
+        Lookup::Found(looks) => {
+            // Every look at one of these items counts, this run's own design again and a partial look
+            // included. The one record that is this run is not a look beyond it.
+            let run = st(&c.r["run_id"]);
+            let prior = looks.iter().filter(|t| t.items.as_ref().is_none_or(|items| items.iter().any(|i| mine.contains(i.as_str())))).count();
+            let own = looks.iter().any(|t| t.run == run && t.items.as_ref().is_none_or(|items| items.iter().any(|i| mine.contains(i.as_str())))) as usize;
+            let m = (1 + prior - own) as u64;
             let declared = c.design["multiplicity"]["declared_m"].as_u64().unwrap_or(1);
-            o.ev("prior_designs", json!(prior.len()));
+            o.ev("prior_looks", json!(prior - own));
             o.ev("m", json!(m));
             o.ev("declared_m", json!(declared));
-            if !prior.is_empty() && declared < m {
-                o.fail(format!("{} other designs read these report items and the design declares m = {declared}, not {m}", prior.len()));
+            if declared < m {
+                o.fail(format!("{} other looks read these report items and the design declares m = {declared}, not {m}", prior - own));
             }
         }
         Lookup::Missing => {}

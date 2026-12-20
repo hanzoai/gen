@@ -2,8 +2,9 @@
 //! receipt, and the design registered before the run.
 //!
 //! The receipt and a snapshot of the ledger go in; the verdict comes out. With no ledger the checks
-//! that need one answer unknown, and unknown is never a pass. The ledger is read from
-//! `--ledger <file>`, or from the cloud route in LLM.md ("the server half") unless `--offline`.
+//! that need one answer unknown, and unknown is never a pass. The ledger is read from the cloud over
+//! the network (`ledger.rs`) unless `--offline`; `--ledger <file>`, `--chain <file>` and `--regrade <file>` are for fixtures
+//! and cap the verdict below VERIFIED.
 
 mod ledger;
 mod register;

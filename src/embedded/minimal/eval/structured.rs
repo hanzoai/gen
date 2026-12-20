@@ -16,7 +16,7 @@ use super::super::shell::{
     execute_shell_tool, resolve_workdir, structured_reference_tools_schema, MinimalPolicy,
     ShellExecRequest,
 };
-use super::super::{accumulate_usage, budget, SessionStore};
+use super::super::{accumulate_usage, budget, record_run, SessionStore};
 
 /// Execute a single task under the **Structured** multi-tool reference harness
 /// (`structured_reference_tools_schema()`) on the exact same model endpoint and
@@ -129,6 +129,7 @@ pub(super) async fn run_task_structured(
         acc_usage
             .request_ids
             .extend(super::super::protocol::request_id(&[], &resp_json));
+        record_run(&mut acc_usage, &resp_json);
         if let Some(u) = resp_json.get("usage") {
             accumulate_usage(&mut acc_usage, u);
         }
@@ -281,7 +282,8 @@ pub(super) async fn run_task_structured(
         acc_usage.total_cost_usd,
         transport_error || graded.not_measured.is_some(),
         &host_before,
-    );
+    )
+    .with_runs(acc_usage.runs.clone());
     Ok(EvalTaskResult {
         task_id: task.id.clone(),
         title: task.title.clone(),

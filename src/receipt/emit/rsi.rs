@@ -1,13 +1,15 @@
 //! `hanzo rsi run`: its record as a `hanzo-run-receipt/v1` of kind `rsi`.
 //!
 //! The arms are the ablation arms (`frozen_baseline` is the control), an item is `<track>/<id>`, and
-//! every outcome is a sample, chosen-on and reported-on alike, each labelled with its split.
+//! every outcome is a sample, chosen-on and reported-on alike, each labelled with its split. A sample
+//! carries the checkpoint the engine reported when it ran, never the one the run was configured with.
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
 use super::{micros, Reach, NOT_RECORDED};
+use crate::learning::engine_identity::VerifiedEngine;
 use crate::receipt::build::finish;
 use crate::receipt::hash::{canon_sha256, list_sha256, sha256};
 use crate::rsi::runner::{RsiRunConfig, RsiTask};
@@ -23,7 +25,7 @@ fn arm_config(arm: AblationArm, max_steps: Option<u32>) -> Value {
 }
 
 /// The receipt of an RSI run over `tasks` (the items) with `outcomes` (the samples).
-pub fn from_rsi(cfg: &RsiRunConfig, tasks: &[RsiTask], outcomes: &[ItemOutcome], reach: Reach, started_at: &str, created_at: &str) -> Result<Value, String> {
+pub fn from_rsi(cfg: &RsiRunConfig, tasks: &[RsiTask], outcomes: &[ItemOutcome], reach: Reach, probes: &[VerifiedEngine], started_at: &str, created_at: &str) -> Result<Value, String> {
     let by_item: BTreeMap<String, &RsiTask> = tasks.iter().map(|t| (format!("{}/{}", t.track, t.item_id), t)).collect();
     let task_of = |o: &ItemOutcome| by_item.get(&id(o)).copied().ok_or_else(|| format!("outcome for `{}` has no task", id(o)));
     let input = |t: &RsiTask| canon_sha256(&json!({"prompt": t.prompt, "setup_files": t.setup_files}));
@@ -63,41 +65,44 @@ pub fn from_rsi(cfg: &RsiRunConfig, tasks: &[RsiTask], outcomes: &[ItemOutcome],
             "seq": samples.len(), "arm": o.arm.as_str(), "item_id": id(o), "item_input_sha256": input(t), "family": t.family, "norm_prompt_sha256": norm,
             "split": o.split.as_str(), "repeat": 0, "outcome": if infra { "infra_error" } else if o.passed { "pass" } else { "fail" },
             "score_micros": if infra { Value::Null } else if o.passed { json!(1_000_000) } else { json!(0) }, "native_score_micros": null,
-            "infra": o.infra_error.as_ref().map(|e| json!({"class": "transport", "detail_sha256": sha256(e.as_bytes()), "detail": null})),
+            "infra": o.infra_error.as_ref().map(|e| json!({"class": "transport", "detail_sha256": sha256(e.as_bytes()), "detail": e})),
             "limit_hit": null,
             "calls": {"n": o.model_calls, "request_ids": o.request_ids},
-            "completion_sha256": none, "grader_out_sha256": none,
+            "run": null, "completion_sha256": none, "grader_out_sha256": none,
             "tokens": {"in": o.input_tokens, "out": o.output_tokens, "cached": o.cached_tokens},
             "cost_usd_micros": o.usd_cost_micros, "duration_ms": o.duration_ms,
-            "checkpoint_sha256": cfg.checkpoint_sha256, "engine_build": if o.engine_build.is_empty() { "unknown" } else { o.engine_build.as_str() },
+            "checkpoint_sha256": o.checkpoint_sha256.clone().unwrap_or_else(|| none.clone()), "engine_build": if o.engine_build.is_empty() { "unknown" } else { o.engine_build.as_str() },
             "host_contention": {"invalidated": o.host_contention.invalidated, "detail": o.host_contention.detail},
             "trainable": o.trainable,
             "prev_sha256": none, "sample_sha256": none,
         }));
     }
 
+    let built = super::built_from();
+    let tokenizer = probes.first().map(|p| json!(p.tokenizer_sha256)).unwrap_or(Value::Null);
     let all = list(None);
     let report = list(Some(Split::Report));
     let mut receipt = json!({
         "schema": crate::receipt::SCHEMA_ID, "run_id": cfg.run_id, "kind": "rsi", "created_at": created_at, "started_at": started_at,
         "claim": {"role": "smoke", "hypothesis_id": null, "study_id": format!("rsi-{}", cfg.run_id), "design_hash": none, "design": {
-            "arms": arms_design, "items": {"report": report.clone()}, "repeats": 1, "contrasts": [], "power": null, "multiplicity": {"declared_m": 0},
-            "compute_matched": true, "engine": {"model_id": cfg.model_id, "base_model_sha256": cfg.checkpoint_sha256, "tokenizer_sha256": null},
+            "arms": arms_design, "items": {"report": report.clone()}, "repeats": 1, "contrasts": [], "power": null, "multiplicity": {"declared_m": 1},
+            "compute_matched": true, "engine": {"model_id": cfg.model_id, "base_model_sha256": cfg.checkpoint_sha256, "tokenizer_sha256": tokenizer},
         }},
         "benchmark": {
             "id": "recursive-si",
-            "source": {"repo": "github.com/hanzoai/gen", "commit": null, "dirty": null, "upstream_commit": null},
+            "source": {"repo": "github.com/hanzoai/gen", "commit": built.0, "dirty": built.1, "upstream_commit": null},
             "dataset": {"name": "recursive-si", "revision": RECURSIVE_SI_SPEC_VERSION, "license": "unknown", "sealed": tasks.iter().any(|t| t.sealed)},
             "grader": {"id": "verifier_cmd", "digest": list_sha256(&graders), "kind": "program", "pass_rule": "verifier exit code 0"},
             "items": all,
             "split": {"seed": 0, "rule": "file", "report": report, "select": select_list},
         },
         "engine": {
-            "verified": reach != Reach::Mock, "url_class": reach.name(), "model_id": cfg.model_id, "base_model_sha256": cfg.checkpoint_sha256, "tokenizer_sha256": null,
-            "engine_build": engine_build, "probes": [],
+            "verified": reach != Reach::Mock, "url_class": reach.name(), "model_id": cfg.model_id, "base_model_sha256": cfg.checkpoint_sha256, "tokenizer_sha256": tokenizer,
+            "engine_build": engine_build,
+            "probes": probes.iter().map(|p| json!({"model_id": p.model_id, "base_model_sha256": p.base_model_sha256, "tokenizer_sha256": p.tokenizer_sha256, "engine_build": p.build})).collect::<Vec<_>>(),
         },
         "harness": {
-            "name": "hanzo-gen", "version": env!("CARGO_PKG_VERSION"), "binary_sha256": cfg.harness_sha256, "source_commit": null, "source_dirty": null,
+            "name": "hanzo-gen", "version": env!("CARGO_PKG_VERSION"), "binary_sha256": cfg.harness_sha256, "source_commit": built.0, "source_dirty": built.1,
             "agent": {"name": "hanzo-gen", "spec": RECURSIVE_SI_SPEC_VERSION, "sandbox": {"runtime": cfg.sandbox.runtime, "network_isolated": cfg.sandbox.network_isolated, "read_only_rootfs": cfg.sandbox.read_only_rootfs}},
         },
         "limits": {

@@ -41,6 +41,8 @@ Complete the task inside the workspace using the shell tool with strict engineer
 
 pub struct EngineExecutor {
     engine: VerifiedEngine,
+    /// The engine's own answer to the last identity check, after the latest task.
+    last: std::sync::Mutex<VerifiedEngine>,
     token: String,
     thresholds: HostContentionThresholds,
     sandbox: Sandbox,
@@ -77,7 +79,7 @@ impl EngineExecutor {
     ) -> Result<Self> {
         sandbox.require_kernel()?;
         let engine = verify(engine_url, checkpoint_sha256, model, token.clone()).await?;
-        Ok(Self { engine, token: token.unwrap_or_default(), thresholds: HostContentionThresholds::from_env(), sandbox })
+        Ok(Self { last: std::sync::Mutex::new(engine.clone()), engine, token: token.unwrap_or_default(), thresholds: HostContentionThresholds::from_env(), sandbox })
     }
 
     /// Hold host contention to `thresholds` instead of the environment's.
@@ -96,7 +98,8 @@ impl EngineExecutor {
 
     /// Ask the engine once more, at the end of the run, whether it is still what the run was pinned to.
     pub async fn finish(&self) -> Result<()> {
-        self.engine.recheck(self.token()).await
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = self.engine.recheck(self.token()).await?;
+        Ok(())
     }
 }
 
@@ -114,6 +117,10 @@ pub fn ensure_live_arms(arms: &[AblationArm]) -> Result<()> {
 impl RsiTaskExecutor for EngineExecutor {
     fn reach(&self) -> Reach {
         Reach::Loopback
+    }
+
+    fn probes(&self) -> Vec<VerifiedEngine> {
+        vec![self.engine.clone(), self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()]
     }
 
     fn execute_task(&self, cfg: &RsiRunConfig, task: &RsiTask, arm: AblationArm) -> Result<ItemOutcome> {
@@ -157,7 +164,7 @@ impl RsiTaskExecutor for EngineExecutor {
                 )
                 .await?;
                 // After every task: still the engine the run was pinned to?
-                self.engine.recheck(self.token()).await?;
+                *self.last.lock().unwrap_or_else(|e| e.into_inner()) = self.engine.recheck(self.token()).await?;
                 Ok::<_, anyhow::Error>(result)
             })
         })?;
@@ -188,6 +195,7 @@ fn outcome_of(task: &RsiTask, arm: AblationArm, r: &EvalTaskResult) -> ItemOutco
         watt_hours_micros: None,
         tokens: Some(r.input_tokens.saturating_add(r.output_tokens)).filter(|n| *n > 0),
         engine_build: r.stamped.engine_build.clone().unwrap_or_default(),
+        checkpoint_sha256: r.stamped.checkpoint_sha256.clone(),
         host_contention: r.stamped.host_contention.clone(),
         // A run through here is never promoted to training by the runner that made it.
         trainable: false,

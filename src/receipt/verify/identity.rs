@@ -8,12 +8,12 @@ use serde_json::{json, Value};
 use super::super::hash::{canon_sha256, float_at, genesis, receipt_hash, sample_link};
 use super::super::ledger::Lookup;
 use super::super::schema;
-use super::{epoch_ns, leaf_diffs, list, num, st, under, Check, Ctx, Item, Out};
+use super::{busy, epoch_ns, infra_shown, leaf_diffs, list, num, st, under, Check, Ctx, Item, Out};
 use crate::embedded::minimal::eval::MAX_INFRA_PER_MILLE;
 
 const SCHEMA: &str = include_str!("../../../spec/schema/run-receipt.json");
 
-fn is_hex64(s: &str) -> bool {
+pub(super) fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && s.bytes().any(|b| b != b'0')
 }
 
@@ -34,20 +34,26 @@ fn bad_digests(v: &Value, at: &str, out: &mut Vec<String>) {
     }
 }
 
-pub(super) fn receipt(c: &Ctx) -> Check {
-    let mut o = Out::new(1, "receipt", "validates against run-receipt.json; every hash and the sample chain recompute; a report run names its grader and benchmark commit");
+const RULE_1: &str = "validates against run-receipt.json, holds no float and every digest is 64 lowercase hex; every hash and the sample chain recompute; a report run names its grader and benchmark commit";
+
+/// Why this is not a run receipt: the schema, the digests and the floats. A receipt that is not one is
+/// read by nothing else, so no other check ever reads a field of the wrong type.
+pub(super) fn form(c: &Ctx) -> Vec<String> {
     let sch: Value = serde_json::from_str(SCHEMA).unwrap_or(Value::Null);
-    for e in schema::check(c.r, &sch, "$") {
-        o.fail(e);
-    }
-    let mut bad = Vec::new();
+    let mut bad = schema::check(c.r, &sch, "$");
     bad_digests(c.r, "$", &mut bad);
-    for b in bad {
-        o.fail(b);
-    }
-    if let Some(at) = float_at(c.r, "$") {
-        o.fail(format!("{at}: a float in a hashed object"));
-    }
+    bad.extend(float_at(c.r, "$").map(|at| format!("{at}: a float in a hashed object")));
+    bad
+}
+
+pub(super) fn malformed(why: Vec<String>) -> Check {
+    let mut o = Out::new(1, "receipt", RULE_1);
+    why.into_iter().for_each(|w| o.fail(w));
+    o.done()
+}
+
+pub(super) fn receipt(c: &Ctx) -> Check {
+    let mut o = Out::new(1, "receipt", RULE_1);
     if receipt_hash(c.r) != st(&c.r["chain"]["receipt_sha256"]) {
         o.fail("chain.receipt_sha256 is not the hash of the receipt");
     }
@@ -145,7 +151,9 @@ pub(super) fn engine(c: &Ctx) -> Check {
     let enough = engine_block(&mut o, "engine", e);
     let probe = list(&e["probes"]).first().cloned().unwrap_or(Value::Null);
     for s in c.samples {
-        if st(&s["checkpoint_sha256"]) != st(&e["base_model_sha256"]) || st(&s["engine_build"]) != st(&probe["engine_build"]) {
+        // An arm that trained new weights runs those; every other arm runs the engine's base.
+        let want = c.arm(st(&s["arm"])).and_then(|a| a["config"]["weights"]["checkpoint_sha256"].as_str()).unwrap_or(st(&e["base_model_sha256"]));
+        if st(&s["checkpoint_sha256"]) != want || st(&s["engine_build"]) != st(&probe["engine_build"]) {
             o.fail(format!("sample {}: checkpoint or build is not the engine's", num(&s["seq"])));
             break;
         }
@@ -161,7 +169,7 @@ pub(super) fn engine(c: &Ctx) -> Check {
 }
 
 pub(super) fn registration(c: &Ctx) -> Check {
-    let mut o = Out::new(3, "pre-registration", "hypothesis exists, hashes this design and was registered before the run started; the run is the design");
+    let mut o = Out::new(3, "pre-registration", "hypothesis exists, commits to this design and was registered before the run started; the run is the design");
     if c.role != "report" {
         return o.skip("only a report run is registered first");
     }
@@ -200,8 +208,8 @@ pub(super) fn registration(c: &Ctx) -> Check {
     };
     match ledger.hypothesis(hid) {
         Lookup::Found(h) => {
-            if h.design_hash != st(&c.r["claim"]["design_hash"]) {
-                o.fail("the ledger's hypothesis hashes another design");
+            if !h.dataset_refs.contains(&format!("sha256:{}", st(&c.r["claim"]["design_hash"]))) {
+                o.fail("the ledger's hypothesis does not commit to this design");
             }
             match (epoch_ns(&h.registered_at), epoch_ns(st(&c.r["started_at"]))) {
                 (Some(reg), Some(start)) => {
@@ -310,19 +318,22 @@ pub(super) fn parity(c: &Ctx) -> Check {
 }
 
 pub(super) fn infra(c: &Ctx) -> Check {
-    let mut o = Out::new(6, "infra errors", "at most 5% infra and 5% busy-host samples per arm; none counted as a fail; a native score agrees with the outcome");
+    let mut o = Out::new(6, "infra errors", "infra errors the harness can show and busy-host samples together at most 5% per arm and per contrast; an infra error it cannot show is a fail; none counted as a fail otherwise; a native score agrees with the outcome");
     let empty = super::super::hash::sha256(b"");
     for a in c.arms() {
         let id = st(&a["id"]);
         let rows = c.arm_samples(id);
-        // Errors the harness counted but could not tie to an item count as well.
-        let infra = rows.iter().filter(|s| st(&s["outcome"]) == "infra_error").count().max(a["infra_reported"].as_u64().unwrap_or(0) as usize);
-        if infra * 1000 > rows.len() * MAX_INFRA_PER_MILLE {
-            o.fail(format!("arm {id}: {infra} of {} samples are infra errors, more than 5%", rows.len()));
+        // One cap for every sample left out of the statistics. Errors the harness counted but could not
+        // tie to an item count as well.
+        let shown = rows.iter().filter(|s| infra_shown(s)).count();
+        let busy_only = rows.iter().filter(|s| busy(s) && !infra_shown(s)).count();
+        let dropped = shown.max(a["infra_reported"].as_u64().unwrap_or(0) as usize) + busy_only;
+        if dropped * 1000 > rows.len() * MAX_INFRA_PER_MILLE {
+            o.fail(format!("arm {id}: {dropped} of {} samples were left out as infra errors or busy-host runs, more than 5% together", rows.len()));
         }
-        let busy = rows.iter().filter(|s| s["host_contention"]["invalidated"].as_bool() == Some(true)).count();
-        if busy * 1000 > rows.len() * MAX_INFRA_PER_MILLE {
-            o.fail(format!("arm {id}: {busy} of {} samples ran on a busy host", rows.len()));
+        let unshown = rows.iter().filter(|s| st(&s["outcome"]) == "infra_error" && !infra_shown(s)).count();
+        if unshown > 0 {
+            o.ev(&format!("{id}_infra_errors_without_evidence"), json!(unshown));
         }
         if rows.iter().any(|s| st(&s["host_contention"]["detail"]).is_empty()) {
             o.unknown(format!("arm {id}: a sample has no host measurement"));
@@ -342,9 +353,10 @@ pub(super) fn infra(c: &Ctx) -> Check {
     for ct in c.contrasts() {
         let (a, b) = (c.items(st(&ct["treatment"])), c.items(st(&ct["control"])));
         let pairs = a.keys().filter(|k| b.contains_key(*k)).count();
-        let dropped = a.iter().filter(|(k, v)| b.get(*k).is_some_and(|w| v.0 == Item::Infra || w.0 == Item::Infra)).count();
+        let out = |v: &(Item, bool)| v.0 == Item::Infra || v.1;
+        let dropped = a.iter().filter(|(k, v)| b.get(*k).is_some_and(|w| out(v) || out(w))).count();
         if dropped * 1000 > pairs * MAX_INFRA_PER_MILLE {
-            o.fail(format!("contrast {} vs {}: {dropped} of {pairs} pairs lost to infra errors", st(&ct["treatment"]), st(&ct["control"])));
+            o.fail(format!("contrast {} vs {}: {dropped} of {pairs} pairs lost to infra errors or a busy host", st(&ct["treatment"]), st(&ct["control"])));
         }
     }
     o.done()

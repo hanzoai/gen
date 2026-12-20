@@ -33,3 +33,9 @@ impl Reach {
 pub fn micros(usd: f64) -> i64 {
     (usd * 1e6).round() as i64
 }
+
+/// The commit this harness was built from and whether its tree was dirty: null when the build knew
+/// neither (`build.rs`).
+pub fn built_from() -> (serde_json::Value, serde_json::Value) {
+    (option_env!("HANZO_GEN_COMMIT").map_or(serde_json::Value::Null, |c| serde_json::json!(c)), option_env!("HANZO_GEN_DIRTY").map_or(serde_json::Value::Null, |d| serde_json::json!(d == "true")))
+}

@@ -262,6 +262,10 @@ pub struct ItemOutcome {
     pub duration_ms: u64,
     /// `<engine_version>@<git_rev>` of the engine that answered.
     pub engine_build: String,
+    /// The checkpoint the engine reported serving when this item ran, as the run measured it: the
+    /// run config's pin is a claim, this is what the engine said. `None` is not measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_sha256: Option<String>,
     /// Was the host busy (or unmeasurable) while the item ran. Such an item is not scored.
     pub host_contention: HostContention,
     /// May this item feed training. Test content and an unverified engine say no.

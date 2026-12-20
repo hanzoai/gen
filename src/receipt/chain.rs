@@ -10,7 +10,7 @@
 use serde_json::Value;
 use sha3::{Digest, Keccak256};
 
-use super::ledger::Lookup;
+use super::ledger::{Lookup, Origin};
 
 /// `DomainReceipt` of the chain: the prefix of a receipt's hash.
 const DOMAIN_RECEIPT: &[u8] = b"lux/aivmbridge/receipt/v1";
@@ -18,6 +18,8 @@ const DOMAIN_RECEIPT: &[u8] = b"lux/aivmbridge/receipt/v1";
 const MAX_PROOF_DEPTH: usize = 32;
 /// `StatusCompleted` of the chain: a task that settled to an output.
 pub const COMPLETED: u8 = 2;
+/// `StatusFailed` of the chain: a task that settled to no output.
+pub const FAILED: u8 = 3;
 
 fn keccak(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Keccak256::new();
@@ -35,17 +37,19 @@ fn bytes(v: &Value, len: usize) -> Option<Vec<u8>> {
     (0..len).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect()
 }
 
-fn hash(v: &Value) -> Option<[u8; 32]> {
+pub(crate) fn hash32(v: &Value) -> Option<[u8; 32]> {
     bytes(v, 32)?.try_into().ok()
 }
 
-/// A `uint256` as the chain's JSON writes it: a decimal string, or a `0x` hex quantity. This reader
-/// holds amounts that fit 128 bits, which no fee reaches.
+/// A `uint256` as the chain's JSON writes it: decimal digits, or `0x` and hex digits, nothing else (no
+/// sign, no second prefix). This reader holds amounts that fit 128 bits, which no fee reaches.
 fn word(v: &Value) -> Option<[u8; 32]> {
     let s = v.as_str()?;
     let n = match s.strip_prefix("0x") {
-        Some(h) => u128::from_str_radix(h, 16).ok()?,
-        None => s.parse::<u128>().ok()?,
+        Some(h) if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) => u128::from_str_radix(h, 16).ok()?,
+        Some(_) => return None,
+        None if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<u128>().ok()?,
+        None => return None,
     };
     let mut out = [0u8; 32];
     out[16..].copy_from_slice(&n.to_be_bytes());
@@ -92,7 +96,7 @@ pub fn proof_holds(receipt_hash: [u8; 32], proof: &Value, root: [u8; 32]) -> boo
     }
     let mut cur = keccak(&[&receipt_hash]);
     for sib in siblings {
-        let Some(sib) = hash(sib) else { return false };
+        let Some(sib) = hash32(sib) else { return false };
         cur = if idx % 2 == 0 { keccak(&[&cur, &sib]) } else { keccak(&[&sib, &cur]) };
         idx /= 2;
     }
@@ -156,16 +160,24 @@ pub trait Chain {
     fn root_committed(&self, root: &[u8; 32]) -> Lookup<bool>;
     /// Whether the hardware `Attestation` of the model's operators was valid at this settle height.
     fn attested_at(&self, height: u64) -> Lookup<bool>;
+    /// The timestamp (RFC 3339) of the block at this height: the chain's clock, not the harness's.
+    fn block_time(&self, height: u64) -> Lookup<String>;
+    /// Where this reader got the chain from.
+    fn origin(&self) -> &Origin;
 }
 
-/// The chain as a file: `{receipts: {<promptHash>: [{receipt, proof, root}]}, weights: {<modelSpecHash>:
-/// <weightHash>}, roots: [<receipt_root>], attested: {<height>: bool}}`. A section absent is unreachable.
-#[derive(Debug, Clone, Default)]
-pub struct ChainSnapshot(pub Value);
+/// The chain as a snapshot: `{receipts: {<promptHash>: [{receipt, proof, root}]}, weights: {<modelSpecHash>:
+/// <weightHash>}, roots: [<receipt_root>], attested: {<height>: bool}, times: {<height>: <RFC 3339>}}`.
+/// A section absent is unreachable.
+#[derive(Debug, Clone)]
+pub struct ChainSnapshot {
+    pub data: Value,
+    pub origin: Origin,
+}
 
 impl ChainSnapshot {
     fn section(&self, name: &str) -> Option<&Value> {
-        self.0.get(name).filter(|v| !v.is_null())
+        self.data.get(name).filter(|v| !v.is_null())
     }
 }
 
@@ -182,7 +194,7 @@ impl Chain for ChainSnapshot {
     fn receipts(&self, prompt_hash: &[u8; 32]) -> Lookup<Vec<Exported>> {
         let Some(sec) = self.section("receipts") else { return Lookup::Unreachable };
         let Some(rows) = by_hash(sec, prompt_hash).and_then(Value::as_array) else { return Lookup::Missing };
-        let parsed: Option<Vec<Exported>> = rows.iter().map(|r| Some(Exported { receipt: r["receipt"].clone(), proof: r["proof"].clone(), root: hash(&r["root"])? })).collect();
+        let parsed: Option<Vec<Exported>> = rows.iter().map(|r| Some(Exported { receipt: r["receipt"].clone(), proof: r["proof"].clone(), root: hash32(&r["root"])? })).collect();
         // An entry the reader cannot parse is not a receipt it can count.
         parsed.map_or(Lookup::Unreachable, Lookup::Found)
     }
@@ -190,19 +202,28 @@ impl Chain for ChainSnapshot {
     fn weight_hash(&self, model_spec_hash: &[u8; 32]) -> Lookup<[u8; 32]> {
         let Some(sec) = self.section("weights") else { return Lookup::Unreachable };
         match by_hash(sec, model_spec_hash) {
-            Some(w) => hash(w).map_or(Lookup::Unreachable, Lookup::Found),
+            Some(w) => hash32(w).map_or(Lookup::Unreachable, Lookup::Found),
             None => Lookup::Missing,
         }
     }
 
     fn root_committed(&self, root: &[u8; 32]) -> Lookup<bool> {
         let Some(sec) = self.section("roots").and_then(Value::as_array) else { return Lookup::Unreachable };
-        Lookup::Found(sec.iter().filter_map(hash).any(|r| &r == root))
+        Lookup::Found(sec.iter().filter_map(hash32).any(|r| &r == root))
     }
 
     fn attested_at(&self, height: u64) -> Lookup<bool> {
         let Some(sec) = self.section("attested") else { return Lookup::Unreachable };
         sec.get(height.to_string()).and_then(Value::as_bool).map_or(Lookup::Missing, Lookup::Found)
+    }
+
+    fn block_time(&self, height: u64) -> Lookup<String> {
+        let Some(sec) = self.section("times") else { return Lookup::Unreachable };
+        sec.get(height.to_string()).and_then(Value::as_str).map_or(Lookup::Missing, |t| Lookup::Found(t.to_string()))
+    }
+
+    fn origin(&self) -> &Origin {
+        &self.origin
     }
 }
 

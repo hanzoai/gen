@@ -104,12 +104,12 @@ fn tasks_of(outcomes: &[ItemOutcome]) -> Vec<RsiTask> {
 }
 
 fn analyse(cfg: &RsiRunConfig, outcomes: Vec<ItemOutcome>) -> anyhow::Result<crate::rsi::RecursiveSiReport> {
-    analyze_outcomes(cfg, &tasks_of(&outcomes), outcomes, Reach::Mock, "2026-12-01T00:00:00Z")
+    analyze_outcomes(cfg, &tasks_of(&outcomes), outcomes, Reach::Mock, &[], "2026-12-01T00:00:00Z")
 }
 
 /// What is wrong with the schema or a hash of a receipt: check 1 of `hanzo eval verify`, empty when it holds.
 fn receipt_flaws(receipt: &Value) -> Vec<String> {
-    let (checks, _) = verify(receipt, &Inputs { ledger: None, chain: None });
+    let (checks, _) = verify(receipt, &Inputs { ledger: None, chain: None, regrade: None });
     if checks[0].state == State::Pass { Vec::new() } else { checks[0].reasons.clone() }
 }
 

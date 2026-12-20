@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::embedded::minimal::confined::Sandbox;
+use crate::event::RunDigest;
 
 use crate::learning::eval_receipt_v2::{
     evaluate_host_contention, sample_host_contention, HostContentionSample, HostContentionThresholds,
@@ -48,6 +49,9 @@ pub struct Stamped {
     pub trainable: bool,
     /// `None` is unknown (the route reports no cost), never zero.
     pub cost_usd: Option<f64>,
+    /// What the engine said each call read and wrote, and the digest of what it answered, in call order.
+    #[serde(default)]
+    pub runs: Vec<RunDigest>,
 }
 
 /// What a run is pinned to, shared by every task in it.
@@ -99,6 +103,7 @@ impl Stamp {
                 detail: contention.detail,
             },
             cost_usd,
+            runs: Vec::new(),
         }
     }
 }
@@ -141,6 +146,12 @@ pub fn check_contention_rate(contended: usize, total: usize) -> anyhow::Result<(
 }
 
 impl Stamped {
+    /// The engine's record of the calls behind this sample.
+    pub(crate) fn with_runs(mut self, runs: Vec<RunDigest>) -> Self {
+        self.runs = runs;
+        self
+    }
+
     /// Counts toward a rate: the model answered and the host was quiet.
     pub fn scored(&self) -> bool {
         self.outcome != TaskOutcome::InfraError && !self.host_contention.invalidated

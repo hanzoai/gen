@@ -59,7 +59,7 @@ pub use shell::{
 pub use budget::Limits;
 pub use store::{format_live_meter, SessionStore, WorkingContext};
 pub use request::build_verified_minimal_request;
-pub(crate) use request::accumulate_usage;
+pub(crate) use request::{accumulate_usage, record_run};
 use request::inject_http_stream_fields;
 pub(super) use transport::build_http_client;
 use events::{emit_profile_event, record_policy_denial};
@@ -554,6 +554,7 @@ pub(crate) async fn run_with_project_memory(
         acc_usage
             .request_ids
             .extend(protocol::request_id(&resp_headers, &resp_json));
+        record_run(&mut acc_usage, &resp_json);
         if let Some(u) = resp_json.get("usage") {
             accumulate_usage(&mut acc_usage, u);
         }

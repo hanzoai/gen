@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::embedded::minimal::budget::{RunBudget, RunCaps};
+use crate::learning::engine_identity::VerifiedEngine;
 use crate::receipt::emit::{rsi::from_rsi, Reach};
 
 use super::spec::{
@@ -168,6 +169,11 @@ pub trait RsiTaskExecutor: Send + Sync {
     fn reach(&self) -> Reach {
         Reach::Mock
     }
+
+    /// What the engine said of itself when the run began and what it said last. A mock says nothing.
+    fn probes(&self) -> Vec<VerifiedEngine> {
+        Vec::new()
+    }
 }
 
 /// Native `gen` harness executor binding `RecursiveSI v1` tasks to the
@@ -252,7 +258,7 @@ pub fn run_recursive_si(
         }
     }
 
-    let mut report = analyze_outcomes(cfg, tasks, outcomes, executor.reach(), &started_at)?;
+    let mut report = analyze_outcomes(cfg, tasks, outcomes, executor.reach(), &executor.probes(), &started_at)?;
     report.sealed = sealed;
     Ok(report)
 }
@@ -270,6 +276,7 @@ pub fn analyze_outcomes(
     tasks: &[RsiTask],
     outcomes: Vec<ItemOutcome>,
     reach: Reach,
+    probes: &[VerifiedEngine],
     started_at: &str,
 ) -> Result<RecursiveSiReport> {
     cfg.validate()?;
@@ -396,7 +403,7 @@ pub fn analyze_outcomes(
         .collect();
     let global_attribution = compute_weight_vs_system_attribution(&global_rates);
 
-    let receipt = from_rsi(cfg, tasks, &outcomes, reach, started_at, &chrono::Utc::now().to_rfc3339()).map_err(anyhow::Error::msg)?;
+    let receipt = from_rsi(cfg, tasks, &outcomes, reach, probes, started_at, &chrono::Utc::now().to_rfc3339()).map_err(anyhow::Error::msg)?;
 
     Ok(RecursiveSiReport {
         spec_version: RECURSIVE_SI_SPEC_VERSION.to_string(),

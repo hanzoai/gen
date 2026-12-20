@@ -65,13 +65,13 @@ const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--design <design.lock.json>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
   hanzo eval register <design.json> [--out <design.lock.json>] [--api <url>]
-  hanzo eval verify <receipt.json | run id | sha256:...> [--ledger <file> | --offline] [--chain <file>] [--api <url>] [--json]
+  hanzo eval verify <receipt.json | sha256:...> [--offline] [--api <url>] [--json]   (fixtures only: [--ledger <file>] [--chain <file>] [--regrade <file>], which cap the verdict below VERIFIED)
   hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
 
 A measured run names the engine and its checkpoint: --engine-url is the engine's own URL, never a
@@ -199,6 +199,7 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     .map_err(|_| anyhow::anyhow!("{a} must be an integer (1..=32)"))?;
             }
             "--study" => cfg.study = Some(next(&mut i, "--study")?),
+            "--design" => cfg.design = Some(PathBuf::from(next(&mut i, "--design")?)),
             "--share" | "--cloud" => cfg.share = true,
             "--share-private" => cfg.share_private = true,
             "--cohort-pubkey" => cfg.cohort_pubkey = Some(next(&mut i, "--cohort-pubkey")?),
@@ -281,6 +282,8 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                         .map_err(|_| anyhow::anyhow!("--concurrency must be an integer (1..=32)"))?;
                 } else if let Some(v) = other.strip_prefix("--study=") {
                     cfg.study = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--design=") {
+                    cfg.design = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     cfg.out = Some(PathBuf::from(v));
                 } else {

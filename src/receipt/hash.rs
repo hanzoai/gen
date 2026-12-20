@@ -81,6 +81,23 @@ pub fn receipt_hash(receipt: &Value) -> String {
     tagged("hanzo-receipt-v1", &[canon(&r).as_bytes()])
 }
 
+/// The A-Chain `PromptHash` of one request: `H("hanzo/attest/prompt/v1" 0 nonce run_prompt_sha256)`. The
+/// nonce is the request's own, registered in the design and sent on the request (`X-Hanzo-Request-Nonce`),
+/// so a repeat, or an item two arms share, is a different prompt; `run_prompt_sha256` is the engine's
+/// digest of the token ids it read (`usage.run.prompt_sha256`). Both are known to whoever submits the
+/// request to the chain. None when a digest is not 64 lowercase hex. The one rule is
+/// `spec/fixtures/preimage.json`: harness, engine, hanzod and verifier all conform to it.
+pub fn prompt_hash(nonce: &str, run_prompt_sha256: &str) -> Option<String> {
+    Some(tagged("hanzo/attest/prompt/v1", &[&unhex(nonce)?, &unhex(run_prompt_sha256)?]))
+}
+
+/// The A-Chain `CanonicalOutputHash` of one request: `H("hanzo/attest/output/v1" 0 completion_sha256
+/// run_output_sha256)`: the sha256 of the completion text and the engine's digest of the token ids it
+/// produced (`usage.run.output_sha256`). None when a digest is not 64 lowercase hex.
+pub fn output_hash(completion_sha256: &str, run_output_sha256: &str) -> Option<String> {
+    Some(tagged("hanzo/attest/output/v1", &[&unhex(completion_sha256)?, &unhex(run_output_sha256)?]))
+}
+
 /// `H(canon([{id, input_sha256} sorted by id]))`, the list hash of a set of items.
 pub fn list_sha256(items: &[(String, String)]) -> String {
     let mut sorted: Vec<&(String, String)> = items.iter().collect();

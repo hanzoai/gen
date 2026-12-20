@@ -390,6 +390,7 @@ fn result_event(v: &Value) -> Vec<Mapped> {
         duration_ms: v.get("duration_ms").and_then(Value::as_u64),
         served_model: None,
         request_ids: Vec::new(),
+        runs: Vec::new(),
     };
     if !usage.is_empty() {
         out.push(Mapped::Usage(usage));

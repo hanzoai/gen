@@ -11,11 +11,13 @@ pub mod emit;
 pub mod hash;
 pub mod ledger;
 pub mod power;
+pub mod regrade;
 pub mod schema;
 pub mod verify;
 
 pub use chain::{Chain, ChainSnapshot};
-pub use ledger::{Ledger, Lookup, Snapshot};
+pub use ledger::{Ledger, Lookup, Origin, Snapshot};
+pub use regrade::{Graded, RegradeSnapshot, Regrader};
 pub use verify::{report, verify, Check, Inputs, State, Verdict};
 
 /// The schema every receipt is checked against.

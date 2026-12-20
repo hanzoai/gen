@@ -8,7 +8,7 @@ use crate::receipt::{verify, Inputs, State};
 
 /// What is wrong with the schema or a hash of a receipt: check 1 of `hanzo eval verify`, empty when it holds.
 fn receipt_flaws(report: &RecursiveSiReport) -> Vec<String> {
-    let (checks, _) = verify(&report.receipt, &Inputs { ledger: None, chain: None });
+    let (checks, _) = verify(&report.receipt, &Inputs { ledger: None, chain: None, regrade: None });
     if checks[0].state == State::Pass { Vec::new() } else { checks[0].reasons.clone() }
 }
 
@@ -148,6 +148,7 @@ fn answered(task: &RsiTask, arm: AblationArm, passed: bool) -> ItemOutcome {
         cached_tokens: 0,
         duration_ms: 20,
         engine_build: "1.7.110@abcdef0".into(),
+        checkpoint_sha256: None,
         host_contention: HostContention { invalidated: false, detail: "idle".into() },
         trainable: false,
     }
@@ -399,7 +400,7 @@ fn two_outcomes_for_one_item_are_refused() {
 
     // The same holds one level down, for outcomes handed to the analysis directly.
     let o = answered(&tasks[0], AblationArm::FrozenBaseline, true);
-    let err = analyze_outcomes(&one, &tasks, vec![o.clone(), o], Reach::Mock, "2026-12-01T00:00:00Z").unwrap_err().to_string();
+    let err = analyze_outcomes(&one, &tasks, vec![o.clone(), o], Reach::Mock, &[], "2026-12-01T00:00:00Z").unwrap_err().to_string();
     assert!(err.contains("more than one outcome"), "{err}");
 }
 

@@ -39,16 +39,16 @@ impl std::error::Error for Drift {}
 
 impl VerifiedEngine {
     /// Ask the engine again who it is and refuse unless every field is what the pin read:
-    /// checkpoint, tokenizer, model id and build. A router that answered the first probe
-    /// truthfully and then stopped does not survive this.
-    pub async fn recheck(&self, token: Option<String>) -> Result<()> {
+    /// checkpoint, tokenizer, model id and build, and answer what it read: the run's next probe. A
+    /// router that answered the first probe truthfully and then stopped does not survive this.
+    pub async fn recheck(&self, token: Option<String>) -> Result<VerifiedEngine> {
         let now = verify(&self.url, &self.base_model_sha256, Some(&self.model_id), token)
             .await
             .map_err(|e| anyhow::Error::new(Drift(format!("the engine at {} no longer verifies: {e:#}", self.url))))?;
         if now != *self {
             return Err(Drift(format!("the engine at {} now reports {now:?}, the run was pinned to {self:?}", self.url)).into());
         }
-        Ok(())
+        Ok(now)
     }
 }
 

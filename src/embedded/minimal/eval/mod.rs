@@ -198,6 +198,9 @@ pub struct EvalRunConfig {
     /// Optional Hanzo Science study id (`--study <id>`) to auto-file the completed run
     /// privately into `POST /v1/research/runs` so it appears immediately on `hanzo.app/science`.
     pub study: Option<String>,
+    /// The registered design (`--design <design.lock.json>` from `hanzo eval register`): the run is
+    /// that report, under the hypothesis the lock names.
+    pub design: Option<PathBuf>,
 }
 
 impl Default for EvalRunConfig {
@@ -225,6 +228,7 @@ impl Default for EvalRunConfig {
             instructions: None,
             concurrency: 1,
             study: None,
+            design: None,
         }
     }
 }
@@ -500,7 +504,8 @@ pub(crate) async fn run_task_minimal_with_options(
                 res.usage.total_cost_usd,
                 graded.not_measured.is_some(),
                 &host_before,
-            );
+            )
+            .with_runs(res.usage.runs.clone());
             Ok(EvalTaskResult {
             task_id: task.id.clone(),
             title: task.title.clone(),
@@ -731,6 +736,10 @@ async fn run_eval_record_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<(Eva
     let minimal_schema = minimal_tools_json();
     let structured_bytes = serde_json::to_vec(&structured_schema)?.len();
 
+    let lock = cfg.design.as_deref().map(emit::eval::read_lock).transpose().map_err(anyhow::Error::msg)?;
+    if lock.is_some() && cfg.mock {
+        bail!("--design registers a report; a mock run measures no model");
+    }
     let engine = match (&cfg.engine_url, &cfg.checkpoint_sha256) {
         (Some(_), _) if cfg.mock => bail!("--engine-url measures a real engine; it cannot be combined with --mock"),
         (Some(url), Some(sha)) => Some(
@@ -851,8 +860,10 @@ async fn run_eval_record_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<(Eva
         ));
     }
 
+    // The engine is asked who it is at the start and again at the end: the two readings are the probes.
+    let mut probes: Vec<VerifiedEngine> = engine.iter().cloned().collect();
     if let Some(e) = &engine {
-        e.recheck(cfg.token.clone()).await?;
+        probes.push(e.recheck(cfg.token.clone()).await?);
     }
     let trainable = stamp.trainable
         && profiles.iter().all(|p| p.tasks.iter().all(|t| t.stamped.trainable));
@@ -897,7 +908,7 @@ async fn run_eval_record_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<(Eva
         Reach::Gateway
     };
     let harness = crate::receipt::hash::running_binary().context("reading the running binary to name the harness")?;
-    let record = emit::eval::from_eval(&receipt, &tasks, is_builtin(&cfg.suite), reach, &harness, &started_at).map_err(anyhow::Error::msg)?;
+    let record = emit::eval::from_eval(&receipt, &tasks, is_builtin(&cfg.suite), reach, &harness, &started_at, &probes, lock.as_ref()).map_err(anyhow::Error::msg)?;
 
     // Always write the local diagnostic receipt when `--out` is set so multi-hour
     // runs never discard per-task outcomes/errors before refusing invalid rates.

@@ -73,6 +73,16 @@ pub(super) fn inject_http_stream_fields(body_json: &str, include_usage: bool) ->
     serde_json::to_string(&body).context("serializing SSE streaming minimal request")
 }
 
+/// Keep what the engine says one response read and wrote (`usage.run`) with the digest of the text it
+/// returned; a response with no run record adds nothing, and the call count then outruns the records.
+pub(crate) fn record_run(acc: &mut Usage, resp: &Value) {
+    let digest = |k: &str| resp.pointer(&format!("/usage/run/{k}")).and_then(Value::as_str).filter(|d| crate::receipt::hash::unhex(d).is_some()).map(str::to_string);
+    if let (Some(prompt_sha256), Some(output_sha256)) = (digest("prompt_sha256"), digest("output_sha256")) {
+        let content = resp.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or_default();
+        acc.runs.push(crate::event::RunDigest { prompt_sha256, output_sha256, completion_sha256: crate::receipt::hash::sha256(content.as_bytes()) });
+    }
+}
+
 pub(crate) fn accumulate_usage(acc: &mut Usage, u: &Value) {
     let add_opt = |dst: &mut Option<u64>, val: Option<u64>| {
         if let Some(v) = val {

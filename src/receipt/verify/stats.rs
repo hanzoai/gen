@@ -95,8 +95,12 @@ pub(super) fn statistics(c: &Ctx) -> Check {
                 smoke.push("the design registers no power".to_string());
             }
         }
+        let pw = &c.design["power"];
+        if pw.is_object() && num(&ct["min_effect_ppt"]) < num(&pw["delta_ppt"]) {
+            o.fail(format!("{t} vs {k}: the registered effect is smaller than the {} points the design is powered to detect", num(&pw["delta_ppt"])));
+        }
         let greater = st(&ct["direction"]) != "two_sided";
-        if (p_ppb as u64) / 1000 > alpha_adj_ppm || (greater && r.delta_pp <= 0.0) || (r.delta_pp.round() as i64) < ct["min_effect_ppt"].as_i64().unwrap_or(0) {
+        if (p_ppb as u64) / 1000 > alpha_adj_ppm || (greater && r.delta_pp <= 0.0) || (r.delta_pp.round() as i64) < num(&ct["min_effect_ppt"]) as i64 {
             significant = false;
             why_not.push(format!("{t} vs {k}: p {p_ppb} ppb is not under alpha {alpha_adj_ppm} ppm after {design_m} looks and {n_contrasts} contrasts, or the effect is not the registered one"));
         }
@@ -113,7 +117,7 @@ pub(super) fn statistics(c: &Ctx) -> Check {
     }
     if st(&c.design["claim_class"]) == "method" {
         let alpha_ppm = c.contrasts().first().and_then(|ct| ct["alpha_ppm"].as_u64()).unwrap_or(50_000) / design_m;
-        method(&mut o, &c.r["arms"], &deltas, alpha_ppm, &mut smoke, &mut significant, &mut why_not);
+        method(c, &mut o, &deltas, alpha_ppm, &mut smoke, &mut significant, &mut why_not);
     }
     if c.contrasts().is_empty() {
         let limit = c.design["precision_ppt"].as_u64().unwrap_or(10) as i64 * 10_000;
@@ -134,8 +138,9 @@ pub(super) fn statistics(c: &Ctx) -> Check {
     o.done()
 }
 
-/// Lineages a claim that the method works (not one harness) needs.
-const MIN_LINEAGES: usize = 5;
+/// Lineages a claim that the method works (not one harness) needs: with five the exact sign test
+/// cannot go under 6.25%, so 5% needs six.
+const MIN_LINEAGES: usize = 6;
 
 /// `p` in parts per million of the exact two-sided sign test: `pos` of `n` non-zero deltas positive
 /// under a fair coin. None above 100 lineages, where the binomial no longer fits 128 bits.
@@ -153,10 +158,23 @@ pub fn sign_test_ppm(pos: usize, n: usize) -> Option<u64> {
     Some((tail * 2 * 1_000_000 / (1u128 << n)).min(1_000_000) as u64)
 }
 
-/// A method claim: at least five independent lineages, each one's final generation against the
-/// control on the same report items, and an exact sign test over the lineages.
-fn method(o: &mut Out, arms: &Value, deltas: &[i64], alpha_ppm: u64, smoke: &mut Vec<String>, significant: &mut bool, why_not: &mut Vec<String>) {
-    let lineages: BTreeSet<&str> = list(arms).iter().filter_map(|a| a["lineage"]["lineage_id"].as_str()).collect();
+/// A method claim: at least six independent lineages, each one's final generation against a control
+/// of its own on the same report items, and an exact sign test over the lineages. Independent is
+/// shown, not declared: every lineage has its own id and its own config, and every contrast its own
+/// control with its own config, so no one noisy control or repeated run is counted more than once.
+fn method(c: &Ctx, o: &mut Out, deltas: &[i64], alpha_ppm: u64, smoke: &mut Vec<String>, significant: &mut bool, why_not: &mut Vec<String>) {
+    let arms: Vec<&Value> = c.arms().iter().filter(|a| a["lineage"].is_object()).collect();
+    let lineages: BTreeSet<&str> = arms.iter().map(|a| st(&a["lineage"]["lineage_id"])).collect();
+    let configs: BTreeSet<&str> = arms.iter().map(|a| st(&a["config_hash"])).collect();
+    if lineages.len() != arms.len() || configs.len() != arms.len() {
+        o.fail("two lineages are one: they share a lineage id or a config, so the sign test would count one run twice");
+    }
+    let controls: Vec<&str> = c.contrasts().iter().map(|ct| st(&ct["control"])).collect();
+    let own: BTreeSet<&str> = controls.iter().copied().collect();
+    let control_configs: BTreeSet<&str> = own.iter().filter_map(|id| c.arm(id)).map(|a| st(&a["config_hash"])).collect();
+    if own.len() != controls.len() || control_configs.len() != own.len() {
+        o.fail("lineages share a control or controls share a config: their deltas move together and are not independent");
+    }
     if lineages.len() < MIN_LINEAGES {
         smoke.push(format!("a method claim needs {MIN_LINEAGES} independent lineages, the receipt has {}", lineages.len()));
     }

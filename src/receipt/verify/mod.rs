@@ -1,4 +1,4 @@
-//! `hanzo eval verify`: the eleven ordered checks of a run receipt.
+//! `hanzo eval verify`: the twelve ordered checks of a run receipt.
 //!
 //! Each check is a pure function of the receipt and, where it needs one, a snapshot of the ledger,
 //! and answers pass, fail, unknown or skip. Unknown never passes. The verifier never reads
@@ -10,21 +10,26 @@ use serde_json::{json, Map, Value};
 
 use super::chain::Chain;
 use super::ledger::Ledger;
+use super::regrade::Regrader;
 
 mod fold;
 mod identity;
 mod level;
+mod regrade;
 mod rsi;
 mod stats;
 
 pub use fold::Verdict;
 pub use stats::sign_test_ppm;
 
+use super::hash::sha256;
+
 /// What `verify` is given besides the receipt. An absent ledger reads `unknown` where it is needed;
-/// an absent chain leaves the level at L1.
+/// an absent chain or regrader leaves the run unattested. A reader that is not from the network does the same.
 pub struct Inputs<'a> {
     pub ledger: Option<&'a dyn Ledger>,
     pub chain: Option<&'a dyn Chain>,
+    pub regrade: Option<&'a dyn Regrader>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,8 +171,20 @@ pub(crate) fn leaf_diffs(a: &Value, b: &Value, at: &str, out: &mut Vec<String>) 
 pub(crate) enum Item {
     Pass,
     Fail,
-    /// Any repeat was an infra error: the item was not measured.
+    /// Any repeat was an infra error the harness can show: the item was not measured.
     Infra,
+}
+
+/// A sample the harness calls an infra error and can show: it made no call, or it kept the error text
+/// whose digest it names. An infra error with neither is an outcome, counted as the fail it is.
+pub(crate) fn infra_shown(s: &Value) -> bool {
+    let i = &s["infra"];
+    st(&s["outcome"]) == "infra_error" && (num(&s["calls"]["n"]) == 0 || i["detail"].as_str().is_some_and(|d| !d.is_empty() && sha256(d.as_bytes()) == st(&i["detail_sha256"])))
+}
+
+/// Whether the host was busy while the sample ran.
+pub(crate) fn busy(s: &Value) -> bool {
+    s["host_contention"]["invalidated"].as_bool() == Some(true)
 }
 
 /// The shared reading of a receipt every check works from.
@@ -209,9 +226,9 @@ impl<'a> Ctx<'a> {
         }
         by.into_iter()
             .map(|(id, rows)| {
-                let infra = rows.iter().any(|s| st(&s["outcome"]) == "infra_error");
+                let infra = rows.iter().any(|s| infra_shown(s));
                 let passes = rows.iter().filter(|s| st(&s["outcome"]) == "pass").count();
-                let contended = rows.iter().any(|s| s["host_contention"]["invalidated"].as_bool() == Some(true));
+                let contended = rows.iter().any(|s| busy(s));
                 let item = if infra {
                     Item::Infra
                 } else if passes * 2 > rows.len() {
@@ -254,9 +271,16 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Run the eleven checks, in order, and fold them into a verdict.
+/// Run the twelve checks, in order, and fold them into a verdict. A receipt that does not have the
+/// form of a run receipt is read by no check but the first.
 pub fn verify(receipt: &Value, inputs: &Inputs<'_>) -> (Vec<Check>, Verdict) {
     let ctx = Ctx::new(receipt, inputs);
+    let form = identity::form(&ctx);
+    if !form.is_empty() {
+        let checks = vec![identity::malformed(form)];
+        let v = fold::verdict(&checks, inputs);
+        return (checks, v);
+    }
     let checks = vec![
         identity::receipt(&ctx),
         identity::engine(&ctx),
@@ -269,8 +293,9 @@ pub fn verify(receipt: &Value, inputs: &Inputs<'_>) -> (Vec<Check>, Verdict) {
         rsi::touches(&ctx),
         stats::statistics(&ctx),
         level::chain(&ctx),
+        regrade::check(&ctx),
     ];
-    let v = fold::verdict(&checks);
+    let v = fold::verdict(&checks, inputs);
     (checks, v)
 }
 
@@ -278,12 +303,12 @@ pub fn verify(receipt: &Value, inputs: &Inputs<'_>) -> (Vec<Check>, Verdict) {
 pub fn report(checks: &[Check], v: &Verdict) -> Value {
     json!({
         "verdict": v.verdict,
-        "level": v.level,
         "codes": v.codes,
         "reasons": v.reasons,
         "checks": checks.iter().map(Check::to_json).collect::<Vec<_>>(),
         "stats": v.stats,
         "scope": v.scope,
-        "l2": v.l2,
+        "unattested": v.unattested,
+        "sources": v.sources,
     })
 }

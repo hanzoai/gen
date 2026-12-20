@@ -100,6 +100,19 @@ pub struct Usage {
     /// The id the serving side gave each model call, in call order.
     #[serde(rename = "requestIds", skip_serializing_if = "Vec::is_empty")]
     pub request_ids: Vec<String>,
+    /// What the engine said each model call read and wrote, in call order, for the calls that said it.
+    #[serde(rename = "runs", skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<RunDigest>,
+}
+
+/// One model call as the engine measured it (`usage.run`) and as it answered: the digests the A-Chain
+/// hashes are made from (`spec/fixtures/preimage.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunDigest {
+    pub prompt_sha256: String,
+    pub output_sha256: String,
+    /// The sha256 of the response's `choices[0].message.content` exactly as received.
+    pub completion_sha256: String,
 }
 
 impl Usage {
@@ -121,6 +134,7 @@ impl Usage {
         if other.duration_ms.is_some() { self.duration_ms = other.duration_ms; }
         if other.served_model.is_some() { self.served_model = other.served_model; }
         self.request_ids.extend(other.request_ids);
+        self.runs.extend(other.runs);
     }
 }
 
