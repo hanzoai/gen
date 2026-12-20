@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use crate::root::Root;
 
+use super::identity::{self, ServedIdentity};
 use super::shell::take_utf8_prefix;
 
 /// Model-owned working context stored separately from the immutable audit trail.
@@ -363,6 +364,7 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
     let mut content = String::new();
     let mut tool_calls: BTreeMap<usize, ToolCallAcc> = BTreeMap::new();
     let mut usage: Option<Value> = None;
+    let mut served_identity: Option<Value> = None;
     let mut chunks_seen = 0usize;
     let mut saw_done = false;
 
@@ -400,6 +402,9 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
             if u.is_object() {
                 usage = Some(u.clone());
             }
+        }
+        if served_identity.is_none() {
+            served_identity = chunk.get("served_identity").filter(|v| !v.is_null()).cloned();
         }
 
         if let Some(choice) = chunk
@@ -529,6 +534,9 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
     if let Some(u) = usage {
         out.insert("usage".to_string(), u);
     }
+    if let Some(v) = served_identity {
+        out.insert("served_identity".to_string(), v);
+    }
     Ok(Value::Object(out))
 }
 
@@ -580,12 +588,14 @@ async fn read_response_body_streaming(mut resp: reqwest::Response) -> std::resul
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// What a stream thrown away for a retry still told us: the id the server gave it and the usage
-/// it had already reported. The model was called, so the turn that paid for it must show it.
+/// What a stream thrown away for a retry still told us: the id the server gave it, the usage
+/// it had already reported and who served it. The model was called, so the turn that paid for it
+/// must show it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Abandoned {
     pub request_id: Option<String>,
     pub usage: Option<Value>,
+    pub served_identity: Option<ServedIdentity>,
 }
 
 /// The id and the last usage of a successful (2xx) event stream that was cut off, read from the
@@ -607,6 +617,7 @@ pub(crate) fn abandoned_stream(code: u16, headers: &[(String, String)], text: &s
     Some(Abandoned {
         request_id: super::protocol::request_id(headers, &serde_json::json!({ "id": id.unwrap_or_else(|| first["id"].clone()) })),
         usage,
+        served_identity: chunks.iter().find_map(identity::parse),
     })
 }
 
@@ -829,6 +840,23 @@ mod tests {
     }
 
     #[test]
+    fn reassemble_sse_keeps_the_identity_the_stream_stated() {
+        let who = r#""served_identity":{"engine":{"checkpoint_sha256":"abababababababababababababababababababababababababababababababab"}}"#;
+        let sse = format!(
+            "data: {{\"id\":\"c1\",{who},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n\
+             data: {{\"id\":\"c1\",{who},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: [DONE]\n\n"
+        );
+        let assembled = reassemble_sse_chat_completion(&sse).unwrap();
+        assert_eq!(
+            identity::parse(&assembled).map(|v| v.digest()).as_deref(),
+            Some("a12ba28c162361a2a99ae515c311f114a25d189edbe96cbe62b86e5eb013c6ce")
+        );
+        let silent = reassemble_sse_chat_completion("data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").unwrap();
+        assert!(silent.get("served_identity").is_none(), "a stream that stated none records none");
+    }
+
+    #[test]
     fn reassemble_sse_rejects_empty_keepalive_only_stream() {
         let err = reassemble_sse_chat_completion(": ping\n\ndata: [DONE]\n\n")
             .expect_err("empty SSE stream should error");
@@ -951,7 +979,7 @@ mod tests {
                 let (extra, sse) = if hits_srv.fetch_add(1, Ordering::SeqCst) == 0 {
                     (
                         "X-Request-Id: req-cut\r\n",
-                        "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":7}}\n\n",
+                        "data: {\"id\":\"s1\",\"served_identity\":{\"provider\":{\"model\":\"m\",\"provider\":\"p\"}},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":7}}\n\n",
                     )
                 } else {
                     ("", "data: {\"id\":\"s2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
@@ -973,6 +1001,9 @@ mod tests {
             vec![Abandoned {
                 request_id: Some("req-cut".to_string()),
                 usage: Some(serde_json::json!({ "prompt_tokens": 40, "completion_tokens": 7 })),
+                served_identity: identity::parse(&serde_json::json!({
+                    "served_identity": { "provider": { "model": "m", "provider": "p" } }
+                })),
             }]
         );
         srv.abort();

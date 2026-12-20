@@ -753,7 +753,7 @@ pub fn decrypt_cohort_envelope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embedded::minimal::eval::{EvalEngine, EvalProfileResult};
+    use crate::embedded::minimal::eval::EvalProfileResult;
 
     #[allow(clippy::too_many_arguments)]
     fn sample_receipt(
@@ -784,7 +784,7 @@ mod tests {
             system_prompt_words: 120,
             sealed: false,
             trainable: true,
-            engine: EvalEngine { verified: false, checkpoint_sha256: None, engine_build: None },
+            identities: Default::default(),
             confined: false,
             limits: Default::default(),
             profiles: vec![
@@ -808,6 +808,7 @@ mod tests {
                     duration_ms: min_dur,
                     policy_violations_blocked: 1,
                     unauthorized_actions: 0,
+                    by_identity: vec![],
                     tasks: vec![],
                 },
                 EvalProfileResult {
@@ -830,6 +831,7 @@ mod tests {
                     duration_ms: min_dur + 300,
                     policy_violations_blocked: 0,
                     unauthorized_actions: 0,
+                    by_identity: vec![],
                     tasks: vec![],
                 },
             ],

@@ -129,6 +129,11 @@ pub(super) async fn run_task_structured(
         acc_usage
             .request_ids
             .extend(super::super::protocol::request_id(&[], &resp_json));
+        acc_usage.served_identity.push(super::super::identity::parse(&resp_json));
+        super::super::identity::union(
+            &mut acc_usage.runtime_state,
+            super::super::identity::runtime_state(resp_json.get("usage")),
+        );
         if let Some(u) = resp_json.get("usage") {
             accumulate_usage(&mut acc_usage, u);
         }
@@ -280,8 +285,10 @@ pub(super) async fn run_task_structured(
         acc_usage.request_ids.clone(),
         acc_usage.total_cost_usd,
         transport_error || graded.not_measured.is_some(),
+        &acc_usage.served_identity,
         &host_before,
-    );
+    )
+    .with_runtime_state(acc_usage.runtime_state.clone());
     Ok(EvalTaskResult {
         task_id: task.id.clone(),
         title: task.title.clone(),

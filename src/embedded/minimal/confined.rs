@@ -32,8 +32,7 @@ pub(crate) enum Sandbox {
     /// Nothing but a cleared environment.
     Absent,
     /// Full host toolchain environment (`--no-sandbox`) with API/engine secrets stripped.
-    /// `is_kernel()` is false, so receipts record `confined: false`, `trainable: false`,
-    /// and sealed `--engine-url` runs refuse it.
+    /// `is_kernel()` is false, so receipts record `confined: false` and `trainable: false`.
     Host,
 }
 

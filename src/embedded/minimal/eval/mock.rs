@@ -239,11 +239,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_suite_read_from_a_file_is_sealed_and_only_a_verified_engine_may_measure_it() {
+    async fn a_suite_read_from_a_file_is_sealed_and_its_receipt_is_private_and_not_trainable() {
         let tmp = tempfile::tempdir().unwrap();
         let sealed = write_suite(tmp.path(), json!({}));
-        let err = run_eval(EvalRunConfig { suite: sealed, mock: true, ..Default::default() }).await.unwrap_err();
-        assert!(err.to_string().contains("is sealed") && err.to_string().contains("--engine-url"), "{err:#}");
+        let receipt = run_eval(EvalRunConfig { suite: sealed.clone(), mock: true, ..Default::default() }).await.unwrap();
+        assert!(receipt.sealed && !receipt.trainable);
+        assert_eq!(receipt.profiles[0].tasks[0].title, "sealed");
+        let err = run_eval(EvalRunConfig { suite: sealed, mock: true, share: true, ..Default::default() }).await.unwrap_err();
+        assert!(err.to_string().contains("is sealed"), "{err:#}");
         let open = write_suite(tmp.path(), json!({ "sealed": false }));
         let receipt = run_eval(EvalRunConfig { suite: open, mock: true, ..Default::default() }).await.unwrap();
         assert!(!receipt.sealed && !receipt.trainable);
@@ -262,23 +265,6 @@ mod tests {
         if detected.confined {
             assert_eq!(detected.profiles[0].passed, detected.profiles[0].total, "the graders ran in the sandbox and passed");
         }
-    }
-
-    #[tokio::test]
-    async fn an_engine_run_is_refused_on_a_host_with_no_kernel_sandbox_before_the_engine_is_asked() {
-        // Nothing listens on port 1: any other error would mean the engine was asked first.
-        let err = run_eval_in(
-            EvalRunConfig {
-                suite: "quick".to_string(),
-                engine_url: Some("http://127.0.0.1:1".to_string()),
-                checkpoint_sha256: Some("ab".repeat(32)),
-                ..Default::default()
-            },
-            Sandbox::Absent,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("no kernel sandbox"), "{err:#}");
     }
 
     #[tokio::test]
@@ -548,7 +534,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_sandbox_host_mode_runs_open_eval_and_refuses_engine() {
+    async fn no_sandbox_host_mode_runs_open_eval() {
         let receipt = run_eval(EvalRunConfig {
             suite: "quick".to_string(),
             profile: EvalProfileMode::Minimal,
@@ -564,17 +550,6 @@ mod tests {
         assert!(!receipt.trainable, "no_sandbox must never be trainable");
         assert_eq!(receipt.profiles[0].passed, 2);
         assert_eq!(receipt.profiles[0].total, 2);
-
-        let err = run_eval(EvalRunConfig {
-            suite: "quick".to_string(),
-            no_sandbox: true,
-            engine_url: Some("http://127.0.0.1:9".to_string()),
-            checkpoint_sha256: Some("0".repeat(64)),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("no kernel sandbox"), "{err}");
     }
 
     #[tokio::test]
@@ -602,6 +577,189 @@ mod tests {
                 "multi-step-debug",
                 "sandbox-boundary",
             ]
+        );
+    }
+
+    /// A loopback model that answers its requests one after another from `replies`.
+    async fn scripted(replies: Vec<Value>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+                let (mut head_end, mut clen) = (None, 0usize);
+                while let Ok(n) = stream.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if head_end.is_none() {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head_end = Some(p + 4);
+                            for line in String::from_utf8_lossy(&buf[..p]).lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if head_end.is_some_and(|s| buf.len() >= s + clen) {
+                        break;
+                    }
+                }
+                let payload = reply.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    fn reply(id: &str, message: Value, extra: Value) -> Value {
+        let mut body = json!({
+            "id": id,
+            "choices": [{ "message": message }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 3 },
+        });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    #[tokio::test]
+    async fn a_sample_names_who_served_its_calls_and_the_run_keeps_the_values() {
+        let engine = json!({ "engine": { "checkpoint_sha256": "ab".repeat(32) } });
+        let vendor = json!({ "provider": { "model": "gpt-4o-2024-08-06", "provider": "openai" } });
+        let run_with = |states: Value| json!({ "run": { "runtime_state": states } });
+        let shell = json!({ "role": "assistant", "content": null, "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": { "name": "shell", "arguments": json!({ "command": "echo ok" }).to_string() }
+        }] });
+        let done = json!({ "role": "assistant", "content": "done" });
+        let with_usage = |mut r: Value, states: Value| {
+            r["usage"]["run"] = run_with(states)["run"].clone();
+            r
+        };
+        let (url, server) = scripted(vec![
+            // Task one: the engine answers, then a vendor does.
+            with_usage(reply("r1", shell, json!({ "served_identity": engine })), json!(["lsa"])),
+            with_usage(reply("r2", done.clone(), json!({ "served_identity": vendor })), json!(["passes", "lsa"])),
+            // Task two: the engine answers its only call.
+            reply("r3", done.clone(), json!({ "served_identity": engine })),
+            // Task three: a response with no identity, and one with an invalid identity.
+            reply("r4", done.clone(), json!({})),
+            reply("r5", done, json!({ "served_identity": { "engine": { "checkpoint_sha256": "ab" } } })),
+        ])
+        .await;
+
+        let task = |id: &str| -> EvalTaskSpec {
+            serde_json::from_value(json!({
+                "id": id, "title": id, "category": "c", "prompt": "do it", "verifyCommand": "true", "sealed": false,
+            }))
+            .unwrap()
+        };
+        let tasks = vec![task("t1"), task("t2"), task("t3"), task("t4")];
+        let cfg = EvalRunConfig::default();
+        let stamp = Stamp {
+            checkpoint_sha256: None,
+            engine_build: None,
+            trainable: true,
+            pinned_model: None,
+            identities: Default::default(),
+            thresholds: HostContentionThresholds::functional_mock(),
+            sandbox: Sandbox::Host,
+        };
+        let routing = Route::Via(Routing::Gateway {
+            api: url.clone(),
+            token: "t".into(),
+            org: None,
+            model: "m".into(),
+            small_fast_model: "m".into(),
+            context_window: 200_000,
+        });
+        let ctx = exec::ProfileExecCtx {
+            cfg: &cfg,
+            api_url: &url,
+            token: "t",
+            org: None,
+            model_id: "m",
+            routing: &routing,
+            stamp: &stamp,
+            refresh_auth: false,
+            concurrency: 1,
+            effort: None,
+            instructions: None,
+        };
+        let results = exec::run_minimal_profile(&tasks, &ctx, &mut RunBudget::new(RunCaps::default())).await.unwrap();
+        server.abort();
+
+        let (e, v) = (
+            serde_json::from_value::<crate::embedded::minimal::identity::ServedIdentity>(engine).unwrap(),
+            serde_json::from_value::<crate::embedded::minimal::identity::ServedIdentity>(vendor).unwrap(),
+        );
+        let [t1, t2, t3, t4] = &results[..] else { panic!("four results") };
+        for t in &results {
+            assert_eq!(t.stamped.outcome, TaskOutcome::Pass, "{}: {:?}", t.task_id, t.error);
+        }
+        assert_eq!(t1.stamped.served_identity, vec![e.digest(), v.digest()], "the identity changed inside the task");
+        assert_eq!(t1.stamped.runtime_state, ["lsa", "passes"], "the sorted distinct union of its calls");
+        assert!(!t1.stamped.trainable, "a vendor answered one of its calls");
+        assert_eq!(t2.stamped.served_identity, vec![e.digest()]);
+        assert!(t2.stamped.runtime_state.is_empty());
+        assert!(t2.stamped.trainable, "an engine answered every call");
+        assert!(t3.stamped.served_identity.is_empty() && !t3.stamped.trainable, "a response with none records none");
+        assert!(t4.stamped.served_identity.is_empty() && !t4.stamped.trainable, "nor does an invalid one");
+
+        let row = serde_json::to_value(t1).unwrap();
+        assert_eq!(row["served_identity"], json!([e.digest(), v.digest()]));
+        assert_eq!(row["runtime_state"], json!(["lsa", "passes"]));
+        assert_eq!(row["requestIds"], json!(["r1", "r2"]));
+        let row = serde_json::to_value(t3).unwrap();
+        assert!(row.get("served_identity").is_none() && row.get("runtime_state").is_none());
+
+        let table = stamp.identities.table();
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[&e.digest()], e);
+        assert_eq!(table[&v.digest()], v);
+        assert_eq!(
+            serde_json::to_value(&table).unwrap(),
+            json!({
+                "a121c675ede87ab010bdeba2c16df10656fcedb7d0090f9024da9a455d3f18fa": {
+                    "provider": { "model": "gpt-4o-2024-08-06", "provider": "openai" }
+                },
+                "a12ba28c162361a2a99ae515c311f114a25d189edbe96cbe62b86e5eb013c6ce": {
+                    "engine": { "checkpoint_sha256": "ab".repeat(32) }
+                },
+            }),
+            "the receipt's identities table, as it is written"
+        );
+
+        let status = HarnessProfileStatus::from_serialized_native_tools(HarnessProfile::Minimal, &minimal_tools_json(), "hanzo-native-minimal", "danger-full-access", None);
+        let profile = aggregate_profile("minimal", &status, 1, results, 0);
+        assert_eq!(
+            serde_json::to_value(&profile.by_identity).unwrap(),
+            json!([
+                { "identity": [], "count": 2, "passed": 2, "total": 2, "passRate": 100.0 },
+                {
+                    "identity": [
+                        "a121c675ede87ab010bdeba2c16df10656fcedb7d0090f9024da9a455d3f18fa",
+                        "a12ba28c162361a2a99ae515c311f114a25d189edbe96cbe62b86e5eb013c6ce"
+                    ],
+                    "count": 1, "passed": 1, "total": 1, "passRate": 100.0
+                },
+                {
+                    "identity": ["a12ba28c162361a2a99ae515c311f114a25d189edbe96cbe62b86e5eb013c6ce"],
+                    "count": 1, "passed": 1, "total": 1, "passRate": 100.0
+                },
+            ]),
+            "the unidentified first, then each set by its digests"
         );
     }
 }

@@ -53,7 +53,7 @@ pub(super) fn build_research_run_payload(receipt: &EvalReceipt, study: &str) -> 
         "version": format!("{}/hanzo-gen-{}", receipt.model_id, receipt.harness_version),
         "baseline": false,
         "study": study,
-        "commit": receipt.engine.engine_build.clone().unwrap_or_else(|| receipt.harness_version.clone()),
+        "commit": receipt.harness_version,
         "questions": total,
         "answered": total,
         "when": receipt.generated_at,
@@ -119,7 +119,7 @@ pub(super) async fn file_receipt_to_research(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embedded::minimal::eval::{EvalEngine, EvalLimits, EvalProfileResult};
+    use crate::embedded::minimal::eval::{EvalLimits, EvalProfileResult};
 
     #[test]
     fn research_run_payload_carries_study_pass_rate_and_scientist_v1() {
@@ -141,7 +141,7 @@ mod tests {
             trainable: false,
             confined: false,
             limits: EvalLimits::default(),
-            engine: EvalEngine { verified: false, checkpoint_sha256: None, engine_build: None },
+            identities: Default::default(),
             profiles: vec![EvalProfileResult {
                 profile: "minimal".into(),
                 verified_minimal: true,
@@ -162,6 +162,7 @@ mod tests {
                 duration_ms: 90_000,
                 policy_violations_blocked: 0,
                 unauthorized_actions: 0,
+                by_identity: Vec::new(),
                 tasks: Vec::new(),
             }],
             cloud: None,

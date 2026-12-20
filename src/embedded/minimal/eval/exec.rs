@@ -1,8 +1,7 @@
 //! Sequential and bounded-parallel task execution for `hanzo eval run`.
 //!
-//! Sequential (`concurrency == 1`) checks `RunBudget` and re-verifies any pinned
-//! engine after every task. Bounded parallel (`concurrency > 1`, non-engine routes
-//! only) fans out tasks via a `tokio::sync::Semaphore` while preserving exact
+//! Sequential (`concurrency == 1`) checks `RunBudget` after every task. Bounded parallel
+//! (`concurrency > 1`) fans out tasks via a `tokio::sync::Semaphore` while preserving exact
 //! input task order in the receipt.
 
 use anyhow::Result;
@@ -11,7 +10,6 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::backend::{Route, Routing};
-use crate::learning::engine_identity::VerifiedEngine;
 use crate::reasoning::ReasoningEffort;
 
 use super::super::budget::RunBudget;
@@ -25,7 +23,6 @@ use super::{
 /// Shared route and execution context for running one profile's tasks.
 pub(super) struct ProfileExecCtx<'a> {
     pub cfg: &'a EvalRunConfig,
-    pub engine: Option<&'a VerifiedEngine>,
     pub api_url: &'a str,
     pub token: &'a str,
     pub org: Option<&'a str>,
@@ -93,7 +90,7 @@ pub(super) async fn run_minimal_profile(
                 ctx.effort,
             )
             .await?;
-            settle(ctx.engine, ctx.cfg.token.as_ref(), run_budget, &result).await?;
+            settle(run_budget, &result);
             results.push(sealed::conceal(task, result));
         }
         return Ok(results);
@@ -153,7 +150,7 @@ pub(super) async fn run_minimal_profile(
     let mut slots: Vec<Option<EvalTaskResult>> = vec![None; tasks.len()];
     while let Some(joined) = set.join_next().await {
         let (idx, task, result) = joined??;
-        settle(ctx.engine, ctx.cfg.token.as_ref(), run_budget, &result).await?;
+        settle(run_budget, &result);
         slots[idx] = Some(sealed::conceal(&task, result));
     }
     Ok(slots.into_iter().map(|s| s.expect("every task slot filled")).collect())
@@ -181,7 +178,7 @@ pub(super) async fn run_structured_profile(
                 ctx.stamp,
             )
             .await?;
-            settle(ctx.engine, ctx.cfg.token.as_ref(), run_budget, &result).await?;
+            settle(run_budget, &result);
             results.push(sealed::conceal(task, result));
         }
         return Ok(results);
@@ -226,7 +223,7 @@ pub(super) async fn run_structured_profile(
     let mut slots: Vec<Option<EvalTaskResult>> = vec![None; tasks.len()];
     while let Some(joined) = set.join_next().await {
         let (idx, task, result) = joined??;
-        settle(ctx.engine, ctx.cfg.token.as_ref(), run_budget, &result).await?;
+        settle(run_budget, &result);
         slots[idx] = Some(sealed::conceal(&task, result));
     }
     Ok(slots.into_iter().map(|s| s.expect("every task slot filled")).collect())

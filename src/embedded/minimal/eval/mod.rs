@@ -22,12 +22,12 @@ use std::time::Instant;
 
 use crate::backend::{Approval, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
-use crate::learning::engine_identity::VerifiedEngine;
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 
 use super::confined::Sandbox;
+use super::identity::ServedIdentity;
 use super::shell::{minimal_tools_json, structured_reference_tools_schema, MinimalPolicy};
 use super::budget::{self, RunBudget, RunCaps};
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
@@ -51,8 +51,8 @@ pub use fhe::{
     decrypt_cohort_envelope, encrypt_receipt_blind_cohort, homomorphic_sum_envelopes, BfvCiphertext,
     BfvKeyPair, BfvPublicKey, BfvSecretKey, GenBlindCohortEnvelope, GenCohortMetrics,
 };
-pub use provenance::{check_infra_rate, EvalEngine, HostContention, Stamped, TaskOutcome, MAX_INFRA_PER_MILLE};
-use provenance::Stamp;
+pub use provenance::{check_infra_rate, HostContention, IdentityGroup, Stamped, TaskOutcome, MAX_INFRA_PER_MILLE};
+use provenance::{by_identity, pass_rate, Stamp};
 pub use suites::{builtin_suites, load_suite};
 use suites::is_builtin;
 use mock::start_eval_mock;
@@ -178,21 +178,16 @@ pub struct EvalRunConfig {
     pub source: String,
     pub max_steps: Option<u32>,
     pub out: Option<PathBuf>,
-    /// Measure a local engine instead of the gateway: its checkpoint is verified
-    /// on its own port against `checkpoint_sha256`, and the run refuses on a mismatch.
-    pub engine_url: Option<String>,
-    pub checkpoint_sha256: Option<String>,
     /// Spend, token and wall-clock ceilings for the whole run, not one task.
     pub run_caps: RunCaps,
     /// Run shells, setup scripts, and graders in the host toolchain environment
-    /// (`--no-sandbox`, secrets still stripped). Sets `confined: false`, `trainable: false`,
-    /// and is refused with `--engine-url`.
+    /// (`--no-sandbox`, secrets still stripped). Sets `confined: false` and `trainable: false`.
     pub no_sandbox: bool,
     /// Optional reasoning effort forwarded to the model (`auto|off|minimal|low|medium|high|xhigh|max`).
     pub effort: Option<ReasoningEffort>,
     /// Optional system instructions override (e.g. `--evolved`).
     pub instructions: Option<String>,
-    /// Maximum concurrent tasks (`1..=32`, default `1`; must be `1` with `--engine-url`).
+    /// Maximum concurrent tasks (`1..=32`, default `1`).
     pub concurrency: usize,
     /// Optional Hanzo Science study id (`--study <id>`) to auto-file the completed run
     /// privately into `POST /v1/research/runs` so it appears immediately on `hanzo.app/science`.
@@ -216,8 +211,6 @@ impl Default for EvalRunConfig {
             source: "cli".to_string(),
             max_steps: None,
             out: None,
-            engine_url: None,
-            checkpoint_sha256: None,
             run_caps: RunCaps::default(),
             no_sandbox: false,
             effort: None,
@@ -256,7 +249,7 @@ pub struct EvalTaskResult {
     pub max_steps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// How the sample was measured: outcome, request ids, checkpoint, build, contention, trainable.
+    /// How the sample was measured: outcome, request ids, who served it, contention, trainable.
     #[serde(flatten)]
     pub stamped: Stamped,
 }
@@ -288,6 +281,9 @@ pub struct EvalProfileResult {
     pub duration_ms: u64,
     pub policy_violations_blocked: u64,
     pub unauthorized_actions: u64,
+    /// The samples grouped by the set of identities they reported; the unidentified are the
+    /// group whose `identity` is empty.
+    pub by_identity: Vec<IdentityGroup>,
     pub tasks: Vec<EvalTaskResult>,
 }
 
@@ -333,12 +329,14 @@ pub struct EvalReceipt {
     /// A task in the suite is sealed test-set content: this receipt holds no
     /// task text, no verifier output, and is never shared in plaintext.
     pub sealed: bool,
-    /// May this receipt feed training. Only our own built-in suites can say yes.
+    /// May this receipt feed training. Only our own built-in suites can say yes, and only when an
+    /// engine served every call of every sample.
     pub trainable: bool,
-    /// What the run measured: a verified checkpoint, or an alias or mock that is not trainable.
-    pub engine: EvalEngine,
-    /// Every grader and setup script ran in the kernel sandbox of `confined.rs`. A run against an
-    /// engine, and a trainable one, are made only when this is true.
+    /// Every distinct identity the run's calls reported, by digest: what each sample's
+    /// `served_identity` names. Empty when no call stated one.
+    pub identities: BTreeMap<String, ServedIdentity>,
+    /// Every grader and setup script ran in the kernel sandbox of `confined.rs`. A trainable
+    /// run is made only when this is true.
     pub confined: bool,
     /// The limits the run was held to. `null` is no limit, and it is what a run has unless it was
     /// given one.
@@ -504,8 +502,10 @@ pub(crate) async fn run_task_minimal_with_options(
                 res.usage.request_ids.clone(),
                 res.usage.total_cost_usd,
                 graded.not_measured.is_some(),
+                &res.usage.served_identity,
                 &host_before,
-            );
+            )
+            .with_runtime_state(res.usage.runtime_state.clone());
             Ok(EvalTaskResult {
             task_id: task.id.clone(),
             title: task.title.clone(),
@@ -535,7 +535,7 @@ pub(crate) async fn run_task_minimal_with_options(
             if err.downcast_ref::<crate::learning::engine_identity::Drift>().is_some() {
                 return Err(err);
             }
-            let stamped = stamp.measure(passed, Vec::new(), None, true, &host_before);
+            let stamped = stamp.measure(passed, Vec::new(), None, true, &[], &host_before);
             Ok(EvalTaskResult {
             task_id: task.id.clone(),
             title: task.title.clone(),
@@ -561,8 +561,9 @@ pub(crate) async fn run_task_minimal_with_options(
     }
 }
 
-/// Run one task against an engine whose checkpoint was verified, and return the stamped result.
-/// The stamp is `trainable: false`: a sample is never promoted to training by the runner that made it.
+/// Run one task against an engine whose checkpoint the caller verified, and return the stamped
+/// result. The stamp is `trainable: false`: a sample is never promoted to training by the runner
+/// that made it.
 pub(crate) async fn run_task_on_engine_with_instructions(
     task: &EvalTaskSpec,
     engine: &crate::learning::engine_identity::VerifiedEngine,
@@ -585,6 +586,7 @@ pub(crate) async fn run_task_on_engine_with_instructions(
         engine_build: Some(engine.build.clone()),
         trainable: false,
         pinned_model: Some(engine.model_id.clone()),
+        identities: Default::default(),
         thresholds,
         sandbox,
     };
@@ -632,11 +634,6 @@ fn aggregate_profile(
         .iter()
         .filter(|t| t.stamped.scored() && t.stamped.outcome == TaskOutcome::Pass)
         .count();
-    let pass_rate = if total > 0 {
-        ((passed as f64 / total as f64) * 10_000.0).round() / 100.0
-    } else {
-        0.0
-    };
     let reduction = if structured_bytes > 0 && status.tool_schema_bytes <= structured_bytes {
         (((structured_bytes - status.tool_schema_bytes) as f64 / structured_bytes as f64)
             * 10_000.0)
@@ -656,7 +653,7 @@ fn aggregate_profile(
         schema_byte_reduction_pct: reduction,
         passed,
         total,
-        pass_rate,
+        pass_rate: pass_rate(passed, total),
         infra_errors,
         contended,
         total_steps: tasks.iter().map(|t| u64::from(t.steps)).sum(),
@@ -667,22 +664,14 @@ fn aggregate_profile(
         duration_ms: total_duration_ms,
         policy_violations_blocked: tasks.iter().map(|t| t.policy_violations_blocked).sum(),
         unauthorized_actions: 0,
+        by_identity: by_identity(tasks.iter().map(|t| &t.stamped)),
         tasks,
     }
 }
 
-/// After each task: charge the run's budget and ask a pinned engine again who it is.
-async fn settle(
-    engine: Option<&VerifiedEngine>,
-    token: Option<&String>,
-    budget: &mut RunBudget,
-    result: &EvalTaskResult,
-) -> Result<()> {
+/// After each task: charge the run's budget.
+fn settle(budget: &mut RunBudget, result: &EvalTaskResult) {
     budget.charge(result.stamped.cost_usd, Some(result.input_tokens.saturating_add(result.output_tokens)));
-    if let Some(e) = engine {
-        e.recheck(token.cloned()).await?;
-    }
-    Ok(())
 }
 
 /// Run a full Hanzo Gen evaluation suite (live model or deterministic mock) and
@@ -692,16 +681,12 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
     run_eval_in(cfg, sandbox).await
 }
 
-/// [`run_eval`] with the graders run in `sandbox`. A run against an engine refuses anything but the
-/// kernel sandbox, and the receipt says whether it had it.
+/// [`run_eval`] with the graders run in `sandbox`; the receipt says whether it was the kernel's.
 pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<EvalReceipt> {
     let sandbox = if cfg.no_sandbox { Sandbox::Host } else { sandbox };
     let concurrency = cfg.concurrency.max(1);
     if concurrency > 32 {
         bail!("--concurrency must be between 1 and 32, got {concurrency}");
-    }
-    if concurrency > 1 && cfg.engine_url.is_some() {
-        bail!("--concurrency > 1 cannot be combined with --engine-url (single-engine runs execute sequentially to avoid self-contention)");
     }
     if cfg.share && cfg.share_private {
         bail!("cannot combine --share and --share-private (choose either plaintext --share or blind FHE --share-private)");
@@ -717,27 +702,11 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     if sealed && cfg.share {
         bail!("suite `{suite_name}` is sealed: its receipt is private and never shared in plaintext (keep it local or use --share-private)");
     }
-    if sealed && cfg.engine_url.is_none() {
-        bail!("suite `{suite_name}` is sealed: it is measured only on a verified engine (--engine-url with --checkpoint-sha256), never through a gateway alias or a mock; a task of a suite read from a file is sealed unless it says `\"sealed\": false`");
-    }
-    if cfg.engine_url.is_some() {
-        sandbox.require_kernel()?;
-    }
     let structured_schema = structured_reference_tools_schema();
     let minimal_schema = minimal_tools_json();
     let structured_bytes = serde_json::to_vec(&structured_schema)?.len();
 
-    let engine = match (&cfg.engine_url, &cfg.checkpoint_sha256) {
-        (Some(_), _) if cfg.mock => bail!("--engine-url measures a real engine; it cannot be combined with --mock"),
-        (Some(url), Some(sha)) => Some(
-            crate::learning::engine_identity::verify(url, sha, cfg.model.as_deref(), cfg.token.clone()).await?,
-        ),
-        (None, None) => None,
-        _ => bail!("--engine-url and --checkpoint-sha256 go together: an engine is only measured against the checkpoint the run names"),
-    };
-    let (api_url, token, org, model_id, _mock_guard) = if let Some(e) = &engine {
-        (e.url.clone(), cfg.token.clone().unwrap_or_default(), None, e.model_id.clone(), None)
-    } else if cfg.mock {
+    let (api_url, token, org, model_id, _mock_guard) = if cfg.mock {
         let (mock_url, handle) = start_eval_mock().await?;
         let model = cfg
             .model
@@ -773,15 +742,16 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     });
 
     let stamp = Stamp {
-        checkpoint_sha256: engine.as_ref().map(|e| e.base_model_sha256.clone()),
-        engine_build: engine.as_ref().map(|e| e.build.clone()),
-        trainable: sealed::trainable(!cfg.mock, engine.is_some(), is_builtin(&cfg.suite), sandbox.is_kernel(), &tasks),
-        pinned_model: engine.as_ref().map(|e| e.model_id.clone()),
+        checkpoint_sha256: None,
+        engine_build: None,
+        trainable: sealed::trainable(!cfg.mock, is_builtin(&cfg.suite), sandbox.is_kernel(), &tasks),
+        pinned_model: None,
+        identities: Default::default(),
         thresholds: if cfg.mock { HostContentionThresholds::functional_mock() } else { HostContentionThresholds::from_env() },
         sandbox,
     };
     let mut run_budget = RunBudget::new(cfg.run_caps);
-    let refresh_auth = !cfg.mock && engine.is_none() && cfg.token.is_none();
+    let refresh_auth = !cfg.mock && cfg.token.is_none();
     let effective_sandbox_mode = if stamp.sandbox == Sandbox::Host {
         "danger-full-access"
     } else {
@@ -789,7 +759,6 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     };
     let exec_ctx = exec::ProfileExecCtx {
         cfg: &cfg,
-        engine: engine.as_ref(),
         api_url: &api_url,
         token: &token,
         org: org.as_deref(),
@@ -847,9 +816,6 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         ));
     }
 
-    if let Some(e) = &engine {
-        e.recheck(cfg.token.clone()).await?;
-    }
     let trainable = stamp.trainable
         && profiles.iter().all(|p| p.tasks.iter().all(|t| t.stamped.trainable));
 
@@ -876,11 +842,7 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
             run_max_tokens: cfg.run_caps.max_tokens,
             run_max_wall_secs: cfg.run_caps.max_wall_secs,
         },
-        engine: EvalEngine {
-            verified: engine.is_some(),
-            checkpoint_sha256: stamp.checkpoint_sha256.clone(),
-            engine_build: stamp.engine_build.clone(),
-        },
+        identities: stamp.identities.table(),
         profiles,
         cloud: None,
     };

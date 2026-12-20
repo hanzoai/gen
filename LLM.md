@@ -208,35 +208,53 @@ What the contract fixes, and the code enforces:
   where the host keeps it; the model's shell strips every
   credential name instead (`shell::STRIPPED_SHELL_ENV`, including `HANZO_ENGINE_TOKEN`,
   `HANZO_LOCAL_ENGINE_TOKEN`, `ENGINE_GATEWAY_SHARED_SECRET`,
-  `HANZO_GATEWAY_SHARED_SECRET`, one list). The receipt carries `confined`; a run against an
-  engine (`run_eval`, `EngineExecutor::connect`) is refused on a host with no kernel
-  sandbox before the engine is asked, and `trainable` and `engine.verified` need
-  `confined`. A mock run on such a host still runs, `confined: false`. The Linux recipe has
+  `HANZO_GATEWAY_SHARED_SECRET`, one list). The receipt carries `confined`; a run of the RSI engine
+  executor (`EngineExecutor::connect`) is refused on a host with no kernel sandbox before the
+  engine is asked, and `trainable` needs `confined`. An eval run on such a host still runs,
+  `confined: false`. The Linux recipe has
   not run on any host without production load (nor `--unshare-pid`, the PATH binds or
   `prctl`); the macOS profile has.
 - **Sealed and trainable.** A task is sealed unless it says `"sealed": false`; a suite
-  read from a file is sealed and runs only against a verified engine (`--engine-url`), and
-  a plaintext `--share` of a sealed suite is refused. A sealed task's receipt row says
+  read from a file is sealed (its receipt is private and not trainable), and a plaintext
+  `--share` of a sealed suite is refused. A sealed task's receipt row says
   `sealed` for the title, `exit=<code>` for the summary and `sealed` for the error.
-  `trainable` is true only when the run was live, the engine was verified, the suite is
-  built in (`core`, `quick`), every task is not sealed, and every sample is scored and
-  uncontended. Receipt `hanzo-gen-eval/v2` carries `engine {verified, checkpointSha256,
-  engineBuild}` (the digest is 64 hex, never all zero); every sample carries `outcome`
-  (`pass`, `fail`, `infra_error`), `requestIds`, `checkpointSha256`, `engineBuild`,
-  `hostContention` and `trainable`; a verified receipt carries the digest on every task; a
-  scored sample has at least one request id. A 404, a timeout or a refusal on any call of
+  `trainable` is true only when the run was live, the suite is built in (`core`, `quick`),
+  every task is not sealed, the graders were confined, and every sample is scored, uncontended
+  and had an engine serve every call of it (a sample answered by a vendor through an alias,
+  or by a call that stated no identity, is not). Receipt `hanzo-gen-eval/v2` carries
+  `identities` (digest to value, every distinct identity the run saw); every sample carries
+  `outcome` (`pass`, `fail`, `infra_error`), `requestIds`, `served_identity`, `runtime_state`,
+  `checkpointSha256`, `engineBuild` (both only the RSI engine path sets), `hostContention`
+  and `trainable`; a scored sample has at least one request id. A 404, a timeout or a refusal on any call of
   a task, not only the first, is an `infra_error`, never a failed item; a run with more than
   5% of them is refused. A sample taken while the host was contended is `invalidated`: it
   is out of `passRate` and the Wilson interval, counted in `contended`, and a run with more
   than 5% of them is refused. A receipt through the gateway alias or the mock is allowed
   and is not trainable.
-- **Engine identity.** `--engine-url` plus `--checkpoint-sha256` make a run verify the
-  engine (`learning::engine_identity`): the real digests must match, the model must be
-  loaded, and an alias is never substituted; `--model` other than the engine's own model
-  is an error. The probe never follows a redirect. `VerifiedEngine::recheck` probes again
-  after every task and at the end; any difference is `Drift` and the run stops, and a
-  response whose `model` differs from the pinned one is refused
-  (`ensure_response_model`).
+- **Served identity.** Identity is a fact the response states, not a mode of the run. A
+  chat-completion response carries a top-level `served_identity`: `{"engine":{
+  "checkpoint_sha256", "adapter_sha256"?, "binary_sha256"?}}` or `{"provider":{"provider",
+  "model", "fingerprint"?}}` (`embedded::minimal::identity`: exactly one variant, unknown
+  keys and non-64-lowercase-hex digests rejected, absent stays absent). A response with none,
+  or an invalid one, records nothing for that call; an identity is never inferred from
+  `model`. `ServedIdentity::digest` is SHA-256 over the canonical JSON of the parsed value
+  (compact, keys sorted bytewise), and only gen hashes. The call loop (minimal and
+  structured, and an SSE stream, which `reassemble_sse_chat_completion` carries it through,
+  and a retried cut-off stream, `Abandoned`) pushes one `Option<ServedIdentity>` per call onto
+  `Usage.served_identity` (never serialised). A sample's `served_identity` is the array of
+  the distinct digests its calls reported, first seen first (more than one: the identity
+  changed inside the task; absent: none carried one); the receipt's `identities` is
+  `{digest: value}` for every one seen, and each profile's `byIdentity` groups its samples by
+  the set (`count`, `passed`, `total`, `passRate`; empty `identity` is the unidentified).
+  `usage.run.runtime_state` (an array of state names) is folded across a sample's calls into
+  its sorted distinct `runtime_state`, absent when none; no boolean is stored, because
+  reproducibility is derived by the reader. The run is never refused or stopped for an
+  identity change. `eval run` has no engine flags: point `--api` at an engine to measure it.
+  `learning::engine_identity` (`verify`, `VerifiedEngine::recheck`, `ensure_response_model`,
+  `Drift`) is the RSI engine executor's gate only: `eval run` never calls it, and the pin
+  (`Stamp.pinned_model`, `MinimalPolicy.pinned_model`, and the `Drift` pass-through in the
+  task loop) is set only by `run_task_on_engine_with_instructions`, the entry the RSI
+  executor uses.
 - **RSI runs are live.** `hanzo rsi run` requires `--engine-url`, `--checkpoint-sha256` and
   `--tasks`; each outcome comes from the turn loop on the verified engine and is graded
   by the task's own checker. There is no dry, smoke or mock mode. Only `frozen_baseline`

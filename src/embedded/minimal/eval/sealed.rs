@@ -16,11 +16,11 @@ pub(crate) fn any(tasks: &[EvalTaskSpec]) -> bool {
     tasks.iter().any(|t| t.sealed)
 }
 
-/// A receipt may feed training only if a model really answered, on an engine whose
-/// checkpoint was verified, for a suite that is ours and holds no test content, and every
-/// grader ran in the kernel sandbox (`confined`).
-pub(crate) fn trainable(live: bool, verified: bool, builtin: bool, confined: bool, tasks: &[EvalTaskSpec]) -> bool {
-    live && verified && builtin && confined && !any(tasks)
+/// A run may feed training only if a model really answered, for a suite that is ours and holds
+/// no test content, and every grader ran in the kernel sandbox (`confined`). A sample must also
+/// have had an engine serve every call (`provenance::Stamp::measure`).
+pub(crate) fn trainable(live: bool, builtin: bool, confined: bool, tasks: &[EvalTaskSpec]) -> bool {
+    live && builtin && confined && !any(tasks)
 }
 
 /// The receipt row for a finished task: unchanged unless the task is sealed.

@@ -64,19 +64,19 @@ const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
   hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
 
-A measured run names the engine and its checkpoint: --engine-url is the engine's own URL, never a
-gateway alias, and --checkpoint-sha256 is the SHA-256 of the base model it must serve. The two go
-together; the run refuses on a mismatch and stops if the engine changes. A task of a suite read
-from a file is sealed unless it says \"sealed\": false, and a sealed suite runs only that way. The
-cloud route and --mock are not trainable. Limits: there are none unless you set one. --max-steps
-bounds a task; --run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
+Each response states who served it. A sample names the identities its calls reported
+(served_identity) and the receipt's identities gives their values; point --api at an engine to
+measure it. A task of a suite read from a file is sealed unless it says \"sealed\": false: its
+receipt is private and not trainable. A sample is trainable only when an engine served every call
+behind it; --mock is not. Limits: there are none unless you set one. --max-steps bounds a task;
+--run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
 
 fn print_help() {
     println!("{HELP}");
@@ -227,10 +227,6 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     "--run-max-wall-secs",
                 )?)
             }
-            "--engine-url" => cfg.engine_url = Some(next(&mut i, "--engine-url")?),
-            "--checkpoint-sha256" => {
-                cfg.checkpoint_sha256 = Some(next(&mut i, "--checkpoint-sha256")?)
-            }
             "--token" => cfg.token = Some(next(&mut i, "--token")?),
             "--org" => cfg.org = Some(next(&mut i, "--org")?),
             "--dataset" => cfg.dataset = next(&mut i, "--dataset")?,
@@ -256,10 +252,6 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     cfg.model = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--api=") {
                     cfg.api = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--engine-url=") {
-                    cfg.engine_url = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--checkpoint-sha256=") {
-                    cfg.checkpoint_sha256 = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--dataset=") {
                     cfg.dataset = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--source=") {
@@ -296,6 +288,9 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
             "Hanzo Gen Eval {} | suite={} | model={} | live={}",
             receipt.run_id, receipt.suite, receipt.model_id, receipt.live_model_evaluated
         );
+        if receipt.identities.len() > 1 {
+            println!("  {} distinct served identities in this run", receipt.identities.len());
+        }
         for p in &receipt.profiles {
             println!(
                 "  {:10} pass={}/{} ({:>5.1}%) verified_minimal={} tools={} ({}B, -{:.1}%) tokens={}+{} dur={}ms blocked={}",
@@ -312,6 +307,16 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                 p.duration_ms,
                 p.policy_violations_blocked,
             );
+            for g in &p.by_identity {
+                println!(
+                    "    served by {:27} samples={} pass={}/{} ({:>5.1}%)",
+                    identity_label(&g.identity),
+                    g.count,
+                    g.passed,
+                    g.total,
+                    g.pass_rate
+                );
+            }
             for t in &p.tasks {
                 println!(
                     "    {} {:20} calls={} dur={}ms ({})",
@@ -350,6 +355,14 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The first twelve digits of each digest of an identity set, or `unidentified` for none.
+fn identity_label(digests: &[String]) -> String {
+    if digests.is_empty() {
+        return "unidentified".to_string();
+    }
+    digests.iter().map(|d| &d[..12.min(d.len())]).collect::<Vec<_>>().join("+")
 }
 
 async fn run_eval_results(args: &[String]) -> Result<()> {
@@ -869,24 +882,18 @@ mod tests {
     }
 
     #[test]
-    fn the_help_says_what_a_measured_run_needs_and_what_bounds_it() {
-        for flag in ["--engine-url", "--checkpoint-sha256", "--max-steps", "--run-max-cost-usd", "--run-max-tokens", "--run-max-wall-secs"] {
+    fn the_help_says_what_bounds_a_run_and_what_a_sample_names() {
+        for flag in ["--max-steps", "--run-max-cost-usd", "--run-max-tokens", "--run-max-wall-secs", "served_identity"] {
             assert!(HELP.contains(flag), "the eval help leaves out {flag}");
         }
-        assert!(HELP.contains("The two go\ntogether"), "the help must say the engine and its checkpoint go together");
     }
 
-    #[tokio::test]
-    async fn an_engine_and_its_checkpoint_go_together() {
-        for a in [
-            &["--engine-url", "http://127.0.0.1:9"][..],
-            &["--engine-url=http://127.0.0.1:9"][..],
-            &["--checkpoint-sha256", "ab"][..],
-            &["--checkpoint-sha256=ab"][..],
-        ] {
-            let e = run_eval_subcmd(&args(a)).await.unwrap_err();
-            assert!(e.to_string().contains("go together"), "{a:?}: {e}");
-        }
+    #[test]
+    fn an_identity_set_is_labelled_by_its_digests_or_as_unidentified() {
+        let d = |c: char| c.to_string().repeat(64);
+        assert_eq!(identity_label(&[]), "unidentified");
+        assert_eq!(identity_label(&[d('a')]), "aaaaaaaaaaaa");
+        assert_eq!(identity_label(&[d('a'), d('b')]), "aaaaaaaaaaaa+bbbbbbbbbbbb");
     }
 
     #[tokio::test]

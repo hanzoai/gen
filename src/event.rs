@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::embedded::minimal::identity::{self, ServedIdentity};
+
 /// Cloud's closed event-kind vocabulary (`cloud/clients/agents/sessions.go`).
 /// A session's ordered log is exactly these kinds — nothing else is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,13 @@ pub struct Usage {
     /// The id the serving side gave each model call, in call order.
     #[serde(rename = "requestIds", skip_serializing_if = "Vec::is_empty")]
     pub request_ids: Vec<String>,
+    /// Who served each model call, in call order: `None` for a call whose response stated no
+    /// valid identity. Never serialised; the eval sample states the digests.
+    #[serde(skip)]
+    pub served_identity: Vec<Option<ServedIdentity>>,
+    /// The runtime state the engine named across the calls, sorted and distinct. Never serialised.
+    #[serde(skip)]
+    pub runtime_state: Vec<String>,
 }
 
 impl Usage {
@@ -121,6 +130,8 @@ impl Usage {
         if other.duration_ms.is_some() { self.duration_ms = other.duration_ms; }
         if other.served_model.is_some() { self.served_model = other.served_model; }
         self.request_ids.extend(other.request_ids);
+        self.served_identity.extend(other.served_identity);
+        identity::union(&mut self.runtime_state, other.runtime_state);
     }
 }
 
