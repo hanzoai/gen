@@ -37,6 +37,7 @@ mod exec;
 pub mod fhe;
 mod mock;
 pub(crate) mod provenance;
+mod research;
 pub(crate) mod sealed;
 mod structured;
 pub(crate) mod suites;
@@ -193,6 +194,9 @@ pub struct EvalRunConfig {
     pub instructions: Option<String>,
     /// Maximum concurrent tasks (`1..=32`, default `1`; must be `1` with `--engine-url`).
     pub concurrency: usize,
+    /// Optional Hanzo Science study id (`--study <id>`) to auto-file the completed run
+    /// privately into `POST /v1/research/runs` so it appears immediately on `hanzo.app/science`.
+    pub study: Option<String>,
 }
 
 impl Default for EvalRunConfig {
@@ -219,6 +223,7 @@ impl Default for EvalRunConfig {
             effort: None,
             instructions: None,
             concurrency: 1,
+            study: None,
         }
     }
 }
@@ -911,6 +916,22 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         )
         .await;
         receipt.cloud = Some(share_res);
+    }
+
+    if !cfg.mock {
+        if let Some(study) = cfg.study.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Err(err) = research::file_receipt_to_research(
+                &receipt,
+                study,
+                cfg.api.as_deref(),
+                cfg.token.as_deref(),
+                cfg.org.as_deref(),
+            )
+            .await
+            {
+                eprintln!("warning: failed to auto-file run to /v1/research/runs (study={study}): {err}");
+            }
+        }
     }
 
     if receipt.cloud.is_some() {
