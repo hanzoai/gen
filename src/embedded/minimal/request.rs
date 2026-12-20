@@ -73,14 +73,13 @@ pub(super) fn inject_http_stream_fields(body_json: &str, include_usage: bool) ->
     serde_json::to_string(&body).context("serializing SSE streaming minimal request")
 }
 
-/// Keep what the engine says one response read and wrote (`usage.run`) with the digest of the text it
-/// returned; a response with no run record adds nothing, and the call count then outruns the records.
+/// Keep what the pinned engine says one response read and wrote (`usage.run`) with the digest of the text
+/// it returned, for every call: one that carries no run record, or a malformed one, holds empty digests, so
+/// the count of calls is the count of entries and a call cannot hide behind an absent record.
 pub(crate) fn record_run(acc: &mut Usage, resp: &Value) {
-    let digest = |k: &str| resp.pointer(&format!("/usage/run/{k}")).and_then(Value::as_str).filter(|d| crate::receipt::hash::unhex(d).is_some()).map(str::to_string);
-    if let (Some(prompt_sha256), Some(output_sha256)) = (digest("prompt_sha256"), digest("output_sha256")) {
-        let content = resp.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or_default();
-        acc.runs.push(crate::event::RunDigest { prompt_sha256, output_sha256, completion_sha256: crate::receipt::hash::sha256(content.as_bytes()) });
-    }
+    let digest = |k: &str| resp.pointer(&format!("/usage/run/{k}")).and_then(Value::as_str).filter(|d| crate::receipt::hash::unhex(d).is_some()).map(str::to_string).unwrap_or_default();
+    let content = resp.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or_default();
+    acc.runs.push(crate::event::RunDigest { input_ids_sha256: digest("input_ids_sha256"), output_ids_sha256: digest("output_ids_sha256"), completion_sha256: crate::receipt::hash::sha256(content.as_bytes()) });
 }
 
 pub(crate) fn accumulate_usage(acc: &mut Usage, u: &Value) {
@@ -128,18 +127,20 @@ mod tests {
     fn a_response_with_a_run_record_is_kept_with_the_digest_of_its_text() {
         let (p, o) = ("a".repeat(64), "b".repeat(64));
         let mut usage = Usage::default();
-        record_run(&mut usage, &response(json!({"prompt_sha256": p, "output_sha256": o, "rounds": 1}), " the answer\n"));
+        record_run(&mut usage, &response(json!({"input_ids_sha256": p, "output_ids_sha256": o, "rounds": 1}), " the answer\n"));
         assert_eq!(usage.runs.len(), 1);
-        assert_eq!((usage.runs[0].prompt_sha256.as_str(), usage.runs[0].output_sha256.as_str()), (p.as_str(), o.as_str()));
+        assert_eq!((usage.runs[0].input_ids_sha256.as_str(), usage.runs[0].output_ids_sha256.as_str()), (p.as_str(), o.as_str()));
         assert_eq!(usage.runs[0].completion_sha256, crate::receipt::hash::sha256(b" the answer\n"), "the text as received, not trimmed");
     }
 
     #[test]
-    fn a_response_with_no_run_record_or_a_malformed_one_adds_nothing() {
+    fn a_response_with_no_run_record_or_a_malformed_one_is_still_a_call() {
         let mut usage = Usage::default();
         record_run(&mut usage, &json!({"choices": [{"message": {"content": "x"}}], "usage": {"prompt_tokens": 1}}));
-        record_run(&mut usage, &response(json!({"prompt_sha256": "A".repeat(64), "output_sha256": "b".repeat(64)}), "x"));
-        record_run(&mut usage, &response(json!({"prompt_sha256": "a".repeat(64)}), "x"));
-        assert!(usage.runs.is_empty());
+        record_run(&mut usage, &response(json!({"input_ids_sha256": "A".repeat(64), "output_ids_sha256": "b".repeat(64)}), "x"));
+        record_run(&mut usage, &response(json!({"input_ids_sha256": "a".repeat(64)}), "x"));
+        assert_eq!(usage.runs.len(), 3, "every response is one entry");
+        assert!(usage.runs.iter().all(|r| r.input_ids_sha256.is_empty() || r.output_ids_sha256.is_empty()), "a call that gave no complete record holds no complete pair");
+        assert_eq!(usage.runs.iter().map(|r| (r.input_ids_sha256.is_empty(), r.output_ids_sha256.is_empty())).collect::<Vec<_>>(), [(true, true), (true, false), (false, true)], "a digest it gave, and only a well-formed one, is kept");
     }
 }

@@ -81,21 +81,55 @@ pub fn receipt_hash(receipt: &Value) -> String {
     tagged("hanzo-receipt-v1", &[canon(&r).as_bytes()])
 }
 
-/// The A-Chain `PromptHash` of one request: `H("hanzo/attest/prompt/v1" 0 nonce run_prompt_sha256)`. The
-/// nonce is the request's own, registered in the design and sent on the request (`X-Hanzo-Request-Nonce`),
-/// so a repeat, or an item two arms share, is a different prompt; `run_prompt_sha256` is the engine's
-/// digest of the token ids it read (`usage.run.prompt_sha256`). Both are known to whoever submits the
-/// request to the chain. None when a digest is not 64 lowercase hex. The one rule is
-/// `spec/fixtures/preimage.json`: harness, engine, hanzod and verifier all conform to it.
-pub fn prompt_hash(nonce: &str, run_prompt_sha256: &str) -> Option<String> {
-    Some(tagged("hanzo/attest/prompt/v1", &[&unhex(nonce)?, &unhex(run_prompt_sha256)?]))
+/// The A-Chain `PromptHash` of one request: `H("hanzo/attest/prompt/v1" 0 nonce ids item request)`, each digest
+/// as its 32 bytes. `nonce` is the request's own (`nonce_of`, registered in the design and sent as
+/// `X-Hanzo-Request-Nonce`); `ids` is the engine's digest of the token ids it read (`usage.run.input_ids_sha256`),
+/// `item` the digest of the request's last message and `request` the digest of the rest of the request
+/// (`item_sha256`, `request_sha256` of the body hanzod received and forwarded). The verifier derives `item` and
+/// `request` from the registered item and arm, so a prompt that is not the registered item under the registered
+/// arm hashes to another receipt. None when a digest is not 64 lowercase hex. The one rule is
+/// `spec/fixtures/preimage.json`: engine, hanzod, harness and verifier all conform to it.
+pub fn prompt_hash(nonce: &str, input_ids: &str, item: &str, request: &str) -> Option<String> {
+    Some(tagged("hanzo/attest/prompt/v1", &[&unhex(nonce)?, &unhex(input_ids)?, &unhex(item)?, &unhex(request)?]))
+}
+
+/// The nonce of one planned request: `H("hanzo/attest/nonce/v1" 0 core canon([arm, item, repeat]))`, where
+/// `core` is the design without its `requests`. A nonce belongs to one design and one request, so a chain
+/// receipt made for one design backs no other.
+pub fn nonce_of(core: &str, arm: &str, item: &str, repeat: u64) -> Option<String> {
+    Some(tagged("hanzo/attest/nonce/v1", &[&unhex(core)?, canon(&serde_json::json!([arm, item, repeat])).as_bytes()]))
+}
+
+/// `H(canon(design without requests))`: what the nonces of a design's requests are derived from.
+pub fn design_core_sha256(design: &Value) -> String {
+    canon_sha256(&without(design, &["requests"]))
+}
+
+/// The item digest of a chat request body: the SHA-256 of the content of its last message, the string's UTF-8
+/// bytes or, for a list of parts, their canonical JSON. A benchmark row's `input_sha256` is this digest of the
+/// user message.
+pub fn item_sha256(body: &Value) -> Option<String> {
+    let content = &body["messages"].as_array()?.last()?["content"];
+    Some(match content {
+        Value::String(s) => sha256(s.as_bytes()),
+        other => canon_sha256(other),
+    })
+}
+
+/// The request digest of a chat request body: `H("hanzo/attest/request/v1" 0 canon(body))`, the body without
+/// its last message and without `stream`, `stream_options` and `user`: the system prompt, the model, the tools
+/// and every sampling field. An arm registers this digest of the request it sends.
+pub fn request_sha256(body: &Value) -> Option<String> {
+    let mut rest = without(body, &["stream", "stream_options", "user"]);
+    rest["messages"].as_array_mut()?.pop()?;
+    Some(tagged("hanzo/attest/request/v1", &[canon(&rest).as_bytes()]))
 }
 
 /// The A-Chain `CanonicalOutputHash` of one request: `H("hanzo/attest/output/v1" 0 completion_sha256
-/// run_output_sha256)`: the sha256 of the completion text and the engine's digest of the token ids it
-/// produced (`usage.run.output_sha256`). None when a digest is not 64 lowercase hex.
-pub fn output_hash(completion_sha256: &str, run_output_sha256: &str) -> Option<String> {
-    Some(tagged("hanzo/attest/output/v1", &[&unhex(completion_sha256)?, &unhex(run_output_sha256)?]))
+/// output_ids_sha256)`: the sha256 of the completion text and the engine's digest of the token ids it
+/// produced (`usage.run.output_ids_sha256`). None when a digest is not 64 lowercase hex.
+pub fn output_hash(completion_sha256: &str, output_ids: &str) -> Option<String> {
+    Some(tagged("hanzo/attest/output/v1", &[&unhex(completion_sha256)?, &unhex(output_ids)?]))
 }
 
 /// `H(canon([{id, input_sha256} sorted by id]))`, the list hash of a set of items.

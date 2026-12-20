@@ -154,6 +154,9 @@ pub struct Exported {
 pub trait Chain {
     /// Every settled receipt for a prompt hash, in settlement order.
     fn receipts(&self, prompt_hash: &[u8; 32]) -> Lookup<Vec<Exported>>;
+    /// Every settled receipt an account requested, in settlement order: the attempts it made, whichever
+    /// prompt they carried.
+    fn by_requester(&self, requester: &[u8; 20]) -> Lookup<Vec<Exported>>;
     /// The `WeightHash` the model registry holds for a `ModelSpecHash`.
     fn weight_hash(&self, model_spec_hash: &[u8; 32]) -> Lookup<[u8; 32]>;
     /// Whether the chain committed this `receipt_root`.
@@ -166,7 +169,8 @@ pub trait Chain {
     fn origin(&self) -> &Origin;
 }
 
-/// The chain as a snapshot: `{receipts: {<promptHash>: [{receipt, proof, root}]}, weights: {<modelSpecHash>:
+/// The chain as a snapshot: `{receipts: {<promptHash>: [{receipt, proof, root}]}, requesters: {<address>: [{receipt,
+/// proof, root}]}, weights: {<modelSpecHash>:
 /// <weightHash>}, roots: [<receipt_root>], attested: {<height>: bool}, times: {<height>: <RFC 3339>}}`.
 /// A section absent is unreachable.
 #[derive(Debug, Clone)]
@@ -190,13 +194,24 @@ fn by_hash<'a>(section: &'a Value, h: &[u8; 32]) -> Option<&'a Value> {
     section.get(key(h)).or_else(|| section.get(format!("0x{}", key(h))))
 }
 
+fn exported(rows: &[Value]) -> Lookup<Vec<Exported>> {
+    let parsed: Option<Vec<Exported>> = rows.iter().map(|r| Some(Exported { receipt: r["receipt"].clone(), proof: r["proof"].clone(), root: hash32(&r["root"])? })).collect();
+    // An entry the reader cannot parse is not a receipt it can count.
+    parsed.map_or(Lookup::Unreachable, Lookup::Found)
+}
+
 impl Chain for ChainSnapshot {
     fn receipts(&self, prompt_hash: &[u8; 32]) -> Lookup<Vec<Exported>> {
         let Some(sec) = self.section("receipts") else { return Lookup::Unreachable };
         let Some(rows) = by_hash(sec, prompt_hash).and_then(Value::as_array) else { return Lookup::Missing };
-        let parsed: Option<Vec<Exported>> = rows.iter().map(|r| Some(Exported { receipt: r["receipt"].clone(), proof: r["proof"].clone(), root: hash32(&r["root"])? })).collect();
-        // An entry the reader cannot parse is not a receipt it can count.
-        parsed.map_or(Lookup::Unreachable, Lookup::Found)
+        exported(rows)
+    }
+
+    fn by_requester(&self, requester: &[u8; 20]) -> Lookup<Vec<Exported>> {
+        let Some(sec) = self.section("requesters") else { return Lookup::Unreachable };
+        let key = hex(requester);
+        let Some(rows) = sec.get(&key).or_else(|| sec.get(format!("0x{key}"))).and_then(Value::as_array) else { return Lookup::Missing };
+        exported(rows)
     }
 
     fn weight_hash(&self, model_spec_hash: &[u8; 32]) -> Lookup<[u8; 32]> {

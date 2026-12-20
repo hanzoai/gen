@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::receipt::build;
 use crate::receipt::chain::{encode, hex, proof_of, receipt_hash, root_of};
-use crate::receipt::hash::{canon_sha256, list_sha256, output_hash, prompt_hash, sha256};
+use crate::receipt::hash::{canon_sha256, design_core_sha256, list_sha256, nonce_of, output_hash, prompt_hash, sha256};
 
 pub const HYPOTHESIS: &str = "hyp-0001";
 /// The principal the cloud stamped on the hypothesis, and the A-Chain account it registered for.
@@ -60,6 +60,7 @@ fn select_rows() -> Vec<(String, String)> {
 fn config(prompt: &str, seed: u64) -> Value {
     json!({
         "system_prompt_sha256": h(prompt),
+        "request_sha256": h(&format!("request {prompt} {seed}")),
         "sampling": {"temperature": "0", "top_p": null, "seed": seed, "reasoning_effort": null},
         "output_limit": {"max_tokens": 1024},
         "passes": 1,
@@ -78,10 +79,10 @@ fn sample(arm: &str, control: bool, item_id: String, input: String, split: &str,
         "norm_prompt_sha256": h(&format!("norm-{split}-{i}")), "split": split, "repeat": 0,
         "outcome": if pass { "pass" } else { "fail" }, "score_micros": if pass { 1_000_000 } else { 0 }, "native_score_micros": if pass { 1_000_000 } else { 0 },
         "infra": null, "limit_hit": null, "calls": {"n": 1, "request_ids": [format!("req-{k}")]},
-        "run": {"prompt_sha256": h(&format!("run-prompt {arm} {item_id}")), "output_sha256": h(&format!("run-output {arm} {item_id}"))},
+        "run": {"input_ids_sha256": h(&format!("run-input-ids {arm} {item_id}")), "output_ids_sha256": h(&format!("run-output-ids {arm} {item_id}"))},
         "completion_sha256": h(&format!("answer {arm} {item_id}")), "grader_out_sha256": h(&format!("grader {arm} {item_id}")),
         "tokens": {"in": 50, "out": 64, "cached": 0}, "cost_usd_micros": null, "duration_ms": 2000,
-        "checkpoint_sha256": h("checkpoint"), "engine_build": BUILD, "host_contention": {"invalidated": false, "detail": "cpu_cores=16 load1=0.52"},
+        "served_identity": h("checkpoint"), "engine_build": BUILD, "host_contention": {"invalidated": false, "detail": "cpu_cores=16 load1=0.52"},
         "trainable": false, "prev_sha256": h("x"), "sample_sha256": h("x"),
     })
 }
@@ -130,7 +131,7 @@ fn design(arms: &[ArmSpec]) -> Value {
     json!({
         "arms": arms.iter().map(|a| json!({
             "id": a.0, "role": if a.1.is_none() { "control" } else { "treatment" }, "config": config_of(a),
-            "treatment_paths": if a.1.is_none() { json!([]) } else { json!(["/config/system_prompt_sha256"]) },
+            "treatment_paths": if a.1.is_none() { json!([]) } else { json!(["/config/system_prompt_sha256", "/config/request_sha256"]) },
         })).collect::<Vec<_>>(),
         "items": {"report": {"list_sha256": list_sha256(&rows()), "n": N}},
         "repeats": 1,
@@ -139,13 +140,13 @@ fn design(arms: &[ArmSpec]) -> Value {
         "multiplicity": {"declared_m": 1},
         "compute_matched": true,
         "engine": {"model_id": MODEL, "base_model_sha256": h("checkpoint"), "tokenizer_sha256": h("tokenizer")},
+        "benchmark": {"id": "ifbench", "grader": {"digest": h("grader"), "kind": "program"}, "source": {"commit": "1111111111111111111111111111111111111111"}},
     })
 }
 
 fn ledger() -> Value {
     json!({
-        "hypotheses": {HYPOTHESIS: {"dataset_refs": [format!("sha256:{}", h("x"))], "registered_at": "2026-12-01T10:00:00Z", "proposer": REGISTRANT}},
-        "reports": {"ifbench": []},
+        "hypotheses": {HYPOTHESIS: {"dataset_refs": [format!("sha256:{}", h("x")), format!("sha256:{}", list_sha256(&rows()))], "registered_at": "2026-12-01T10:00:00Z", "proposer": REGISTRANT}},
         "receipts": {},
     })
 }
@@ -203,7 +204,8 @@ pub fn reseal(w: &mut World) {
     let design_hash = w.receipt["claim"]["design_hash"].as_str().unwrap_or_default().to_string();
     if let Some(hid) = w.receipt["claim"]["hypothesis_id"].as_str() {
         if w.ledger["hypotheses"].get(hid).is_some() {
-            w.ledger["hypotheses"][hid]["dataset_refs"] = json!([format!("sha256:{design_hash}")]);
+            let list = w.receipt["claim"]["design"]["items"]["report"]["list_sha256"].as_str().unwrap_or_default().to_string();
+            w.ledger["hypotheses"][hid]["dataset_refs"] = json!([format!("sha256:{design_hash}"), format!("sha256:{list}")]);
         }
     }
 }
@@ -212,15 +214,18 @@ fn word(hex_digest: &str) -> String {
     format!("0x{hex_digest}")
 }
 
-fn nonce(arm: &str, item: &str) -> String {
-    h(&format!("nonce-{arm}-{item}"))
-}
-
-/// The prompt hash of the request a plan entry names: derived as the spec says, from the entry's nonce
-/// and the sample's engine run record.
+/// The prompt hash of the request a plan entry names: derived as the spec says, from the entry's nonce,
+/// the sample's engine run record and item input, and the registered arm's request config.
 fn derived_prompt(receipt: &Value, p: &Value) -> String {
     let sample = receipt["samples"].as_array().into_iter().flatten().find(|s| s["arm"] == p["arm"] && s["item_id"] == p["item"] && s["repeat"] == p["repeat"]).expect("a planned request has its sample");
-    prompt_hash(p["nonce"].as_str().unwrap_or_default(), sample["run"]["prompt_sha256"].as_str().unwrap_or_default()).expect("fixture digests are hex")
+    let arm = receipt["claim"]["design"]["arms"].as_array().into_iter().flatten().find(|a| a["id"] == p["arm"]).expect("a planned request has its arm");
+    prompt_hash(
+        p["nonce"].as_str().unwrap_or_default(),
+        sample["run"]["input_ids_sha256"].as_str().unwrap_or_default(),
+        sample["item_input_sha256"].as_str().unwrap_or_default(),
+        arm["config"]["request_sha256"].as_str().unwrap_or_default(),
+    )
+    .expect("fixture digests are hex")
 }
 
 /// What the pinned grader gives on every sample the harness graded: the rerun the verifier is shown.
@@ -238,12 +243,17 @@ fn regrade_of(receipt: &Value) -> Value {
 /// account, at a time after the registration, with the output the spec derives from the sample's
 /// completion, all under one root, the hardware attested at every settle height. `failed` is the one
 /// receipt the chain settled to no output. The grader's reruns agree with every sample.
-fn chain_world(failed: Option<usize>) -> World {
+fn chain_world(failed: Option<usize>, grader_kind: &str) -> World {
     let mut w = golden();
+    w.receipt["benchmark"]["grader"]["kind"] = json!(grader_kind);
+    w.receipt["claim"]["design"]["benchmark"]["grader"]["kind"] = json!(grader_kind);
     let (model, weight) = (h("model-spec"), h("weights"));
-    let plan: Vec<Value> = ["R0", "R1"].iter().flat_map(|arm| (0..N).map(move |i| json!({"arm": arm, "item": item(i), "repeat": 0, "nonce": nonce(arm, &item(i))}))).collect();
-    w.receipt["claim"]["design"]["requests"] = json!(plan);
     w.receipt["claim"]["design"]["chain"] = json!({"model_spec_hash": model, "weight_hash": weight, "requester": hex(&[5u8; 20]), "registrant": REGISTRANT});
+    // A request's nonce is derived from the design without its plan.
+    let core = design_core_sha256(&w.receipt["claim"]["design"]);
+    let core = &core;
+    let plan: Vec<Value> = ["R0", "R1"].iter().flat_map(|arm| (0..N).map(move |i| json!({"arm": arm, "item": item(i), "repeat": 0, "nonce": nonce_of(core, arm, &item(i), 0).expect("a core is hex")}))).collect();
+    w.receipt["claim"]["design"]["requests"] = json!(plan);
     reseal(&mut w);
     let prompts: Vec<String> = plan.iter().map(|p| derived_prompt(&w.receipt, p)).collect();
     let receipts: Vec<Value> = plan
@@ -252,7 +262,7 @@ fn chain_world(failed: Option<usize>) -> World {
         .enumerate()
         .map(|(k, (p, prompt))| {
             let sample = w.receipt["samples"].as_array().into_iter().flatten().find(|s| s["arm"] == p["arm"] && s["item_id"] == p["item"]).expect("a planned request has its sample");
-            let output = if failed == Some(k) { "0".repeat(64) } else { output_hash(sample["completion_sha256"].as_str().unwrap_or_default(), sample["run"]["output_sha256"].as_str().unwrap_or_default()).expect("fixture digests are hex") };
+            let output = if failed == Some(k) { "0".repeat(64) } else { output_hash(sample["completion_sha256"].as_str().unwrap_or_default(), sample["run"]["output_ids_sha256"].as_str().unwrap_or_default()).expect("fixture digests are hex") };
             json!({
                 "version": 1, "intentId": word(&h(&format!("intent-{k}"))), "taskId": word(&h(&format!("task-{k}"))), "cChainId": word(&h("c")), "aChainId": word(&h("a")),
                 "requester": format!("0x{}", hex(&[5u8; 20])), "modelSpecHash": word(&model), "promptHash": word(prompt),
@@ -270,6 +280,7 @@ fn chain_world(failed: Option<usize>) -> World {
     }
     w.chain = json!({
         "receipts": by_prompt,
+        "requesters": {hex(&[5u8; 20]): receipts.iter().enumerate().map(|(k, r)| json!({"receipt": r, "proof": proof_of(&leaves, k), "root": root})).collect::<Vec<_>>()},
         "weights": {model.clone(): weight},
         "roots": [root],
         "attested": (0..plan.len()).map(|k| ((100 + k).to_string(), json!(true))).collect::<serde_json::Map<_, _>>(),
@@ -280,12 +291,17 @@ fn chain_world(failed: Option<usize>) -> World {
 }
 
 pub fn golden_chain() -> World {
-    chain_world(None)
+    chain_world(None, "program")
+}
+
+/// The same run whose registered grader is a judge: nothing can run it again.
+pub fn golden_chain_judged() -> World {
+    chain_world(None, "llm_judge")
 }
 
 /// The same run with its first request settled by the chain to no output: a failed task.
 pub fn golden_chain_failed() -> World {
-    chain_world(Some(0))
+    chain_world(Some(0), "program")
 }
 
 /// The prompt hash the spec derives for the request of arm `arm` and item `i` of a run planned on the

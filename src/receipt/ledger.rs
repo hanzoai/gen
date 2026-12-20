@@ -38,7 +38,7 @@ impl Origin {
     }
 }
 
-/// The record the cloud holds of a registered hypothesis (`GET /v1/research/hypotheses?id=`).
+/// The record the cloud holds of a registered hypothesis (`GET /v1/research/hypotheses`).
 #[derive(Debug, Clone)]
 pub struct Hypothesis {
     /// The content-addressed digests fixed with it: the design's hash is one (`sha256:<hex>`).
@@ -49,18 +49,19 @@ pub struct Hypothesis {
     pub proposer: String,
 }
 
-/// A look at the benchmark's report items by one recorded run: the `item_input_sha256` of the items
-/// it read, or `None` when the record does not say which (a partial run), which counts as all of them.
+/// A hypothesis the cloud registered, by its id and the server's clock.
 #[derive(Debug, Clone)]
-pub struct Touch {
-    pub run: String,
-    pub items: Option<Vec<String>>,
+pub struct Registration {
+    pub id: String,
+    pub registered_at: String,
 }
 
 pub trait Ledger {
     fn origin(&self) -> &Origin;
     fn hypothesis(&self, id: &str) -> Lookup<Hypothesis>;
-    fn reports(&self, benchmark: &str) -> Lookup<Vec<Touch>>;
+    /// Every hypothesis of the org whose `dataset_refs` carry this digest (`sha256:<hex>`): each is a
+    /// registered look at the items the digest names.
+    fn registered_on(&self, dataset_ref: &str) -> Lookup<Vec<Registration>>;
     /// A receipt the ledger holds (a select receipt of a lineage).
     fn receipt(&self, sha256: &str) -> Lookup<Value>;
 }
@@ -103,16 +104,16 @@ impl Ledger for Snapshot {
         }
     }
 
-    fn reports(&self, benchmark: &str) -> Lookup<Vec<Touch>> {
-        match self.get("reports", benchmark) {
-            Lookup::Found(rows) => Lookup::Found(
-                rows.as_array()
-                    .map(|a| a.iter().map(|r| Touch { run: r["run"].as_str().unwrap_or_default().to_string(), items: r["items"].is_array().then(|| strings(&r["items"])) }).collect())
-                    .unwrap_or_default(),
+    fn registered_on(&self, dataset_ref: &str) -> Lookup<Vec<Registration>> {
+        match self.data.get("hypotheses") {
+            None | Some(Value::Null) => Lookup::Unreachable,
+            Some(Value::Object(all)) => Lookup::Found(
+                all.iter()
+                    .filter(|(_, h)| strings(&h["dataset_refs"]).iter().any(|r| r == dataset_ref))
+                    .map(|(id, h)| Registration { id: id.clone(), registered_at: h["registered_at"].as_str().unwrap_or_default().to_string() })
+                    .collect(),
             ),
-            // A benchmark nobody has reported on is an empty list, not an absent ledger.
-            Lookup::Missing => Lookup::Found(Vec::new()),
-            Lookup::Unreachable => Lookup::Unreachable,
+            Some(_) => Lookup::Unreachable,
         }
     }
 

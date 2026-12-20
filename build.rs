@@ -1,6 +1,9 @@
-//! Records the commit the harness was built from, so a receipt names the source it ran. CI sets
-//! `HANZO_GEN_COMMIT` (and `HANZO_GEN_DIRTY`); otherwise the checkout's own git answers. A build from a
-//! source archive or a git dependency's checkout has no commit to record, and a receipt then says so.
+//! Records the commit the harness was built from, so a receipt names the source it ran: the checkout's own
+//! git answers, on every build, and nothing the builder's environment says. Tracked changes and files git
+//! does not ignore (cargo's own `.cargo-ok` marker aside) make the tree dirty. A build from a source
+//! archive has no git to ask, and a receipt then names no commit.
+//!
+//! No `rerun-if` line is emitted, so cargo runs this again whenever any file of the package changed.
 
 use std::process::Command;
 
@@ -10,19 +13,13 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    for var in ["HANZO_GEN_COMMIT", "HANZO_GEN_DIRTY"] {
-        println!("cargo:rerun-if-env-changed={var}");
-    }
-    println!("cargo:rerun-if-changed=build.rs");
-    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head}");
-    }
-    let Some(commit) = std::env::var("HANZO_GEN_COMMIT").ok().or_else(|| git(&["rev-parse", "HEAD"])).filter(|c| c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) else {
+    let Some(commit) = git(&["rev-parse", "HEAD"]).filter(|c| c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) else {
         return;
     };
-    let dirty = std::env::var("HANZO_GEN_DIRTY").ok().or_else(|| git(&["status", "--porcelain"]).map(|s| (!s.is_empty()).to_string()));
+    let changed = git(&["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty());
+    let untracked = git(&["ls-files", "--others", "--exclude-standard"]).map(|s| s.lines().any(|f| f != ".cargo-ok"));
     println!("cargo:rustc-env=HANZO_GEN_COMMIT={commit}");
-    if let Some(d) = dirty {
-        println!("cargo:rustc-env=HANZO_GEN_DIRTY={}", d == "true");
+    if let (Some(a), Some(b)) = (changed, untracked) {
+        println!("cargo:rustc-env=HANZO_GEN_DIRTY={}", a || b);
     }
 }

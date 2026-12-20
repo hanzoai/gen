@@ -558,7 +558,9 @@ pub(crate) async fn run_with_project_memory(
         acc_usage
             .request_ids
             .extend(protocol::request_id(&resp_headers, &resp_json));
-        record_run(&mut acc_usage, &resp_json);
+        if params.policy.pinned_model.is_some() {
+            record_run(&mut acc_usage, &resp_json);
+        }
         if let Some(u) = resp_json.get("usage") {
             accumulate_usage(&mut acc_usage, u);
         }

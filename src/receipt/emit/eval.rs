@@ -40,8 +40,14 @@ fn sample(seq: usize, arm: &str, t: &EvalTaskResult, d: &Digests) -> Value {
         TaskOutcome::InfraError => "infra_error",
     };
     let none = sha256(NOT_RECORDED);
-    // The engine's record binds a sample to one A-Chain request only when one call made it.
-    let run = (s.runs.len() == 1 && s.request_ids.len() == 1).then(|| json!({"prompt_sha256": s.runs[0].prompt_sha256, "output_sha256": s.runs[0].output_sha256}));
+    // The engine's record binds a sample to one A-Chain request only when one call made it and the engine
+    // said what it read and wrote. A call without an id still counts: the sample then names fewer ids
+    // than calls, which the verifier refuses.
+    let calls = s.request_ids.len().max(s.runs.len());
+    let run = match s.runs.as_slice() {
+        [r] if calls == 1 && s.request_ids.len() == 1 && !r.input_ids_sha256.is_empty() && !r.output_ids_sha256.is_empty() => Some(json!({"input_ids_sha256": r.input_ids_sha256, "output_ids_sha256": r.output_ids_sha256})),
+        _ => None,
+    };
     json!({
         "seq": seq, "arm": arm, "item_id": t.task_id, "item_input_sha256": d.input, "family": null, "norm_prompt_sha256": null,
         "split": "report", "repeat": 0, "outcome": outcome,
@@ -51,14 +57,14 @@ fn sample(seq: usize, arm: &str, t: &EvalTaskResult, d: &Digests) -> Value {
             { let why = t.error.as_deref().unwrap_or("the model never answered"); json!({"class": "transport", "detail_sha256": sha256(why.as_bytes()), "detail": why}) }
         } else { Value::Null },
         "limit_hit": null,
-        "calls": {"n": s.request_ids.len(), "request_ids": s.request_ids},
+        "calls": {"n": calls, "request_ids": s.request_ids},
         "run": run,
         "completion_sha256": s.runs.last().map_or_else(|| none.clone(), |r| r.completion_sha256.clone()),
         "grader_out_sha256": sha256(t.verify_summary.as_bytes()),
         "tokens": {"in": t.input_tokens, "out": t.output_tokens, "cached": t.cached_tokens},
         "cost_usd_micros": s.cost_usd.map(micros),
         "duration_ms": t.duration_ms,
-        "checkpoint_sha256": s.checkpoint_sha256.clone().unwrap_or_else(|| none.clone()),
+        "served_identity": s.checkpoint_sha256.clone().unwrap_or_else(|| none.clone()),
         "engine_build": s.engine_build.clone().unwrap_or_else(|| "unknown".to_string()),
         "host_contention": {"invalidated": s.host_contention.invalidated, "detail": s.host_contention.detail},
         "trainable": s.trainable,
@@ -165,14 +171,14 @@ mod tests {
     }
 
     fn digest(k: &str) -> RunDigest {
-        RunDigest { prompt_sha256: crate::receipt::hash::sha256(format!("p{k}").as_bytes()), output_sha256: crate::receipt::hash::sha256(format!("o{k}").as_bytes()), completion_sha256: crate::receipt::hash::sha256(format!("c{k}").as_bytes()) }
+        RunDigest { input_ids_sha256: crate::receipt::hash::sha256(format!("p{k}").as_bytes()), output_ids_sha256: crate::receipt::hash::sha256(format!("o{k}").as_bytes()), completion_sha256: crate::receipt::hash::sha256(format!("c{k}").as_bytes()) }
     }
 
     #[test]
     fn a_sample_holds_the_engine_run_only_when_one_call_made_it() {
         let d = super::Digests { input: "1".repeat(64), grader: "2".repeat(64) };
         let one = super::sample(0, "minimal", &result(&["req-1"], vec![digest("1")]), &d);
-        assert_eq!(one["run"], json!({"prompt_sha256": digest("1").prompt_sha256, "output_sha256": digest("1").output_sha256}));
+        assert_eq!(one["run"], json!({"input_ids_sha256": digest("1").input_ids_sha256, "output_ids_sha256": digest("1").output_ids_sha256}));
         assert_eq!(one["completion_sha256"], digest("1").completion_sha256);
         let two = super::sample(0, "minimal", &result(&["req-1", "req-2"], vec![digest("1"), digest("2")]), &d);
         assert!(two["run"].is_null(), "several calls cannot be bound to one A-Chain request");
@@ -180,6 +186,11 @@ mod tests {
         let none = super::sample(0, "minimal", &result(&["req-1"], vec![]), &d);
         assert!(none["run"].is_null());
         assert_eq!(none["completion_sha256"], crate::receipt::hash::sha256(super::NOT_RECORDED));
+        let said_nothing = RunDigest { input_ids_sha256: String::new(), output_ids_sha256: String::new(), completion_sha256: digest("3").completion_sha256 };
+        assert!(super::sample(0, "minimal", &result(&["req-1"], vec![said_nothing.clone()]), &d)["run"].is_null(), "an engine that gave no digests binds nothing");
+        let idless = super::sample(0, "minimal", &result(&["req-1"], vec![digest("1"), said_nothing]), &d);
+        assert_eq!(idless["calls"]["n"], 2, "a call with no id is still a call");
+        assert!(idless["run"].is_null());
     }
 
     #[test]

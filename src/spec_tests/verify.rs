@@ -143,10 +143,10 @@ fn the_preimages_match_the_spec() {
         let ids: Vec<u64> = c["ids"].as_array().expect("ids").iter().filter_map(Value::as_u64).collect();
         let mut hasher = Sha256::new();
         hasher.update(c["tag"].as_str().unwrap_or_default().as_bytes());
-        hasher.update((ids.len() as u64).to_le_bytes());
         for id in &ids {
             hasher.update(u32::try_from(*id).expect("a token id is a u32").to_le_bytes());
         }
+        hasher.update((ids.len() as u64).to_le_bytes());
         assert_eq!(hex(&hasher.finalize()), c["sha256"].as_str().unwrap_or_default(), "{c}");
     }
     for c in f["engine"]["fold"]["cases"].as_array().expect("cases") {
@@ -164,11 +164,19 @@ fn the_preimages_match_the_spec() {
     }
     for c in f["prompt_hash"]["cases"].as_array().expect("cases") {
         let s = |k: &str| c[k].as_str().unwrap_or_default();
-        let got = crate::receipt::hash::prompt_hash(s("nonce"), s("run_prompt_sha256"));
+        let got = crate::receipt::hash::prompt_hash(s("nonce"), s("input_ids_sha256"), s("item_sha256"), s("request_sha256"));
         assert_eq!(got.as_deref(), c["prompt_hash"].as_str(), "{c}");
     }
+    for c in f["nonce"]["cases"].as_array().expect("cases") {
+        let got = crate::receipt::hash::nonce_of(c["core_sha256"].as_str().unwrap_or_default(), c["arm"].as_str().unwrap_or_default(), c["item"].as_str().unwrap_or_default(), c["repeat"].as_u64().unwrap_or_default());
+        assert_eq!(got.as_deref(), c["nonce"].as_str(), "{c}");
+    }
+    for c in f["request"]["cases"].as_array().expect("cases") {
+        let (item, request) = (crate::receipt::hash::item_sha256(&c["body"]), crate::receipt::hash::request_sha256(&c["body"]));
+        assert_eq!((item.as_deref(), request.as_deref()), (c["item_sha256"].as_str(), c["request_sha256"].as_str()), "{c}");
+    }
     for c in f["output_hash"]["cases"].as_array().expect("cases") {
-        let got = crate::receipt::hash::output_hash(c["completion_sha256"].as_str().unwrap_or_default(), c["run_output_sha256"].as_str().unwrap_or_default());
+        let got = crate::receipt::hash::output_hash(c["completion_sha256"].as_str().unwrap_or_default(), c["output_ids_sha256"].as_str().unwrap_or_default());
         assert_eq!(got.as_deref(), c["output_hash"].as_str(), "{c}");
     }
 }

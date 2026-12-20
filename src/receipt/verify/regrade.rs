@@ -1,4 +1,4 @@
-//! Check 12, the verdict reproduced: a deterministic grader run again on the recorded item input and
+//! Check 12, the verdict reproduced: the registered deterministic grader run again on the recorded item input and
 //! completion gives every sample's score and grader output. A sample that differs fails the run; a
 //! grader that is a judge or a rubric, or a sample the regrader cannot reproduce, leaves the run
 //! unattested.
@@ -9,7 +9,8 @@ use super::{num, st, Check, Ctx, Out};
 
 pub(super) fn check(c: &Ctx) -> Check {
     let mut o = Out::new(12, "regrade", "a deterministic grader run again on each sample's item input and completion gives its score and grader output; a judge or a rubric cannot be re-run and caps the run");
-    let grader = &c.r["benchmark"]["grader"];
+    // The grader the design registered; a run with no design (a smoke run) names its own.
+    let grader = if c.design["benchmark"]["grader"].is_object() { &c.design["benchmark"]["grader"] } else { &c.r["benchmark"]["grader"] };
     if st(&grader["kind"]) != "program" {
         return o.skip(&format!("the grader is a {}: its verdicts are not reproducible, so none is run again", st(&grader["kind"])));
     }

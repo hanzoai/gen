@@ -100,17 +100,18 @@ pub struct Usage {
     /// The id the serving side gave each model call, in call order.
     #[serde(rename = "requestIds", skip_serializing_if = "Vec::is_empty")]
     pub request_ids: Vec<String>,
-    /// What the engine said each model call read and wrote, in call order, for the calls that said it.
+    /// What the pinned engine said each model call read and wrote, in call order; a call it said nothing
+    /// of holds empty digests.
     #[serde(rename = "runs", skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<RunDigest>,
 }
 
 /// One model call as the engine measured it (`usage.run`) and as it answered: the digests the A-Chain
-/// hashes are made from (`spec/fixtures/preimage.json`).
+/// hashes are made from (`spec/fixtures/preimage.json`). The engine's two are empty when it gave none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunDigest {
-    pub prompt_sha256: String,
-    pub output_sha256: String,
+    pub input_ids_sha256: String,
+    pub output_ids_sha256: String,
     /// The sha256 of the response's `choices[0].message.content` exactly as received.
     pub completion_sha256: String,
 }

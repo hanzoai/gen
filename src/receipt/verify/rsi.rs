@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::super::ledger::Lookup;
 use super::identity::is_hex64;
-use super::{list, num, st, Check, Ctx, Out};
+use super::{epoch_ns, list, num, st, Check, Ctx, Out};
 
 /// The exclusion manifest the decontamination gate holds training to: the sealed benchmarks' items.
 const EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
@@ -152,7 +152,7 @@ pub(super) fn selection(c: &Ctx) -> Check {
 }
 
 pub(super) fn touches(c: &Ctx) -> Check {
-    let mut o = Out::new(9, "touches and multiplicity", "every other look at the report items, whoever made it and however partial, is declared in the multiplicity");
+    let mut o = Out::new(9, "touches and multiplicity", "every other hypothesis the cloud registered on the report list, up to this run, is a look at it and is declared in the multiplicity");
     if c.role != "report" {
         return o.skip("only a report run spends the report items");
     }
@@ -160,25 +160,24 @@ pub(super) fn touches(c: &Ctx) -> Check {
         o.unknown("no ledger: other looks at these items cannot be counted");
         return o.done();
     };
-    let mine: BTreeSet<&str> = c.samples.iter().filter(|s| st(&s["split"]) == "report").map(|s| st(&s["item_input_sha256"])).collect();
-    match ledger.reports(st(&c.r["benchmark"]["id"])) {
-        Lookup::Found(looks) => {
-            // Every look at one of these items counts, this run's own design again and a partial look
-            // included. The one record that is this run is not a look beyond it.
-            let run = st(&c.r["run_id"]);
-            let prior = looks.iter().filter(|t| t.items.as_ref().is_none_or(|items| items.iter().any(|i| mine.contains(i.as_str())))).count();
-            let own = looks.iter().any(|t| t.run == run && t.items.as_ref().is_none_or(|items| items.iter().any(|i| mine.contains(i.as_str())))) as usize;
-            let m = (1 + prior - own) as u64;
-            let declared = c.design["multiplicity"]["declared_m"].as_u64().unwrap_or(1);
-            o.ev("prior_looks", json!(prior - own));
+    // A look is a registration the cloud stamped on this list, by its own clock: not a run the harness
+    // chose to post, not a benchmark name the receipt chose, and no run id cancels one.
+    let list = format!("sha256:{}", c.registered_list().0);
+    match ledger.registered_on(&list) {
+        Lookup::Found(regs) => {
+            let own = st(&c.r["claim"]["hypothesis_id"]);
+            let created = epoch_ns(st(&c.r["created_at"]));
+            let prior = regs.iter().filter(|r| r.id != own && created.is_none_or(|at| epoch_ns(&r.registered_at).is_none_or(|t| t <= at))).count() as u64;
+            let (m, declared) = (1 + prior, c.design["multiplicity"]["declared_m"].as_u64().unwrap_or(1));
+            o.ev("prior_looks", json!(prior));
             o.ev("m", json!(m));
             o.ev("declared_m", json!(declared));
             if declared < m {
-                o.fail(format!("{} other looks read these report items and the design declares m = {declared}, not {m}", prior - own));
+                o.fail(format!("{prior} other hypotheses were registered on these report items and the design declares m = {declared}, not {m}"));
             }
         }
         Lookup::Missing => {}
-        Lookup::Unreachable => o.unknown("the ledger's record of reports could not be read"),
+        Lookup::Unreachable => o.unknown("the ledger's record of registrations could not be read"),
     }
     o.done()
 }

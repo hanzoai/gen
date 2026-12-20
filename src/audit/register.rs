@@ -88,7 +88,9 @@ pub async fn run(args: &[String]) -> Result<()> {
     let refs: Vec<String> = ["report", "select"].iter().filter_map(|s| design["items"][*s]["list_sha256"].as_str()).map(|h| format!("sha256:{h}")).chain([committed.clone()]).collect();
     let body = json!({"statement": design["statement"], "null_hypothesis": design["null_hypothesis"], "gate_ref": design["gate_ref"], "dataset_refs": refs});
     let (api, token, _) = resolve_cloud_auth(api.as_deref(), None, None).await?;
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().context("building the registry client")?;
+    // The one host the ledger is read from is the one the token is sent to, and no redirect carries it on.
+    let api = super::ledger::pinned(&api)?;
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build().context("building the registry client")?;
     let url = format!("{api}/v1/research/hypotheses");
     let resp = http.post(&url).bearer_auth(token).json(&body).send().await.with_context(|| format!("POST {url}"))?;
     let status = resp.status();
@@ -123,6 +125,7 @@ mod tests {
             "power": {"delta_ppt": 10, "discordance_ppm": 260000, "target_ppm": 800000},
             "multiplicity": {"declared_m": 1}, "compute_matched": true,
             "engine": {"model_id": "zen7", "base_model_sha256": "cd".repeat(32), "tokenizer_sha256": "ef".repeat(32)},
+            "benchmark": {"id": "ifbench", "grader": {"digest": "12".repeat(32), "kind": "program"}, "source": {"commit": "0123456789abcdef0123456789abcdef01234567"}},
         })
     }
 

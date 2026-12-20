@@ -146,19 +146,38 @@ fn engine_block(o: &mut Out, who: &str, e: &Value) -> bool {
 }
 
 pub(super) fn engine(c: &Ctx) -> Check {
-    let mut o = Out::new(2, "engine identity", "verified engine on its own port, own model id, 2+ probes agreeing, samples carry the pinned checkpoint");
+    let mut o = Out::new(2, "engine identity", "verified engine on its own port, own model id, 2+ probes agreeing; every treatment sample was served the registered checkpoint, and a baseline arm by one identity");
     let e = &c.r["engine"];
     let enough = engine_block(&mut o, "engine", e);
     let probe = list(&e["probes"]).first().cloned().unwrap_or(Value::Null);
+    // The checkpoint a run registered: the engine's base, and for an arm that trained new weights those.
+    let pin = &c.design["engine"];
+    let base = if pin.is_object() { st(&pin["base_model_sha256"]) } else { st(&e["base_model_sha256"]) };
+    // What served each arm, by identity: a run whose identity changed is reported split, not refused.
+    let mut served: BTreeMap<&str, BTreeMap<&str, (u64, u64)>> = BTreeMap::new();
     for s in c.samples {
-        // An arm that trained new weights runs those; every other arm runs the engine's base.
-        let want = c.arm(st(&s["arm"])).and_then(|a| a["config"]["weights"]["checkpoint_sha256"].as_str()).unwrap_or(st(&e["base_model_sha256"]));
-        if st(&s["checkpoint_sha256"]) != want || st(&s["engine_build"]) != st(&probe["engine_build"]) {
-            o.fail(format!("sample {}: checkpoint or build is not the engine's", num(&s["seq"])));
+        let by = served.entry(st(&s["arm"])).or_default().entry(st(&s["served_identity"])).or_default();
+        by.0 += 1;
+        by.1 += u64::from(st(&s["outcome"]) == "pass");
+        if st(&s["engine_build"]) != st(&probe["engine_build"]) {
+            o.fail(format!("sample {}: it was served by a build other than the engine's", num(&s["seq"])));
             break;
         }
     }
-    let pin = &c.design["engine"];
+    for (arm, by) in &served {
+        let Some(a) = c.arm(arm) else { continue };
+        if st(&a["role"]) == "treatment" {
+            let want = a["config"]["weights"]["checkpoint_sha256"].as_str().unwrap_or(base);
+            let other: u64 = by.iter().filter(|(id, _)| **id != want).map(|(_, n)| n.0).sum();
+            if other > 0 {
+                o.fail(format!("arm {arm}: {other} of its samples were served an identity other than the registered checkpoint ({} identities served it)", by.len()));
+            }
+        } else if by.len() > 1 {
+            o.unknown(format!("arm {arm}: a baseline served by {} identities is mixed: its results are reported split by identity", by.len()));
+        }
+    }
+    let split: serde_json::Map<String, Value> = served.iter().map(|(arm, by)| ((*arm).to_string(), Value::Object(by.iter().map(|(id, (n, pass))| ((*id).to_string(), json!({"n": n, "pass": pass}))).collect()))).collect();
+    o.ev("served_identity", Value::Object(split));
     if pin.is_object() && (st(&pin["base_model_sha256"]) != st(&e["base_model_sha256"]) || st(&pin["model_id"]) != st(&e["model_id"])) {
         o.fail("the engine is not the one the design pinned");
     }
@@ -191,6 +210,10 @@ pub(super) fn registration(c: &Ctx) -> Check {
             None => {}
         }
     }
+    let (want, have) = (&d["benchmark"], &c.r["benchmark"]);
+    if want["id"] != have["id"] || want["grader"]["digest"] != have["grader"]["digest"] || want["grader"]["kind"] != have["grader"]["kind"] || want["source"]["commit"] != have["source"]["commit"] {
+        o.fail("the benchmark, grader or commit the run names is not the registered one");
+    }
     let rep = &c.r["benchmark"]["split"]["report"];
     if st(&rep["list_sha256"]) != st(&d["items"]["report"]["list_sha256"]) || num(&rep["n"]) != num(&d["items"]["report"]["n"]) {
         o.fail("the report list is not the registered one");
@@ -208,8 +231,8 @@ pub(super) fn registration(c: &Ctx) -> Check {
     };
     match ledger.hypothesis(hid) {
         Lookup::Found(h) => {
-            if !h.dataset_refs.contains(&format!("sha256:{}", st(&c.r["claim"]["design_hash"]))) {
-                o.fail("the ledger's hypothesis does not commit to this design");
+            if !h.dataset_refs.contains(&format!("sha256:{}", st(&c.r["claim"]["design_hash"]))) || !h.dataset_refs.contains(&format!("sha256:{}", st(&d["items"]["report"]["list_sha256"]))) {
+                o.fail("the ledger's hypothesis does not commit to this design and its report list");
             }
             match (epoch_ns(&h.registered_at), epoch_ns(st(&c.r["started_at"]))) {
                 (Some(reg), Some(start)) => {
@@ -261,7 +284,7 @@ pub(super) fn completeness(c: &Ctx) -> Check {
     o.done()
 }
 
-fn ratio_ok(treated: u64, control: u64) -> bool {
+fn ratio_ok(treated: u128, control: u128) -> bool {
     // treated / control within [0.8, 1.25]
     treated * 5 >= control * 4 && treated * 4 <= control * 5
 }
@@ -306,12 +329,12 @@ pub(super) fn parity(c: &Ctx) -> Check {
             o.fail(format!("{t} and {k} hit a limit at rates more than 5 points apart"));
         }
         if c.design["compute_matched"].as_bool() == Some(true) {
-            let total = |arm: &str| -> (u64, u64) { c.arm_samples(arm).iter().fold((0, 0), |(t, n), s| (t + num(&s["tokens"]["in"]) + num(&s["tokens"]["out"]), n + num(&s["calls"]["n"]))) };
+            let total = |arm: &str| -> (u128, u128) { c.arm_samples(arm).iter().fold((0, 0), |(t, n), s| (t + u128::from(num(&s["tokens"]["in"])) + u128::from(num(&s["tokens"]["out"])), n + u128::from(num(&s["calls"]["n"])))) };
             let ((tt, tn), (kt, kn)) = (total(t), total(k));
             if !(ratio_ok(tt, kt) && ratio_ok(tn, kn)) {
                 o.fail(format!("compute is not matched: {t} used {tt} tokens in {tn} calls, {k} {kt} in {kn}"));
             }
-            o.ev(&format!("{t}_vs_{k}"), json!({"calls": [tn, kn], "tokens": [tt, kt]}));
+            o.ev(&format!("{t}_vs_{k}"), json!({"calls": [tn.to_string(), kn.to_string()], "tokens": [tt.to_string(), kt.to_string()]}));
         }
     }
     o.done()
@@ -342,6 +365,9 @@ pub(super) fn infra(c: &Ctx) -> Check {
             let item = st(&s["item_id"]);
             if st(&s["outcome"]) == "fail" && (num(&s["calls"]["n"]) == 0 || st(&s["completion_sha256"]) == empty) {
                 o.fail(format!("arm {id} item {item}: a fail with no call or an empty answer is an infra error counted as a result"));
+            }
+            if st(&s["outcome"]) == "pass" && !s["run"].is_null() && st(&s["completion_sha256"]) == empty {
+                o.fail(format!("arm {id} item {item}: a pass whose one model call answered nothing"));
             }
             if let (Some(n), Some(sc)) = (s["native_score_micros"].as_u64(), s["score_micros"].as_u64()) {
                 if n != sc {

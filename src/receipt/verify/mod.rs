@@ -140,10 +140,56 @@ pub(crate) fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
-/// Milliseconds-free epoch nanoseconds of an RFC 3339 time.
+/// Days from 1970-01-01 to a proleptic Gregorian date (Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Epoch nanoseconds of a time written `YYYY-MM-DDTHH:MM:SS[.f]` with one to nine fraction digits and
+/// `Z` or `+HH:MM`/`-HH:MM`: capital `T` and `Z`, years 0001 to 9999, a real calendar date, seconds
+/// 00 to 59 (no leap second), an offset under 24 hours. Anything else is no time, in the Python mirror too.
 pub(crate) fn epoch_ns(s: &str) -> Option<i128> {
-    let t = chrono::DateTime::parse_from_rfc3339(s).ok()?;
-    Some(i128::from(t.timestamp()) * 1_000_000_000 + i128::from(t.timestamp_subsec_nanos()))
+    let b = s.as_bytes();
+    if b.len() < 20 || [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')].iter().any(|(i, c)| b[*i] != *c) {
+        return None;
+    }
+    let digits = |from: usize, n: usize| -> Option<i64> {
+        let t = s.get(from..from + n)?;
+        t.bytes().all(|c| c.is_ascii_digit()).then(|| t.parse().ok()).flatten()
+    };
+    let (y, mo, d, h, mi, se) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?, digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if y < 1 || !(1..=12).contains(&mo) || d < 1 || d > month_days[(mo - 1) as usize] || h > 23 || mi > 59 || se > 59 {
+        return None;
+    }
+    let mut i = 19;
+    let mut frac: i128 = 0;
+    if b[i] == b'.' {
+        let n = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 || n > 9 {
+            return None;
+        }
+        frac = s.get(i + 1..i + 1 + n)?.parse::<i128>().ok()? * 10i128.pow(9 - n as u32);
+        i += 1 + n;
+    }
+    let offset = match s.get(i..)? {
+        "Z" => 0,
+        t if t.len() == 6 && matches!(b[i], b'+' | b'-') && b[i + 3] == b':' => {
+            let (oh, om) = (digits(i + 1, 2)?, digits(i + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            (oh * 3600 + om * 60) * if b[i] == b'-' { -1 } else { 1 }
+        }
+        _ => return None,
+    };
+    let secs = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset;
+    Some(i128::from(secs) * 1_000_000_000 + frac)
 }
 
 /// Whether the RFC 6901 pointer `ptr` is `path` or lies under it.
@@ -311,4 +357,39 @@ pub fn report(checks: &[Check], v: &Verdict) -> Value {
         "unattested": v.unattested,
         "sources": v.sources,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows of the red team's differential: both readers answer them the same way (`test_a_time_is_written_one_way`).
+    #[test]
+    fn a_time_is_written_one_way() {
+        assert_eq!(epoch_ns("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(epoch_ns("2026-12-01T12:05:30.123456789+02:00"), epoch_ns("2026-12-01T10:05:30.123456789Z"));
+        assert_eq!(epoch_ns("2026-12-01T10:05:30-00:00"), epoch_ns("2026-12-01T10:05:30Z"));
+        for bad in [
+            "2026-12-01 10:05:30Z", "2026-12-01T10:05:60Z", "0000-01-01T00:00:00Z", "2026-12-01T10:05:30.1234567891Z", "2026-12-01T10:05:30+99:59", "2026-12-01t10:05:30Z",
+            "2026-12-01T10:05:30z", "2026-02-29T10:05:30Z", "2026-12-01T24:00:00Z", "2026-12-01T10:05:30", "2026-12-01T10:05:30.Z", "2026-12-01T10:05:30+23:60", "\u{662}026-12-01T10:05:30Z",
+            "2026-12-01T10:05:30Z\n", "",
+        ] {
+            assert_eq!(epoch_ns(bad), None, "{bad:?}");
+        }
+        assert!(epoch_ns("2024-02-29T10:05:30Z").is_some() && epoch_ns("2100-02-29T10:05:30Z").is_none());
+    }
+
+    /// What the Rust reader does with the rows `hanzo_gen.verify.loads` mirrors.
+    #[test]
+    fn json_is_read_as_the_python_reader_reads_it() {
+        let v: Value = serde_json::from_str(r#"{"a": -0, "b": 18446744073709551616, "c": 18446744073709551615, "d": -9223372036854775808, "e": -9223372036854775809, "f": 0}"#).unwrap();
+        assert_eq!(["a", "b", "c", "d", "e", "f"].map(|k| v[k].is_f64()), [true, true, false, false, true, false]);
+        for bad in [r#"{"a": NaN}"#, r#"{"a": Infinity}"#, r#"{"a": 1e999}"#, r#"{"a": "\ud800"}"#, r#"{"\udfff": 1}"#, "\u{feff}{\"a\": 1}"] {
+            assert!(serde_json::from_str::<Value>(bad).is_err(), "{bad}");
+        }
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(serde_json::from_str::<Value>(&nested(127)).is_ok());
+        assert!(serde_json::from_str::<Value>(&nested(128)).is_err());
+        assert!(serde_json::from_slice::<Value>(b"{\"a\": \"\xff\"}").is_err());
+    }
 }
