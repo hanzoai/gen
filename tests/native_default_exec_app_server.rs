@@ -4,7 +4,7 @@
 //! - `gen exec --json` with `--output-schema`, `--no-tools`, served `model`
 //!   (`x-routed-model` / `x-hanzo-served` / body `model`), pre-flight JSON errors,
 //!   and bounded retries on bad schema & 5xx
-//! - `gen app-server` / `gen serve` JSON-RPC 2.0 lifecycle (`initialize`,
+//! - `gen app-server` JSON-RPC 2.0 lifecycle (`initialize`,
 //!   `account/read`, `config/read`, `model/list`, `thread/start`, `thread/resume`,
 //!   `turn/start`, `turn/interrupt`, `shutdown`)
 
@@ -752,11 +752,11 @@ async fn app_server_jsonrpc_lifecycle_model_list_turn_and_interrupt() {
 }
 
 #[test]
-fn cli_app_server_and_serve_alias_respond_over_stdio() {
+fn cli_app_server_responds_over_stdio() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    for subcmd in ["app-server", "serve"] {
+    for subcmd in ["app-server"] {
         let mut child = base_gen_cmd(home.path(), ws.path())
             .args([subcmd, "-c", "thread_unload_delay_secs=0"])
             .stdin(Stdio::piped())

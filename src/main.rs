@@ -15,7 +15,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 ///   gen                  native in-process agent (interactive REPL, the default)
 ///   gen "fix the test"   native headless task run
 ///   gen exec --json ...  native headless JSONL execution (`ThreadEvent` stream)
-///   gen app-server       native JSON-RPC 2.0 stdio server (`gen serve` alias)
+///   gen app-server       native JSON-RPC 2.0 stdio server
 ///   gen --claude         gen --codex     gen --cursor     gen --agy
 ///   gen --no-sandbox     (bare metal host with GPU pass-through)
 ///   gen --claude -- -c   (args after `--` go to the tool)
@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
         let host = Arc::new(hanzo_gen::host::Command::found().await);
         return hanzo_gen::exec::run_argv(&argv[2..], root, host).await;
     }
-    if matches!(argv.get(1).map(String::as_str), Some("app-server" | "serve")) {
+    if matches!(argv.get(1).map(String::as_str), Some("app-server")) {
         let root = hanzo_gen::Root::need()?;
         let host = Arc::new(hanzo_gen::host::Command::found().await);
         return hanzo_gen::app_server::run_argv(&argv[2..], root, host).await;
