@@ -60,7 +60,7 @@ pub(crate) enum Cmd {
 }
 
 fn word(s: &str, what: &str, extra: &str) -> Result<String> {
-    let ok = !s.is_empty()
+    let ok = s.starts_with(|c: char| c.is_ascii_alphanumeric())
         && s.len() <= 128
         && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
     if !ok {
@@ -484,6 +484,15 @@ mod tests {
         assert!(!text.contains("paired"));
         assert!(!text.contains("served"), "an arm with no served block prints none");
         assert!(render(&json!({"id": "ev_1", "status": "complete", "paired": {"a": "a", "b": "b", "both_correct": 3, "a_only": 2, "b_only": 1, "neither": 4, "mcnemar_p": 1.0}})).contains("mcnemar_p=1.0000"));
+    }
+
+    #[test]
+    fn an_id_is_one_path_segment_never_a_dot_segment() {
+        for id in ["..", ".", ".hidden", "-x", "a/b", "a%2f", "a b", ""] {
+            assert!(parse("show", &a(&[id])).is_err(), "show {id:?}");
+            assert!(parse("run", &a(&[id, "--model", "zen7"])).is_err(), "run {id:?}");
+        }
+        assert!(parse("show", &a(&["ev_1.2-x"])).is_ok());
     }
 
     #[test]
