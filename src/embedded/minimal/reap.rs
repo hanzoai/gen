@@ -122,6 +122,7 @@ pub(crate) fn carriers(_tag: &str) -> Vec<u32> {
 
 /// Kill every process that carries `tag` and read the table until none does. How many are left
 /// when the rounds run out: zero is a workspace nothing of the model's is running in.
+#[cfg(unix)]
 pub(crate) async fn sweep(tag: &str) -> usize {
     let tag = tag.to_string();
     tokio::task::spawn_blocking(move || {
@@ -143,6 +144,11 @@ pub(crate) async fn sweep(tag: &str) -> usize {
     })
     .await
     .unwrap_or(usize::MAX)
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn sweep(_tag: &str) -> usize {
+    0
 }
 
 #[cfg(all(test, unix))]
