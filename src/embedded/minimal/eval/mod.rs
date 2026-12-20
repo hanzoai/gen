@@ -411,9 +411,9 @@ fn new_run_id() -> String {
     format!("hg-{}-{hex}", Utc::now().format("%Y%m%d%H%M%S"))
 }
 
-/// Default instructions passed to the minimal native single-shell runtime.
-pub const DEFAULT_MINIMAL_EVAL_INSTRUCTIONS: &str =
-    "Complete the task inside the workspace using the shell tool, verify your result, and reply concisely when done.";
+/// Default extra instructions passed to the minimal eval runtime (empty: pure
+/// runtime description with zero prescriptive workflow rules unless overridden).
+pub const DEFAULT_MINIMAL_EVAL_INSTRUCTIONS: &str = "";
 
 /// Execute a single task under the **Minimal** native single-shell runtime.
 pub(crate) async fn run_task_minimal_with_instructions(
@@ -456,8 +456,8 @@ pub(crate) async fn run_task_minimal_with_options(
     };
     let policy = MinimalPolicy {
         max_steps,
-        default_command_timeout_secs: task.timeout_secs.min(120),
-        max_command_timeout_secs: task.timeout_secs.max(300),
+        default_command_timeout_secs: super::shell::DEFAULT_COMMAND_TIMEOUT_SECS,
+        max_command_timeout_secs: super::shell::DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
         approval: Approval::Auto,
         sandbox_mode: sandbox_mode.to_string(),
         pinned_model: stamp.pinned_model.clone(),
@@ -469,7 +469,7 @@ pub(crate) async fn run_task_minimal_with_options(
         root: &Root::at(root_dir.path()),
         cwd: ws.path(),
         prompt: &task.prompt,
-        instructions: Some(instructions_override.unwrap_or(DEFAULT_MINIMAL_EVAL_INSTRUCTIONS)),
+        instructions: instructions_override,
         routing,
         model,
         effort,

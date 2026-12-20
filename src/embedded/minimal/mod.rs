@@ -74,22 +74,17 @@ const MAX_OVERFLOW_COMPACTIONS: u32 = 3;
 /// tool catalogs) to preserve KV / prompt prefix-cache efficiency across turns,
 /// session resumes, and post-compaction continuations.
 pub const MINIMAL_SYSTEM_PROMPT: &str = "\
-Runtime: Hanzo native minimal harness executing inside the workspace directory.
+You run inside a minimal loop: each turn sends this conversation to you, executes the tool call you make, and returns the result. Nothing else is decided for you. How you approach the task, how you structure your work, and how you manage your context are yours to decide.
 
-Tool: `shell` — the sole execution tool in this environment (bash/sh on Unix, powershell on Windows). Parameters:
-- `command` (string, required): shell command to run.
-- `timeout_secs` (integer, optional): per-command timeout in seconds, up to the external runtime ceiling.
-- `workdir` (string, optional): workspace-relative subdirectory.
+Tool: `shell` — the sole execution primitive (bash/sh on Unix, powershell on Windows). Parameters:
+- `command` (string, required): shell command to execute.
+- `timeout_secs` (integer, optional): command timeout in seconds (default 120s, up to 86400s for long jobs).
+- `workdir` (string, optional): subdirectory to run in.
+Combined stdout/stderr returns inline up to the output cap; larger output spills to a scratch file.
 
-Output & Spill: combined stdout/stderr returns inline up to the runtime byte cap; longer output truncates with a pointer to a scratch spill file.
+Context: your editable conversation history is stored in native message JSON at `$GEN_HISTORY_FILE`, written before each command. Edit it directly to prune, condense, or reorganize earlier turns; if modified, your version is sent on the next turn (and reverted with an error if malformed). To inspect an image, insert a native `image_url` part into `$GEN_HISTORY_FILE`.
 
-Working Context & Audit: the active session history is exposed at `$GEN_HISTORY_FILE` as JSON. Edits written to `$GEN_HISTORY_FILE` take effect on the next model turn. A separate append-only runtime audit log records execution outside model context.
-
-Meter: each tool result appends `[meter] turn=N in=X out=Y ctx=P% elapsed=Zs` reporting turn, tokens, context utilization, and elapsed wall time.
-
-Efficiency: batch inspection, edits, and test verification into concise compound shell commands to minimize turns.
-
-Boundaries: workspace containment, sandbox mode, credential stripping, approvals, timeout ceiling, and execution budgets are enforced externally by the runtime.";
+Meter: each tool result appends a `[meter]` line reporting turn, tokens, context size, cost, and elapsed time. Reply without calling a tool when the task is complete.";
 
 /// Parameters for a single native minimal execution turn.
 pub struct MinimalTurnParams<'a> {
@@ -232,9 +227,9 @@ pub(crate) async fn run_with_project_memory(
     )
     .await;
 
-    if (params.policy.force_compact || ctx.estimated_bytes() > params.policy.compaction_trigger_bytes)
-        && ctx.compact()
-    {
+    let pre_byte_budget = params.policy.compaction_trigger_bytes > 0
+        && ctx.estimated_bytes() > params.policy.compaction_trigger_bytes;
+    if (params.policy.force_compact || pre_byte_budget) && ctx.compact() {
         store.append_audit(&json!({
             "kind": "compaction",
             "turn": ctx.turn,
@@ -867,18 +862,25 @@ pub(crate) async fn run_with_project_memory(
                     duration_ms: tool_duration_ms,
                 },
             );
-            if store.sync_model_history_edit(&mut ctx, &hist_snapshot) {
-                store.append_audit(&json!({
-                    "kind": "context-edited-by-model",
-                    "turn": ctx.turn,
-                    "step": step,
-                    "messages_after": ctx.messages.len(),
-                }))?;
+            let mut context_edit_error: Option<String> = None;
+            match store.sync_model_history_edit(&mut ctx, &hist_snapshot) {
+                Ok(true) => {
+                    store.append_audit(&json!({
+                        "kind": "context-edited-by-model",
+                        "turn": ctx.turn,
+                        "step": step,
+                        "messages_after": ctx.messages.len(),
+                    }))?;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    context_edit_error = Some(err);
+                }
             }
 
             let failed = exec.exit_code != 0 || exec.timed_out;
             repeat_guard.observe(command, failed);
-            let meter_line = format_live_meter(
+            let meter_line = protocol::format_live_meter_with_cost(
                 ctx.turn,
                 acc_usage.input_tokens.unwrap_or(0),
                 acc_usage.output_tokens.unwrap_or(0),
@@ -886,6 +888,7 @@ pub(crate) async fn run_with_project_memory(
                 ctx.estimated_bytes(),
                 params.policy.compaction_trigger_bytes,
                 run_started.elapsed().as_secs(),
+                acc_usage.total_cost_usd,
             );
             let repeat_note = repeat_guard.nudge();
             let mut tool_payload = json!({
@@ -899,6 +902,9 @@ pub(crate) async fn run_with_project_memory(
             });
             if let Some(note) = repeat_note {
                 tool_payload["note"] = json!(note);
+            }
+            if let Some(err) = context_edit_error {
+                tool_payload["context_edit_error"] = json!(err);
             }
             store.append_audit(&json!({
                 "kind": "shell-exec",
@@ -943,7 +949,10 @@ pub(crate) async fn run_with_project_memory(
             }));
         }
 
-        if ctx.estimated_bytes() > params.policy.compaction_trigger_bytes && ctx.compact() {
+        if params.policy.compaction_trigger_bytes > 0
+            && ctx.estimated_bytes() > params.policy.compaction_trigger_bytes
+            && ctx.compact()
+        {
             store.append_audit(&json!({
                 "kind": "compaction",
                 "turn": ctx.turn,

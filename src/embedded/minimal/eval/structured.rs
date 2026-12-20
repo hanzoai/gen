@@ -43,8 +43,8 @@ pub(super) async fn run_task_structured(
     };
     let policy = MinimalPolicy {
         max_steps,
-        default_command_timeout_secs: task.timeout_secs.min(120),
-        max_command_timeout_secs: task.timeout_secs.max(300),
+        default_command_timeout_secs: super::super::shell::DEFAULT_COMMAND_TIMEOUT_SECS,
+        max_command_timeout_secs: super::super::shell::DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
         sandbox_mode: sandbox_mode.to_string(),
         ..Default::default()
     };

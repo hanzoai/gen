@@ -368,3 +368,30 @@ pub fn validate_schema_object(schema: Value) -> Result<Value> {
     }
     Ok(schema)
 }
+
+/// Append reported USD cost to the 1-line `[meter]` footer when available.
+#[allow(clippy::too_many_arguments)]
+pub fn format_live_meter_with_cost(
+    turn: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    context_bytes: usize,
+    context_budget_bytes: usize,
+    elapsed_secs: u64,
+    cost_usd: Option<f64>,
+) -> String {
+    let base = super::format_live_meter(
+        turn,
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        context_bytes,
+        context_budget_bytes,
+        elapsed_secs,
+    );
+    match cost_usd {
+        Some(c) if c.is_finite() && c >= 0.0 => format!("{base} cost=${c:.4}"),
+        _ => base,
+    }
+}

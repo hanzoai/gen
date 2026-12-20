@@ -188,36 +188,29 @@ impl SessionStore {
         Ok(bytes)
     }
 
-    /// If the model edited `$GEN_HISTORY_FILE` during a shell call (accepting
-    /// either a `WorkingContext` object or a plain JSON message array), reload
-    /// `ctx.messages` while keeping index 0's static system prompt intact for
-    /// prefix-cache stability. Returns `true` if modified.
-    pub fn sync_model_history_edit(&self, ctx: &mut WorkingContext, before: &[u8]) -> bool {
+    /// Reload `$GEN_HISTORY_FILE` if the model edited it; revert and return Err if malformed.
+    pub fn sync_model_history_edit(&self, ctx: &mut WorkingContext, before: &[u8]) -> std::result::Result<bool, String> {
         let Ok(after) = std::fs::read(&self.working_context_path) else {
-            return false;
+            return Ok(false);
         };
         if after == before {
-            return false;
+            return Ok(false);
         }
         let parsed: Option<Vec<Value>> = serde_json::from_slice::<WorkingContext>(&after)
             .ok()
             .map(|wc| wc.messages)
             .or_else(|| serde_json::from_slice::<Vec<Value>>(&after).ok());
-        let Some(mut msgs) = parsed else {
-            return false;
+        let Some(mut msgs) = parsed.filter(|m| !m.is_empty()) else {
+            let _ = crate::private::write(&self.working_context_path, before);
+            return Err("invalid JSON or empty message array; reverted $GEN_HISTORY_FILE".into());
         };
-        if msgs.is_empty() {
-            return false;
-        }
-        let sys = ctx.messages.first().cloned();
-        if let Some(s) = sys {
-            let keeps_sys = msgs.first().is_some_and(|m| m == &s);
-            if !keeps_sys {
+        if let Some(s) = ctx.messages.first().cloned() {
+            if msgs.first() != Some(&s) {
                 msgs.insert(0, s);
             }
         }
         ctx.messages = msgs;
-        true
+        Ok(true)
     }
 }
 
@@ -720,8 +713,7 @@ pub(super) async fn send_http_attempts(
     }
 }
 
-/// Format the concise Hanzo Gen 1-line execution meter appended after tool output:
-/// `[meter] turn=N in=X out=Y [cached=C] ctx=P% elapsed=Zs`.
+/// Format the 1-line execution meter (`ctx=P%` when budgeted, else `ctx=~NKt`).
 pub fn format_live_meter(
     turn: u64,
     input_tokens: u64,
@@ -731,19 +723,16 @@ pub fn format_live_meter(
     context_budget_bytes: usize,
     elapsed_secs: u64,
 ) -> String {
-    let ctx_pct = context_bytes
-        .saturating_mul(100)
-        .checked_div(context_budget_bytes)
-        .unwrap_or(0)
-        .min(100);
-    if cached_tokens > 0 {
-        format!(
-            "[meter] turn={turn} in={input_tokens} out={output_tokens} cached={cached_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
-        )
+    let ctx = if context_budget_bytes > 0 {
+        format!("{}%", context_bytes.saturating_mul(100).checked_div(context_budget_bytes).unwrap_or(0).min(100))
     } else {
-        format!(
-            "[meter] turn={turn} in={input_tokens} out={output_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
-        )
+        let est = context_bytes / 4;
+        if est >= 1000 { format!("~{:.1}kt", est as f64 / 1000.0) } else { format!("~{est}t") }
+    };
+    if cached_tokens > 0 {
+        format!("[meter] turn={turn} in={input_tokens} out={output_tokens} cached={cached_tokens} ctx={ctx} elapsed={elapsed_secs}s")
+    } else {
+        format!("[meter] turn={turn} in={input_tokens} out={output_tokens} ctx={ctx} elapsed={elapsed_secs}s")
     }
 }
 
