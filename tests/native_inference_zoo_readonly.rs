@@ -17,7 +17,6 @@ use tokio::net::TcpListener;
 
 use hanzo_gen::backend::{Approval, Route, Routing};
 use hanzo_gen::contract::HarnessProfile;
-use hanzo_gen::embedded::minimal::eval::{run_eval, EvalRunConfig};
 use hanzo_gen::embedded::minimal::{
     build_native_request, build_native_request_with_policy, run_native_minimal_turn, MinimalPolicy,
     MinimalTurnParams,
@@ -471,20 +470,11 @@ async fn inference_policy_wire_parity_default_omission_and_live_turn_forwarding(
         .collect();
     assert!(parse_args(&bad_argv).is_err());
 
-    // 6. Eval receipt records non-empty InferencePolicy and RsiRunConfig validates it.
-    let receipt = run_eval(EvalRunConfig {
-        suite: "quick".into(),
-        mock: true,
-        inference_policy: Some(pol),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    assert_eq!(receipt.inference_policy, Some(pol));
-
+    // 6. Local RSI records policy separately from the server-owned Eval request.
     let mut rsi_cfg = RsiRunConfig::full_matrix("rsi-pol", "zen7", "aa".repeat(32), "bb".repeat(32));
     rsi_cfg.inference_policy = Some(pol);
     assert!(rsi_cfg.validate().is_ok());
+    assert_eq!(serde_json::to_value(&rsi_cfg).unwrap()["inference_policy"], serde_json::to_value(pol).unwrap());
     rsi_cfg.inference_policy = Some(InferencePolicy {
         router_temp: Some(f32::NAN),
         ..Default::default()

@@ -184,7 +184,8 @@ fn rate_by_arm(arm: AblationArm, idx: usize) -> bool {
 
 #[test]
 fn full_six_by_six_matrix_run_and_anti_tamper_seal_verification() {
-    let c = cfg("rsi-full-matrix-1");
+    let mut c = cfg("rsi-full-matrix-1");
+    c.inference_policy = Some(crate::policy::InferencePolicy { loop_passes: Some(2), ..Default::default() });
     let tasks = tasks_for(&c.tracks, 24, 4);
     assert_eq!((c.tracks.len(), c.arms.len()), (6, 6));
     let model = GenHarnessExecutor::new(|_c, t, arm| {
@@ -202,6 +203,7 @@ fn full_six_by_six_matrix_run_and_anti_tamper_seal_verification() {
     assert!(run_recursive_si(&unpinned, &tasks, &model).is_err());
 
     let mut report = run_recursive_si(&c, &tasks, &model).unwrap();
+    assert_eq!(report.inference_policy, c.inference_policy);
     assert_eq!(report.summaries.len(), 36);
     assert_eq!(report.per_track_attribution.len(), 6);
     assert!(report.global_attribution.is_some());

@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn no_flag_takes_a_score_an_item_an_answer_or_a_time() {
-        for flag in ["--items", "--item", "--prompts", "--score", "--scores", "--metrics", "--gold", "--answers", "--completions", "--when", "--ended", "--created-at", "--seq", "--receipt", "--measures", "--accuracy", "--suite", "--share", "--mock", "--engine-url", "--checkpoint-sha256"] {
+        for flag in ["--items", "--item", "--prompts", "--score", "--scores", "--metrics", "--gold", "--answers", "--completions", "--when", "--ended", "--created-at", "--seq", "--receipt", "--measures", "--accuracy", "--suite", "--share", "--mock", "--engine-url", "--checkpoint-sha256", "--loop-passes", "--router-temp", "--qsa-top-k", "--early-halt-rms", "--effort-gate"] {
             for form in [vec![flag.to_string(), "x".into()], vec![format!("{flag}=x")]] {
                 let mut argv = a(&["gpqa-diamond", "--model", "zen7"]);
                 argv.extend(form);
