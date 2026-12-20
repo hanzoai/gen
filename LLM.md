@@ -228,10 +228,11 @@ What the contract fixes, and the code enforces:
   `invalidated`. The task runner (`run_task_on_engine_with_instructions`) is the RSI
   executor's: no command of `hanzo eval` scores, files a run or writes a receipt.
 - **A score is made by the cloud.** `hanzo eval run <benchmark> --model <m> [--arm <model>]...
-  [--n N] [--candidate sha256:..] [--hypothesis sha256:..]` is `POST /v1/eval/runs` (202
-  `{eval, status, ...}`) and, with `--wait` (the default on a terminal), `GET /v1/eval/runs/{id}`
-  until `done`, `partial` or `failed`; `hanzo eval show <id>` is the GET (`eval/remote.rs`). An
-  arm is a catalog model name: the cloud's route table picks who serves it. The body holds
+  [--n N] [--candidate sha256:..] [--hypothesis sha256:..] [--study <slug>]` is `POST
+  /v1/eval/runs` (202 `{id, status, ...}`) and, with `--wait` (the default on a terminal), `GET /v1/eval/runs/{id}`
+  until `done`, `partial` or `failed`; `hanzo eval show <id>` is the GET (`eval/remote.rs`). `--model`
+  is the matched baseline (a), the first `--arm` the contrast (b), the rest ablations; an arm is a
+  catalog model name and the cloud's route table picks who serves it. The body holds
   exactly the fields set; no flag takes a score, item, gold, answer or time, and a test fails if
   one is accepted. The call is signed in as the caller (`resolve_cloud_auth`: `HANZO_API_KEY` or
   `HANZO_TOKEN`, else the IAM account token), goes only to an https origin or to this host, and

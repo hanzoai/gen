@@ -8,10 +8,11 @@
 //! has the six fields below and no other, and an argument that would carry one is
 //! refused as an unknown argument.
 //!
-//!   POST /v1/eval/runs      {benchmark, model, arms?, n?, candidate?, hypothesis?}  -> 202 {eval, status, ...}
+//!   POST /v1/eval/runs      {benchmark, model, arms?, n?, candidate?, hypothesis?}  -> 202 {id, status, ...}
 //!   GET  /v1/eval/runs/{id} the run as the server holds it
 //!
-//! `arms` are catalog model names: the server's route table picks who serves each. `--wait` polls
+//! `model` is the matched baseline arm (a); `arms` are catalog model names, the first that is not
+//! `model` the contrast arm (b) and the rest ablations. The server's route table picks who serves each. `--wait` polls
 //! the second until the run is `done`, `partial` or `failed`. A refusal (401, 404, 501, ...) prints
 //! the server's reason and nothing else.
 
@@ -40,6 +41,7 @@ pub(crate) struct Ask {
     pub n: Option<u32>,
     pub candidate: Option<String>,
     pub hypothesis: Option<String>,
+    pub study: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -65,6 +67,17 @@ fn word(s: &str, what: &str, extra: &str) -> Result<String> {
     Ok(s.to_string())
 }
 
+/// A study is named by a lowercase slug of 3 to 63 characters.
+fn slug(s: &str, what: &str) -> Result<String> {
+    let ok = (3..=63).contains(&s.len())
+        && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !ok {
+        bail!("{what} is a lowercase slug of 3 to 63 characters (a-z, 0-9, `-`), got `{s}`");
+    }
+    Ok(s.to_string())
+}
+
 fn digest(s: &str, what: &str) -> Result<String> {
     let hex = s.strip_prefix("sha256:").unwrap_or("");
     if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -83,6 +96,7 @@ pub(crate) fn parse(verb: &str, args: &[String]) -> Result<Cmd> {
     let mut n = None;
     let mut candidate = None;
     let mut hypothesis = None;
+    let mut study = None;
     let mut i = 0;
     while i < args.len() {
         let raw = args[i].as_str();
@@ -111,6 +125,7 @@ pub(crate) fn parse(verb: &str, args: &[String]) -> Result<Cmd> {
             }
             "--candidate" if verb == "run" => candidate = Some(digest(&value(&mut i)?, "--candidate")?),
             "--hypothesis" if verb == "run" => hypothesis = Some(digest(&value(&mut i)?, "--hypothesis")?),
+            "--study" if verb == "run" => study = Some(slug(&value(&mut i)?, "--study")?),
             f if f.starts_with('-') => bail!("unexpected argument `{raw}` to `hanzo eval {verb}`"),
             _ => pos.push(raw.to_string()),
         }
@@ -125,10 +140,11 @@ pub(crate) fn parse(verb: &str, args: &[String]) -> Result<Cmd> {
                 n,
                 candidate,
                 hypothesis,
+                study,
             },
             opts,
         )),
-        ("run", _) => bail!("usage: hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--wait|--no-wait] [--api <url>] [--json]"),
+        ("run", _) => bail!("usage: hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--wait|--no-wait] [--api <url>] [--json]"),
         ("show", [id]) => Ok(Cmd::Show(word(id, "run id", "._-")?, opts)),
         _ => bail!("usage: hanzo eval show <run id> [--api <url>] [--json]"),
     }
@@ -150,6 +166,9 @@ pub(crate) fn body(a: &Ask) -> Value {
     }
     if let Some(h) = &a.hypothesis {
         m.insert("hypothesis".into(), json!(h));
+    }
+    if let Some(st) = &a.study {
+        m.insert("study".into(), json!(st));
     }
     Value::Object(m)
 }
@@ -292,7 +311,7 @@ fn served(a: &Value) -> String {
 pub(crate) fn render(run: &Value) -> String {
     let mut out = format!(
         "{} {}  benchmark={} items={}\n",
-        cell(run.get("eval")),
+        cell(run.get("id")),
         cell(run.get("status")),
         cell(run.get("benchmark")),
         cell(run.get("items"))
@@ -325,12 +344,15 @@ pub(crate) fn render(run: &Value) -> String {
     }
     if let Some(p) = run.get("pair").filter(|p| p.is_object()) {
         out.push_str(&format!(
-            "  pair: both={} a_only={} b_only={} neither={} p={}\n",
+            "  pair: both={} a_only={} b_only={} neither={} p={} delta={} [{}, {}]\n",
             cell(p.get("both")),
             cell(p.get("a_only")),
             cell(p.get("b_only")),
             cell(p.get("neither")),
-            cell(p.get("p"))
+            cell(p.get("p")),
+            cell(p.get("delta")),
+            cell(p.get("lo")),
+            cell(p.get("hi"))
         ));
     }
     out
@@ -348,14 +370,14 @@ fn show(run: &Value, json: bool) -> Result<()> {
 
 async fn run_ask(cloud: &Cloud, a: &Ask, wait_for: bool, every: Duration, json: bool) -> Result<Value> {
     let started = cloud.start(a).await?;
-    let id = started.get("eval").and_then(Value::as_str).ok_or_else(|| anyhow!("the server answered no run id"))?.to_string();
+    let id = started.get("id").and_then(Value::as_str).ok_or_else(|| anyhow!("the server answered no run id"))?.to_string();
     word(&id, "the server's run id", "._-")?;
     if !wait_for || terminal(&started) {
         return Ok(started);
     }
     wait(cloud, &id, every, |r| {
         if !json {
-            eprintln!("{} {}", cell(r.get("eval")), cell(r.get("status")));
+            eprintln!("{} {}", cell(r.get("id")), cell(r.get("status")));
         }
     })
     .await
@@ -387,13 +409,14 @@ pub async fn dispatch(verb: &str, args: &[String]) -> Result<()> {
 
 pub(crate) const HELP: &str = "\
 hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>]
-               [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--wait | --no-wait] [--api <url>] [--json]
+               [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--wait | --no-wait] [--api <url>] [--json]
 hanzo eval show <run id> [--api <url>] [--json]
 
 The cloud runs the benchmark, grades it and records the result. This command names the benchmark and
 the models, then reads the answer: it takes no score, item, answer or time, and sends none.
---n is how many items, never which. Each --arm is a catalog model run on the same items as a paired
-baseline; the cloud's route table picks who serves it.";
+--n is how many items, never which. --model is the matched baseline (a); the first --arm is the
+contrast (b) and the rest are ablations, each a catalog model run on the same items, served by
+whoever the cloud's route table picks.";
 
 #[cfg(test)]
 mod tests {
@@ -423,7 +446,7 @@ mod tests {
 
     #[test]
     fn no_flag_takes_a_score_an_item_an_answer_or_a_time() {
-        for flag in ["--items", "--item", "--prompts", "--score", "--scores", "--metrics", "--gold", "--answers", "--completions", "--when", "--ended", "--created-at", "--seq", "--receipt", "--measures", "--accuracy", "--study", "--suite", "--share", "--mock", "--engine-url", "--checkpoint-sha256"] {
+        for flag in ["--items", "--item", "--prompts", "--score", "--scores", "--metrics", "--gold", "--answers", "--completions", "--when", "--ended", "--created-at", "--seq", "--receipt", "--measures", "--accuracy", "--suite", "--share", "--mock", "--engine-url", "--checkpoint-sha256"] {
             for form in [vec![flag.to_string(), "x".into()], vec![format!("{flag}=x")]] {
                 let mut argv = a(&["gpqa-diamond", "--model", "zen7"]);
                 argv.extend(form);
@@ -433,6 +456,7 @@ mod tests {
         }
         assert!(parse("show", &a(&["ev_1", "--score", "1"])).is_err());
         assert!(parse("show", &a(&["ev_1", "--model", "zen7"])).is_err());
+        assert!(parse("show", &a(&["ev_1", "--study", "my-study"])).is_err(), "--study is a field of a run, not of a read");
     }
 
     #[test]
@@ -441,6 +465,12 @@ mod tests {
         assert!(parse("run", &a(&["--model", "zen7"])).is_err());
         assert!(parse("run", &a(&["x", "y", "--model", "zen7"])).is_err());
         assert!(parse("run", &a(&["gpqa-diamond", "--model", "zen7", "--n", "0"])).is_err());
+        for study in ["ab", "Study", "my_study", "-study", "a".repeat(64).as_str(), "my study", ""] {
+            assert!(parse("run", &a(&["gpqa-diamond", "--model", "zen7", "--study", study])).is_err(), "--study {study:?}");
+        }
+        for study in ["abc", "zen7-qualification", "a".repeat(63).as_str(), "7b-eval"] {
+            assert!(parse("run", &a(&["gpqa-diamond", "--model", "zen7", "--study", study])).is_ok(), "--study {study:?}");
+        }
         for arm in ["m@p", "m@", "@p", "", "-x", "a b", "../m"] {
             assert!(parse("run", &a(&["gpqa-diamond", "--model", "zen7", "--arm", arm])).is_err(), "--arm {arm:?}: a catalog name, no provider");
         }
@@ -455,17 +485,17 @@ mod tests {
     fn the_request_body_is_exactly_the_fields_that_were_set() {
         let Cmd::Run(ask, _) = parse("run", &a(&["gpqa-diamond", "--model", "zen7"])).unwrap() else { panic!() };
         assert_eq!(body(&ask), json!({"benchmark": "gpqa-diamond", "model": "zen7"}));
-        let Cmd::Run(ask, _) = parse("run", &a(&["gpqa-diamond", "--model", "zen7", "--arm", "m", "--n", "9", "--candidate", &sha(), "--hypothesis", &sha()])).unwrap() else { panic!() };
+        let Cmd::Run(ask, _) = parse("run", &a(&["gpqa-diamond", "--model", "zen7", "--arm", "m", "--n", "9", "--candidate", &sha(), "--hypothesis", &sha(), "--study", "zen7-qualification"])).unwrap() else { panic!() };
         let b = body(&ask);
-        assert_eq!(b, json!({"benchmark": "gpqa-diamond", "model": "zen7", "arms": ["m"], "n": 9, "candidate": sha(), "hypothesis": sha()}));
+        assert_eq!(b, json!({"benchmark": "gpqa-diamond", "model": "zen7", "arms": ["m"], "n": 9, "candidate": sha(), "hypothesis": sha(), "study": "zen7-qualification"}));
         let mut keys: Vec<&str> = b.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["arms", "benchmark", "candidate", "hypothesis", "model", "n"]);
+        assert_eq!(keys, ["arms", "benchmark", "candidate", "hypothesis", "model", "n", "study"]);
     }
 
     #[test]
     fn a_missing_field_reads_dash_and_never_zero() {
-        let text = render(&json!({"eval": "ev_1", "status": "running", "benchmark": "gpqa-diamond", "items": 198, "arms": [{"name": "a", "model": "zen7", "kind": "engine", "correct": 0, "accuracy": 0.0}, {"name": "b", "model": "m", "kind": "provider"}]}));
+        let text = render(&json!({"id": "ev_1", "status": "running", "benchmark": "gpqa-diamond", "items": 198, "arms": [{"name": "a", "model": "zen7", "kind": "engine", "correct": 0, "accuracy": 0.0}, {"name": "b", "model": "m", "kind": "provider"}]}));
         assert!(text.contains("ev_1 running  benchmark=gpqa-diamond items=198"), "{text}");
         assert!(text.contains("0.0000"), "a graded zero is a zero: {text}");
         let row = text.lines().find(|l| l.trim_start().starts_with("a ")).unwrap();
@@ -476,9 +506,11 @@ mod tests {
         assert!(!text.contains("pair"), "{text}");
         assert!(!text.contains("reason"), "{text}");
         assert!(!text.contains("receipt"), "{text}");
-        let pair = render(&json!({"eval": "ev_1", "status": "done", "pair": {"both": 3, "a_only": 2, "b_only": 1, "neither": 4, "p": 1.0}}));
-        assert!(pair.contains("pair: both=3 a_only=2 b_only=1 neither=4 p=1.0000"), "{pair}");
-        let partial = render(&json!({"eval": "ev_1", "status": "partial", "reason": "arm b: provider refused"}));
+        let pair = render(&json!({"id": "ev_1", "status": "done", "pair": {"both": 3, "a_only": 2, "b_only": 1, "neither": 4, "p": 1.0}}));
+        assert!(pair.contains("pair: both=3 a_only=2 b_only=1 neither=4 p=1.0000 delta=- [-, -]"), "{pair}");
+        let pair = render(&json!({"id": "ev_1", "status": "done", "pair": {"both": 3, "a_only": 2, "b_only": 1, "neither": 4, "p": 1.0, "delta": -0.0123, "lo": -0.05, "hi": 0.0254}}));
+        assert!(pair.contains("p=1.0000 delta=-0.0123 [-0.0500, 0.0254]"), "{pair}");
+        let partial = render(&json!({"id": "ev_1", "status": "partial", "reason": "arm b: provider refused"}));
         assert!(partial.contains("reason: arm b: provider refused"), "{partial}");
     }
 
@@ -504,13 +536,13 @@ mod tests {
     #[test]
     fn served_is_the_first_twelve_hex_digits_and_a_terminal_never_reads_an_escape() {
         let digest = "ab".repeat(32);
-        let text = render(&json!({"eval": "ev_1", "status": "done", "arms": [{"name": "a", "model": "zen7", "kind": "engine", "served": digest, "run": "r_9", "receipt": "cd".repeat(32)}]}));
+        let text = render(&json!({"id": "ev_1", "status": "done", "arms": [{"name": "a", "model": "zen7", "kind": "engine", "served": digest, "run": "r_9", "receipt": "cd".repeat(32)}]}));
         assert!(text.lines().any(|l| l.trim_end().ends_with("  abababababab")), "{text}");
         assert!(!text.contains(&digest), "only twelve digits: {text}");
         assert!(text.contains("run=r_9 receipt="), "{text}");
-        let odd = render(&json!({"eval": "ev_1", "status": "done", "arms": [{"name": "a", "served": {"kind": "engine", "digest": digest}}]}));
+        let odd = render(&json!({"id": "ev_1", "status": "done", "arms": [{"name": "a", "served": {"kind": "engine", "digest": digest}}]}));
         assert!(!odd.contains("abab"), "an object is not a digest, and none of it is printed: {odd}");
-        let hostile = render(&json!({"eval": "ev_\u{1b}[2J", "status": "done", "arms": [{"name": "a", "served": "\u{1b}[31mred"}]}));
+        let hostile = render(&json!({"id": "ev_\u{1b}[2J", "status": "done", "arms": [{"name": "a", "served": "\u{1b}[31mred"}]}));
         assert!(!hostile.contains('\u{1b}'), "{hostile:?}");
     }
 
@@ -539,16 +571,16 @@ mod tests {
     }
 
     fn ask() -> Ask {
-        Ask { benchmark: "gpqa-diamond".into(), model: "zen7".into(), arms: vec![], n: None, candidate: None, hypothesis: None }
+        Ask { benchmark: "gpqa-diamond".into(), model: "zen7".into(), arms: vec![], n: None, candidate: None, hypothesis: None, study: None }
     }
 
     #[tokio::test]
     async fn run_posts_the_body_with_the_callers_token_and_polls_to_a_terminal_status() {
         let (api, seen) = stub(vec![
-            (202, r#"{"eval":"ev_1","status":"queued"}"#.into()),
-            (200, r#"{"eval":"ev_1","status":"queued"}"#.into()),
-            (200, r#"{"eval":"ev_1","status":"running"}"#.into()),
-            (200, r#"{"eval":"ev_1","status":"done","items":2,"arms":[{"name":"a","answered":2,"correct":1}]}"#.into()),
+            (202, r#"{"id":"ev_1","status":"queued"}"#.into()),
+            (200, r#"{"id":"ev_1","status":"queued"}"#.into()),
+            (200, r#"{"id":"ev_1","status":"running"}"#.into()),
+            (200, r#"{"id":"ev_1","status":"done","items":2,"arms":[{"name":"a","answered":2,"correct":1}]}"#.into()),
         ])
         .await;
         let cloud = Cloud::with(api, "tok-1".into()).unwrap();
@@ -565,13 +597,13 @@ mod tests {
     #[tokio::test]
     async fn partial_and_failed_are_terminal_and_no_wait_stops_after_the_post() {
         for status in ["partial", "failed"] {
-            let (api, seen) = stub(vec![(202, r#"{"eval":"ev_2","status":"queued"}"#.into()), (200, format!(r#"{{"eval":"ev_2","status":"{status}"}}"#))]).await;
+            let (api, seen) = stub(vec![(202, r#"{"id":"ev_2","status":"queued"}"#.into()), (200, format!(r#"{{"id":"ev_2","status":"{status}"}}"#))]).await;
             let cloud = Cloud::with(api, "t".into()).unwrap();
             let run = run_ask(&cloud, &ask(), true, Duration::from_millis(5), true).await.unwrap();
             assert_eq!(run["status"], status);
             assert_eq!(seen.lock().unwrap().len(), 2);
         }
-        let (api, seen) = stub(vec![(202, r#"{"eval":"ev_3","status":"queued"}"#.into())]).await;
+        let (api, seen) = stub(vec![(202, r#"{"id":"ev_3","status":"queued"}"#.into())]).await;
         let cloud = Cloud::with(api, "t".into()).unwrap();
         let run = run_ask(&cloud, &ask(), false, Duration::from_millis(5), true).await.unwrap();
         assert_eq!(run["status"], "queued");
@@ -581,7 +613,7 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_prints_the_servers_reason_and_nothing_else_and_ends_the_wait() {
         // 404 for another org's run, mid-wait.
-        let (api, seen) = stub(vec![(202, r#"{"eval":"ev_4","status":"queued"}"#.into()), (404, r#"{"reason":"no such run"}"#.into())]).await;
+        let (api, seen) = stub(vec![(202, r#"{"id":"ev_4","status":"queued"}"#.into()), (404, r#"{"reason":"no such run"}"#.into())]).await;
         let cloud = Cloud::with(api, "t".into()).unwrap();
         let err = run_ask(&cloud, &ask(), true, Duration::from_millis(5), true).await.unwrap_err().to_string();
         assert_eq!(err, "no such run");
@@ -602,16 +634,16 @@ mod tests {
         }
 
         // 501 on a poll is a refusal too, not a flaky server.
-        let (api, seen) = stub(vec![(202, r#"{"eval":"ev_6","status":"queued"}"#.into()), (501, r#"{"reason":"no registry"}"#.into())]).await;
+        let (api, seen) = stub(vec![(202, r#"{"id":"ev_6","status":"queued"}"#.into()), (501, r#"{"reason":"no registry"}"#.into())]).await;
         let cloud = Cloud::with(api, "t".into()).unwrap();
         assert_eq!(run_ask(&cloud, &ask(), true, Duration::from_millis(5), true).await.unwrap_err().to_string(), "no registry");
         assert_eq!(seen.lock().unwrap().len(), 2);
 
         // A reply that is no run id is not followed.
-        let (api, _) = stub(vec![(202, r#"{"id":"ev_7","status":"queued"}"#.into())]).await;
+        let (api, _) = stub(vec![(202, r#"{"eval":"ev_7","status":"queued"}"#.into())]).await;
         let cloud = Cloud::with(api, "t".into()).unwrap();
         assert!(run_ask(&cloud, &ask(), true, Duration::from_millis(5), true).await.is_err());
-        let (api, _) = stub(vec![(202, r#"{"eval":"../x","status":"queued"}"#.into())]).await;
+        let (api, _) = stub(vec![(202, r#"{"id":"../x","status":"queued"}"#.into())]).await;
         let cloud = Cloud::with(api, "t".into()).unwrap();
         assert!(run_ask(&cloud, &ask(), true, Duration::from_millis(5), true).await.is_err());
     }
@@ -619,10 +651,10 @@ mod tests {
     #[tokio::test]
     async fn a_flaky_server_is_retried_and_done_is_the_end_of_a_wait() {
         let (api, seen) = stub(vec![
-            (202, r#"{"eval":"ev_5","status":"queued"}"#.into()),
+            (202, r#"{"id":"ev_5","status":"queued"}"#.into()),
             (503, r#"{"reason":"busy"}"#.into()),
             (429, r#"{"reason":"slow"}"#.into()),
-            (200, r#"{"eval":"ev_5","status":"done"}"#.into()),
+            (200, r#"{"id":"ev_5","status":"done"}"#.into()),
         ])
         .await;
         let cloud = Cloud::with(api, "t".into()).unwrap();

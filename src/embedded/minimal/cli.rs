@@ -58,7 +58,7 @@ const HELP: &str = "\
 hanzo eval — scored runs made by the cloud, plus Hanzo Gen results and profiles
 
 USAGE:
-  hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--wait | --no-wait] [--api <url>] [--json]
+  hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--wait | --no-wait] [--api <url>] [--json]
   hanzo eval show <run id> [--api <url>] [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
@@ -656,7 +656,7 @@ mod tests {
         for needle in ["hanzo eval run <benchmark> --model <model>", "hanzo eval show <run id>", "takes no\nscore, item, answer or time"] {
             assert!(HELP.contains(needle), "the eval help leaves out {needle}");
         }
-        for flag in ["--engine-url", "--checkpoint-sha256", "--study", "--share", "--mock", "--score", "--items"] {
+        for flag in ["--engine-url", "--checkpoint-sha256", "--share", "--mock", "--score", "--items"] {
             assert!(!HELP.contains(flag), "the eval help still names {flag}");
         }
     }
