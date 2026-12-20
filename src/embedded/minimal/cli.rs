@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 
 use crate::backend::{effective_sandbox_mode, resolve, Approval, BackendKind, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
+use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::settings::Settings;
 
@@ -63,7 +64,7 @@ const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
@@ -177,6 +178,23 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
         match a {
             "--json" => as_json = true,
             "--mock" => cfg.mock = true,
+            "--no-sandbox" | "--unconfined" => cfg.no_sandbox = true,
+            "--evolved" => {
+                cfg.instructions =
+                    Some(crate::rsi::engine::EVOLVED_EXECUTION_INSTRUCTIONS.to_string())
+            }
+            "--instructions" => cfg.instructions = Some(next(&mut i, "--instructions")?),
+            "--effort" => {
+                let raw = next(&mut i, "--effort")?;
+                cfg.effort = Some(ReasoningEffort::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!("invalid --effort `{raw}` (expected auto|off|minimal|low|medium|high|xhigh|max)")
+                })?);
+            }
+            "--concurrency" | "-j" => {
+                cfg.concurrency = next(&mut i, a)?
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("{a} must be an integer (1..=32)"))?;
+            }
             "--share" | "--cloud" => cfg.share = true,
             "--share-private" => cfg.share_private = true,
             "--cohort-pubkey" => cfg.cohort_pubkey = Some(next(&mut i, "--cohort-pubkey")?),
@@ -247,6 +265,16 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     cfg.source = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--cohort-pubkey=") {
                     cfg.cohort_pubkey = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--effort=") {
+                    cfg.effort = Some(ReasoningEffort::parse(v).ok_or_else(|| {
+                        anyhow::anyhow!("invalid --effort `{v}` (expected auto|off|minimal|low|medium|high|xhigh|max)")
+                    })?);
+                } else if let Some(v) = other.strip_prefix("--instructions=") {
+                    cfg.instructions = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--concurrency=") {
+                    cfg.concurrency = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--concurrency must be an integer (1..=32)"))?;
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     cfg.out = Some(PathBuf::from(v));
                 } else {

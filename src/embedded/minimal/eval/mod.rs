@@ -24,6 +24,7 @@ use crate::backend::{Approval, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::learning::engine_identity::VerifiedEngine;
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
+use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 
 use super::confined::Sandbox;
@@ -32,6 +33,7 @@ use super::budget::{self, RunBudget, RunCaps};
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
 mod cloud;
+mod exec;
 pub mod fhe;
 mod mock;
 pub(crate) mod provenance;
@@ -181,6 +183,16 @@ pub struct EvalRunConfig {
     pub checkpoint_sha256: Option<String>,
     /// Spend, token and wall-clock ceilings for the whole run, not one task.
     pub run_caps: RunCaps,
+    /// Run shells, setup scripts, and graders in the host toolchain environment
+    /// (`--no-sandbox`, secrets still stripped). Sets `confined: false`, `trainable: false`,
+    /// and is refused with `--engine-url`.
+    pub no_sandbox: bool,
+    /// Optional reasoning effort forwarded to the model (`auto|off|minimal|low|medium|high|xhigh|max`).
+    pub effort: Option<ReasoningEffort>,
+    /// Optional system instructions override (e.g. `--evolved`).
+    pub instructions: Option<String>,
+    /// Maximum concurrent tasks (`1..=32`, default `1`; must be `1` with `--engine-url`).
+    pub concurrency: usize,
 }
 
 impl Default for EvalRunConfig {
@@ -203,6 +215,10 @@ impl Default for EvalRunConfig {
             engine_url: None,
             checkpoint_sha256: None,
             run_caps: RunCaps::default(),
+            no_sandbox: false,
+            effort: None,
+            instructions: None,
+            concurrency: 1,
         }
     }
 }
@@ -400,16 +416,6 @@ pub const DEFAULT_MINIMAL_EVAL_INSTRUCTIONS: &str =
     "Complete the task inside the workspace using the shell tool, verify your result, and reply concisely when done.";
 
 /// Execute a single task under the **Minimal** native single-shell runtime.
-pub(crate) async fn run_task_minimal(
-    task: &EvalTaskSpec,
-    routing: &Route,
-    model: &str,
-    max_steps_override: Option<u32>,
-    stamp: &Stamp,
-) -> Result<EvalTaskResult> {
-    run_task_minimal_with_instructions(task, routing, model, max_steps_override, stamp, None).await
-}
-
 pub(crate) async fn run_task_minimal_with_instructions(
     task: &EvalTaskSpec,
     routing: &Route,
@@ -418,16 +424,42 @@ pub(crate) async fn run_task_minimal_with_instructions(
     stamp: &Stamp,
     instructions_override: Option<&str>,
 ) -> Result<EvalTaskResult> {
+    run_task_minimal_with_options(
+        task,
+        routing,
+        model,
+        max_steps_override,
+        stamp,
+        instructions_override,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn run_task_minimal_with_options(
+    task: &EvalTaskSpec,
+    routing: &Route,
+    model: &str,
+    max_steps_override: Option<u32>,
+    stamp: &Stamp,
+    instructions_override: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Result<EvalTaskResult> {
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
     let ws = prepare_workspace(task, stamp.sandbox).await?;
     let max_steps = max_steps_override.or(task.max_steps);
+    let sandbox_mode = if stamp.sandbox == Sandbox::Host {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
     let policy = MinimalPolicy {
         max_steps,
-        default_command_timeout_secs: task.timeout_secs.min(60),
-        max_command_timeout_secs: task.timeout_secs.max(60),
+        default_command_timeout_secs: task.timeout_secs.min(120),
+        max_command_timeout_secs: task.timeout_secs.max(300),
         approval: Approval::Auto,
-        sandbox_mode: "workspace-write".to_string(),
+        sandbox_mode: sandbox_mode.to_string(),
         pinned_model: stamp.pinned_model.clone(),
         ..Default::default()
     };
@@ -440,7 +472,7 @@ pub(crate) async fn run_task_minimal_with_instructions(
         instructions: Some(instructions_override.unwrap_or(DEFAULT_MINIMAL_EVAL_INSTRUCTIONS)),
         routing,
         model,
-        effort: None,
+        effort,
         requested_profile: HarnessProfile::Minimal,
         resume_session_id: None,
         policy,
@@ -642,12 +674,21 @@ async fn settle(
 /// Run a full Hanzo Gen evaluation suite (live model or deterministic mock) and
 /// optionally share the sanitized receipt to Hanzo Cloud.
 pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
-    run_eval_in(cfg, Sandbox::detect()).await
+    let sandbox = if cfg.no_sandbox { Sandbox::Host } else { Sandbox::detect() };
+    run_eval_in(cfg, sandbox).await
 }
 
 /// [`run_eval`] with the graders run in `sandbox`. A run against an engine refuses anything but the
 /// kernel sandbox, and the receipt says whether it had it.
 pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<EvalReceipt> {
+    let sandbox = if cfg.no_sandbox { Sandbox::Host } else { sandbox };
+    let concurrency = cfg.concurrency.max(1);
+    if concurrency > 32 {
+        bail!("--concurrency must be between 1 and 32, got {concurrency}");
+    }
+    if concurrency > 1 && cfg.engine_url.is_some() {
+        bail!("--concurrency > 1 cannot be combined with --engine-url (single-engine runs execute sequentially to avoid self-contention)");
+    }
     if cfg.share && cfg.share_private {
         bail!("cannot combine --share and --share-private (choose either plaintext --share or blind FHE --share-private)");
     }
@@ -727,6 +768,25 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     };
     let mut run_budget = RunBudget::new(cfg.run_caps);
     let refresh_auth = !cfg.mock && engine.is_none() && cfg.token.is_none();
+    let effective_sandbox_mode = if stamp.sandbox == Sandbox::Host {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
+    let exec_ctx = exec::ProfileExecCtx {
+        cfg: &cfg,
+        engine: engine.as_ref(),
+        api_url: &api_url,
+        token: &token,
+        org: org.as_deref(),
+        model_id: &model_id,
+        routing: &routing,
+        stamp: &stamp,
+        refresh_auth,
+        concurrency,
+        effort: cfg.effort,
+        instructions: cfg.instructions.as_deref(),
+    };
     let mut profiles = Vec::new();
 
     if matches!(
@@ -734,36 +794,12 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         EvalProfileMode::Minimal | EvalProfileMode::Both
     ) {
         let started = Instant::now();
-        let mut results = Vec::with_capacity(tasks.len());
-        for task in &tasks {
-            let task_routing = if refresh_auth {
-                if let Ok((fresh_api, fresh_tok, fresh_org)) =
-                    resolve_cloud_auth(cfg.api.as_deref(), None, cfg.org.as_deref()).await
-                {
-                    Route::Via(Routing::Gateway {
-                        api: fresh_api,
-                        token: fresh_tok,
-                        org: fresh_org,
-                        model: model_id.clone(),
-                        small_fast_model: model_id.clone(),
-                        context_window: 200_000,
-                    })
-                } else {
-                    routing.clone()
-                }
-            } else {
-                routing.clone()
-            };
-            run_budget.check()?;
-            let result = run_task_minimal(task, &task_routing, &model_id, cfg.max_steps, &stamp).await?;
-            settle(engine.as_ref(), cfg.token.as_ref(), &mut run_budget, &result).await?;
-            results.push(sealed::conceal(task, result));
-        }
+        let results = exec::run_minimal_profile(&tasks, &exec_ctx, &mut run_budget).await?;
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Minimal,
             &minimal_schema,
             "hanzo-native-minimal",
-            "workspace-write",
+            effective_sandbox_mode,
             None,
         );
         profiles.push(aggregate_profile(
@@ -780,34 +816,12 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         EvalProfileMode::Structured | EvalProfileMode::Both
     ) {
         let started = Instant::now();
-        let mut results = Vec::with_capacity(tasks.len());
-        for task in &tasks {
-            let (task_api, task_tok, task_org) = if refresh_auth {
-                resolve_cloud_auth(cfg.api.as_deref(), None, cfg.org.as_deref())
-                    .await
-                    .unwrap_or_else(|_| (api_url.clone(), token.clone(), org.clone()))
-            } else {
-                (api_url.clone(), token.clone(), org.clone())
-            };
-            run_budget.check()?;
-            let result = structured::run_task_structured(
-                task,
-                &task_api,
-                &task_tok,
-                task_org.as_deref(),
-                &model_id,
-                cfg.max_steps,
-                &stamp,
-            )
-            .await?;
-            settle(engine.as_ref(), cfg.token.as_ref(), &mut run_budget, &result).await?;
-            results.push(sealed::conceal(task, result));
-        }
+        let results = exec::run_structured_profile(&tasks, &exec_ctx, &mut run_budget).await?;
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Structured,
             &structured_schema,
             "hanzo-native-structured",
-            "workspace-write",
+            effective_sandbox_mode,
             None,
         );
         profiles.push(aggregate_profile(

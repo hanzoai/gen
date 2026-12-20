@@ -36,10 +36,16 @@ pub(super) async fn run_task_structured(
     let ws = prepare_workspace(task, stamp.sandbox).await?;
     let store = SessionStore::open(&root, &format!("struct_{}", task.id))?;
     let max_steps = max_steps_override.or(task.max_steps);
+    let sandbox_mode = if stamp.sandbox == super::super::confined::Sandbox::Host {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
     let policy = MinimalPolicy {
         max_steps,
-        default_command_timeout_secs: task.timeout_secs.min(60),
-        max_command_timeout_secs: task.timeout_secs.max(60),
+        default_command_timeout_secs: task.timeout_secs.min(120),
+        max_command_timeout_secs: task.timeout_secs.max(300),
+        sandbox_mode: sandbox_mode.to_string(),
         ..Default::default()
     };
 
