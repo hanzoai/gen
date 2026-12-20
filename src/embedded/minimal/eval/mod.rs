@@ -518,18 +518,6 @@ pub(crate) async fn run_task_minimal_with_instructions(
 
 /// Run one task against an engine whose checkpoint was verified, and return the stamped result.
 /// The stamp is `trainable: false`: a sample is never promoted to training by the runner that made it.
-pub(crate) async fn run_task_on_engine(
-    task: &EvalTaskSpec,
-    engine: &crate::learning::engine_identity::VerifiedEngine,
-    token: &str,
-    max_steps: Option<u32>,
-    thresholds: HostContentionThresholds,
-    sandbox: Sandbox,
-) -> Result<EvalTaskResult> {
-    run_task_on_engine_with_instructions(task, engine, token, max_steps, thresholds, sandbox, None)
-        .await
-}
-
 pub(crate) async fn run_task_on_engine_with_instructions(
     task: &EvalTaskSpec,
     engine: &crate::learning::engine_identity::VerifiedEngine,

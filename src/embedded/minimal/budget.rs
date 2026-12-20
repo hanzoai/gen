@@ -219,7 +219,7 @@ impl RepeatGuard {
     /// The note for the model once the same command has failed [`REPEAT_NUDGE_EVERY`] times in a
     /// row, and again at every multiple of it. The run goes on.
     pub fn nudge(&self) -> Option<String> {
-        (self.count > 0 && self.count % REPEAT_NUDGE_EVERY == 0)
+        (self.count > 0 && self.count.is_multiple_of(REPEAT_NUDGE_EVERY))
             .then(|| format!("the same command has now failed {} times in a row; try a different approach", self.count))
     }
 }
