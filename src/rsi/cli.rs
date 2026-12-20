@@ -52,7 +52,7 @@ pub enum RsiSubcommand {
         /// Optional comma-separated subset of tracks (defaults to all 6)
         #[arg(long)]
         tracks: Option<String>,
-        /// Comma-separated ablation arms (defaults to the arms this build can run: frozen_baseline)
+        /// Comma-separated ablation arms (defaults to the arms this build can run: frozen_baseline, harness_evolution)
         #[arg(long)]
         arms: Option<String>,
         /// Tasks JSON file (`Vec<RsiTask>`: item_id, track, family, prompt, verifier_cmd, split)

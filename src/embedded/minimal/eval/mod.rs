@@ -380,6 +380,10 @@ fn new_run_id() -> String {
     format!("hg-{}-{hex}", Utc::now().format("%Y%m%d%H%M%S"))
 }
 
+/// Default instructions passed to the minimal native single-shell runtime.
+pub const DEFAULT_MINIMAL_EVAL_INSTRUCTIONS: &str =
+    "Complete the task inside the workspace using the shell tool, verify your result, and reply concisely when done.";
+
 /// Execute a single task under the **Minimal** native single-shell runtime.
 pub(crate) async fn run_task_minimal(
     task: &EvalTaskSpec,
@@ -387,6 +391,17 @@ pub(crate) async fn run_task_minimal(
     model: &str,
     max_steps_override: Option<u32>,
     stamp: &Stamp,
+) -> Result<EvalTaskResult> {
+    run_task_minimal_with_instructions(task, routing, model, max_steps_override, stamp, None).await
+}
+
+pub(crate) async fn run_task_minimal_with_instructions(
+    task: &EvalTaskSpec,
+    routing: &Route,
+    model: &str,
+    max_steps_override: Option<u32>,
+    stamp: &Stamp,
+    instructions_override: Option<&str>,
 ) -> Result<EvalTaskResult> {
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
@@ -406,9 +421,7 @@ pub(crate) async fn run_task_minimal(
         root: &Root::at(root_dir.path()),
         cwd: ws.path(),
         prompt: &task.prompt,
-        instructions: Some(
-            "Complete the task inside the workspace using the shell tool, verify your result, and reply concisely when done.",
-        ),
+        instructions: Some(instructions_override.unwrap_or(DEFAULT_MINIMAL_EVAL_INSTRUCTIONS)),
         routing,
         model,
         effort: None,
@@ -495,6 +508,19 @@ pub(crate) async fn run_task_on_engine(
     thresholds: HostContentionThresholds,
     sandbox: Sandbox,
 ) -> Result<EvalTaskResult> {
+    run_task_on_engine_with_instructions(task, engine, token, max_steps, thresholds, sandbox, None)
+        .await
+}
+
+pub(crate) async fn run_task_on_engine_with_instructions(
+    task: &EvalTaskSpec,
+    engine: &crate::learning::engine_identity::VerifiedEngine,
+    token: &str,
+    max_steps: Option<u32>,
+    thresholds: HostContentionThresholds,
+    sandbox: Sandbox,
+    instructions_override: Option<&str>,
+) -> Result<EvalTaskResult> {
     let route = Route::Via(Routing::Gateway {
         api: engine.url.clone(),
         token: token.to_string(),
@@ -511,7 +537,15 @@ pub(crate) async fn run_task_on_engine(
         thresholds,
         sandbox,
     };
-    run_task_minimal(task, &route, &engine.model_id, max_steps, &stamp).await
+    run_task_minimal_with_instructions(
+        task,
+        &route,
+        &engine.model_id,
+        max_steps,
+        &stamp,
+        instructions_override,
+    )
+    .await
 }
 
 #[cfg(all(test, unix))]

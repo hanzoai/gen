@@ -10,7 +10,9 @@ use serde_json::json;
 use crate::embedded::minimal::confined::Sandbox;
 use crate::embedded::minimal::eval::suites::check_task;
 use crate::embedded::minimal::eval::sealed::conceal;
-use crate::embedded::minimal::eval::{run_task_on_engine, EvalTaskResult, EvalTaskSpec, TaskOutcome};
+use crate::embedded::minimal::eval::{
+    run_task_on_engine_with_instructions, EvalTaskResult, EvalTaskSpec, TaskOutcome,
+};
 use crate::learning::engine_identity::{verify, VerifiedEngine};
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::wsp::math::sha256_hex_bytes;
@@ -18,10 +20,23 @@ use crate::wsp::math::sha256_hex_bytes;
 use super::runner::{RsiRunConfig, RsiTask, RsiTaskExecutor};
 use super::spec::{AblationArm, ItemOutcome};
 
-/// The arms this build can run. The others change what the model is given
-/// (retrieved context, a memory, an edited checkpoint, an evolved harness) and need
-/// a pipeline this build does not have; they are refused before any call is made.
-pub const LIVE_ARMS: [AblationArm; 1] = [AblationArm::FrozenBaseline];
+/// The arms this build can run natively on a verified engine checkpoint.
+/// Arms requiring external retrieval or weight-mutation pipelines (`rag`,
+/// `persistent_memory`, `neural_edit`, `unrestricted_combined`) are refused
+/// before any call is made until their native pipelines land.
+pub const LIVE_ARMS: [AblationArm; 2] = [
+    AblationArm::FrozenBaseline,
+    AblationArm::HarnessEvolution,
+];
+
+/// Pareto-pruned, zero-wrapper evolutionary verification instructions for the
+/// native `harness_evolution` arm (no extra tools, no wrapper tags).
+pub const EVOLVED_EXECUTION_INSTRUCTIONS: &str = "\
+Complete the task inside the workspace using the shell tool with strict engineering verification:\n\
+1. Inspect every input file, schema, and constraint completely before editing.\n\
+2. Check boundary cases, exact formats, numeric/count invariants, and complexity bounds.\n\
+3. After producing your solution, run an independent verification command checking every requirement from scratch; do not stop until verification exits 0.\n\
+4. Reply concisely with zero wrapper tags or unnecessary prose.";
 
 pub struct EngineExecutor {
     engine: VerifiedEngine,
@@ -119,15 +134,21 @@ impl RsiTaskExecutor for EngineExecutor {
         }))
         .context("building the task for the turn loop")?;
         check_task(&spec, "rsi tasks")?;
+        let arm_instructions = match arm {
+            AblationArm::FrozenBaseline => None,
+            AblationArm::HarnessEvolution => Some(EVOLVED_EXECUTION_INSTRUCTIONS),
+            _ => bail!("arm `{arm}` has no live executor in this build"),
+        };
         let result = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                let result = run_task_on_engine(
+                let result = run_task_on_engine_with_instructions(
                     &spec,
                     &self.engine,
                     &self.token,
                     None,
                     self.thresholds.clone(),
                     self.sandbox,
+                    arm_instructions,
                 )
                 .await?;
                 // After every task: still the engine the run was pinned to?

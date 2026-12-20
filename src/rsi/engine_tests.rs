@@ -425,3 +425,25 @@ async fn a_turn_on_a_route_that_reports_no_cost_stops_at_its_token_cap() {
     let free = one_turn(&url, MinimalPolicy::default()).await;
     assert!(free.ok, "the default cap does not stop an ordinary turn: {:?}", free.error);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_frozen_and_harness_evolution_arms_run_natively_with_seal() {
+    let (url, calls) = engine(SHA).await;
+    let exec = EngineExecutor::connect(&url, SHA, Some("zen7-35b"), None)
+        .await
+        .unwrap()
+        .with_thresholds(HostContentionThresholds::functional_mock());
+    let mut cfg = RsiRunConfig::full_matrix("rsi-live-pair", exec.engine().model_id.clone(), SHA, "b2".repeat(32));
+    cfg.tracks = vec![RsiTrack::RsiCode];
+    cfg.arms = vec![AblationArm::FrozenBaseline, AblationArm::HarnessEvolution];
+    let tasks = vec![
+        task("sel-0", "fam-a", Split::Select, "true"),
+        task("rep-0", "fam-b", Split::Report, "true"),
+    ];
+    let report = run_recursive_si(&cfg, &tasks, &exec).unwrap();
+    assert_eq!(report.outcomes.len(), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(report.verify_seal().is_ok());
+    assert!(report.outcomes.iter().any(|o| o.arm == AblationArm::FrozenBaseline));
+    assert!(report.outcomes.iter().any(|o| o.arm == AblationArm::HarnessEvolution));
+}
