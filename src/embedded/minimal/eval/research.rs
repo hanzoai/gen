@@ -155,6 +155,7 @@ mod tests {
                 infra_errors: 0,
                 contended: 0,
                 total_tool_calls: 45,
+                total_steps: 0,
                 total_input_tokens: 100_000,
                 total_output_tokens: 12_000,
                 total_cached_tokens: 80_000,

@@ -322,8 +322,8 @@ pub fn fixture() -> Value {
 }
 
 /// Run the verifier as `hanzo eval verify --json` does and return its report.
-pub fn run(w: &World, ledger: Option<&Snapshot>, chain: Option<&ChainSnapshot>) -> Value {
-    let inputs = Inputs { ledger: ledger.map(|l| l as &dyn crate::receipt::Ledger), chain: chain.map(|c| c as &dyn crate::receipt::Chain) };
+pub fn run(w: &World, ledger: Option<&Snapshot>, chain: Option<&ChainSnapshot>, regrade: Option<&RegradeSnapshot>) -> Value {
+    let inputs = Inputs { ledger: ledger.map(|l| l as &dyn crate::receipt::Ledger), chain: chain.map(|c| c as &dyn crate::receipt::Chain), regrade: regrade.map(|g| g as &dyn crate::receipt::Regrader) };
     let (checks, v) = verify(&w.receipt, &inputs);
     report(&checks, &v)
 }
