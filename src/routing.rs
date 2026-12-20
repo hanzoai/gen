@@ -49,7 +49,7 @@ pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
 /// then `~/.hanzo/settings.json` `autoApprove`, then the built-in default (ON).
 /// PURE + testable; the impure settings read lives in [`run`].
 ///
-/// `--no-sandbox` (escalate) and `--ask`/`--safe` (opt out) are mutually exclusive
+/// `--no-sandbox` (escalate) and `--ask` (opt out) are mutually exclusive
 /// at the clap layer, so at most one is set. The persisted `autoApprove` can turn
 /// the default OFF but can NEVER reach `Bypass`: dropping the sandbox is always a
 /// deliberate per-invocation `--no-sandbox`, never a stored default (fail-secure).
@@ -321,7 +321,7 @@ mod tests {
 
     /// The auto-approve precedence: an explicit CLI flag wins, then the persisted
     /// `autoApprove`, then the built-in default (ON → `Auto`). The escalation
-    /// (`--no-sandbox` → `Bypass`) and the opt-out (`--ask`/`--safe` → `Ask`) both
+    /// (`--no-sandbox` → `Bypass`) and the opt-out (`--ask` → `Ask`) both
     /// beat the persisted setting; the setting can turn the default OFF but can
     /// NEVER reach `Bypass` — dropping the sandbox is always a per-invocation act.
     #[test]
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(resolve_approval(false, false, None), Approval::Auto);
         assert_eq!(resolve_approval(false, false, Some(true)), Approval::Auto);
         assert_eq!(resolve_approval(false, false, Some(false)), Approval::Ask);
-        // `--ask`/`--safe` opt out, winning over a persisted `true`.
+        // `--ask` opts out, winning over a persisted `true`.
         assert_eq!(resolve_approval(true, false, Some(true)), Approval::Ask);
         assert_eq!(resolve_approval(true, false, None), Approval::Ask);
         // `--no-sandbox` escalates, winning over any setting — including `false`

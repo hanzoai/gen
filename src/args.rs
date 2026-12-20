@@ -34,8 +34,8 @@ pub struct Args {
     #[arg(long, group = "backend_name")]
     pub agy: bool,
 
-    /// Use Cursor's agent (same as `--backend cursor`). `--agent` is the same flag.
-    #[arg(long, visible_alias = "agent", group = "backend_name")]
+    /// Use Cursor's agent (same as `--backend cursor`).
+    #[arg(long, group = "backend_name")]
     pub cursor: bool,
 
     /// Force streaming this session to Hanzo cloud (mission-control) on. Already
@@ -75,14 +75,14 @@ pub struct Args {
     #[arg(long)]
     pub project_mcp: bool,
 
-    /// Ask before each action instead of auto-approving it (`--safe` is an alias).
+    /// Ask before each action instead of auto-approving it.
     /// Mutually exclusive with `--no-sandbox`.
-    #[arg(long, visible_alias = "safe", conflicts_with = "no_sandbox")]
+    #[arg(long, conflicts_with = "no_sandbox")]
     pub ask: bool,
 
     /// Escalate PAST auto-approve to run unconfined on bare metal (runc / native host)
     /// with direct GPU pass-through, dropping the sandbox.
-    #[arg(long, visible_alias = "runc", visible_alias = "bare")]
+    #[arg(long)]
     pub no_sandbox: bool,
 
     /// Container / sandbox isolation runtime: `runc` (bare-metal native GPU), `microvm`, `container`, or `host`
@@ -118,13 +118,12 @@ pub struct Args {
     pub learn: bool,
 
     /// Disable automatic project-local learning even when a local private AI is running.
-    #[arg(long, visible_alias = "skip-project-memory", conflicts_with = "learn")]
+    #[arg(long, conflicts_with = "learn")]
     pub no_learn: bool,
 
     /// Reasoning effort level: auto | off (none) | minimal | low | medium | high | xhigh | max
     #[arg(
         long,
-        visible_alias = "reasoning-effort",
         value_name = "LEVEL",
         value_parser = crate::reasoning::parse_cli_effort
     )]
@@ -259,7 +258,7 @@ impl Args {
 pub fn expand(cmd: &clap::Command, mut argv: Vec<String>) -> Vec<String> {
     let known = |name: &str| {
         cmd.get_arguments()
-            .any(|a| a.get_long() == Some(name) || a.get_all_aliases().is_some_and(|al| al.contains(&name)))
+            .any(|a| a.get_long() == Some(name))
     };
     let mut i = 1;
     while i < argv.len() {
@@ -331,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_flag_accepts_full_expanded_ladder_and_alias() {
+    fn effort_flag_accepts_full_expanded_ladder() {
         use crate::reasoning::ReasoningEffort;
         for (raw, want) in [
             ("auto", ReasoningEffort::Auto),
@@ -350,11 +349,7 @@ mod tests {
                 .unwrap();
             assert_eq!(o.effort, Some(want), "--effort {raw}");
         }
-        let alias = parse(&["gen", "--reasoning-effort", "xhigh"])
-            .unwrap()
-            .into_options(crate::root::scratch())
-            .unwrap();
-        assert_eq!(alias.effort, Some(ReasoningEffort::XHigh));
+        assert!(parse(&["gen", "--reasoning-effort", "xhigh"]).is_err(), "`--effort` has no second spelling");
         assert!(parse(&["gen", "--effort", "extreme"]).is_err());
     }
 
@@ -389,10 +384,10 @@ mod tests {
             .unwrap();
         assert!(!default_opts.learn);
         assert!(!default_opts.skip_project_memory);
-        for flag in ["--skip-project-memory", "--no-learn"] {
-            let opts = parse(&["gen", flag]).unwrap().into_options(crate::root::scratch()).unwrap();
+        {
+            let opts = parse(&["gen", "--no-learn"]).unwrap().into_options(crate::root::scratch()).unwrap();
             assert!(opts.skip_project_memory);
-            assert!(parse(&["gen", flag, "--learn"]).is_err());
+            assert!(parse(&["gen", "--no-learn", "--learn"]).is_err());
         }
 
         let learning_opts = parse(&["gen", "--model", "zen7", "--learn"])

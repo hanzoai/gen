@@ -381,7 +381,7 @@ async fn headless_project_recall_defaults_local_and_respects_skip() {
     assert!(invoke(&server.base_url, "").status.success());
     let pl = ProjectLearning::init(ws.path(), true).unwrap();
     pl.ingest_repo(IngestOptions { compile: false, ..Default::default() }).await.unwrap();
-    for flag in ["", "--skip-project-memory", "--project-memory"] {
+    for flag in ["", "--no-learn", "--project-memory"] {
         let out = invoke(&server.base_url, flag);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     }

@@ -141,13 +141,13 @@ USAGE:
 OPTIONS:
       --json                         Emit canonical ThreadEvent JSONL on stdout
       --output-schema <FILE>         Enforce JSON Schema on the final response
-      --skip-project-memory          Skip automatic recall for this local turn
+      --no-learn                     Skip automatic recall for this local turn
       --project-memory               Require indexed facts on a fresh local Engine turn
       --no-tools                     Omit all tools for pure text/JSON calls
   -m, --model <MODEL>                Model id (e.g. enso-auto, zen7, zen7-coder)
   -C, --cwd <DIR>                    Working directory for this run
   -s, --sandbox <MODE>               Sandbox mode: read-only | workspace-write | danger-full-access
-      --ask, --safe                  Require approval before executing shell commands
+      --ask                          Require approval before executing shell commands
       --no-sandbox                   Drop workspace sandbox (full host access)
       --skip-git-repo-check          Skip git repository trust check
       --effort <LEVEL>               Reasoning effort: auto | off | minimal | low | medium | high | xhigh | max
@@ -198,15 +198,15 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                 return Ok(None);
             }
             "--json" => out.json = true,
-            "--project-memory" | "--skip-project-memory" | "--no-learn" => {
+            "--project-memory" | "--no-learn" => {
                 let required = a == "--project-memory";
                 if out.project_memory.replace(required).is_some_and(|old| old != required) {
                     bail!("conflicting project memory flags");
                 }
             }
             "--no-tools" => out.no_tools = true,
-            "--ask" | "--safe" => out.ask = true,
-            "--no-sandbox" | "--runc" | "--bare" | "--dangerously-bypass-approvals-and-sandbox" => {
+            "--ask" => out.ask = true,
+            "--no-sandbox" | "--dangerously-bypass-approvals-and-sandbox" => {
                 out.no_sandbox = true;
             }
             "--skip-git-repo-check" => out.skip_git_repo_check = true,
@@ -214,7 +214,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
             "-m" | "--model" => out.model = Some(next_val(&mut i, a)?),
             "-C" | "--cwd" | "--cd" => out.cwd = Some(PathBuf::from(next_val(&mut i, a)?)),
             "-s" | "--sandbox" => out.sandbox = Some(next_val(&mut i, a)?),
-            "--effort" | "--reasoning-effort" => {
+            "--effort" => {
                 let raw = next_val(&mut i, a)?;
                 out.effort = Some(
                     ReasoningEffort::parse(&raw)
@@ -247,7 +247,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                     out.cwd = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--sandbox=").or_else(|| other.strip_prefix("-s=")) {
                     out.sandbox = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--effort=").or_else(|| other.strip_prefix("--reasoning-effort=")) {
+                } else if let Some(v) = other.strip_prefix("--effort=") {
                     out.effort = Some(
                         ReasoningEffort::parse(v)
                             .ok_or_else(|| anyhow!("invalid reasoning effort '{v}'"))?,

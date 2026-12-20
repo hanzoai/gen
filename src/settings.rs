@@ -29,7 +29,7 @@ pub struct Settings {
     pub small_fast_model: Option<String>,
     /// Auto-approve the coding agent's actions without a per-action prompt. Unset
     /// ⇒ ON (the built-in default — the confirmed always-on default). `--ask` /
-    /// `--safe` force it OFF regardless; `--no-sandbox` escalates past it. This is a
+    /// `--ask` force it OFF regardless; `--no-sandbox` escalates past it. This is a
     /// PERSISTED default only: dropping the sandbox entirely is never persisted, it
     /// is always a per-invocation `--no-sandbox` (fail-secure — see [`super::Approval`]).
     #[serde(skip_serializing_if = "Option::is_none")]

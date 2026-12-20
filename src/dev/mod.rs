@@ -14,7 +14,7 @@
 //! Auto-approve is ON by default (the confirmed default): `-c approval_policy="never"
 //! -c sandbox_mode="workspace-write"` — it stops asking but KEEPS the workspace
 //! sandbox. Each of the two is added only when the user's own `config.toml` does
-//! not set it: their config wins unless they pass a flag. `--ask`/`--safe` (or `autoApprove: false`) hand back the user's own
+//! not set it: their config wins unless they pass a flag. `--ask` (or `autoApprove: false`) hand back the user's own
 //! mode; `--no-sandbox` escalates to the full `--dangerously-bypass-approvals-and-sandbox`
 //! (a deliberate per-invocation act, never a persisted default). `dev` reads no
 //! repo-local MCP config, so it has no trust-gate vector.

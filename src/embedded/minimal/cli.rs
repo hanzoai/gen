@@ -502,8 +502,8 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => as_json = true,
-            "--ask" | "--safe" => ask = true,
-            "--no-sandbox" | "--runc" | "--bare" => no_sandbox = true,
+            "--ask" => ask = true,
+            "--no-sandbox" => no_sandbox = true,
             "--profile" => {
                 let v = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--profile requires a value"))?;
                 profile_flag = Some(HarnessProfile::parse(v)?);
