@@ -756,52 +756,50 @@ fn cli_app_server_responds_over_stdio() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
+    let subcmd = "app-server";
+    let mut child = base_gen_cmd(home.path(), ws.path())
+        .args([subcmd, "-c", "thread_unload_delay_secs=0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     {
-        let subcmd = "app-server";
-        let mut child = base_gen_cmd(home.path(), ws.path())
-            .args([subcmd, "-c", "thread_unload_delay_secs=0"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            writeln!(
-                stdin,
-                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
-            )
-            .unwrap();
-            writeln!(
-                stdin,
-                r#"{{"jsonrpc":"2.0","id":2,"method":"model/list","params":{{}}}}"#
-            )
-            .unwrap();
-            writeln!(
-                stdin,
-                r#"{{"jsonrpc":"2.0","id":3,"method":"shutdown","params":{{}}}}"#
-            )
-            .unwrap();
-        }
-        let out = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "`gen {subcmd}` failed: stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let lines: Vec<Value> = stdout
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert_eq!(lines[0]["id"], 1);
-        assert!(lines[0]["result"]["userAgent"].as_str().unwrap().contains("hanzo-gen/"));
-        assert_eq!(lines[1]["id"], 2);
-        assert!(lines[1]["result"]["data"].as_array().unwrap().len() >= 9);
-        assert_eq!(lines[2]["id"], 3);
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"model/list","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"shutdown","params":{{}}}}"#
+        )
+        .unwrap();
     }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "`gen {subcmd}` failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0]["id"], 1);
+    assert!(lines[0]["result"]["userAgent"].as_str().unwrap().contains("hanzo-gen/"));
+    assert_eq!(lines[1]["id"], 2);
+    assert!(lines[1]["result"]["data"].as_array().unwrap().len() >= 9);
+    assert_eq!(lines[2]["id"], 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

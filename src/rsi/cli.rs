@@ -26,6 +26,20 @@ pub struct RsiCli {
 #[derive(Subcommand, Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum RsiSubcommand {
+    /// Run a baseline and candidate checkpoints across a shared set of dimensions.
+    Orchestrate {
+        /// JSON plan with targets, tasks, engines and equal per-checkpoint limits.
+        #[arg(long)]
+        plan: PathBuf,
+        /// Write a new private JSON archive. Existing files are never replaced.
+        #[arg(long)]
+        out: PathBuf,
+        /// Also write a private SVG of the held-out scores and targets.
+        #[arg(long)]
+        radar: Option<PathBuf>,
+        #[arg(long, env = "HANZO_ENGINE_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+    },
     /// Print the canonical 6-track x 6-arm RecursiveSI v1 specification matrix
     Matrix {
         /// Emit machine-readable JSON
@@ -137,6 +151,11 @@ pub async fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
 
 pub async fn run(cli: RsiCli) -> Result<()> {
     match cli.command {
+        RsiSubcommand::Orchestrate { plan, out, radar, token } => {
+            let input = std::fs::read(&plan).with_context(|| format!("reading {}", plan.display()))?;
+            let plan = serde_json::from_slice(&input)?;
+            super::orchestrator::run(plan, token, &out, radar.as_deref()).await
+        }
         RsiSubcommand::Matrix { json: as_json } => {
             let schema = matrix_schema();
             if as_json {

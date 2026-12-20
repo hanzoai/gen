@@ -122,7 +122,7 @@ fn cfg(run: &str) -> RsiRunConfig {
 }
 
 /// A model answer as the analysis requires it: with the call behind it.
-fn answered(task: &RsiTask, arm: AblationArm, passed: bool) -> ItemOutcome {
+pub(super) fn answered(task: &RsiTask, arm: AblationArm, passed: bool) -> ItemOutcome {
     ItemOutcome {
         item_id: task.item_id.clone(),
         track: task.track,
@@ -141,7 +141,7 @@ fn answered(task: &RsiTask, arm: AblationArm, passed: bool) -> ItemOutcome {
     }
 }
 
-fn task(id: &str, family: &str, prompt: &str, track: RsiTrack, split: Split) -> RsiTask {
+pub(super) fn task(id: &str, family: &str, prompt: &str, track: RsiTrack, split: Split) -> RsiTask {
     RsiTask {
         item_id: id.into(),
         track,

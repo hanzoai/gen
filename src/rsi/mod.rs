@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod engine;
+pub mod orchestrator;
 pub mod runner;
 pub mod spec;
 pub mod split;
