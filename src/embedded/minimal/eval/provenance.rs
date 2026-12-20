@@ -101,6 +101,25 @@ impl Stamp {
             cost_usd,
         }
     }
+
+    /// Stamp a task cancelled by an opt-in `--task-timeout-secs` wall-clock cap.
+    /// Recorded as an honest `Fail` (never `trainable`, never inflating `infra_errors`).
+    pub(crate) fn measure_timeout(&self, before: &HostContentionSample) -> Stamped {
+        let contention =
+            evaluate_host_contention(before, &sample_host_contention(), &self.thresholds);
+        Stamped {
+            outcome: TaskOutcome::Fail,
+            request_ids: Vec::new(),
+            checkpoint_sha256: self.checkpoint_sha256.clone(),
+            engine_build: self.engine_build.clone(),
+            trainable: false,
+            host_contention: HostContention {
+                invalidated: contention.invalidated,
+                detail: contention.detail,
+            },
+            cost_usd: None,
+        }
+    }
 }
 
 /// The run-level engine record on a receipt.
