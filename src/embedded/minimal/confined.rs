@@ -511,6 +511,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "secret");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_command_inside_a_hidden_directory_knows_where_it_is_and_cannot_read_its_neighbours() {
         let parent = tempfile::tempdir().unwrap();

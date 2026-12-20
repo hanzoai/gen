@@ -294,6 +294,7 @@ pub(super) async fn run_task_structured(
         verify_summary,
         tool_calls: tool_calls_total,
         turns: acc_usage.num_turns.unwrap_or(1),
+        steps: step,
         input_tokens: acc_usage.input_tokens.unwrap_or(0),
         output_tokens: acc_usage.output_tokens.unwrap_or(0),
         cached_tokens: acc_usage.cache_read_tokens.unwrap_or(0),

@@ -274,6 +274,9 @@ pub struct EmbeddedTurnResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_status: Option<HarnessProfileStatus>,
+    /// Model/tool iterations this turn took (native backend; 0 when the backend does not count).
+    #[serde(default)]
+    pub steps: u32,
     #[serde(default)]
     pub policy_violations: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -726,6 +729,7 @@ pub async fn run_embedded_turn(
         usage: outcome.usage,
         error,
         profile_status: Some(profile_status),
+        steps: 0,
         policy_violations: 0,
         profile_events,
     })

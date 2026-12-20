@@ -40,7 +40,7 @@ fn resume_across_an_org_boundary_registers_fresh_and_says_so() {
     // Billing is stated plainly — it moves to the active identity's org.
     assert!(note.contains("billed to admin"), "{note}");
     // And the way back is offered rather than done for them.
-    assert!(note.contains("hanzo auth use hanzo/z"), "{note}");
+    assert!(note.contains("hanzo auth switch hanzo/z"), "{note}");
 }
 
 /// Same human, same username, DIFFERENT org — the exact `admin/z` vs
