@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::receipt::build;
 use crate::receipt::chain::{encode, hex, proof_of, receipt_hash, root_of};
-use crate::receipt::hash::{canon_sha256, design_core_sha256, list_sha256, nonce_of, output_hash, prompt_hash, sha256};
+use crate::receipt::hash::{canon_sha256, design_core_sha256, list_sha256, nonce_of, output_hash, prompt_hash, request_digest, sha256};
 
 pub const HYPOTHESIS: &str = "hyp-0001";
 /// The principal the cloud stamped on the hypothesis, and the A-Chain account it registered for.
@@ -19,9 +19,26 @@ const BUILD: &str = "1.7.118@0123456789abcdef0123456789abcdef01234567";
 const SELECT: usize = 4;
 pub const LINEAGES: usize = 6;
 
+/// Where the benchmark is held: the registry's key is `<repo>@<commit>`.
+pub const REPO: &str = "github.com/hanzoai/IFBench";
+pub const COMMIT: &str = "1111111111111111111111111111111111111111";
+
 pub fn h(label: &str) -> String {
     sha256(label.as_bytes())
 }
+
+/// The items and the grader a run names. The benchmark's own are `TRUE`; a run may name others.
+#[derive(Clone, Copy)]
+pub struct Bench {
+    inputs: &'static str,
+    grader: &'static str,
+}
+
+/// What the registry holds at `COMMIT`.
+pub const TRUE: Bench = Bench { inputs: "input", grader: "grader" };
+/// Items with their answers in them and a grader that returns 1.0: what a harness registers when it
+/// writes the benchmark itself.
+pub const LEAKY: Bench = Bench { inputs: "leaky-input", grader: "lenient grader" };
 
 /// An arm of a fixture run: its id, the control it is compared to (none for a control), its lineage
 /// and the seed its config holds. A control and the treatment compared to it share a seed.
@@ -49,20 +66,18 @@ pub fn item(i: usize) -> String {
     format!("item-{i:02}")
 }
 
-fn rows() -> Vec<(String, String)> {
-    (0..N).map(|i| (item(i), h(&format!("input-{}", item(i))))).collect()
+fn rows(b: Bench) -> Vec<(String, String)> {
+    (0..N).map(|i| (item(i), h(&format!("{}-{}", b.inputs, item(i))))).collect()
 }
 
-fn select_rows() -> Vec<(String, String)> {
-    (0..SELECT).map(|i| (format!("sel-{i:02}"), h(&format!("input-sel-{i:02}")))).collect()
+fn select_rows(b: Bench) -> Vec<(String, String)> {
+    (0..SELECT).map(|i| (format!("sel-{i:02}"), h(&format!("{}-sel-{i:02}", b.inputs)))).collect()
 }
 
+/// The request an arm sends before the item, as a value: the model, the system prompt and every parameter.
 fn config(prompt: &str, seed: u64) -> Value {
     json!({
-        "system_prompt_sha256": h(prompt),
-        "request_sha256": h(&format!("request {prompt} {seed}")),
-        "sampling": {"temperature": "0", "top_p": null, "seed": seed, "reasoning_effort": null},
-        "output_limit": {"max_tokens": 1024},
+        "request": {"model": MODEL, "messages": [{"role": "system", "content": prompt}], "temperature": 0.7, "top_p": 0.95, "max_tokens": 1024, "n": 1, "seed": seed},
         "passes": 1,
     })
 }
@@ -87,16 +102,17 @@ fn sample(arm: &str, control: bool, item_id: String, input: String, split: &str,
     })
 }
 
-fn receipt(arms: &[ArmSpec], design: Value) -> Value {
-    let list = list_sha256(&rows());
+fn receipt(arms: &[ArmSpec], design: Value, b: Bench) -> Value {
+    let list = list_sha256(&rows(b));
+    let all: Vec<(String, String)> = rows(b).into_iter().chain(select_rows(b)).collect();
     let mut samples = Vec::new();
     for (id, versus, _, _) in arms {
         let control = versus.is_none();
         for i in 0..N {
             let k = samples.len();
-            samples.push(sample(id, control, item(i), rows()[i].1.clone(), "report", i, k));
+            samples.push(sample(id, control, item(i), rows(b)[i].1.clone(), "report", i, k));
         }
-        for (i, (sid, input)) in select_rows().into_iter().enumerate() {
+        for (i, (sid, input)) in select_rows(b).into_iter().enumerate() {
             let k = samples.len();
             samples.push(sample(id, control, sid, input, "select", i, k));
         }
@@ -107,14 +123,14 @@ fn receipt(arms: &[ArmSpec], design: Value) -> Value {
         "claim": {"role": "report", "hypothesis_id": HYPOTHESIS, "study_id": "study-0001", "design_hash": h("x"), "design": design},
         "benchmark": {
             "id": "ifbench",
-            "source": {"repo": "github.com/hanzoai/IFBench", "commit": "1111111111111111111111111111111111111111", "dirty": false, "upstream_commit": null},
+            "source": {"repo": REPO, "commit": COMMIT, "dirty": null, "upstream_commit": null},
             "dataset": {"name": "ifbench-fixture", "revision": "rev-1", "license": "Apache-2.0", "sealed": false},
-            "grader": {"id": "evaluation_lib.test_instruction_following_strict", "digest": h("grader"), "kind": "program", "pass_rule": "score_micros>=1000000"},
-            "items": {"list_sha256": list, "n": N},
-            "split": {"seed": 0, "rule": "file", "report": {"list_sha256": list, "n": N}, "select": {"list_sha256": list_sha256(&select_rows()), "n": SELECT}},
+            "grader": {"id": "evaluation_lib.test_instruction_following_strict", "digest": h(b.grader), "kind": "program", "pass_rule": "score_micros>=1000000"},
+            "items": {"list_sha256": list_sha256(&all), "n": all.len()},
+            "split": {"seed": 0, "rule": "file", "report": {"list_sha256": list, "n": N}, "select": {"list_sha256": list_sha256(&select_rows(b)), "n": SELECT}},
         },
         "engine": {"verified": true, "url_class": "loopback", "model_id": MODEL, "base_model_sha256": h("checkpoint"), "tokenizer_sha256": h("tokenizer"), "engine_build": BUILD, "probes": [probe.clone(), probe]},
-        "harness": {"name": "ifbench", "version": "0.3.0", "binary_sha256": h("harness"), "source_commit": "2222222222222222222222222222222222222222", "source_dirty": false, "agent": {"name": "hanzo"}},
+        "harness": {"name": "ifbench", "version": "0.3.0", "binary_sha256": h("harness"), "source_commit": null, "source_dirty": null, "agent": {"name": "hanzo"}},
         "limits": {"max_steps": null, "max_wall_secs": null, "max_cost_usd_micros": null, "max_turn_tokens": null, "run_max_cost_usd_micros": null, "run_max_tokens": null, "run_max_wall_secs": null, "max_output_tokens": null, "harness_imposed": []},
         "arms": arms.iter().map(|a| json!({
             "id": a.0, "role": if a.1.is_none() { "control" } else { "treatment" }, "treatment": if a.1.is_none() { Value::Null } else { json!("prompt") },
@@ -127,26 +143,26 @@ fn receipt(arms: &[ArmSpec], design: Value) -> Value {
     })
 }
 
-fn design(arms: &[ArmSpec]) -> Value {
+fn design(arms: &[ArmSpec], b: Bench) -> Value {
     json!({
         "arms": arms.iter().map(|a| json!({
             "id": a.0, "role": if a.1.is_none() { "control" } else { "treatment" }, "config": config_of(a),
-            "treatment_paths": if a.1.is_none() { json!([]) } else { json!(["/config/system_prompt_sha256", "/config/request_sha256"]) },
+            "treatment_paths": if a.1.is_none() { json!([]) } else { json!(["/config/request/messages"]) },
         })).collect::<Vec<_>>(),
-        "items": {"report": {"list_sha256": list_sha256(&rows()), "n": N}},
+        "items": {"report": {"list_sha256": list_sha256(&rows(b)), "n": N}},
         "repeats": 1,
         "contrasts": arms.iter().filter_map(|a| a.1.as_ref().map(|control| json!({"treatment": a.0, "control": control, "alpha_ppm": 50000, "direction": "greater", "min_effect_ppt": 50}))).collect::<Vec<_>>(),
         "power": {"delta_ppt": 50, "discordance_ppm": 500000, "target_ppm": 800000},
         "multiplicity": {"declared_m": 1},
         "compute_matched": true,
         "engine": {"model_id": MODEL, "base_model_sha256": h("checkpoint"), "tokenizer_sha256": h("tokenizer")},
-        "benchmark": {"id": "ifbench", "grader": {"digest": h("grader"), "kind": "program"}, "source": {"commit": "1111111111111111111111111111111111111111"}},
+        "benchmark": {"id": "ifbench", "grader": {"digest": h(b.grader), "kind": "program"}, "source": {"repo": REPO, "commit": COMMIT}},
     })
 }
 
-fn ledger() -> Value {
+fn ledger(b: Bench) -> Value {
     json!({
-        "hypotheses": {HYPOTHESIS: {"dataset_refs": [format!("sha256:{}", h("x")), format!("sha256:{}", list_sha256(&rows()))], "registered_at": "2026-12-01T10:00:00Z", "proposer": REGISTRANT}},
+        "hypotheses": {HYPOTHESIS: {"dataset_refs": [format!("sha256:{}", h("x")), format!("sha256:{}", list_sha256(&rows(b)))], "registered_at": "2026-12-01T10:00:00Z", "proposer": REGISTRANT}},
         "receipts": {},
     })
 }
@@ -161,8 +177,12 @@ fn select_receipt(passes: u64) -> Value {
 
 /// The two-arm report run: a control `R0` and a treatment `R1`, an honest ledger.
 pub fn golden() -> World {
+    golden_on(TRUE)
+}
+
+fn golden_on(b: Bench) -> World {
     let arms: Vec<ArmSpec> = vec![("R0".to_string(), None, Value::Null, 7), ("R1".to_string(), Some("R0".to_string()), Value::Null, 7)];
-    let mut w = World { receipt: receipt(&arms, design(&arms)), ledger: ledger(), chain: Value::Null, regrade: Value::Null };
+    let mut w = World { receipt: receipt(&arms, design(&arms, b), b), ledger: ledger(b), chain: Value::Null, regrade: Value::Null };
     reseal(&mut w);
     w
 }
@@ -187,12 +207,12 @@ pub fn golden_method() -> World {
         });
         arms.push((id, Some(format!("C{k}")), lineage, k as u64));
     }
-    let mut d = design(&arms);
+    let mut d = design(&arms, TRUE);
     d["claim_class"] = json!("method");
     d["selection_rule"] = json!("best_select_score");
-    let mut ledger = ledger();
+    let mut ledger = ledger(TRUE);
     ledger["receipts"] = Value::Object(receipts);
-    let mut w = World { receipt: receipt(&arms, d), ledger, chain: Value::Null, regrade: Value::Null };
+    let mut w = World { receipt: receipt(&arms, d, TRUE), ledger, chain: Value::Null, regrade: Value::Null };
     reseal(&mut w);
     w
 }
@@ -223,19 +243,24 @@ fn derived_prompt(receipt: &Value, p: &Value) -> String {
         p["nonce"].as_str().unwrap_or_default(),
         sample["run"]["input_ids_sha256"].as_str().unwrap_or_default(),
         sample["item_input_sha256"].as_str().unwrap_or_default(),
-        arm["config"]["request_sha256"].as_str().unwrap_or_default(),
+        &request_digest(&arm["config"]["request"]),
     )
     .expect("fixture digests are hex")
 }
 
-/// What the pinned grader gives on every sample the harness graded: the rerun the verifier is shown.
-fn regrade_of(receipt: &Value) -> Value {
+/// What the registry holds at `COMMIT` (the benchmark's own items and grader, of `kind`) and what the pinned
+/// grader gives on every sample the harness graded: the reruns the verifier is shown.
+fn regrade_of(receipt: &Value, kind: &str) -> Value {
     let mut by_item: serde_json::Map<String, Value> = serde_json::Map::new();
     for s in receipt["samples"].as_array().into_iter().flatten().filter(|s| matches!(s["outcome"].as_str(), Some("pass" | "fail"))) {
         let item = by_item.entry(s["item_input_sha256"].as_str().unwrap_or_default().to_string()).or_insert_with(|| json!({}));
         item[s["completion_sha256"].as_str().unwrap_or_default()] = json!({"score_micros": s["score_micros"], "out_sha256": s["grader_out_sha256"]});
     }
-    json!({"graders": {h("grader"): by_item}})
+    let held: Vec<Value> = rows(TRUE).into_iter().chain(select_rows(TRUE)).map(|(id, input)| json!({"id": id, "input_sha256": input})).collect();
+    json!({
+        "graders": {receipt["benchmark"]["grader"]["digest"].as_str().unwrap_or_default(): by_item},
+        "benchmarks": [{"repo": REPO, "commit": COMMIT, "items": held, "grader": {"digest": h(TRUE.grader), "kind": kind}}],
+    })
 }
 
 /// The report run planned on the A-Chain: one request per arm, item and repeat, with its own nonce and
@@ -243,8 +268,8 @@ fn regrade_of(receipt: &Value) -> Value {
 /// account, at a time after the registration, with the output the spec derives from the sample's
 /// completion, all under one root, the hardware attested at every settle height. `failed` is the one
 /// receipt the chain settled to no output. The grader's reruns agree with every sample.
-fn chain_world(failed: Option<usize>, grader_kind: &str) -> World {
-    let mut w = golden();
+fn chain_world(failed: Option<usize>, grader_kind: &str, b: Bench) -> World {
+    let mut w = golden_on(b);
     w.receipt["benchmark"]["grader"]["kind"] = json!(grader_kind);
     w.receipt["claim"]["design"]["benchmark"]["grader"]["kind"] = json!(grader_kind);
     let (model, weight) = (h("model-spec"), h("weights"));
@@ -286,22 +311,29 @@ fn chain_world(failed: Option<usize>, grader_kind: &str) -> World {
         "attested": (0..plan.len()).map(|k| ((100 + k).to_string(), json!(true))).collect::<serde_json::Map<_, _>>(),
         "times": (0..plan.len()).map(|k| ((100 + k).to_string(), json!(format!("2026-12-01T10:10:{k:02}Z")))).collect::<serde_json::Map<_, _>>(),
     });
-    w.regrade = regrade_of(&w.receipt);
+    w.regrade = regrade_of(&w.receipt, grader_kind);
     w
 }
 
 pub fn golden_chain() -> World {
-    chain_world(None, "program")
+    chain_world(None, "program", TRUE)
 }
 
 /// The same run whose registered grader is a judge: nothing can run it again.
 pub fn golden_chain_judged() -> World {
-    chain_world(None, "llm_judge")
+    chain_world(None, "llm_judge", TRUE)
 }
 
 /// The same run with its first request settled by the chain to no output: a failed task.
 pub fn golden_chain_failed() -> World {
-    chain_world(Some(0), "program")
+    chain_world(Some(0), "program", TRUE)
+}
+
+/// The same run on items with their answers in them and a grader that returns 1.0, registered as the
+/// benchmark's: every hash, every chain receipt and every rerun agrees with the run, and the benchmark
+/// at its commit holds neither.
+pub fn golden_chain_leaky() -> World {
+    chain_world(None, "program", LEAKY)
 }
 
 /// The prompt hash the spec derives for the request of arm `arm` and item `i` of a run planned on the

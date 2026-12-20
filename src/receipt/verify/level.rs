@@ -1,20 +1,23 @@
 //! Check 11, what the harness cannot say for itself: every planned request has exactly one A-Chain
 //! receipt, the requester's account holds no other, and each receipt is bound to the request, not to a
 //! look-alike. The nonce is derived from the design (`hash::nonce_of`); the prompt hash from the nonce,
-//! the engine's digest of what it read, the registered item input and the registered arm's request
-//! config (`hash::prompt_hash`), so a prompt that is not the registered question under the registered
-//! arm hashes to a receipt nobody planned; the output hash from the completion and the engine's digest
-//! of what it wrote (`hash::output_hash`). The receipt is for the registered model, requested by the
-//! registrant, settled after the cloud registered the design and before the receipt was made, and its
-//! proof holds under a root the chain committed, with the hardware attested at settlement. What the
-//! chain does not show only keeps the run unattested; what it contradicts fails.
+//! the engine's digest of what it read, the registered item input and the request the registered arm
+//! sends (`hash::request_digest` of its `config.request`, which the design holds as a value),
+//! so a prompt that is not the registered question under the registered arm hashes to a receipt nobody
+//! planned; the output hash from the completion and the engine's digest of what it wrote
+//! (`hash::output_hash`). The receipt is for the registered model, requested by the registrant, settled
+//! after the cloud registered the design and before the receipt was made, and its proof holds under a
+//! root the chain committed, with the hardware attested at settlement. The requester's account holds no
+//! other receipt for the model: one made after the registration is an attempt, one made before it a peek
+//! the chain does not tie to other items. What the chain does not show only keeps the run unattested;
+//! what it contradicts fails.
 
 use std::collections::BTreeSet;
 
 use serde_json::Value;
 
 use super::super::chain::{hash32, proof_holds, receipt_hash, COMPLETED, FAILED};
-use super::super::hash::{design_core_sha256, nonce_of, output_hash, prompt_hash, unhex};
+use super::super::hash::{design_core_sha256, nonce_of, output_hash, prompt_hash, request_digest, unhex};
 use super::super::ledger::Lookup;
 use super::{epoch_ns, list, num, st, Check, Ctx, Out};
 
@@ -65,8 +68,8 @@ pub(super) fn chain(c: &Ctx) -> Check {
         .iter()
         .map(|p| {
             let s = sample_of(p)?;
-            let config = registered_arm(st(&p["arm"]))?;
-            prompt_hash(st(&p["nonce"]), st(&s["run"]["input_ids_sha256"]), st(&s["item_input_sha256"]), st(&config["config"]["request_sha256"]))
+            let request = &registered_arm(st(&p["arm"]))?["config"]["request"];
+            request.is_object().then(|| prompt_hash(st(&p["nonce"]), st(&s["run"]["input_ids_sha256"]), st(&s["item_input_sha256"]), &request_digest(request)))?
         })
         .collect();
     let prompts: BTreeSet<&String> = derived.iter().flatten().collect();
@@ -119,7 +122,7 @@ pub(super) fn chain(c: &Ctx) -> Check {
             derived.as_deref().and_then(unhex),
             output_hash(st(&sample["completion_sha256"]), st(&sample["run"]["output_ids_sha256"])).as_deref().and_then(unhex),
         ) else {
-            o.fail(format!("{who}: the sample holds no engine run record and no completion digest, or its arm registers no request digest: its prompt and output hashes cannot be derived"));
+            o.fail(format!("{who}: the sample holds no engine run record and no completion digest, or its arm registers no request: its prompt and output hashes cannot be derived"));
             continue;
         };
         let rows = match chain.receipts(&prompt) {
@@ -193,31 +196,35 @@ pub(super) fn chain(c: &Ctx) -> Check {
             _ => o.unknown(format!("{who}: the chain's time at the settle height is not shown")),
         }
     }
-    attempts(&mut o, chain, &requester, &model, &settled, registered, created);
+    attempts(&mut o, chain, &requester, &model, &settled, registered);
     o.done_level()
 }
 
-/// Every receipt the requester's account settled for the registered model between the registration and
-/// the receipt's creation is one of the plan's: a retry under a perturbed prompt has another prompt hash
-/// and no plan entry, but it is on the account.
-fn attempts(o: &mut Out, chain: &dyn super::super::chain::Chain, requester: &[u8; 20], model: &[u8; 32], settled: &BTreeSet<[u8; 32]>, registered: Option<i128>, created: Option<i128>) {
+/// The requester's account holds no receipt for the registered model that the plan does not hold. One
+/// settled after the registration is an attempt: a retry under a perturbed prompt has another prompt hash
+/// and no plan entry, but it is on the account, at whatever time the receipt says it was made. One settled
+/// before it is a peek the chain cannot tie to other items: the run is not attested.
+fn attempts(o: &mut Out, chain: &dyn super::super::chain::Chain, requester: &[u8; 20], model: &[u8; 32], settled: &BTreeSet<[u8; 32]>, registered: Option<i128>) {
     let rows = match chain.by_requester(requester) {
         Lookup::Found(rows) => rows,
         _ => return o.unknown("the requester's receipts could not be listed: attempts beyond the plan are not ruled out"),
     };
-    let (Some(from), Some(to)) = (registered, created) else { return };
-    let mut extra = 0;
+    let Some(from) = registered else { return };
+    let (mut extra, mut peeks) = (0, 0);
     for ex in rows.iter().filter(|e| hash32(&e.receipt["modelSpecHash"]) == Some(*model) && receipt_hash(&e.receipt).is_none_or(|h| !settled.contains(&h))) {
         match chain.block_time(ex.receipt["settledAtHeight"].as_u64().unwrap_or(0)) {
             Lookup::Found(t) => match epoch_ns(&t) {
-                Some(at) if at > from && at <= to => extra += 1,
-                Some(_) => {}
+                Some(at) if at > from => extra += 1,
+                Some(_) => peeks += 1,
                 None => o.fail("a block time of the requester's receipts is not RFC 3339"),
             },
             _ => o.unknown("the chain's time of one of the requester's receipts is not shown"),
         }
     }
     if extra > 0 {
-        o.fail(format!("the requester's account settled {extra} receipts for the registered model between the registration and the receipt that the plan does not hold: attempts hidden from it"));
+        o.fail(format!("the requester's account settled {extra} receipts for the registered model after the registration that the plan does not hold: attempts hidden from it"));
+    }
+    if peeks > 0 {
+        o.unknown(format!("the requester's account settled {peeks} receipts for the registered model before the registration: what they asked is not shown, so the account is not a dedicated one"));
     }
 }

@@ -146,7 +146,7 @@ fn answered(task: &RsiTask, arm: AblationArm, passed: bool) -> ItemOutcome {
         input_tokens: 6,
         output_tokens: 4,
         cached_tokens: 0,
-        duration_ms: 20,
+        duration_ms: 0,
         engine_build: "1.7.110@abcdef0".into(),
         checkpoint_sha256: None,
         host_contention: HostContention { invalidated: false, detail: "idle".into() },

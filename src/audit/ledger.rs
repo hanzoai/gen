@@ -4,8 +4,8 @@
 //!
 //! - the hypotheses: `GET /v1/research/hypotheses`, every hypothesis of the caller's org (the one the
 //!   receipt names, its `registered_at` the server's clock, its `proposer` stamped from the authenticated
-//!   caller, its `dataset_refs` holding the design's hash; and every other one that carries the report
-//!   list's hash, each a look at the items);
+//!   caller, its `dataset_refs` holding the design's hash; and every other one, each a possible look at
+//!   the items, by the principal who registered it and by the lists it names);
 //! - a lineage's select receipts: `GET /v1/research/artifacts/<sha256>`, which the digest names.
 
 use anyhow::{bail, Context, Result};
@@ -194,7 +194,7 @@ mod tests {
         let (at, seen) = serve(vec![("/v1/research/hypotheses", "200 OK".into(), listing())]).await;
         let (snap, notes) = read(&client(&at), Origin::Local(at.clone()), &json!({"arms": []})).await.unwrap();
         assert!(notes.is_empty(), "{notes:?}");
-        let regs = crate::receipt::Ledger::registered_on(&snap, "sha256:ll");
+        let regs = crate::receipt::Ledger::hypotheses(&snap);
         assert!(matches!(regs, crate::receipt::Lookup::Found(r) if r.len() == 2));
         assert!(matches!(crate::receipt::Ledger::hypothesis(&snap, "sha256:aa"), crate::receipt::Lookup::Found(h) if h.proposer == "did:hanzo:r" && h.dataset_refs.contains(&"sha256:dd".to_string())));
         let seen = seen.await.unwrap();

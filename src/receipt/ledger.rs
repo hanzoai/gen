@@ -49,19 +49,11 @@ pub struct Hypothesis {
     pub proposer: String,
 }
 
-/// A hypothesis the cloud registered, by its id and the server's clock.
-#[derive(Debug, Clone)]
-pub struct Registration {
-    pub id: String,
-    pub registered_at: String,
-}
-
 pub trait Ledger {
     fn origin(&self) -> &Origin;
     fn hypothesis(&self, id: &str) -> Lookup<Hypothesis>;
-    /// Every hypothesis of the org whose `dataset_refs` carry this digest (`sha256:<hex>`): each is a
-    /// registered look at the items the digest names.
-    fn registered_on(&self, dataset_ref: &str) -> Lookup<Vec<Registration>>;
+    /// Every hypothesis the org holds, by id: the registrations a run's looks are counted from.
+    fn hypotheses(&self) -> Lookup<Vec<(String, Hypothesis)>>;
     /// A receipt the ledger holds (a select receipt of a lineage).
     fn receipt(&self, sha256: &str) -> Lookup<Value>;
 }
@@ -76,6 +68,14 @@ pub struct Snapshot {
 
 fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn hypothesis_of(h: &Value) -> Hypothesis {
+    Hypothesis {
+        dataset_refs: strings(&h["dataset_refs"]),
+        registered_at: h["registered_at"].as_str().unwrap_or_default().to_string(),
+        proposer: h["proposer"].as_str().unwrap_or_default().to_string(),
+    }
 }
 
 impl Snapshot {
@@ -94,26 +94,16 @@ impl Ledger for Snapshot {
 
     fn hypothesis(&self, id: &str) -> Lookup<Hypothesis> {
         match self.get("hypotheses", id) {
-            Lookup::Found(h) => Lookup::Found(Hypothesis {
-                dataset_refs: strings(&h["dataset_refs"]),
-                registered_at: h["registered_at"].as_str().unwrap_or_default().to_string(),
-                proposer: h["proposer"].as_str().unwrap_or_default().to_string(),
-            }),
+            Lookup::Found(h) => Lookup::Found(hypothesis_of(h)),
             Lookup::Missing => Lookup::Missing,
             Lookup::Unreachable => Lookup::Unreachable,
         }
     }
 
-    fn registered_on(&self, dataset_ref: &str) -> Lookup<Vec<Registration>> {
+    fn hypotheses(&self) -> Lookup<Vec<(String, Hypothesis)>> {
         match self.data.get("hypotheses") {
-            None | Some(Value::Null) => Lookup::Unreachable,
-            Some(Value::Object(all)) => Lookup::Found(
-                all.iter()
-                    .filter(|(_, h)| strings(&h["dataset_refs"]).iter().any(|r| r == dataset_ref))
-                    .map(|(id, h)| Registration { id: id.clone(), registered_at: h["registered_at"].as_str().unwrap_or_default().to_string() })
-                    .collect(),
-            ),
-            Some(_) => Lookup::Unreachable,
+            Some(Value::Object(all)) => Lookup::Found(all.iter().map(|(id, h)| (id.clone(), hypothesis_of(h))).collect()),
+            _ => Lookup::Unreachable,
         }
     }
 

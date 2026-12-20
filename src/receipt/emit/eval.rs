@@ -115,7 +115,12 @@ pub fn from_eval(r: &EvalReceipt, tasks: &[EvalTaskSpec], builtin: bool, route: 
         }
     }
     let lim = &r.limits;
-    let built = super::built_from();
+    // Where the benchmark is held is what the registered design says: this harness does not know the commit it was
+    // built from, and nothing but a registry's own record could tell it the commit of a benchmark.
+    let source = match lock {
+        Some(l) => json!({"repo": l["design"]["benchmark"]["source"]["repo"], "commit": l["design"]["benchmark"]["source"]["commit"], "dirty": null, "upstream_commit": null}),
+        None => json!({"repo": "github.com/hanzoai/gen", "commit": null, "dirty": null, "upstream_commit": null}),
+    };
     let mut receipt = json!({
         "schema": crate::receipt::SCHEMA_ID, "run_id": r.run_id, "kind": "eval", "created_at": r.generated_at, "started_at": started_at,
         "claim": match lock {
@@ -127,15 +132,15 @@ pub fn from_eval(r: &EvalReceipt, tasks: &[EvalTaskSpec], builtin: bool, route: 
         },
         "benchmark": {
             "id": r.suite,
-            "source": {"repo": "github.com/hanzoai/gen", "commit": built.0, "dirty": built.1, "upstream_commit": null},
+            "source": source,
             "dataset": {"name": r.suite, "revision": r.harness_version, "license": if builtin { "Apache-2.0" } else { "unknown" }, "sealed": r.sealed},
-            "grader": {"id": "verify_command", "digest": list_sha256(&graders), "kind": "program", "pass_rule": "verifier exit code 0 and its expected stdout"},
+            "grader": {"id": "verify_command", "digest": list_sha256(&graders), "kind": "workspace", "pass_rule": "verifier exit code 0 and its expected stdout"},
             "items": list.clone(),
             "split": {"seed": 0, "rule": "all", "report": list, "select": {"list_sha256": null, "n": 0}},
         },
         "engine": engine,
         "harness": {
-            "name": "hanzo-gen", "version": r.harness_version, "binary_sha256": harness_sha256, "source_commit": built.0, "source_dirty": built.1,
+            "name": "hanzo-gen", "version": r.harness_version, "binary_sha256": harness_sha256, "source_commit": null, "source_dirty": null,
             "agent": {"name": "hanzo-gen", "profile_mode": r.profile_mode, "system_prompt_words": r.system_prompt_words, "confined": r.confined},
         },
         "limits": {
@@ -191,6 +196,31 @@ mod tests {
         let idless = super::sample(0, "minimal", &result(&["req-1"], vec![digest("1"), said_nothing]), &d);
         assert_eq!(idless["calls"]["n"], 2, "a call with no id is still a call");
         assert!(idless["run"].is_null());
+    }
+
+    /// The build is not evidence: a receipt names no commit its harness was built from, which a PATH `git` or a
+    /// `GIT_DIR` would have chosen for it, and no build script runs to find one.
+    #[test]
+    fn a_receipt_names_no_build_and_no_build_script_runs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_, receipt) = rt.block_on(run_eval_record(EvalRunConfig { suite: "quick".to_string(), mock: true, ..Default::default() })).unwrap();
+        assert!(receipt["harness"]["source_commit"].is_null() && receipt["harness"]["source_dirty"].is_null(), "{}", receipt["harness"]);
+        assert!(receipt["benchmark"]["source"]["commit"].is_null() && receipt["benchmark"]["source"]["dirty"].is_null(), "{}", receipt["benchmark"]["source"]);
+        assert_eq!(receipt["benchmark"]["grader"]["kind"], "workspace", "the verdict is a function of the workspace, not of the completion");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(!root.join("build.rs").exists(), "a build script that runs git on the PATH");
+        let needle = concat!("HANZO_GEN", "_COMMIT");
+        let mut stack = vec![root.join("src")];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    assert!(!std::fs::read_to_string(&p).unwrap().contains(needle), "{} reads a commit the build script chose", p.display());
+                }
+            }
+        }
     }
 
     #[test]

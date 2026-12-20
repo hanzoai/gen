@@ -291,11 +291,14 @@ profiles) and `hanzo rsi run --out` writes it (kind `rsi`, arms are the ablation
 run is `eval`; a benchmark is the item set an eval runs over, with no command of its own.
 `EvalReceipt` (`hanzo-gen-eval/v2`) stays as the internal row the cloud share and the FHE share
 read; the seal and `verify-seal` are gone. Receipts, schema and hashes: snake_case, no floats (rates
-are ppm/ppt/micros integers, decimal sampling parameters are strings), every digest 64 lowercase
-hex with no prefix and never all zero. Limits (`limits`) are recorded and never enforced by the verifier.
+are ppm/ppt/micros integers, decimal sampling parameters are strings) except the request an arm
+sends, `config.request` (below), every digest 64 lowercase hex with no prefix and never all zero. Limits (`limits`) are recorded and never enforced by the verifier.
 
 - **Hashes** (`receipt/hash.rs`, mirrored by `hanzo_gen/run_receipt.py`): canonical JSON is sorted
-  keys, no spaces, UTF-8; a tag is followed by a NUL byte and a 64-hex digest enters as its 32 bytes.
+  keys, no spaces, UTF-8, numbers as RFC 8785 writes them (an integer in [-2^63, 2^64) in full, any
+  other number as ECMAScript does: the shortest digits that read back to the same double, `-0` as
+  `0`; `spec/fixtures/preimage.json` `canon` holds the rows, cross-checked against a JavaScript
+  number writer; `serde_json` reads with `float_roundtrip`, so both readers hold the same double); a tag is followed by a NUL byte and a 64-hex digest enters as its 32 bytes.
   `genesis = H("hanzo-sample-genesis-v1" || design_hash || base_model_sha256 || harness binary)`
   (a run that measured no checkpoint enters 32 zero bytes); `sample_sha256 = H("hanzo-sample-v1" ||
   prev || canon(sample without prev_sha256, sample_sha256))`; `receipt_sha256 =
@@ -305,6 +308,9 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   hash, the verifier recomputes the same ones. A sample carries `calls {n, request_ids[]}` (every
   engine request id of its calls). `started_at` is the harness's own clock when the run began; the
   registration check compares the ledger's `registered_at` with it, so only the chain's clock vouches for it.
+  `created_at` is the harness's too, and check 1 holds it to be no earlier than `started_at` plus the
+  longest sample's `duration_ms`: the window in which looks are counted ends no earlier than the run
+  does. On the chain path the block times pin it (check 11 needs every settlement at or before it).
 - **Verdict.** Twelve ordered checks, each `pass`, `fail`, `unknown` or `skip`; unknown never
   passes. `INVALID` (any fail, exit 12) > `INCONCLUSIVE` (any unknown, or an insignificant
   contrast; exit 11) > `SMOKE-ONLY` (underpowered, a smoke role, or a method claim with fewer than
@@ -322,17 +328,17 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   by no check but the first: the report holds check 1 failing, nothing else.
 - **The checks.** 1 receipt (schema, every hash and the sample chain recomputed; each sample's
   `calls.n` equals its request ids and no request id belongs to two samples; a sealed dataset has no
-  trainable sample; a report names its grader id and digest and a clean benchmark commit);
+  trainable sample; `created_at` is not before `started_at` plus the longest sample; a report names
+  its grader id and digest and a benchmark commit);
   2 engine identity (`verified`, `url_class` loopback or lan, never the gateway alias or the mock;
   at least two probes that agree; each sample carries the pinned build and `served_identity`, the
   hash of what the server reported for that request: for our engine its checkpoint sha256, base and
   adapters, for a provider the provider, `model`, `system_fingerprint` and request id. Every sample
-  of a treatment arm is served the registered checkpoint (the arm's own
+  of every arm, the control's too, is served the checkpoint the arm registered (its own
   `config.weights.checkpoint_sha256`, else the design's engine base, else the receipt's) or the run
-  fails; a baseline arm needs a consistent identity, and one served by several is mixed: `unknown`,
-  never refused, its counts reported split by identity in the check's `served_identity` evidence;
+  fails; the counts by identity are in the check's `served_identity` evidence;
   the design's engine pin); 3 pre-registration (report role only: the hypothesis is named, its arms,
-  configs, report list, benchmark id, grader digest and kind, and benchmark commit are the design's,
+  configs, report list, benchmark id, grader digest and kind, and benchmark repo and commit are the design's,
   the ledger's hypothesis `dataset_refs` hold `sha256:<design_hash>` and the report list's digest,
   and it was registered before `started_at`; no ledger is unknown);
   4 completeness (every registered item and repeat, nothing dropped, the list hashes); 5 arm parity
@@ -342,19 +348,22 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   needs evidence: no call, or the error text whose sha256 the sample names; one without is an
   outcome and counts as the fail it is; the shown infra errors, the arm's `infra_reported` and the
   busy-host samples are one cap, 5% per arm and per contrast pair; a fail with no call or an empty
-  answer is infra counted as a fail, a pass whose one model call answered nothing is a forgery; the
-  native score equals the recorded one); 7 select/report
+  answer is infra counted as a fail, a pass whose one model call answered nothing is a forgery; a
+  program grader's pass or fail names a recorded, non-empty completion, whatever the number of
+  calls; the native score equals the recorded one); 7 select/report
   split (no shared id, family or normalised prompt digest); 8 selection (a lineage lists every
   generation it tried; its rule is `last_generation` or `best_select_score`; laws are not drawn
   from report families; ledger select receipts are role `select`, did not read report items and
   carry the stated scores; an arm that trains, `config.modifies_weights` true or a `config.weights`
   object, records the digest of the weights it trained, and the design cites the decontamination
   gate, `decontam {gate_receipt_sha256, manifest: "gpqa-exclusion-manifest-v1", methods: [13gram,
-  embedding]}`, else unknown); 9 touches (a look is a hypothesis the cloud registered on this report list, by the cloud's own
-  clock: `m = 1 + #{other hypotheses whose `dataset_refs` hold `sha256:<report list_sha256>`,
-  registered no later than the receipt}`, this design registered again included; a run id, a
-  benchmark name or a run the harness posted can neither cancel nor hide one; `declared_m < m`
-  fails); 10 statistics (Wilson per arm,
+  embedding]}`, else unknown); 9 touches (a look is a hypothesis the cloud registered, by the cloud's own clock and the
+  principal it stamped: `m = 1 + #{other hypotheses registered no later than the receipt that the
+  registrant's principal registered, or whose `dataset_refs` hold `sha256:<report list_sha256>`}`,
+  this design registered again included; no label the registrant chose (the lists a sibling names, a
+  benchmark name, a run id) can cancel or hide one; an account that registers many unrelated
+  hypotheses declares them all or registers each study under its own principal; a second principal
+  for the same items is not seen; `declared_m < m` fails); 10 statistics (Wilson per arm,
   exact McNemar and Newcombe per contrast, Bonferroni, power; integers within 1 of the claim; a
   contrast whose `min_effect_ppt` is under the design's power `delta_ppt` fails; a `claim_class:
   "method"` needs six independent lineages (own lineage id and config, own control with its own
@@ -373,7 +382,10 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   samples that ran, one to one, each sample one model call with the engine's run record
   (`sample.run {input_ids_sha256, output_ids_sha256}`, the engine's `usage.run`); the prompt hash is
   derived (below) from the request's registered nonce, `run.input_ids_sha256`, the registered item's
-  input (`item_input_sha256`) and the registered arm's `config.request_sha256`, the output hash from
+  input (`item_input_sha256`) and the request the registered arm sends (`hash::request_digest` of its
+  `config.request`, the chat body without its item: model, system prompt, tools and every parameter,
+  held in the design as a value so the arm parity check compares it leaf by leaf and a parameter
+  outside the declared treatment paths fails; a bare digest of a request registers nothing), the output hash from
   the sample's `completion_sha256` and `run.output_ids_sha256`, and no two requests share a prompt hash
   (a sample with no run record, or the record of another request, has no receipt: the first fails,
   the second leaves the run unattested; a request that carried an answer-leaking prompt or another
@@ -411,32 +423,47 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   `CanonicalOutputHash`; the harness records `usage.run` per call, from the pinned engine only, and
   the sample's `run` only when exactly one call made it, so an agent turn of several calls cannot be
   bound to one request. The harness does not yet send the request nonce (`X-Hanzo-Request-Nonce`),
-  register `request_sha256` on each arm or set `item_input_sha256` to the digest of the user message (hanzod does not yet place `item_sha256` and `request_sha256` in the `PromptHash`);
-  the RSI emitter records no run record.
-- **Regrade** (check 12; `receipt/regrade.rs`, `verify/regrade.rs`). A deterministic grader
-  (`benchmark.grader.kind == "program"`) is run again by the `Regrader` on every sample's item input
+  register the request on each arm or set `item_input_sha256` to the digest of the user message (hanzod does not yet place `item_sha256` and `request_sha256` in the `PromptHash`,
+  and its numbers must be written as the canon above writes them);
+  the RSI emitter records no run record. The requester's account holds no receipt for the model
+  but the plan's: one settled after the registration is an attempt (INVALID), one settled before it
+  is a peek the chain does not tie to other items (unattested), so a run is `VERIFIED` only from an
+  account dedicated to its design; hanzod must spend a nonce once, or a receipt for a nonce the plan
+  did not use is invisible here.
+- **Regrade** (check 12; `receipt/regrade.rs`, `verify/regrade.rs`). First the benchmark: the
+  `Regrader` holds the benchmark at `benchmark.source {repo, commit}` as its registry has it (`benchmark(repo,
+  commit)`: every item `(id, input_sha256)`, the grader's digest and kind). The run's `benchmark.items`
+  list is the hash of those items, every sample's item and input is one of them, and the grader the design
+  registered has that digest and kind; any difference fails, so a harness cannot register items with
+  their answers in them or a grader that returns 1.0 under another benchmark's name. A registry or a
+  commit the regrader does not hold leaves the run unattested. Grader kinds: `program` is a pure function
+  of the item input and the completion, `workspace` a function of the final workspace (the harness's own
+  tasks: `eval` and `rsi` write it), `llm_judge`, `rubric`. A deterministic grader
+  (`program`) is run again by the `Regrader` on every sample's item input
   and recorded completion (`grade(grader digest, item_input_sha256, completion_sha256)` gives
   `score_micros` and `out_sha256`); a score or grader output other than the sample's, or an outcome
   that is not "score is 1000000", fails. No signed grader receipts. A judge or a rubric
-  (`llm_judge`, `rubric`) cannot be run again and caps the run below `VERIFIED`; so does a sample
-  with no recorded completion, no regrader, or a regrader that holds no run for the sample.
+  (`workspace`, `llm_judge`, `rubric`) cannot be run again and caps the run below `VERIFIED`; so does
+  no regrader, or a regrader that holds no run for the sample (a program sample with no recorded
+  completion already failed check 6).
   `RegradeSnapshot` reads a file (`--regrade <file>`, always `Origin::Local`: `{graders: {<grader
-  digest>: {<item input sha256>: {<completion sha256>: {score_micros, out_sha256}}}}}`). No network
-  regrader exists: it would fetch the grader, the item input and the completion by digest from
-  `/v1/research/artifacts/<sha256>` and run the grader in `run_confined`; the harness's own tasks
-  are workspace tasks whose verdict is a function of the final workspace, not the completion text,
-  and sealed items cannot be uploaded, so `VERIFIED` is out of reach of the CLI today.
+  digest>: {<item input sha256>: {<completion sha256>: {score_micros, out_sha256}}}}, benchmarks:
+  [{repo, commit, items: [{id, input_sha256}], grader: {digest, kind}}]}`). No network regrader
+  or benchmark registry exists: the registry is the benchmark's owner's, never one its registrant
+  can write (the cloud's `ResearchBenchmark` holds no item list or grader digest yet); the grader
+  would run in `run_confined` on items fetched by digest from `/v1/research/artifacts/<sha256>`, and
+  sealed items cannot be uploaded, so `VERIFIED` is out of reach of the CLI today.
 - **The preimages** live in `spec/fixtures/preimage.json`, once, in three layers. The engine layer is
   the engine's (`hanzo-engine/src/run_record.rs`): `usage.run.{input_ids,output_ids}_sha256` is
   `SHA-256(tag || n x u32le token id || u64le(n))` (the count last, so a stream is hashed as its ids
   arrive) with tag `hanzo/run/input-ids/v1` (ids prefilled) or `hanzo/run/output-ids/v1` (ids committed),
   several choices or rounds folded as `SHA-256("hanzo/run/fold/v1" || u64le(n) || n x 32 bytes)` (one
   part stands for itself). The request layer is hanzod's, from the body it received and forwarded, and
-  the harness's, to register an arm: `item_sha256` is the sha256 of the last message's content (a
-  benchmark row's `input_sha256` is this digest of its user message), `request_sha256 =
-  SHA-256("hanzo/attest/request/v1" || 0x00 || canon(body without its last message, stream,
-  stream_options and user))`, which is the system prompt, every earlier message, the model, tools and
-  sampling (`receipt::hash::{item_sha256, request_sha256}`). The chain layer is hanzod's, for the
+  the verifier's, from the request an arm registered in `config.request`: `item_sha256` is the sha256 of
+  the last message's content (a benchmark row's `input_sha256` is this digest of its user message),
+  `request_sha256 = SHA-256("hanzo/attest/request/v1" || 0x00 || canon(body without its last message,
+  stream, stream_options and user))`, which is the system prompt, every earlier message, the model,
+  tools and sampling (`receipt::hash::{item_sha256, request_sha256, request_digest}`). The chain layer is hanzod's, for the
   A-Chain receipt, and the verifier's, to derive it: `PromptHash = SHA-256("hanzo/attest/prompt/v1" ||
   0x00 || nonce || input_ids_sha256 || item_sha256 || request_sha256)` and `CanonicalOutputHash =
   SHA-256("hanzo/attest/output/v1" || 0x00 || completion_sha256 || output_ids_sha256)`, each digest as
@@ -451,7 +478,7 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   honest run into a false INVALID. It binds the item and the arm by text instead, from the request
   hanzod received, and keeps the engine's measurement of what it read in the hash. What stays trusted
   is that the engine prefilled the text it was sent: the pinned build. Numbers in a request body are
-  written as serde_json writes them; the Python mirror reproduces integers and plain decimals.
+  written by the canon above, the same in both readers.
   hanzod's `config_hash` (sampler digest and the four roots) is its own ledger field: the roots are the
   preimage of the chain's `ModelSpecHash`, which check 11 already pins, and the sampler is in
   `request_sha256`.
@@ -464,14 +491,13 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   `hypothesis_id`, `registered_at` and `proposer` the server stamped, and writes `design.lock.json`.
   `hanzo eval run --design <lock>` runs that design: the lock's `design_hash` must be its design's,
   role report, repeats 1; the receipt is the design's report under the lock's hypothesis, the
-  harness records the engine probes at the start and the end, and `--mock` is refused. `build.rs`
-  records the build's commit (`git rev-parse HEAD`) and whether the tree is dirty (tracked changes, or
-  files git does not ignore) as `benchmark.source.commit` and `harness.source_commit`; it runs on every
-  build and reads no environment variable, so the builder cannot name a commit or clear the flag; a
-  build from a source archive or a git dependency's checkout (the `hanzo` CLI links gen so) has no git
-  to ask, names no commit, and a report receipt then fails check 1. The design registers the benchmark
-  (`benchmark {id, grader {digest, kind}, source {commit}}`): check 3 fails a run that names another,
-  and check 12 reruns the registered grader, not the receipt's. Each model call's `usage.run` and the digest of its response text
+  harness records the engine probes at the start and the end, and `--mock` is refused. The harness
+  names no commit it was built from (`harness.source_commit` and `source_dirty` are null): a build
+  script that asks `git` on the PATH, which `GIT_DIR` redirects, proves nothing, so there is none;
+  provenance of the binary is a CI attestation of the release archive, and no verifier reads one yet.
+  The benchmark's repo and commit are the design's (`benchmark {id, grader {digest, kind}, source
+  {repo, commit}}`): check 3 fails a run that names another, and check 12 holds the items and the
+  grader to the registry's record of that commit and reruns the registered grader, not the receipt's. Each model call's `usage.run` and the digest of its response text
   are recorded (`event::RunDigest`); the sample's `run` and `completion_sha256` come from them.
 - **RSI rules** (`verify/rsi.rs`): a lineage lists every generation it tried and the one it selected
   by a stated rule that reads select scores only; a law is not drawn from a report family; every look
@@ -483,7 +509,8 @@ hex with no prefix and never all zero. Limits (`limits`) are recorded and never 
   host, no user, port, path or query), with no redirect followed and the caller's IAM token sent to
   no other host; any other `--api` is refused. The documented routes of `/v1/research`: `GET
   /v1/research/hypotheses` (every hypothesis of the org: `registered_at`, `proposer`, `dataset_refs`;
-  the receipt's own and each other one that carries the report list's digest, a look), and `GET
+  the receipt's own and every other one, each counted a look by the principal who registered it or the
+  list it names), and `GET
   /v1/research/artifacts/<sha256>` (a stored select receipt, its digest checked); no hypotheses
   read is no snapshot and no network source, an unreadable select receipt only a note; an absent
   section is unreachable (check unknown), an absent key is missing. The output records where each

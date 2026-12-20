@@ -125,7 +125,7 @@ mod tests {
             "power": {"delta_ppt": 10, "discordance_ppm": 260000, "target_ppm": 800000},
             "multiplicity": {"declared_m": 1}, "compute_matched": true,
             "engine": {"model_id": "zen7", "base_model_sha256": "cd".repeat(32), "tokenizer_sha256": "ef".repeat(32)},
-            "benchmark": {"id": "ifbench", "grader": {"digest": "12".repeat(32), "kind": "program"}, "source": {"commit": "0123456789abcdef0123456789abcdef01234567"}},
+            "benchmark": {"id": "ifbench", "grader": {"digest": "12".repeat(32), "kind": "program"}, "source": {"repo": "github.com/hanzoai/IFBench", "commit": "0123456789abcdef0123456789abcdef01234567"}},
         })
     }
 

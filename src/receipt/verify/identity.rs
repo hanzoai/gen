@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
-use super::super::hash::{canon_sha256, float_at, genesis, receipt_hash, sample_link};
+use super::super::hash::{canon_sha256, float_at, genesis, receipt_hash, sample_link, sha256};
 use super::super::ledger::Lookup;
 use super::super::schema;
 use super::{busy, epoch_ns, infra_shown, leaf_diffs, list, num, st, under, Check, Ctx, Item, Out};
@@ -34,7 +34,7 @@ fn bad_digests(v: &Value, at: &str, out: &mut Vec<String>) {
     }
 }
 
-const RULE_1: &str = "validates against run-receipt.json, holds no float and every digest is 64 lowercase hex; every hash and the sample chain recompute; a report run names its grader and benchmark commit";
+const RULE_1: &str = "validates against run-receipt.json, holds no float outside an arm's request and every digest is 64 lowercase hex; every hash and the sample chain recompute; it was made after its longest sample could have ended; a report run names its grader and benchmark commit";
 
 /// Why this is not a run receipt: the schema, the digests and the floats. A receipt that is not one is
 /// read by nothing else, so no other check ever reads a field of the wrong type.
@@ -84,8 +84,16 @@ pub(super) fn receipt(c: &Ctx) -> Check {
         if st(&g["id"]).is_empty() || g["digest"].is_null() {
             o.fail("a report run names no grader and no grader digest");
         }
-        if src["commit"].is_null() || src["dirty"].as_bool() != Some(false) {
-            o.fail("a report run names no clean benchmark commit");
+        if src["commit"].is_null() {
+            o.fail("a report run names no benchmark commit");
+        }
+    }
+    // A receipt is written after the last of its samples: the window in which looks at the items are counted
+    // ends no earlier than the run does.
+    if let (Some(made), Some(start)) = (epoch_ns(st(&c.r["created_at"])), epoch_ns(st(&c.r["started_at"]))) {
+        let longest = c.samples.iter().map(|s| num(&s["duration_ms"])).max().unwrap_or(0);
+        if made < start + i128::from(longest) * 1_000_000 {
+            o.fail("created_at is before started_at plus the longest sample: the receipt was made before its run could have ended");
         }
     }
     o.done()
@@ -146,14 +154,14 @@ fn engine_block(o: &mut Out, who: &str, e: &Value) -> bool {
 }
 
 pub(super) fn engine(c: &Ctx) -> Check {
-    let mut o = Out::new(2, "engine identity", "verified engine on its own port, own model id, 2+ probes agreeing; every treatment sample was served the registered checkpoint, and a baseline arm by one identity");
+    let mut o = Out::new(2, "engine identity", "verified engine on its own port, own model id, 2+ probes agreeing; every sample of every arm, the control's too, was served the checkpoint its arm registered");
     let e = &c.r["engine"];
     let enough = engine_block(&mut o, "engine", e);
     let probe = list(&e["probes"]).first().cloned().unwrap_or(Value::Null);
     // The checkpoint a run registered: the engine's base, and for an arm that trained new weights those.
     let pin = &c.design["engine"];
     let base = if pin.is_object() { st(&pin["base_model_sha256"]) } else { st(&e["base_model_sha256"]) };
-    // What served each arm, by identity: a run whose identity changed is reported split, not refused.
+    // What served each arm, by identity.
     let mut served: BTreeMap<&str, BTreeMap<&str, (u64, u64)>> = BTreeMap::new();
     for s in c.samples {
         let by = served.entry(st(&s["arm"])).or_default().entry(st(&s["served_identity"])).or_default();
@@ -166,14 +174,10 @@ pub(super) fn engine(c: &Ctx) -> Check {
     }
     for (arm, by) in &served {
         let Some(a) = c.arm(arm) else { continue };
-        if st(&a["role"]) == "treatment" {
-            let want = a["config"]["weights"]["checkpoint_sha256"].as_str().unwrap_or(base);
-            let other: u64 = by.iter().filter(|(id, _)| **id != want).map(|(_, n)| n.0).sum();
-            if other > 0 {
-                o.fail(format!("arm {arm}: {other} of its samples were served an identity other than the registered checkpoint ({} identities served it)", by.len()));
-            }
-        } else if by.len() > 1 {
-            o.unknown(format!("arm {arm}: a baseline served by {} identities is mixed: its results are reported split by identity", by.len()));
+        let want = a["config"]["weights"]["checkpoint_sha256"].as_str().unwrap_or(base);
+        let other: u64 = by.iter().filter(|(id, _)| **id != want).map(|(_, n)| n.0).sum();
+        if other > 0 {
+            o.fail(format!("arm {arm}: {other} of its samples were served an identity other than the registered checkpoint ({} identities served it)", by.len()));
         }
     }
     let split: serde_json::Map<String, Value> = served.iter().map(|(arm, by)| ((*arm).to_string(), Value::Object(by.iter().map(|(id, (n, pass))| ((*id).to_string(), json!({"n": n, "pass": pass}))).collect()))).collect();
@@ -211,8 +215,8 @@ pub(super) fn registration(c: &Ctx) -> Check {
         }
     }
     let (want, have) = (&d["benchmark"], &c.r["benchmark"]);
-    if want["id"] != have["id"] || want["grader"]["digest"] != have["grader"]["digest"] || want["grader"]["kind"] != have["grader"]["kind"] || want["source"]["commit"] != have["source"]["commit"] {
-        o.fail("the benchmark, grader or commit the run names is not the registered one");
+    if want["id"] != have["id"] || want["grader"]["digest"] != have["grader"]["digest"] || want["grader"]["kind"] != have["grader"]["kind"] || want["source"]["repo"] != have["source"]["repo"] || want["source"]["commit"] != have["source"]["commit"] {
+        o.fail("the benchmark, grader, repo or commit the run names is not the registered one");
     }
     let rep = &c.r["benchmark"]["split"]["report"];
     if st(&rep["list_sha256"]) != st(&d["items"]["report"]["list_sha256"]) || num(&rep["n"]) != num(&d["items"]["report"]["n"]) {
@@ -341,8 +345,10 @@ pub(super) fn parity(c: &Ctx) -> Check {
 }
 
 pub(super) fn infra(c: &Ctx) -> Check {
-    let mut o = Out::new(6, "infra errors", "infra errors the harness can show and busy-host samples together at most 5% per arm and per contrast; an infra error it cannot show is a fail; none counted as a fail otherwise; a native score agrees with the outcome");
-    let empty = super::super::hash::sha256(b"");
+    let mut o = Out::new(6, "infra errors", "infra errors the harness can show and busy-host samples together at most 5% per arm and per contrast; an infra error it cannot show is a fail; none counted as a fail otherwise; a program grader's verdict names a recorded, non-empty completion; a native score agrees with the outcome");
+    let (empty, unrecorded) = (sha256(b""), sha256(super::super::emit::NOT_RECORDED));
+    // A program is a pure function of the item input and the completion: a verdict on no completion is no verdict.
+    let program = st(if c.design["benchmark"]["grader"].is_object() { &c.design["benchmark"]["grader"]["kind"] } else { &c.r["benchmark"]["grader"]["kind"] }) == "program";
     for a in c.arms() {
         let id = st(&a["id"]);
         let rows = c.arm_samples(id);
@@ -363,10 +369,12 @@ pub(super) fn infra(c: &Ctx) -> Check {
         }
         for s in &rows {
             let item = st(&s["item_id"]);
-            if st(&s["outcome"]) == "fail" && (num(&s["calls"]["n"]) == 0 || st(&s["completion_sha256"]) == empty) {
+            let (outcome, completion) = (st(&s["outcome"]), st(&s["completion_sha256"]));
+            if program && matches!(outcome, "pass" | "fail") && (completion == empty || completion == unrecorded) {
+                o.fail(format!("arm {id} item {item}: a program graded a completion that is empty or was not recorded, whatever the number of calls"));
+            } else if outcome == "fail" && (num(&s["calls"]["n"]) == 0 || completion == empty) {
                 o.fail(format!("arm {id} item {item}: a fail with no call or an empty answer is an infra error counted as a result"));
-            }
-            if st(&s["outcome"]) == "pass" && !s["run"].is_null() && st(&s["completion_sha256"]) == empty {
+            } else if outcome == "pass" && !s["run"].is_null() && completion == empty {
                 o.fail(format!("arm {id} item {item}: a pass whose one model call answered nothing"));
             }
             if let (Some(n), Some(sc)) = (s["native_score_micros"].as_u64(), s["score_micros"].as_u64()) {

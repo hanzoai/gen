@@ -171,6 +171,10 @@ fn the_preimages_match_the_spec() {
         let got = crate::receipt::hash::nonce_of(c["core_sha256"].as_str().unwrap_or_default(), c["arm"].as_str().unwrap_or_default(), c["item"].as_str().unwrap_or_default(), c["repeat"].as_u64().unwrap_or_default());
         assert_eq!(got.as_deref(), c["nonce"].as_str(), "{c}");
     }
+    for c in f["canon"]["cases"].as_array().expect("cases") {
+        let v: Value = serde_json::from_str(c["json"].as_str().unwrap_or_default()).expect("the text of a JSON number");
+        assert_eq!(crate::receipt::hash::canon(&v), c["canon"].as_str().unwrap_or_default(), "{c}");
+    }
     for c in f["request"]["cases"].as_array().expect("cases") {
         let (item, request) = (crate::receipt::hash::item_sha256(&c["body"]), crate::receipt::hash::request_sha256(&c["body"]));
         assert_eq!((item.as_deref(), request.as_deref()), (c["item_sha256"].as_str(), c["request_sha256"].as_str()), "{c}");

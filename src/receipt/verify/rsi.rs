@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
-use super::super::ledger::Lookup;
+use super::super::ledger::{Hypothesis, Lookup};
 use super::identity::is_hex64;
 use super::{epoch_ns, list, num, st, Check, Ctx, Out};
 
@@ -152,7 +152,7 @@ pub(super) fn selection(c: &Ctx) -> Check {
 }
 
 pub(super) fn touches(c: &Ctx) -> Check {
-    let mut o = Out::new(9, "touches and multiplicity", "every other hypothesis the cloud registered on the report list, up to this run, is a look at it and is declared in the multiplicity");
+    let mut o = Out::new(9, "touches and multiplicity", "every other hypothesis the registrant's account holds, and every other that names the report list, registered up to the run's end, is a look at the report items and is declared in the multiplicity");
     if c.role != "report" {
         return o.skip("only a report run spends the report items");
     }
@@ -160,20 +160,30 @@ pub(super) fn touches(c: &Ctx) -> Check {
         o.unknown("no ledger: other looks at these items cannot be counted");
         return o.done();
     };
-    // A look is a registration the cloud stamped on this list, by its own clock: not a run the harness
-    // chose to post, not a benchmark name the receipt chose, and no run id cancels one.
+    // A look is a registration the cloud stamped, by its own clock and from the authenticated principal; a
+    // label the registrant chose names none and hides none. Every other hypothesis of the principal who
+    // registered this one is a look at what it was registered on, and so is every other that names the list.
+    let own = st(&c.r["claim"]["hypothesis_id"]);
+    let registrant = match ledger.hypothesis(own) {
+        Lookup::Found(h) => Some(h.proposer).filter(|p| !p.is_empty()),
+        Lookup::Missing => None,
+        Lookup::Unreachable => {
+            o.unknown("the ledger's record of this registration could not be read");
+            return o.done();
+        }
+    };
     let list = format!("sha256:{}", c.registered_list().0);
-    match ledger.registered_on(&list) {
-        Lookup::Found(regs) => {
-            let own = st(&c.r["claim"]["hypothesis_id"]);
-            let created = epoch_ns(st(&c.r["created_at"]));
-            let prior = regs.iter().filter(|r| r.id != own && created.is_none_or(|at| epoch_ns(&r.registered_at).is_none_or(|t| t <= at))).count() as u64;
+    match ledger.hypotheses() {
+        Lookup::Found(all) => {
+            let made = epoch_ns(st(&c.r["created_at"]));
+            let looks = |id: &str, h: &Hypothesis| id != own && (registrant.as_deref() == Some(h.proposer.as_str()) || h.dataset_refs.contains(&list));
+            let prior = all.iter().filter(|(id, h)| looks(id, h) && made.is_none_or(|at| epoch_ns(&h.registered_at).is_none_or(|t| t <= at))).count() as u64;
             let (m, declared) = (1 + prior, c.design["multiplicity"]["declared_m"].as_u64().unwrap_or(1));
             o.ev("prior_looks", json!(prior));
             o.ev("m", json!(m));
             o.ev("declared_m", json!(declared));
             if declared < m {
-                o.fail(format!("{prior} other hypotheses were registered on these report items and the design declares m = {declared}, not {m}"));
+                o.fail(format!("{prior} other hypotheses were registered by the registrant or on these report items and the design declares m = {declared}, not {m}"));
             }
         }
         Lookup::Missing => {}

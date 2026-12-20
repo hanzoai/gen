@@ -78,7 +78,6 @@ pub fn from_rsi(cfg: &RsiRunConfig, tasks: &[RsiTask], outcomes: &[ItemOutcome],
         }));
     }
 
-    let built = super::built_from();
     let tokenizer = probes.first().map(|p| json!(p.tokenizer_sha256)).unwrap_or(Value::Null);
     let all = list(None);
     let report = list(Some(Split::Report));
@@ -90,9 +89,9 @@ pub fn from_rsi(cfg: &RsiRunConfig, tasks: &[RsiTask], outcomes: &[ItemOutcome],
         }},
         "benchmark": {
             "id": "recursive-si",
-            "source": {"repo": "github.com/hanzoai/gen", "commit": built.0, "dirty": built.1, "upstream_commit": null},
+            "source": {"repo": "github.com/hanzoai/gen", "commit": null, "dirty": null, "upstream_commit": null},
             "dataset": {"name": "recursive-si", "revision": RECURSIVE_SI_SPEC_VERSION, "license": "unknown", "sealed": tasks.iter().any(|t| t.sealed)},
-            "grader": {"id": "verifier_cmd", "digest": list_sha256(&graders), "kind": "program", "pass_rule": "verifier exit code 0"},
+            "grader": {"id": "verifier_cmd", "digest": list_sha256(&graders), "kind": "workspace", "pass_rule": "verifier exit code 0"},
             "items": all,
             "split": {"seed": 0, "rule": "file", "report": report, "select": select_list},
         },
@@ -102,7 +101,7 @@ pub fn from_rsi(cfg: &RsiRunConfig, tasks: &[RsiTask], outcomes: &[ItemOutcome],
             "probes": probes.iter().map(|p| json!({"model_id": p.model_id, "base_model_sha256": p.base_model_sha256, "tokenizer_sha256": p.tokenizer_sha256, "engine_build": p.build})).collect::<Vec<_>>(),
         },
         "harness": {
-            "name": "hanzo-gen", "version": env!("CARGO_PKG_VERSION"), "binary_sha256": cfg.harness_sha256, "source_commit": built.0, "source_dirty": built.1,
+            "name": "hanzo-gen", "version": env!("CARGO_PKG_VERSION"), "binary_sha256": cfg.harness_sha256, "source_commit": null, "source_dirty": null,
             "agent": {"name": "hanzo-gen", "spec": RECURSIVE_SI_SPEC_VERSION, "sandbox": {"runtime": cfg.sandbox.runtime, "network_isolated": cfg.sandbox.network_isolated, "read_only_rootfs": cfg.sandbox.read_only_rootfs}},
         },
         "limits": {
