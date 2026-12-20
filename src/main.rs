@@ -43,11 +43,6 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("eval") {
         return hanzo_gen::embedded::minimal::cli::run(&argv[2..], hanzo_gen::Root::user()).await;
     }
-    if argv.get(1).map(String::as_str) == Some("results") {
-        let mut forwarded = vec!["results".to_string()];
-        forwarded.extend_from_slice(&argv[2..]);
-        return hanzo_gen::embedded::minimal::cli::run(&forwarded, hanzo_gen::Root::user()).await;
-    }
     if argv.get(1).map(String::as_str) == Some("weights") {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::learning::cli::run_argv(&argv[2..], &cwd).await;
@@ -59,10 +54,6 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("autopilot") {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::autopilot::cli::run_argv(&argv[2..], &cwd).await;
-    }
-    if argv.get(1).map(String::as_str) == Some("rsi") {
-        let cwd = std::env::current_dir()?;
-        return hanzo_gen::rsi::cli::run_argv(&argv[2..], &cwd).await;
     }
     if argv.get(1).map(String::as_str) == Some("exec") {
         let root = hanzo_gen::Root::need()?;

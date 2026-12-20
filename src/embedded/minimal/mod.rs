@@ -37,7 +37,6 @@ pub mod cli;
 mod calls;
 mod events;
 pub mod identity;
-pub(crate) mod confined;
 pub(crate) mod reap;
 pub mod eval;
 pub mod protocol;
@@ -541,12 +540,6 @@ pub(crate) async fn run_with_project_memory(
                 crate::stream::cut(resp_text.trim(), 160)
             )
         })?;
-        if let Some(pinned) = params.policy.pinned_model.as_deref() {
-            crate::learning::engine_identity::ensure_response_model(
-                pinned,
-                resp_json.get("model").and_then(Value::as_str),
-            )?;
-        }
         served_model = extract_served_model(&resp_headers, &resp_json, params.model);
         acc_usage.served_model = Some(served_model.clone());
         // Streams cut off and retried were model calls too: their ids and usage stay on the turn.

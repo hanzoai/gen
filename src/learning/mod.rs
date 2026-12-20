@@ -29,7 +29,6 @@ pub mod compiler;
 pub mod correction_store;
 pub mod corrections;
 pub mod engine_compile;
-pub mod engine_identity;
 mod eval;
 pub mod eval_receipt_v2;
 pub mod format;

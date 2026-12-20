@@ -135,54 +135,6 @@ impl Limits {
     }
 }
 
-/// The limits of a whole run. `None` is no limit, and it is what every one is unless set.
-#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RunCaps {
-    pub max_cost_usd: Option<f64>,
-    pub max_tokens: Option<u64>,
-    pub max_wall_secs: Option<u64>,
-}
-
-/// The abort message when a run has gone past any of its limits: spend (known costs only),
-/// tokens, or wall clock, in that order. `None` while within all of them.
-/// `spec/fixtures/steps.json` (`run`) is the contract.
-pub fn run_exceeded(spent_usd: f64, tokens: u64, elapsed_secs: u64, caps: &RunCaps) -> Option<String> {
-    cost_exceeded(Some(spent_usd), caps.max_cost_usd)
-        .or_else(|| tokens_exceeded(tokens, caps.max_tokens))
-        .or_else(|| wall_exceeded(elapsed_secs, caps.max_wall_secs))
-        .map(|m| format!("run {m}"))
-}
-
-/// What a run has spent so far, checked before each task so the next one is not started over a limit.
-#[derive(Debug)]
-pub struct RunBudget {
-    caps: RunCaps,
-    started: std::time::Instant,
-    usd: f64,
-    tokens: u64,
-}
-
-impl RunBudget {
-    pub fn new(caps: RunCaps) -> Self {
-        Self { caps, started: std::time::Instant::now(), usd: 0.0, tokens: 0 }
-    }
-
-    /// Add one finished task. An unknown cost adds nothing to the spend (it is not zero, it is
-    /// not known): the tokens, which every route reports, bound it.
-    pub fn charge(&mut self, cost_usd: Option<f64>, tokens: Option<u64>) {
-        self.usd += cost_usd.unwrap_or(0.0);
-        self.tokens = self.tokens.saturating_add(tokens.unwrap_or(0));
-    }
-
-    /// Refuse to go on when a limit has been passed.
-    pub fn check(&self) -> Result<()> {
-        match run_exceeded(self.usd, self.tokens, self.started.elapsed().as_secs(), &self.caps) {
-            Some(msg) => bail!("{msg}; the tasks not yet run were not run and nothing is reported"),
-            None => Ok(()),
-        }
-    }
-}
-
 /// A command with its whitespace collapsed, a trailing `;` or `&` and a trailing `# comment` dropped:
 /// what two attempts at the same thing have in common when only the spelling changed.
 pub fn normalise_command(command: &str) -> String {
@@ -232,9 +184,7 @@ mod tests {
     fn nothing_is_limited_until_a_caller_sets_a_limit() {
         let policy = MinimalPolicy::default();
         assert_eq!((policy.max_steps, policy.max_wall_secs, policy.max_cost_usd, policy.max_tokens), (None, None, None, None));
-        assert_eq!(RunCaps::default(), RunCaps { max_cost_usd: None, max_tokens: None, max_wall_secs: None });
         assert!(!exceeded(u32::MAX, None));
-        assert!(run_exceeded(1e12, u64::MAX, u64::MAX, &RunCaps::default()).is_none());
     }
 
     #[test]

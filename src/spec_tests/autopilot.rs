@@ -1,6 +1,9 @@
-//! The autopilot's cache key, surgical budget, watermark and decontamination, and the identity gate.
+//! The autopilot's cache key, surgical budget, watermark, decontamination and selection/report split, and the identity gate.
+
+use serde_json::Value;
 
 use super::{close, fixture};
+use crate::autopilot::split::{assign, ensure_disjoint, normalise, Entry, Split};
 use crate::autopilot::decontam::{verify_decontamination, DecontamDocument};
 use crate::autopilot::engine::{watermark_regressed, AutopilotConfig};
 use crate::autopilot::EvalCacheKey;
@@ -75,4 +78,36 @@ fn the_identity_gate_matches_the_fixture() {
         let got = verify_real_identity_digests(c["base_model_sha256"].as_str(), c["tokenizer_sha256"].as_str(), c["model"].as_str().unwrap());
         assert_eq!(got.is_ok(), c["ok"].as_bool().unwrap(), "{}", c["name"]);
     }
+}
+
+#[test]
+fn the_split_assigns_the_same_side_in_every_language() {
+    for c in fixture("split")["assign"].as_array().unwrap() {
+        let got = assign(c["item_id"].as_str().unwrap(), c["seed"].as_u64().unwrap(), c["report_per_mille"].as_u64().unwrap() as u32);
+        assert_eq!(got.as_str(), c["expect"].as_str().unwrap(), "{c}");
+    }
+}
+
+fn entries(v: &Value) -> Vec<Entry> {
+    v.as_array().unwrap().iter().map(|e| Entry::new(e["id"].as_str().unwrap(), e["family"].as_str().unwrap(), e["prompt"].as_str().unwrap())).collect()
+}
+
+#[test]
+fn prompts_are_normalised_as_the_fixture_says() {
+    for c in fixture("split")["normalise"].as_array().unwrap() {
+        assert_eq!(normalise(c["prompt"].as_str().unwrap()), c["normalised"].as_str().unwrap(), "{c}");
+    }
+}
+
+#[test]
+fn disjointness_matches_the_fixture() {
+    for c in fixture("split")["disjoint"].as_array().unwrap() {
+        let got = ensure_disjoint(&entries(&c["select"]), &entries(&c["report"]));
+        assert_eq!(got.err().map(|e| e.code()), c["error"].as_str(), "{}", c["name"]);
+    }
+}
+
+#[test]
+fn split_is_the_default_side_for_a_task_that_names_none() {
+    assert_eq!(Split::default(), Split::Report);
 }

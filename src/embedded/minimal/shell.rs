@@ -48,8 +48,6 @@ pub struct MinimalPolicy {
     pub max_wall_secs: Option<u64>,
     /// Most tokens the turn may use, input and output. `None`: no limit.
     pub max_tokens: Option<u64>,
-    /// A run pinned to a verified engine: every response must name exactly this model.
-    pub pinned_model: Option<String>,
     pub sandbox_mode: String,
     pub read_only: bool,
     pub approval: Approval,
@@ -84,7 +82,6 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("max_cost_usd", &self.max_cost_usd)
             .field("max_wall_secs", &self.max_wall_secs)
             .field("max_tokens", &self.max_tokens)
-            .field("pinned_model", &self.pinned_model)
             .field("sandbox_mode", &self.sandbox_mode)
             .field("read_only", &self.read_only)
             .field("approval", &self.approval)
@@ -107,7 +104,6 @@ impl Default for MinimalPolicy {
             max_cost_usd: None,
             max_wall_secs: None,
             max_tokens: None,
-            pinned_model: None,
             sandbox_mode: "workspace-write".to_string(),
             read_only: false,
             approval: Approval::Auto,

@@ -1,4 +1,4 @@
-//! In-process CLI handlers for `hanzo eval <run|show|results|inspect|bench|fhe-keygen>`,
+//! In-process CLI handlers for `hanzo eval <run|show|inspect|bench|fhe-keygen>`,
 //! built directly on the canonical [`HarnessProfile`], [`HarnessProfileStatus`],
 //! [`minimal_tools_json`], and [`run_native_minimal_turn`] runtime (zero duplication).
 
@@ -16,14 +16,14 @@ use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::root::Root;
 use crate::settings::Settings;
 
-use super::eval::{fetch_cloud_results, remote, BfvKeyPair, DEFAULT_CLOUD_DATASET};
+use super::eval::{remote, BfvKeyPair};
 use super::shell::{
     minimal_tools_json, structured_reference_tools_schema, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
 };
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
-/// Dispatch `hanzo eval <run|show|results|inspect|bench|fhe-keygen> [flags]`.
+/// Dispatch `hanzo eval <run|show|inspect|bench|fhe-keygen> [flags]`.
 pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         print_help();
@@ -31,7 +31,6 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
     };
     match sub {
         "run" | "show" => remote::dispatch(sub, &args[1..]).await,
-        "results" | "fleet" | "leaderboard" => run_eval_results(&args[1..]).await,
         "inspect" => run_inspect(&args[1..], root),
         "bench" => run_bench(&args[1..]).await,
         "fhe-keygen" | "keygen" => run_eval_fhe_keygen(&args[1..]),
@@ -40,27 +39,26 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
             Ok(())
         }
         other => bail!(
-            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `show`, `results`, `inspect`, `bench`, or `fhe-keygen`"
+            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `show`, `inspect`, `bench`, or `fhe-keygen`"
         ),
     }
 }
 
 /// Returns true if the first token after `hanzo eval` belongs to the built-in
-/// Hanzo Gen eval client (`run`, `show`, `results`, `inspect`, `bench`, `fhe-keygen`).
+/// Hanzo Gen eval client (`run`, `show`, `inspect`, `bench`, `fhe-keygen`).
 pub fn is_eval_subcommand(arg: &str) -> bool {
     matches!(
         arg,
-        "run" | "show" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
+        "run" | "show" | "inspect" | "bench" | "fhe-keygen" | "keygen"
     )
 }
 
 const HELP: &str = "\
-hanzo eval — scored runs made by the cloud, plus Hanzo Gen results and profiles
+hanzo eval — scored runs made by the cloud, plus Hanzo Gen profiles
 
 USAGE:
   hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--wait | --no-wait] [--api <url>] [--json]
   hanzo eval show <run id> [--api <url>] [--json]
-  hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
   hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
@@ -134,109 +132,6 @@ fn run_eval_fhe_keygen(args: &[String]) -> Result<()> {
         }
         if let Some(p) = &out_sk {
             println!("  secret key: {} (0600)", p.display());
-        }
-    }
-    Ok(())
-}
-
-async fn run_eval_results(args: &[String]) -> Result<()> {
-    let mut as_json = false;
-    let mut dataset = DEFAULT_CLOUD_DATASET.to_string();
-    let mut suite: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut api: Option<String> = None;
-    let mut token: Option<String> = None;
-    let mut org: Option<String> = None;
-    let mut limit: usize = 50;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let next = |idx: &mut usize, flag: &str| -> Result<String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
-        };
-        match a {
-            "--json" => as_json = true,
-            "--dataset" => dataset = next(&mut i, "--dataset")?,
-            "--suite" => suite = Some(next(&mut i, "--suite")?),
-            "--model" => model = Some(next(&mut i, "--model")?),
-            "--api" => api = Some(next(&mut i, "--api")?),
-            "--token" => token = Some(next(&mut i, "--token")?),
-            "--org" => org = Some(next(&mut i, "--org")?),
-            "--limit" => {
-                limit = next(&mut i, "--limit")?
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("--limit must be an integer"))?
-            }
-            "-h" | "--help" => {
-                print_help();
-                return Ok(());
-            }
-            other => {
-                if let Some(v) = other.strip_prefix("--dataset=") {
-                    dataset = v.to_string();
-                } else if let Some(v) = other.strip_prefix("--suite=") {
-                    suite = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--model=") {
-                    model = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--api=") {
-                    api = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--limit=") {
-                    limit = v.parse().map_err(|_| anyhow::anyhow!("--limit must be an integer"))?;
-                } else {
-                    bail!("unexpected argument `{other}` to `hanzo eval results`");
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let report = fetch_cloud_results(
-        api.as_deref(),
-        token.as_deref(),
-        org.as_deref(),
-        &dataset,
-        suite.as_deref(),
-        model.as_deref(),
-        limit,
-    )
-    .await?;
-
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!(
-            "Hanzo Gen Results ({}/v1/eval/datasets/{}) — {} runs ({} live) · {} models · {} nodes",
-            report.api,
-            report.dataset,
-            report.total_runs,
-            report.live_runs,
-            report.unique_models,
-            report.unique_nodes,
-        );
-        for e in &report.entries {
-            let min_s = e
-                .minimal_pass_rate
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| "—".into());
-            let str_s = e
-                .structured_pass_rate
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| "—".into());
-            println!(
-                "  {} | {:7} | {:6} | {:28} | min={:>6} struct={:>6} | verified={} | node={}",
-                e.run_id,
-                e.source,
-                e.suite,
-                crate::stream::cut(&e.model_id, 28),
-                min_s,
-                str_s,
-                e.verified_minimal,
-                e.node_fingerprint
-            );
         }
     }
     Ok(())
@@ -662,11 +557,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_cloud_client_and_the_read_verbs_are_eval_subcommands() {
-        for v in ["run", "show", "results", "fleet", "leaderboard", "inspect", "bench", "fhe-keygen", "keygen"] {
+    fn only_the_cloud_client_and_the_local_profile_verbs_are_eval_subcommands() {
+        for v in ["run", "show", "inspect", "bench", "fhe-keygen", "keygen"] {
             assert!(is_eval_subcommand(v), "{v}");
         }
-        assert!(!is_eval_subcommand("suites"));
+        assert!(!is_eval_subcommand("suites") && !is_eval_subcommand("results"));
     }
 
     #[tokio::test]

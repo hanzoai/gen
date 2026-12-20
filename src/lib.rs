@@ -58,7 +58,6 @@ pub mod private;
 pub mod proc;
 pub mod reasoning;
 pub mod root;
-pub mod rsi;
 pub mod runner;
 pub mod sample;
 pub mod savings;

@@ -832,7 +832,7 @@ fn cli_eval_refuses_the_cloud_under_sovereign_airgapped_local_only() {
         ("HANZO_LOCAL_ONLY", "true"),
     ];
     for &(env_key, env_val) in cases {
-        for call in [&["run", "gpqa-diamond", "--model", "zen7"][..], &["show", "ev_1"][..], &["results"][..]] {
+        for call in [&["run", "gpqa-diamond", "--model", "zen7"][..], &["show", "ev_1"][..]] {
             let verb = call[0];
             let out = std::process::Command::new(gen_bin())
                 .arg("eval")

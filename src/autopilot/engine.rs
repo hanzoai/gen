@@ -25,7 +25,7 @@ use crate::wsp::guard::{
 };
 use crate::wsp::math::{sha256_hex_bytes, Matrix};
 
-use crate::rsi::split::{ensure_disjoint, Entry};
+use super::split::{ensure_disjoint, Entry};
 
 use super::cache::{EvalCache, EvalCacheKey};
 use super::client::{

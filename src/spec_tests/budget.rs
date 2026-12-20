@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::fixture;
-use crate::embedded::minimal::budget::{self, RepeatGuard, RunCaps};
+use crate::embedded::minimal::budget::{self, RepeatGuard};
 use crate::embedded::minimal::protocol::request_id;
 use crate::embedded::minimal::store::{
     embedded_failure, is_retryable_http_status, is_retryable_malformed_json_body, judge_response,
@@ -62,20 +62,6 @@ fn caps_match_the_fixture() {
     }
     for c in caps["normalise"].as_array().unwrap() {
         assert_eq!(budget::normalise_command(c["command"].as_str().unwrap()), c["normalised"].as_str().unwrap(), "{c}");
-    }
-    let run = &caps["run"];
-    let defaults = RunCaps::default();
-    assert_eq!(defaults.max_cost_usd, run["default_caps"]["max_cost_usd"].as_f64());
-    assert_eq!(defaults.max_tokens, run["default_caps"]["max_tokens"].as_u64());
-    assert_eq!(defaults.max_wall_secs, run["default_caps"]["max_wall_secs"].as_u64());
-    for c in run["cases"].as_array().unwrap() {
-        let caps = RunCaps {
-            max_cost_usd: c["caps"]["max_cost_usd"].as_f64(),
-            max_tokens: c["caps"]["max_tokens"].as_u64(),
-            max_wall_secs: c["caps"]["max_wall_secs"].as_u64(),
-        };
-        let got = budget::run_exceeded(c["spent_usd"].as_f64().unwrap(), c["tokens"].as_u64().unwrap(), c["elapsed_secs"].as_u64().unwrap(), &caps);
-        assert_eq!(got.as_deref(), c["message"].as_str(), "{}", c["name"]);
     }
     assert_eq!(budget::REPEAT_NUDGE_EVERY as u64, caps["repeat_nudge_every"].as_u64().unwrap());
     for c in caps["repeat"].as_array().unwrap() {

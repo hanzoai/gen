@@ -8,6 +8,7 @@ pub mod cli;
 pub mod client;
 pub mod decontam;
 pub mod engine;
+pub mod split;
 #[cfg(test)]
 mod tests;
 
