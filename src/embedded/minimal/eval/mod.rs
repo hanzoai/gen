@@ -37,6 +37,7 @@ mod cloud;
 mod exec;
 pub mod fhe;
 mod mock;
+pub(crate) mod progress;
 pub(crate) mod provenance;
 mod research;
 pub(crate) mod sealed;
@@ -201,6 +202,8 @@ pub struct EvalRunConfig {
     /// Optional per-request inference policy knobs (`--loop-passes`, `--early-halt-rms`,
     /// `--qsa-top-k`, `--router-temp`, `--effort-gate`).
     pub inference_policy: Option<InferencePolicy>,
+    /// Optional per-task wall-clock cap in seconds (`--task-timeout-secs`). `None` is uncapped.
+    pub task_timeout_secs: Option<u64>,
 }
 
 impl Default for EvalRunConfig {
@@ -229,6 +232,7 @@ impl Default for EvalRunConfig {
             concurrency: 1,
             study: None,
             inference_policy: None,
+            task_timeout_secs: None,
         }
     }
 }
@@ -365,6 +369,8 @@ pub struct EvalLimits {
     pub run_max_cost_usd: Option<f64>,
     pub run_max_tokens: Option<u64>,
     pub run_max_wall_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_timeout_secs: Option<u64>,
 }
 
 /// One distributed run item read back from Hanzo Cloud.
@@ -708,6 +714,9 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     if let Some(n) = cfg.max_steps {
         budget::steps(n, "--max-steps")?;
     }
+    if let Some(secs) = cfg.task_timeout_secs {
+        budget::seconds(secs, "--task-timeout-secs")?;
+    }
     let (suite_name, tasks) = load_suite(&cfg.suite)?;
     let sealed = sealed::any(&tasks);
     if sealed && cfg.share {
@@ -798,6 +807,11 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         instructions: cfg.instructions.as_deref(),
         inference_policy,
     };
+    let mut progress = cfg
+        .out
+        .as_deref()
+        .map(progress::ProgressLog::create)
+        .transpose()?;
     let mut profiles = Vec::new();
 
     if matches!(
@@ -805,7 +819,9 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         EvalProfileMode::Minimal | EvalProfileMode::Both
     ) {
         let started = Instant::now();
-        let results = exec::run_minimal_profile(&tasks, &exec_ctx, &mut run_budget).await?;
+        let results =
+            exec::run_minimal_profile(&tasks, &exec_ctx, &mut run_budget, progress.as_mut())
+                .await?;
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Minimal,
             &minimal_schema,
@@ -827,7 +843,9 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         EvalProfileMode::Structured | EvalProfileMode::Both
     ) {
         let started = Instant::now();
-        let results = exec::run_structured_profile(&tasks, &exec_ctx, &mut run_budget).await?;
+        let results =
+            exec::run_structured_profile(&tasks, &exec_ctx, &mut run_budget, progress.as_mut())
+                .await?;
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Structured,
             &structured_schema,
@@ -872,6 +890,7 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
             run_max_cost_usd: cfg.run_caps.max_cost_usd,
             run_max_tokens: cfg.run_caps.max_tokens,
             run_max_wall_secs: cfg.run_caps.max_wall_secs,
+            task_timeout_secs: cfg.task_timeout_secs,
         },
         engine: EvalEngine {
             verified: engine.is_some(),
