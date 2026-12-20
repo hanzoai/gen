@@ -836,12 +836,6 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     if let Some(e) = &engine {
         e.recheck(cfg.token.clone()).await?;
     }
-    for p in &profiles {
-        check_infra_rate(p.infra_errors, p.tasks.len())
-            .with_context(|| format!("profile `{}` of suite `{suite_name}`", p.profile))?;
-        provenance::check_contention_rate(p.contended, p.tasks.len())
-            .with_context(|| format!("profile `{}` of suite `{suite_name}`", p.profile))?;
-    }
     let trainable = stamp.trainable
         && profiles.iter().all(|p| p.tasks.iter().all(|t| t.stamped.trainable));
 
@@ -849,7 +843,7 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         schema_version: "hanzo-gen-eval/v2".to_string(),
         run_id: new_run_id(),
         generated_at: Utc::now().to_rfc3339(),
-        suite: suite_name,
+        suite: suite_name.clone(),
         profile_mode: cfg.profile.as_str().to_string(),
         live_model_evaluated: !cfg.mock,
         model_id,
@@ -877,6 +871,25 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         cloud: None,
     };
 
+    // Always write the local diagnostic receipt when `--out` is set so multi-hour
+    // runs never discard per-task outcomes/errors before refusing invalid rates.
+    if let Some(out_path) = &cfg.out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out_path, serde_json::to_vec_pretty(&receipt)?)
+            .with_context(|| format!("writing receipt to {}", out_path.display()))?;
+    }
+
+    for p in &receipt.profiles {
+        check_infra_rate(p.infra_errors, p.tasks.len())
+            .with_context(|| format!("profile `{}` of suite `{suite_name}`", p.profile))?;
+        provenance::check_contention_rate(p.contended, p.tasks.len())
+            .with_context(|| format!("profile `{}` of suite `{suite_name}`", p.profile))?;
+    }
+
     if cfg.share_private {
         let share_res = share_private_cohort_to_cloud(
             &receipt,
@@ -900,14 +913,11 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         receipt.cloud = Some(share_res);
     }
 
-    if let Some(out_path) = &cfg.out {
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+    if receipt.cloud.is_some() {
+        if let Some(out_path) = &cfg.out {
+            std::fs::write(out_path, serde_json::to_vec_pretty(&receipt)?)
+                .with_context(|| format!("updating receipt with cloud status {}", out_path.display()))?;
         }
-        std::fs::write(out_path, serde_json::to_vec_pretty(&receipt)?)
-            .with_context(|| format!("writing receipt to {}", out_path.display()))?;
     }
 
     Ok(receipt)
