@@ -544,6 +544,26 @@ pub(crate) struct Judged {
     pub reply: Result<(u16, String)>,
 }
 
+/// Transient upstream reload error surfaced by `api.hanzo.ai` `zen7` as HTTP 403
+/// (`zen_error` + `could not serve this request`). Generic/auth 403s never retry.
+pub(crate) fn is_transient_zen_403(code: u16, body: &str) -> bool {
+    if code != 403 {
+        return false;
+    }
+    let Ok(reply) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &reply["error"];
+    error["type"] == "zen_error"
+        && error["message"].as_str().is_some_and(|m| {
+            m.to_ascii_lowercase()
+                .contains("could not serve this request")
+        })
+        && reply["usage"].is_null()
+        && (reply["choices"].is_null() || reply["choices"].as_array().is_some_and(Vec::is_empty))
+        && reply.get("output").is_none()
+}
+
 pub(crate) fn judge_response(code: u16, headers: &[(String, String)], text: &str) -> Judged {
     let is_ok = (200..300).contains(&code);
     let is_sse = is_ok && is_sse_response(headers, text);
@@ -552,7 +572,7 @@ pub(crate) fn judge_response(code: u16, headers: &[(String, String)], text: &str
     } else {
         code
     };
-    if is_retryable_http_status(code) {
+    if is_retryable_http_status(code) || is_transient_zen_403(code, text) {
         return Judged { transient: true, reply: Ok((code, text.to_string())) };
     }
     if is_sse {

@@ -65,7 +65,7 @@ const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--task-timeout-secs <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
@@ -77,7 +77,7 @@ gateway alias, and --checkpoint-sha256 is the SHA-256 of the base model it must 
 together; the run refuses on a mismatch and stops if the engine changes. A task of a suite read
 from a file is sealed unless it says \"sealed\": false, and a sealed suite runs only that way. The
 cloud route and --mock are not trainable. Limits: there are none unless you set one. --max-steps
-bounds a task; --run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
+and --task-timeout-secs bound a task; --run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
 
 fn print_help() {
     println!("{HELP}");
@@ -243,6 +243,14 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                         .map_err(|_| anyhow::anyhow!("--max-steps must be an integer"))?,
                 )
             }
+            "--task-timeout-secs" => {
+                cfg.task_timeout_secs = Some(budget::seconds(
+                    next(&mut i, "--task-timeout-secs")?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--task-timeout-secs must be an integer"))?,
+                    "--task-timeout-secs",
+                )?)
+            }
             "--out" => cfg.out = Some(PathBuf::from(next(&mut i, "--out")?)),
             flag if is_policy_flag(flag) => {
                 let val = next(&mut i, flag)?;
@@ -285,6 +293,13 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                         .map_err(|_| anyhow::anyhow!("--concurrency must be an integer (1..=32)"))?;
                 } else if let Some(v) = other.strip_prefix("--study=") {
                     cfg.study = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--task-timeout-secs=") {
+                    cfg.task_timeout_secs = Some(budget::seconds(
+                        v.parse().map_err(|_| {
+                            anyhow::anyhow!("--task-timeout-secs must be an integer")
+                        })?,
+                        "--task-timeout-secs",
+                    )?);
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     cfg.out = Some(PathBuf::from(v));
                 } else if let Some((k, v)) = other.split_once('=').filter(|(k, _)| is_policy_flag(k)) {
@@ -912,5 +927,59 @@ mod tests {
         ]))
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_timeout_secs_flag_parses_both_forms_and_rejects_zero_or_invalid() {
+        for bad in [
+            &["--task-timeout-secs", "0"][..],
+            &["--task-timeout-secs=0"][..],
+        ] {
+            let e = run_eval_subcmd(&args(bad)).await.unwrap_err();
+            assert!(
+                e.to_string().contains("--task-timeout-secs")
+                    && e.to_string().contains("leave it unset"),
+                "{bad:?}: {e}"
+            );
+        }
+        let e = run_eval_subcmd(&args(&["--task-timeout-secs=abc"]))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("--task-timeout-secs must be an integer"),
+            "{e}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out1 = tmp.path().join("r1.json");
+        let out2 = tmp.path().join("r2.json");
+        run_eval_subcmd(&args(&[
+            "--mock",
+            "--suite",
+            "quick",
+            "--task-timeout-secs",
+            "45",
+            "--out",
+            out1.to_str().unwrap(),
+        ]))
+        .await
+        .unwrap();
+        run_eval_subcmd(&args(&[
+            "--mock",
+            "--suite",
+            "quick",
+            "--task-timeout-secs=90",
+            "--out",
+            out2.to_str().unwrap(),
+        ]))
+        .await
+        .unwrap();
+        let v1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+        let v2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
+        assert_eq!(v1["limits"]["taskTimeoutSecs"], 45);
+        assert_eq!(v2["limits"]["taskTimeoutSecs"], 90);
     }
 }

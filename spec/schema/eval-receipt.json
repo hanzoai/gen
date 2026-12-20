@@ -372,6 +372,17 @@
         }
       }
     },
+    "inferencePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "loop_passes": { "type": "integer", "minimum": 1, "maximum": 9 },
+        "early_halt_rms": { "type": "number", "minimum": 0, "maximum": 1 },
+        "qsa_top_k": { "type": "integer", "enum": [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] },
+        "router_temp": { "type": "number", "minimum": 0.5, "maximum": 2 },
+        "effort_gate": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
     "limits": {
       "type": "object",
       "additionalProperties": false,
@@ -408,6 +419,10 @@
             "integer",
             "null"
           ],
+          "minimum": 1
+        },
+        "taskTimeoutSecs": {
+          "type": "integer",
           "minimum": 1
         }
       }

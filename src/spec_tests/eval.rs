@@ -152,10 +152,17 @@ fn a_receipt_the_harness_writes_meets_the_schema() {
     let receipt = tokio::runtime::Runtime::new().unwrap().block_on(run_eval(EvalRunConfig {
         suite: "quick".into(),
         mock: true,
+        task_timeout_secs: Some(60),
+        inference_policy: Some(crate::InferencePolicy {
+            loop_passes: Some(2),
+            ..Default::default()
+        }),
         ..Default::default()
     }))
     .unwrap();
     let json = serde_json::to_value(&receipt).unwrap();
+    assert_eq!(json["limits"]["taskTimeoutSecs"], 60);
+    assert_eq!(json["inferencePolicy"]["loop_passes"], 2);
     assert_eq!(check(&json, &schema("eval-receipt"), "$"), Vec::<String>::new());
     assert_eq!(json["engine"]["verified"], false);
     assert_eq!(json["trainable"], false, "a mock is never training data");
