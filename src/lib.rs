@@ -54,6 +54,7 @@ pub mod ledger;
 pub mod mcp;
 pub mod native;
 mod native_repl;
+pub mod policy;
 pub mod private;
 pub mod proc;
 pub mod reasoning;
@@ -70,6 +71,7 @@ mod theme;
 pub mod tier;
 pub mod wsp;
 pub mod zap;
+pub mod zoo;
 mod lifecycle;
 mod readonly;
 mod render;
@@ -89,6 +91,7 @@ pub use args::Args;
 pub use contract::{HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus};
 pub use enso::enso_glyph;
 pub use host::{Account, Host, Profile, Provider, SIGNED_OUT};
+pub use policy::InferencePolicy;
 pub use reasoning::ReasoningEffort;
 pub use root::Root;
 
@@ -166,6 +169,8 @@ pub struct Options {
     pub profile: Option<HarnessProfile>,
     /// Per-turn limits set for this session, none unless given (`--max-steps`, `--max-wall-secs`, `--max-cost-usd`, `--max-tokens`).
     pub limits: embedded::minimal::Limits,
+    /// Optional per-request inference policy knobs (`--loop-passes`, `--early-halt-rms`, `--qsa-top-k`, `--router-temp`, `--effort-gate`).
+    pub inference_policy: InferencePolicy,
     pub task: Option<String>,
     pub passthrough: Vec<String>,
     /// Where this session keeps what it writes, decided by the launcher.

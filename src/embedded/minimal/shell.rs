@@ -72,6 +72,8 @@ pub struct MinimalPolicy {
     pub retry_backoffs_ms: Option<Vec<u64>>,
     /// Optional live event sink notified as thread/turn/tool/message events occur.
     pub event_sink: Option<super::protocol::EventSink>,
+    /// Optional per-request inference policy knobs forwarded to the engine when non-empty.
+    pub inference_policy: Option<crate::policy::InferencePolicy>,
 }
 
 impl std::fmt::Debug for MinimalPolicy {
@@ -93,6 +95,7 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("offline_fail_closed", &self.offline_fail_closed)
             .field("no_tools", &self.no_tools)
             .field("has_output_schema", &self.output_schema.is_some())
+            .field("inference_policy", &self.inference_policy)
             .finish()
     }
 }
@@ -122,6 +125,7 @@ impl Default for MinimalPolicy {
             output_schema: None,
             retry_backoffs_ms: None,
             event_sink: None,
+            inference_policy: None,
         }
     }
 }
@@ -423,6 +427,13 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
             root: root.clone(),
         };
         recipe.guard(&mut launch)?;
+        // `Recipe::guard` wraps `launch.command` in a fresh `Command` whose stdio
+        // defaults to Inherit; re-apply piped stdio and `kill_on_drop` so tool
+        // output is always captured and never leaked to the parent terminal.
+        launch.command.stdin(std::process::Stdio::null());
+        launch.command.stdout(std::process::Stdio::piped());
+        launch.command.stderr(std::process::Stdio::piped());
+        launch.command.kill_on_drop(true);
     } else if !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access") {
         guard_workspace_write(&mut launch, root, workspace, history_file, session_tmp);
     }

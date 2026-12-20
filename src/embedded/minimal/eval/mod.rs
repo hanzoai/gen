@@ -24,6 +24,7 @@ use crate::backend::{Approval, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::learning::engine_identity::VerifiedEngine;
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
+use crate::policy::{is_empty_opt, InferencePolicy};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 
@@ -197,6 +198,9 @@ pub struct EvalRunConfig {
     /// Optional Hanzo Science study id (`--study <id>`) to auto-file the completed run
     /// privately into `POST /v1/research/runs` so it appears immediately on `hanzo.app/science`.
     pub study: Option<String>,
+    /// Optional per-request inference policy knobs (`--loop-passes`, `--early-halt-rms`,
+    /// `--qsa-top-k`, `--router-temp`, `--effort-gate`).
+    pub inference_policy: Option<InferencePolicy>,
 }
 
 impl Default for EvalRunConfig {
@@ -224,6 +228,7 @@ impl Default for EvalRunConfig {
             instructions: None,
             concurrency: 1,
             study: None,
+            inference_policy: None,
         }
     }
 }
@@ -344,6 +349,9 @@ pub struct EvalReceipt {
     /// given one.
     #[serde(default)]
     pub limits: EvalLimits,
+    /// Active inference policy knobs used during this run; omitted when default/empty.
+    #[serde(default, skip_serializing_if = "is_empty_opt")]
+    pub inference_policy: Option<InferencePolicy>,
     pub profiles: Vec<EvalProfileResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud: Option<EvalCloudShareReceipt>,
@@ -427,26 +435,7 @@ fn new_run_id() -> String {
 pub const DEFAULT_MINIMAL_EVAL_INSTRUCTIONS: &str = "";
 
 /// Execute a single task under the **Minimal** native single-shell runtime.
-pub(crate) async fn run_task_minimal_with_instructions(
-    task: &EvalTaskSpec,
-    routing: &Route,
-    model: &str,
-    max_steps_override: Option<u32>,
-    stamp: &Stamp,
-    instructions_override: Option<&str>,
-) -> Result<EvalTaskResult> {
-    run_task_minimal_with_options(
-        task,
-        routing,
-        model,
-        max_steps_override,
-        stamp,
-        instructions_override,
-        None,
-    )
-    .await
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_task_minimal_with_options(
     task: &EvalTaskSpec,
     routing: &Route,
@@ -455,6 +444,7 @@ pub(crate) async fn run_task_minimal_with_options(
     stamp: &Stamp,
     instructions_override: Option<&str>,
     effort: Option<ReasoningEffort>,
+    inference_policy: Option<InferencePolicy>,
 ) -> Result<EvalTaskResult> {
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
@@ -472,6 +462,7 @@ pub(crate) async fn run_task_minimal_with_options(
         approval: Approval::Auto,
         sandbox_mode: sandbox_mode.to_string(),
         pinned_model: stamp.pinned_model.clone(),
+        inference_policy,
         ..Default::default()
     };
 
@@ -563,7 +554,8 @@ pub(crate) async fn run_task_minimal_with_options(
 
 /// Run one task against an engine whose checkpoint was verified, and return the stamped result.
 /// The stamp is `trainable: false`: a sample is never promoted to training by the runner that made it.
-pub(crate) async fn run_task_on_engine_with_instructions(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_task_on_engine_with_policy(
     task: &EvalTaskSpec,
     engine: &crate::learning::engine_identity::VerifiedEngine,
     token: &str,
@@ -571,6 +563,7 @@ pub(crate) async fn run_task_on_engine_with_instructions(
     thresholds: HostContentionThresholds,
     sandbox: Sandbox,
     instructions_override: Option<&str>,
+    inference_policy: Option<InferencePolicy>,
 ) -> Result<EvalTaskResult> {
     let route = Route::Via(Routing::Gateway {
         api: engine.url.clone(),
@@ -588,13 +581,15 @@ pub(crate) async fn run_task_on_engine_with_instructions(
         thresholds,
         sandbox,
     };
-    run_task_minimal_with_instructions(
+    run_task_minimal_with_options(
         task,
         &route,
         &engine.model_id,
         max_steps,
         &stamp,
         instructions_override,
+        None,
+        inference_policy,
     )
     .await
 }
@@ -696,6 +691,7 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
 /// kernel sandbox, and the receipt says whether it had it.
 pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<EvalReceipt> {
     let sandbox = if cfg.no_sandbox { Sandbox::Host } else { sandbox };
+    let inference_policy = cfg.inference_policy.as_ref().map(|p| p.normalized()).transpose()?.flatten();
     let concurrency = cfg.concurrency.max(1);
     if concurrency > 32 {
         bail!("--concurrency must be between 1 and 32, got {concurrency}");
@@ -800,6 +796,7 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         concurrency,
         effort: cfg.effort,
         instructions: cfg.instructions.as_deref(),
+        inference_policy,
     };
     let mut profiles = Vec::new();
 
@@ -881,6 +878,7 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
             checkpoint_sha256: stamp.checkpoint_sha256.clone(),
             engine_build: stamp.engine_build.clone(),
         },
+        inference_policy,
         profiles,
         cloud: None,
     };

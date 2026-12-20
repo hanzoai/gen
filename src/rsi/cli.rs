@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::engine::{ensure_live_arms, harness_sha256, EngineExecutor, LIVE_ARMS};
 use crate::embedded::minimal::budget::{self, RunCaps};
+use crate::policy::InferencePolicy;
 use super::runner::{run_recursive_si, RecursiveSiReport, RsiRunConfig, RsiTask};
 use super::spec::{AblationArm, RsiTrack, SandboxIsolationPolicy, RECURSIVE_SI_SPEC_VERSION};
 
@@ -73,6 +74,8 @@ pub enum RsiSubcommand {
         /// Most model rounds one task may take (unset: no limit)
         #[arg(long)]
         max_steps: Option<u32>,
+        #[command(flatten)]
+        inference_policy: InferencePolicy,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -176,8 +179,10 @@ pub async fn run(cli: RsiCli) -> Result<()> {
             run_max_tokens,
             run_max_wall_secs,
             max_steps,
+            inference_policy,
             json: as_json,
         } => {
+            let inference_policy = inference_policy.normalized()?;
             let max_steps = max_steps.map(|n| budget::steps(n, "--max-steps")).transpose()?;
             let mut caps = RunCaps::default();
             if let Some(usd) = run_max_cost_usd {
@@ -231,6 +236,7 @@ pub async fn run(cli: RsiCli) -> Result<()> {
                 sandbox: sandbox_policy,
                 max_steps,
                 caps,
+                inference_policy,
             };
 
             let report = tokio::task::block_in_place(|| run_recursive_si(&cfg, &task_list, &executor))?;

@@ -11,6 +11,7 @@ use super::provenance::Stamp;
 use super::super::confined::run_confined;
 use super::{prepare_workspace, verdict, EvalTaskResult, EvalTaskSpec, TaskOutcome};
 use crate::event::Usage;
+use crate::policy::InferencePolicy;
 use crate::root::Root;
 use super::super::shell::{
     execute_shell_tool, resolve_workdir, structured_reference_tools_schema, MinimalPolicy,
@@ -21,6 +22,7 @@ use super::super::{accumulate_usage, budget, SessionStore};
 /// Execute a single task under the **Structured** multi-tool reference harness
 /// (`structured_reference_tools_schema()`) on the exact same model endpoint and
 /// external workspace sandbox for matched A/B evaluation.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_task_structured(
     task: &EvalTaskSpec,
     api_base: &str,
@@ -29,6 +31,7 @@ pub(super) async fn run_task_structured(
     model: &str,
     max_steps_override: Option<u32>,
     stamp: &Stamp,
+    inference_policy: Option<&InferencePolicy>,
 ) -> Result<EvalTaskResult> {
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
@@ -86,12 +89,16 @@ pub(super) async fn run_task_structured(
             run_error = Some(msg);
             break;
         }
-        let body = serde_json::to_string(&json!({
+        let mut req_body = json!({
             "model": model,
             "messages": messages,
             "tools": tools,
             "tool_choice": "auto",
-        }))?;
+        });
+        if let Some(pol) = inference_policy {
+            pol.attach_to_request(&mut req_body)?;
+        }
+        let body = serde_json::to_string(&req_body)?;
         let resp = super::super::store::send_http_with_retry(&http, &url, token, org, &body).await;
         let (status_code, resp_text) = match resp {
             Ok(v) => v,

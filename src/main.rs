@@ -16,6 +16,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 ///   gen "fix the test"   native headless task run
 ///   gen exec --json ...  native headless JSONL execution (`ThreadEvent` stream)
 ///   gen app-server       native JSON-RPC 2.0 stdio server
+///   gen zoo <cmd>        query the Zoo Intelligence Network (/v1/zoo/*)
 ///   gen --claude         gen --codex     gen --cursor     gen --agy
 ///   gen --no-sandbox     (bare metal host with GPU pass-through)
 ///   gen --claude -- -c   (args after `--` go to the tool)
@@ -63,6 +64,9 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("rsi") {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::rsi::cli::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("zoo") {
+        return hanzo_gen::zoo::cli::run_argv(&argv[2..]).await;
     }
     if argv.get(1).map(String::as_str) == Some("exec") {
         let root = hanzo_gen::Root::need()?;

@@ -65,6 +65,9 @@ pub struct Args {
     #[command(flatten)]
     pub limits: crate::embedded::minimal::Limits,
 
+    #[command(flatten)]
+    pub inference_policy: crate::policy::InferencePolicy,
+
     /// Path to a JSON Schema file describing the expected final response shape.
     #[arg(long, value_name = "FILE")]
     pub output_schema: Option<std::path::PathBuf>,
@@ -243,6 +246,7 @@ impl Args {
             effort: self.effort,
             profile: self.profile,
             limits: self.limits,
+            inference_policy: self.inference_policy.validate()?,
             task,
             passthrough: self.passthrough,
             root,

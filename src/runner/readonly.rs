@@ -86,13 +86,14 @@ impl Recipe {
         let path = holder.path().to_path_buf();
         crate::private::write(&path, profile.as_bytes()).context("writing a sandbox profile")?;
         let temp = holder.into_temp_path();
-        // Prove the profile DENIES a write before trusting it. Without this a
-        // typo in an SBPL path would look like a read-only run that wrote freely.
+        // Prove the profile DENIES exclusive creation of a unique path before trusting it.
+        // Without this a typo in an SBPL path would look like a read-only run that wrote freely.
+        let probe = unique_probe_path(workspace);
         denied(
             &tool,
             &["-f".into(), path.clone().into_os_string(), "--".into(), shell().into(), "-c".into(),
-              format!("printf x > {}", shell_quote(&workspace.join(".hanzo-readonly-probe"))).into()],
-            &workspace.join(".hanzo-readonly-probe"),
+              format!("set -C; printf x > {}", shell_quote(&probe)).into()],
+            &probe,
         )?;
         replace_command(launch, &tool, &[
             OsString::from("-f"), path.into_os_string(), OsString::from("--"),
@@ -108,39 +109,52 @@ impl Recipe {
         // Everything is readable; only the workspace is read-only. The scratch
         // and the session home stay writable so the agent can keep its own state.
         let mut prefix: Vec<OsString> = vec![
-            "--ro-bind".into(), "/".into(), "--bind".into(), scratch.into(),
-            "--bind".into(), self.root.home().into(),
+            "--ro-bind".into(), "/".into(), "/".into(),
+            "--bind".into(), scratch.into(), scratch.into(),
+            "--bind".into(), self.root.home().into(), self.root.home().into(),
         ];
         if Path::new("/tmp").is_dir() {
-            prefix.extend(["--bind".into(), "/tmp".into()]);
+            prefix.extend(["--bind".into(), "/tmp".into(), "/tmp".into()]);
         }
         // Last bind wins: a workspace under the home must still be read-only.
-        prefix.extend(["--ro-bind".into(), workspace.into(), "--die-with-parent".into(), "--".into()]);
+        prefix.extend([
+            "--ro-bind".into(), workspace.into(), workspace.into(),
+            "--die-with-parent".into(), "--".into(),
+        ]);
+        let probe = unique_probe_path(workspace);
         denied(
             &tool,
             &prefix.iter().cloned().chain([
                 shell().into(), "-c".into(),
-                format!("printf x > {}", shell_quote(&workspace.join(".hanzo-readonly-probe"))).into(),
+                format!("set -C; printf x > {}", shell_quote(&probe)).into(),
             ]).collect::<Vec<_>>(),
-            &workspace.join(".hanzo-readonly-probe"),
+            &probe,
         )?;
         replace_command(launch, &tool, &prefix)?;
         Ok(())
     }
 }
 
-/// Run a command that must NOT be able to write `probe`, and confirm it did not.
+/// Unique, race-free probe path inside `workspace` that never collides with real files.
+fn unique_probe_path(workspace: &Path) -> PathBuf {
+    let nonce: u64 = rand::random();
+    workspace.join(format!(".hanzo-readonly-probe-{}-{nonce:016x}", std::process::id()))
+}
+
+/// Run a command that must NOT be able to create `probe`, and confirm it did not.
 fn denied(tool: &Path, args: &[OsString], probe: &Path) -> Result<()> {
-    let _ = std::fs::remove_file(probe);
+    let existed_before = probe.exists();
     let status = crate::exe::command(tool)
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .with_context(|| format!("probing the read-only sandbox {}", tool.display()))?;
-    let wrote = probe.exists();
-    let _ = std::fs::remove_file(probe);
-    if status.success() || wrote {
+    let created = !existed_before && probe.exists();
+    if created {
+        let _ = std::fs::remove_file(probe);
+    }
+    if status.success() || created {
         bail!("{}: the read-only sandbox allowed a write to {}", READ_ONLY_UNSUPPORTED, probe.display());
     }
     Ok(())

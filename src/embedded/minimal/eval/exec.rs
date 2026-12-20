@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 
 use crate::backend::{Route, Routing};
 use crate::learning::engine_identity::VerifiedEngine;
+use crate::policy::InferencePolicy;
 use crate::reasoning::ReasoningEffort;
 
 use super::super::budget::RunBudget;
@@ -36,6 +37,7 @@ pub(super) struct ProfileExecCtx<'a> {
     pub concurrency: usize,
     pub effort: Option<ReasoningEffort>,
     pub instructions: Option<&'a str>,
+    pub inference_policy: Option<InferencePolicy>,
 }
 
 async fn resolve_task_creds(
@@ -91,6 +93,7 @@ pub(super) async fn run_minimal_profile(
                 ctx.stamp,
                 ctx.instructions,
                 ctx.effort,
+                ctx.inference_policy,
             )
             .await?;
             settle(ctx.engine, ctx.cfg.token.as_ref(), run_budget, &result).await?;
@@ -114,6 +117,7 @@ pub(super) async fn run_minimal_profile(
         let refresh_auth = ctx.refresh_auth;
         let effort = ctx.effort;
         let instructions = ctx.instructions.map(str::to_string);
+        let inference_policy = ctx.inference_policy;
         set.spawn(async move {
             let _permit = sem.acquire_owned().await?;
             let (api, tok, org) = resolve_task_creds(
@@ -144,6 +148,7 @@ pub(super) async fn run_minimal_profile(
                 &stamp,
                 instructions.as_deref(),
                 effort,
+                inference_policy,
             )
             .await?;
             Ok::<(usize, EvalTaskSpec, EvalTaskResult), anyhow::Error>((idx, task, res))
@@ -179,6 +184,7 @@ pub(super) async fn run_structured_profile(
                 ctx.model_id,
                 ctx.cfg.max_steps,
                 ctx.stamp,
+                ctx.inference_policy.as_ref(),
             )
             .await?;
             settle(ctx.engine, ctx.cfg.token.as_ref(), run_budget, &result).await?;
@@ -199,6 +205,7 @@ pub(super) async fn run_structured_profile(
         let model_id = ctx.model_id.to_string();
         let stamp = ctx.stamp.clone();
         let refresh_auth = ctx.refresh_auth;
+        let inference_policy = ctx.inference_policy;
         set.spawn(async move {
             let _permit = sem.acquire_owned().await?;
             let (api, tok, org) = resolve_task_creds(
@@ -217,6 +224,7 @@ pub(super) async fn run_structured_profile(
                 &model_id,
                 cfg.max_steps,
                 &stamp,
+                inference_policy.as_ref(),
             )
             .await?;
             Ok::<(usize, EvalTaskSpec, EvalTaskResult), anyhow::Error>((idx, task, res))
