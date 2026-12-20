@@ -861,3 +861,34 @@ async fn a_command_that_keeps_failing_earns_the_model_a_note_and_the_turn_goes_o
     let last = bodies.last().unwrap()["messages"].to_string();
     assert!(last.contains("failed 10 times in a row"), "and again after the tenth");
 }
+
+#[test]
+fn agency_first_defaults_uncap_timeouts_disable_auto_compact_and_revert_bad_history() {
+    use super::minimal::protocol::format_live_meter_with_cost;
+    use super::minimal::{DEFAULT_COMPACTION_TRIGGER_BYTES, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, WorkingContext};
+
+    let policy = MinimalPolicy::default();
+    assert_eq!(DEFAULT_COMPACTION_TRIGGER_BYTES, 0);
+    assert_eq!(policy.compaction_trigger_bytes, 0);
+    assert_eq!(DEFAULT_MAX_COMMAND_TIMEOUT_SECS, 86_400);
+    assert_eq!(clamp_timeout(Some(1440), &policy), std::time::Duration::from_secs(1440));
+    assert_eq!(clamp_timeout(Some(86_400), &policy), std::time::Duration::from_secs(86_400));
+
+    let meter = format_live_meter_with_cost(3, 4200, 310, 2000, 16_000, 0, 42, Some(0.1234));
+    assert!(meter.contains("ctx=~4.0kt"), "{meter}");
+    assert!(meter.contains("cost=$0.1234"), "{meter}");
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(&Root::at(root_dir.path()), "revert_check").unwrap();
+    let mut ctx = WorkingContext {
+        session_id: "revert_check".into(),
+        turn: 1,
+        compactions: 0,
+        messages: vec![json!({"role": "system", "content": MINIMAL_SYSTEM_PROMPT})],
+    };
+    let snap = store.snapshot_context(&ctx).unwrap();
+    std::fs::write(&store.working_context_path, b"{not json").unwrap();
+    let err = store.sync_model_history_edit(&mut ctx, &snap).unwrap_err();
+    assert!(err.contains("reverted"), "{err}");
+    assert_eq!(std::fs::read(&store.working_context_path).unwrap(), snap);
+}

@@ -15,17 +15,18 @@ use crate::root::Root;
 /// Default per-command timeout when the model omits `timeout_secs` (no 30s cap).
 pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 
-/// Default external ceiling on model-requested `timeout_secs`.
-pub const DEFAULT_MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
+/// Default ceiling on model-requested `timeout_secs` (24 hours; model chooses per command).
+pub const DEFAULT_MAX_COMMAND_TIMEOUT_SECS: u64 = 86_400;
 
-/// Absolute hard ceiling that no policy override may exceed.
-pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
+/// Absolute hard ceiling that no policy override may exceed (24 hours).
+pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 86_400;
 
 /// Default combined stdout+stderr byte budget before deterministic spill-to-file.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
-/// Default working-context byte threshold triggering automatic compaction.
-pub const DEFAULT_COMPACTION_TRIGGER_BYTES: usize = 200 * 1024;
+/// Default working-context byte threshold triggering automatic compaction (`0` = disabled;
+/// the model manages its own context via `$GEN_HISTORY_FILE`, with provider overflow recovery).
+pub const DEFAULT_COMPACTION_TRIGGER_BYTES: usize = 0;
 
 /// External command approval callback (`true` = approved, `false` = denied).
 pub type ApprovalFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -167,7 +168,7 @@ pub fn platform_shell_tool_schema() -> Value {
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Per-command timeout in seconds (model-controlled up to the runtime ceiling)."
+                        "description": "Per-command timeout in seconds (default 120, up to 86400 for long jobs)."
                     },
                     "workdir": {
                         "type": "string",
