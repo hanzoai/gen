@@ -275,11 +275,16 @@ pub(crate) async fn run_with_project_memory(
     let mut msg_seq: u32 = 0;
     let run_started = std::time::Instant::now();
     let cancel_rx = params.cancel;
+    let default_backoffs: &[u64] = if endpoint.is_loopback_http() {
+        &store::HTTP_RETRY_BACKOFFS_MS
+    } else {
+        &store::REMOTE_RETRY_BACKOFFS_MS
+    };
     let retry_backoffs: &[u64] = params
         .policy
         .retry_backoffs_ms
         .as_deref()
-        .unwrap_or(&store::HTTP_RETRY_BACKOFFS_MS);
+        .unwrap_or(default_backoffs);
 
     let make_result = |ok: bool,
                        status: &str,
