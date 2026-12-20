@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -300,7 +301,7 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
             let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
             let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
             let parsed: Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
-            seen_clone.lock().unwrap().push((path.clone(), parsed));
+            seen_clone.lock().unwrap().push((path.clone(), parsed.clone()));
 
             let resp_body = match path.as_str() {
                 "/v1/research/expected-runs" => {
@@ -310,7 +311,9 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
                     json!({"activity_id": "act-1", "queued": true, "when_idle_only": true})
                 }
                 "/v1/research/artifacts" => {
-                    json!({"artifact_id": "art-1", "uri": "hanzo://artifacts/art-1"})
+                    // The server's answer: its own hash of the bytes it was sent.
+                    let raw = base64::engine::general_purpose::STANDARD.decode(parsed["content"].as_str().unwrap_or("")).unwrap();
+                    json!({"sha256": sha256_hex_bytes(&raw), "created": true})
                 }
                 _ => json!({"ok": true}),
             };
@@ -371,7 +374,7 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
     assert_eq!(rep.reserved_gate.decision, GateDecision::Withdraw);
     assert_eq!(rep.final_sha256, baseline_sha, "WITHDRAW must roll back to baseline");
     assert_eq!(rep.evidence_refs.len(), 1);
-    assert_eq!(rep.evidence_refs[0].artifact_id, "art-1");
+    assert_eq!(rep.evidence_refs[0].artifact_id, format!("sha256:{}", rep.evidence_refs[0].sha256));
 
     let calls = seen_paths.lock().unwrap();
     assert_eq!(calls.len(), 3);
@@ -379,8 +382,8 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
     assert_eq!(calls[1].0, "/v1/workflow/namespaces/gpu-jobs/activities");
     assert_eq!(calls[1].1["when_idle_only"], json!(true));
     assert_eq!(calls[2].0, "/v1/research/artifacts");
-    assert_eq!(calls[2].1["encoding"], json!("base64"));
-    assert_eq!(calls[2].1["immutable"], json!(true));
+    assert_eq!(calls[2].1["kind"], json!("report"));
+    assert!(calls[2].1["content"].is_string());
 }
 
 /// Counts how often each item is scored, so a test can see what the loop looked at.

@@ -473,6 +473,7 @@ pub async fn run_surgical_autopilot(
             .upload_artifact(
                 &cfg.run_id,
                 "surgical_autopilot_report.json",
+                "report",
                 "application/json",
                 &bytes,
             )

@@ -1,7 +1,8 @@
 //! Native Rust HTTP client for the research & GPU workflow control plane:
 //! - `POST /v1/research/expected-runs` (pre-register surgical run)
 //! - `POST /v1/workflow/namespaces/gpu-jobs/activities` (`when_idle_only: true`)
-//! - `POST /v1/research/artifacts` (base64 immutable artifact upload -> `EvidenceRef`)
+//! - `POST /v1/research/artifacts` (the server hashes the bytes -> `EvidenceRef`), `GET` them back by hash
+//! - `POST /v1/research/candidates`, `/v1/research/expected-runs` and `/v1/science/review` (`post_json`)
 
 use std::time::Duration;
 
@@ -73,7 +74,7 @@ impl ResearchPlaneClient {
             bail!("research plane base_url must be non-empty");
         }
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(300))
             .build()
             .context("building reqwest client for research plane")?;
         Ok(Self {
@@ -158,52 +159,57 @@ impl ResearchPlaneClient {
         })
     }
 
-    /// Upload an immutable base64-encoded artifact to `POST /v1/research/artifacts`
-    /// and return its canonical `EvidenceRef`.
-    pub async fn upload_artifact(
-        &self,
-        run_id: &str,
-        name: &str,
-        content_type: &str,
-        raw_bytes: &[u8],
-    ) -> Result<EvidenceRef> {
-        let sha256 = sha256_hex_bytes(raw_bytes);
-        let content_base64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
-        let payload = json!({
-            "run_id": run_id,
-            "name": name,
-            "content_type": content_type,
-            "encoding": "base64",
-            "immutable": true,
-            "sha256": sha256,
-            "content_base64": content_base64,
-        });
-        let url = format!("{}/v1/research/artifacts", self.base_url);
-        let resp = self
-            .apply_auth(self.http.post(&url).json(&payload))
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
+    /// The client for the signed-in account: the API and the IAM token the `hanzo` CLI holds.
+    pub async fn signed_in(api: Option<&str>) -> Result<Self> {
+        let (api, token, _) = crate::embedded::minimal::eval::resolve_cloud_auth(api, None, None).await?;
+        Self::new(api, Some(token))
+    }
+
+    /// `POST <path>` with a JSON body; a status other than 2xx is an error carrying the body.
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self.apply_auth(self.http.post(&url).json(body)).send().await.with_context(|| format!("POST {url}"))?;
         let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        let text = resp.text().await.with_context(|| format!("POST {url}"))?;
         if !status.is_success() {
-            bail!("POST {url} failed ({status}): {body}");
+            bail!("POST {url} answered {status}: {text}");
         }
-        let artifact_id = body["artifact_id"]
-            .as_str()
-            .or_else(|| body["id"].as_str())
-            .unwrap_or(&sha256[..16])
-            .to_string();
-        let uri = body["uri"]
-            .as_str()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("{}/v1/research/artifacts/{artifact_id}", self.base_url));
+        serde_json::from_str(&text).with_context(|| format!("POST {url} did not answer JSON"))
+    }
+
+    /// The bytes the ledger holds under a SHA-256, checked against it.
+    pub async fn get_artifact(&self, sha256: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/v1/research/artifacts/{sha256}", self.base_url);
+        let resp = self.apply_auth(self.http.get(&url)).send().await.with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("GET {url} answered {status}");
+        }
+        let bytes = resp.bytes().await.with_context(|| format!("GET {url}"))?.to_vec();
+        if sha256_hex_bytes(&bytes) != sha256 {
+            bail!("GET {url} answered bytes of another digest");
+        }
+        Ok(bytes)
+    }
+
+    /// File bytes in the ledger (`POST /v1/research/artifacts`). The server hashes them and that
+    /// hash is the artifact's identity; an answer naming another digest is refused.
+    pub async fn upload_artifact(&self, run_id: &str, name: &str, kind: &str, media_type: &str, raw_bytes: &[u8]) -> Result<EvidenceRef> {
+        let sha256 = sha256_hex_bytes(raw_bytes);
+        let body = json!({
+            "run_id": run_id, "artifact_id": name, "kind": kind, "media_type": media_type, "content_sha256": sha256,
+            "content": base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+        });
+        let answer = self.post_json("/v1/research/artifacts", &body).await?;
+        if answer["sha256"].as_str() != Some(sha256.as_str()) {
+            bail!("the ledger filed {name} under {}, not its digest {sha256}", answer["sha256"]);
+        }
         Ok(EvidenceRef {
-            artifact_id,
+            artifact_id: format!("sha256:{sha256}"),
             name: name.to_string(),
-            content_type: content_type.to_string(),
+            content_type: media_type.to_string(),
+            uri: format!("{}/v1/research/artifacts/{sha256}", self.base_url),
             sha256,
-            uri,
         })
     }
 }
