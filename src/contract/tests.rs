@@ -130,6 +130,8 @@ fn usage_telemetry_converts_from_event_usage() {
         duration_ms: Some(900),
         served_model: None,
         request_ids: Vec::new(),
+        served_identity: Vec::new(),
+        runtime_state: Vec::new(),
     };
     let telemetry = UsageTelemetry::from_event_usage(&event_usage);
     assert_eq!(telemetry.input_tokens, 120);

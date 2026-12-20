@@ -36,6 +36,7 @@ pub(crate) mod budget;
 pub mod cli;
 mod calls;
 mod events;
+pub mod identity;
 pub(crate) mod confined;
 pub(crate) mod reap;
 pub mod eval;
@@ -553,6 +554,8 @@ pub(crate) async fn run_with_project_memory(
         // Streams cut off and retried were model calls too: their ids and usage stay on the turn.
         for gone in abandoned {
             acc_usage.request_ids.extend(gone.request_id);
+            acc_usage.served_identity.push(gone.served_identity);
+            identity::union(&mut acc_usage.runtime_state, identity::runtime_state(gone.usage.as_ref()));
             if let Some(u) = gone.usage {
                 accumulate_usage(&mut acc_usage, &u);
             }
@@ -560,6 +563,8 @@ pub(crate) async fn run_with_project_memory(
         acc_usage
             .request_ids
             .extend(protocol::request_id(&resp_headers, &resp_json));
+        acc_usage.served_identity.push(identity::parse(&resp_json));
+        identity::union(&mut acc_usage.runtime_state, identity::runtime_state(resp_json.get("usage")));
         if let Some(u) = resp_json.get("usage") {
             accumulate_usage(&mut acc_usage, u);
         }

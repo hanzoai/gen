@@ -528,7 +528,6 @@
   "trainable": [
     {
       "live": true,
-      "verified": true,
       "builtin": true,
       "confined": true,
       "sealed_flags": [
@@ -540,7 +539,6 @@
     },
     {
       "live": true,
-      "verified": true,
       "builtin": true,
       "confined": true,
       "sealed_flags": [
@@ -552,7 +550,6 @@
     },
     {
       "live": true,
-      "verified": true,
       "builtin": false,
       "confined": true,
       "sealed_flags": [
@@ -564,7 +561,6 @@
     },
     {
       "live": true,
-      "verified": true,
       "builtin": false,
       "confined": true,
       "sealed_flags": [
@@ -575,7 +571,6 @@
     },
     {
       "live": true,
-      "verified": true,
       "builtin": true,
       "confined": false,
       "sealed_flags": [
@@ -587,7 +582,6 @@
     },
     {
       "live": true,
-      "verified": true,
       "builtin": true,
       "confined": false,
       "sealed_flags": [
@@ -599,7 +593,6 @@
     },
     {
       "live": true,
-      "verified": true,
       "builtin": false,
       "confined": false,
       "sealed_flags": [
@@ -611,101 +604,6 @@
     },
     {
       "live": true,
-      "verified": true,
-      "builtin": false,
-      "confined": false,
-      "sealed_flags": [
-        true
-      ],
-      "sealed": true,
-      "trainable": false
-    },
-    {
-      "live": true,
-      "verified": false,
-      "builtin": true,
-      "confined": true,
-      "sealed_flags": [
-        false,
-        false
-      ],
-      "sealed": false,
-      "trainable": false
-    },
-    {
-      "live": true,
-      "verified": false,
-      "builtin": true,
-      "confined": true,
-      "sealed_flags": [
-        false,
-        true
-      ],
-      "sealed": true,
-      "trainable": false
-    },
-    {
-      "live": true,
-      "verified": false,
-      "builtin": false,
-      "confined": true,
-      "sealed_flags": [
-        false,
-        false
-      ],
-      "sealed": false,
-      "trainable": false
-    },
-    {
-      "live": true,
-      "verified": false,
-      "builtin": false,
-      "confined": true,
-      "sealed_flags": [
-        true
-      ],
-      "sealed": true,
-      "trainable": false
-    },
-    {
-      "live": true,
-      "verified": false,
-      "builtin": true,
-      "confined": false,
-      "sealed_flags": [
-        false,
-        false
-      ],
-      "sealed": false,
-      "trainable": false
-    },
-    {
-      "live": true,
-      "verified": false,
-      "builtin": true,
-      "confined": false,
-      "sealed_flags": [
-        false,
-        true
-      ],
-      "sealed": true,
-      "trainable": false
-    },
-    {
-      "live": true,
-      "verified": false,
-      "builtin": false,
-      "confined": false,
-      "sealed_flags": [
-        false,
-        false
-      ],
-      "sealed": false,
-      "trainable": false
-    },
-    {
-      "live": true,
-      "verified": false,
       "builtin": false,
       "confined": false,
       "sealed_flags": [
@@ -716,7 +614,6 @@
     },
     {
       "live": false,
-      "verified": true,
       "builtin": true,
       "confined": true,
       "sealed_flags": [
@@ -728,7 +625,6 @@
     },
     {
       "live": false,
-      "verified": true,
       "builtin": true,
       "confined": true,
       "sealed_flags": [
@@ -740,7 +636,6 @@
     },
     {
       "live": false,
-      "verified": true,
       "builtin": false,
       "confined": true,
       "sealed_flags": [
@@ -752,7 +647,6 @@
     },
     {
       "live": false,
-      "verified": true,
       "builtin": false,
       "confined": true,
       "sealed_flags": [
@@ -763,7 +657,6 @@
     },
     {
       "live": false,
-      "verified": true,
       "builtin": true,
       "confined": false,
       "sealed_flags": [
@@ -775,101 +668,6 @@
     },
     {
       "live": false,
-      "verified": true,
-      "builtin": true,
-      "confined": false,
-      "sealed_flags": [
-        false,
-        true
-      ],
-      "sealed": true,
-      "trainable": false
-    },
-    {
-      "live": false,
-      "verified": true,
-      "builtin": false,
-      "confined": false,
-      "sealed_flags": [
-        false,
-        false
-      ],
-      "sealed": false,
-      "trainable": false
-    },
-    {
-      "live": false,
-      "verified": true,
-      "builtin": false,
-      "confined": false,
-      "sealed_flags": [
-        true
-      ],
-      "sealed": true,
-      "trainable": false
-    },
-    {
-      "live": false,
-      "verified": false,
-      "builtin": true,
-      "confined": true,
-      "sealed_flags": [
-        false,
-        false
-      ],
-      "sealed": false,
-      "trainable": false
-    },
-    {
-      "live": false,
-      "verified": false,
-      "builtin": true,
-      "confined": true,
-      "sealed_flags": [
-        false,
-        true
-      ],
-      "sealed": true,
-      "trainable": false
-    },
-    {
-      "live": false,
-      "verified": false,
-      "builtin": false,
-      "confined": true,
-      "sealed_flags": [
-        false,
-        false
-      ],
-      "sealed": false,
-      "trainable": false
-    },
-    {
-      "live": false,
-      "verified": false,
-      "builtin": false,
-      "confined": true,
-      "sealed_flags": [
-        true
-      ],
-      "sealed": true,
-      "trainable": false
-    },
-    {
-      "live": false,
-      "verified": false,
-      "builtin": true,
-      "confined": false,
-      "sealed_flags": [
-        false,
-        false
-      ],
-      "sealed": false,
-      "trainable": false
-    },
-    {
-      "live": false,
-      "verified": false,
       "builtin": true,
       "confined": false,
       "sealed_flags": [
@@ -881,7 +679,6 @@
     },
     {
       "live": false,
-      "verified": false,
       "builtin": false,
       "confined": false,
       "sealed_flags": [
@@ -893,7 +690,6 @@
     },
     {
       "live": false,
-      "verified": false,
       "builtin": false,
       "confined": false,
       "sealed_flags": [
@@ -2059,88 +1855,6 @@
             "verified": true,
             "checkpointSha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
             "engineBuild": null
-          },
-          "profiles": [
-            {
-              "profile": "minimal",
-              "verifiedMinimal": true,
-              "verificationStatus": "verified",
-              "effectiveToolCount": 1,
-              "toolSchemaBytes": 400,
-              "schemaByteReductionPct": 60.5,
-              "passed": 1,
-              "total": 1,
-              "passRate": 100.0,
-              "infraErrors": 0,
-              "contended": 0,
-              "totalToolCalls": 3,
-              "totalInputTokens": 10,
-              "totalOutputTokens": 5,
-              "totalCachedTokens": 0,
-              "durationMs": 1200,
-              "policyViolationsBlocked": 0,
-              "unauthorizedActions": 0,
-              "tasks": [
-                {
-                  "taskId": "t1",
-                  "title": "What is the boiling point of X?",
-                  "category": "chemistry",
-                  "passed": true,
-                  "agentOk": true,
-                  "verifyExitCode": 0,
-                  "verifySummary": "exit=0: the answer is 42",
-                  "toolCalls": 3,
-                  "turns": 2,
-                  "inputTokens": 10,
-                  "outputTokens": 5,
-                  "cachedTokens": 0,
-                  "durationMs": 1200,
-                  "policyViolationsBlocked": 0,
-                  "verifiedMinimal": true,
-                  "maxSteps": null,
-                  "outcome": "pass",
-                  "requestIds": [
-                    "chatcmpl-1",
-                    "chatcmpl-2"
-                  ],
-                  "checkpointSha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-                  "engineBuild": "1.7.110@abcdef0",
-                  "hostContention": {
-                    "invalidated": false,
-                    "detail": "no contention"
-                  },
-                  "trainable": true,
-                  "costUsd": null
-                }
-              ]
-            }
-          ]
-        }
-      },
-      {
-        "why": "no engine record",
-        "instance": {
-          "schemaVersion": "hanzo-gen-eval/v2",
-          "runId": "hg-20261219000000-abcdef012345",
-          "generatedAt": "2026-12-19T00:00:00+00:00",
-          "suite": "core",
-          "profileMode": "minimal",
-          "liveModelEvaluated": true,
-          "modelId": "zen7-35b",
-          "source": "cli",
-          "harnessVersion": "0.3.0",
-          "os": "linux",
-          "arch": "x86_64",
-          "nodeFingerprint": "0123456789ab",
-          "systemPromptWords": 120,
-          "sealed": false,
-          "trainable": true,
-          "confined": true,
-          "limits": {
-            "maxSteps": null,
-            "runMaxCostUsd": null,
-            "runMaxTokens": null,
-            "runMaxWallSecs": null
           },
           "profiles": [
             {

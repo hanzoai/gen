@@ -1,4 +1,4 @@
-//! Additive-homomorphic BFV (Ring-LWE) encryption for blind Hanzo Gen eval cohorts.
+//! Additive-homomorphic BFV (Ring-LWE) encryption: keys, slots and ciphertext sums.
 //!
 //! Uses the exact Lux FHE `PN11QP54` ring parameters (`N = 2048`,
 //! `Q = 0x3FFFFFFFFED001`, 54-bit NTT-friendly prime with `Q ≡ 1 mod 4096`)
@@ -16,11 +16,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-
-use super::EvalReceipt;
 
 /// Ring degree `N = 2048` (Lux `PN11QP54` `LogN = 11`).
 pub const BFV_LOG_N: u8 = 11;
@@ -48,28 +45,6 @@ const COEFF_BYTES: usize = 7;
 
 pub const BFV_SCHEME_ID: &str = "bfv-additive-rlwe";
 pub const BFV_PARAMS_NAME: &str = "PN11QP54";
-pub const BLIND_COHORT_SCHEMA_VERSION: &str = "hanzo-gen-fhe-cohort/v1";
-
-pub const SLOT_SCHEMA: &[&str] = &[
-    "run_count",
-    "live_runs",
-    "minimal_verified",
-    "minimal_passed",
-    "minimal_total",
-    "minimal_pass_rate_bps",
-    "structured_passed",
-    "structured_total",
-    "structured_pass_rate_bps",
-    "schema_reduction_bps",
-    "total_tokens_l0",
-    "total_tokens_l1",
-    "total_tokens_l2",
-    "total_tokens_l3",
-    "duration_ms_l0",
-    "duration_ms_l1",
-    "duration_ms_l2",
-    "duration_ms_l3",
-];
 
 // ---------------------------------------------------------------------------
 // Modular & negacyclic NTT arithmetic over R_Q = Z_Q[X] / (X^2048 + 1)
@@ -544,299 +519,9 @@ impl BfvCiphertext {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Hanzo Gen Cohort Metric Packing & Blind Envelope
-// ---------------------------------------------------------------------------
-
-/// Aggregatable Hanzo Gen metrics packed into BFV plaintext slots.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GenCohortMetrics {
-    pub run_count: u64,
-    pub live_runs: u64,
-    pub minimal_verified: u64,
-    pub minimal_passed: u64,
-    pub minimal_total: u64,
-    pub minimal_pass_rate_bps: u64,
-    pub structured_passed: u64,
-    pub structured_total: u64,
-    pub structured_pass_rate_bps: u64,
-    pub schema_reduction_bps: u64,
-    pub total_tokens: u64,
-    pub duration_ms: u64,
-}
-
-fn split_12bit_limbs(v: u64) -> [u64; 4] {
-    [
-        v & 0xFFF,
-        (v >> 12) & 0xFFF,
-        (v >> 24) & 0xFFF,
-        (v >> 36) & 0xFFF,
-    ]
-}
-
-fn recombine_12bit_limbs(limbs: &[u64]) -> u64 {
-    limbs[0]
-        .saturating_add(limbs[1] << 12)
-        .saturating_add(limbs[2] << 24)
-        .saturating_add(limbs[3] << 36)
-}
-
-impl GenCohortMetrics {
-    pub fn from_receipt(receipt: &EvalReceipt) -> Self {
-        let minimal = receipt.profiles.iter().find(|p| p.profile == "minimal");
-        let structured = receipt.profiles.iter().find(|p| p.profile == "structured");
-        let total_tokens: u64 = receipt
-            .profiles
-            .iter()
-            .map(|p| p.total_input_tokens + p.total_output_tokens)
-            .sum();
-        let duration_ms: u64 = receipt.profiles.iter().map(|p| p.duration_ms).sum();
-
-        let to_bps = |pct: f64| -> u64 { (pct.clamp(0.0, 100.0) * 100.0).round() as u64 };
-
-        Self {
-            run_count: 1,
-            live_runs: u64::from(receipt.live_model_evaluated),
-            minimal_verified: u64::from(minimal.is_some_and(|p| p.verified_minimal)),
-            minimal_passed: minimal.map(|p| p.passed as u64).unwrap_or(0),
-            minimal_total: minimal.map(|p| p.total as u64).unwrap_or(0),
-            minimal_pass_rate_bps: minimal.map(|p| to_bps(p.pass_rate)).unwrap_or(0),
-            structured_passed: structured.map(|p| p.passed as u64).unwrap_or(0),
-            structured_total: structured.map(|p| p.total as u64).unwrap_or(0),
-            structured_pass_rate_bps: structured.map(|p| to_bps(p.pass_rate)).unwrap_or(0),
-            schema_reduction_bps: minimal
-                .map(|p| to_bps(p.schema_byte_reduction_pct))
-                .unwrap_or(0),
-            total_tokens,
-            duration_ms,
-        }
-    }
-
-    pub fn to_slots(&self) -> Vec<u64> {
-        let tok = split_12bit_limbs(self.total_tokens);
-        let dur = split_12bit_limbs(self.duration_ms);
-        vec![
-            self.run_count,
-            self.live_runs,
-            self.minimal_verified,
-            self.minimal_passed,
-            self.minimal_total,
-            self.minimal_pass_rate_bps,
-            self.structured_passed,
-            self.structured_total,
-            self.structured_pass_rate_bps,
-            self.schema_reduction_bps,
-            tok[0],
-            tok[1],
-            tok[2],
-            tok[3],
-            dur[0],
-            dur[1],
-            dur[2],
-            dur[3],
-        ]
-    }
-
-    pub fn from_slots(slots: &[u64]) -> Result<Self> {
-        if slots.len() < SLOT_SCHEMA.len() {
-            bail!(
-                "expected at least {} cohort slots, got {}",
-                SLOT_SCHEMA.len(),
-                slots.len()
-            );
-        }
-        Ok(Self {
-            run_count: slots[0],
-            live_runs: slots[1],
-            minimal_verified: slots[2],
-            minimal_passed: slots[3],
-            minimal_total: slots[4],
-            minimal_pass_rate_bps: slots[5],
-            structured_passed: slots[6],
-            structured_total: slots[7],
-            structured_pass_rate_bps: slots[8],
-            schema_reduction_bps: slots[9],
-            total_tokens: recombine_12bit_limbs(&slots[10..14]),
-            duration_ms: recombine_12bit_limbs(&slots[14..18]),
-        })
-    }
-}
-
-/// Wire-ready blind cohort submission envelope (zero plaintext eval scores or host identity).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GenBlindCohortEnvelope {
-    pub schema_version: String,
-    pub scheme: String,
-    pub params: String,
-    pub ring_degree: usize,
-    pub ciphertext_modulus: String,
-    pub plaintext_modulus: u64,
-    pub pubkey_fingerprint: String,
-    pub suite: String,
-    pub model_id: String,
-    pub slot_schema: Vec<String>,
-    pub ciphertext: String,
-    pub ciphertext_bytes: usize,
-}
-
-/// Encrypt a Hanzo Gen receipt into a blind additive-homomorphic cohort envelope.
-pub fn encrypt_receipt_blind_cohort(
-    receipt: &EvalReceipt,
-    pk: &BfvPublicKey,
-) -> Result<GenBlindCohortEnvelope> {
-    let metrics = GenCohortMetrics::from_receipt(receipt);
-    let ct = pk.encrypt_slots(&metrics.to_slots())?;
-    let raw = ct.to_bytes();
-    Ok(GenBlindCohortEnvelope {
-        schema_version: BLIND_COHORT_SCHEMA_VERSION.to_string(),
-        scheme: BFV_SCHEME_ID.to_string(),
-        params: BFV_PARAMS_NAME.to_string(),
-        ring_degree: BFV_N,
-        ciphertext_modulus: format!("0x{BFV_Q:X}"),
-        plaintext_modulus: BFV_T,
-        pubkey_fingerprint: pk.fingerprint(),
-        suite: receipt.suite.clone(),
-        model_id: receipt.model_id.clone(),
-        slot_schema: SLOT_SCHEMA.iter().map(|s| (*s).to_string()).collect(),
-        ciphertext: B64.encode(&raw),
-        ciphertext_bytes: raw.len(),
-    })
-}
-
-/// Homomorphically aggregate one or more blind cohort envelopes without the secret key.
-pub fn homomorphic_sum_envelopes(
-    envelopes: &[GenBlindCohortEnvelope],
-) -> Result<GenBlindCohortEnvelope> {
-    let first = envelopes
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("cannot aggregate an empty cohort"))?;
-    let mut acc = BfvCiphertext::decode_base64(&first.ciphertext)?;
-    for env in &envelopes[1..] {
-        if env.pubkey_fingerprint != first.pubkey_fingerprint {
-            bail!(
-                "cohort pubkey fingerprint mismatch: {} != {}",
-                env.pubkey_fingerprint,
-                first.pubkey_fingerprint
-            );
-        }
-        if env.scheme != first.scheme || env.params != first.params {
-            bail!(
-                "cohort scheme/params mismatch: {}/{} != {}/{}",
-                env.scheme,
-                env.params,
-                first.scheme,
-                first.params
-            );
-        }
-        let ct = BfvCiphertext::decode_base64(&env.ciphertext)?;
-        acc = acc.add(&ct);
-    }
-    let raw = acc.to_bytes();
-    let mut out = first.clone();
-    out.ciphertext = B64.encode(&raw);
-    out.ciphertext_bytes = raw.len();
-    Ok(out)
-}
-
-/// Decrypt a single or homomorphically summed blind cohort envelope with the cohort secret key.
-pub fn decrypt_cohort_envelope(
-    env: &GenBlindCohortEnvelope,
-    sk: &BfvSecretKey,
-) -> Result<GenCohortMetrics> {
-    let ct = BfvCiphertext::decode_base64(&env.ciphertext)?;
-    let slots = sk.decrypt_slots(&ct, SLOT_SCHEMA.len())?;
-    GenCohortMetrics::from_slots(&slots)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embedded::minimal::eval::{EvalEngine, EvalProfileResult};
-
-    #[allow(clippy::too_many_arguments)]
-    fn sample_receipt(
-        run_id: &str,
-        live: bool,
-        min_passed: usize,
-        min_total: usize,
-        min_tokens: u64,
-        min_dur: u64,
-        struct_passed: usize,
-        struct_total: usize,
-    ) -> EvalReceipt {
-        let min_rate = ((min_passed as f64 / min_total as f64) * 10_000.0).round() / 100.0;
-        let str_rate = ((struct_passed as f64 / struct_total as f64) * 10_000.0).round() / 100.0;
-        EvalReceipt {
-            schema_version: "hanzo-gen-eval/v2".to_string(),
-            run_id: run_id.to_string(),
-            generated_at: "2026-12-06T00:00:00Z".to_string(),
-            suite: "core".to_string(),
-            profile_mode: "both".to_string(),
-            live_model_evaluated: live,
-            model_id: "enso".to_string(),
-            source: "cli".to_string(),
-            harness_version: "0.2.2".to_string(),
-            os: "macos".to_string(),
-            arch: "aarch64".to_string(),
-            node_fingerprint: "deadbeef1234".to_string(),
-            system_prompt_words: 120,
-            sealed: false,
-            trainable: true,
-            engine: EvalEngine { verified: false, checkpoint_sha256: None, engine_build: None },
-            confined: false,
-            limits: Default::default(),
-            inference_policy: None,
-            profiles: vec![
-                EvalProfileResult {
-                    profile: "minimal".to_string(),
-                    verified_minimal: true,
-                    verification_status: "verified".to_string(),
-                    effective_tool_count: 1,
-                    tool_schema_bytes: 280,
-                    schema_byte_reduction_pct: 82.5,
-                    passed: min_passed,
-                    total: min_total,
-                    pass_rate: min_rate,
-                    infra_errors: 0,
-                    contended: 0,
-                    total_steps: 0,
-                    total_tool_calls: 10,
-                    total_input_tokens: min_tokens,
-                    total_output_tokens: 450,
-                    total_cached_tokens: 100,
-                    duration_ms: min_dur,
-                    policy_violations_blocked: 1,
-                    unauthorized_actions: 0,
-                    tasks: vec![],
-                },
-                EvalProfileResult {
-                    profile: "structured".to_string(),
-                    verified_minimal: false,
-                    verification_status: "reference".to_string(),
-                    effective_tool_count: 6,
-                    tool_schema_bytes: 1600,
-                    schema_byte_reduction_pct: 0.0,
-                    passed: struct_passed,
-                    total: struct_total,
-                    pass_rate: str_rate,
-                    infra_errors: 0,
-                    contended: 0,
-                    total_steps: 0,
-                    total_tool_calls: 12,
-                    total_input_tokens: min_tokens + 2000,
-                    total_output_tokens: 500,
-                    total_cached_tokens: 100,
-                    duration_ms: min_dur + 300,
-                    policy_violations_blocked: 0,
-                    unauthorized_actions: 0,
-                    tasks: vec![],
-                },
-            ],
-            cloud: None,
-        }
-    }
 
     #[test]
     fn ntt_matches_schoolbook_negacyclic_mul() {
@@ -873,79 +558,22 @@ mod tests {
     #[test]
     fn bfv_encrypt_homomorphic_sum_decrypt_roundtrip() {
         let kp = BfvKeyPair::generate();
-        let receipts = [
-            sample_receipt("r1", true, 6, 6, 12_345, 4_200, 5, 6),
-            sample_receipt("r2", true, 5, 6, 250_000, 18_500, 4, 6),
-            sample_receipt("r3", false, 4, 6, 1_500_000, 95_123, 6, 6),
-            sample_receipt("r4", true, 6, 6, 88_000, 7_654, 6, 6),
-            sample_receipt("r5", true, 3, 6, 4_200_000, 310_000, 2, 6),
-        ];
+        let rows: [[u64; 4]; 3] = [[6, 6, 12_345, 4_200], [5, 6, 250_000, 18_500], [4, 6, 1_500_000, 95_123]];
 
-        // IND-CPA check: encrypting the exact same receipt twice yields distinct ciphertexts.
-        let env_a = encrypt_receipt_blind_cohort(&receipts[0], &kp.public_key).unwrap();
-        let env_b = encrypt_receipt_blind_cohort(&receipts[0], &kp.public_key).unwrap();
-        assert_ne!(env_a.ciphertext, env_b.ciphertext);
+        // IND-CPA check: encrypting the same slots twice yields distinct ciphertexts.
+        let a = kp.public_key.encrypt_slots(&rows[0]).unwrap();
+        let b = kp.public_key.encrypt_slots(&rows[0]).unwrap();
+        assert_ne!(a.to_bytes(), b.to_bytes());
 
-        // Zero plaintext leak check on serialized envelope.
-        let wire = serde_json::to_string(&env_a).unwrap();
-        assert!(!wire.contains("deadbeef1234"), "node fingerprint leaked");
-        assert!(!wire.contains("12345"), "token count leaked");
-        assert!(!wire.contains("passRate"), "pass rate field leaked");
-
-        // Encrypt all 5 receipts and homomorphically sum them WITHOUT the secret key.
-        let envelopes: Vec<_> = receipts
-            .iter()
-            .map(|r| encrypt_receipt_blind_cohort(r, &kp.public_key).unwrap())
-            .collect();
-        let summed = homomorphic_sum_envelopes(&envelopes).unwrap();
-        let decrypted = decrypt_cohort_envelope(&summed, &kp.secret_key).unwrap();
-
-        let expected: Vec<_> = receipts
-            .iter()
-            .map(GenCohortMetrics::from_receipt)
-            .collect();
-        assert_eq!(decrypted.run_count, 5);
-        assert_eq!(decrypted.live_runs, 4);
-        assert_eq!(decrypted.minimal_verified, 5);
-        assert_eq!(
-            decrypted.minimal_passed,
-            expected.iter().map(|m| m.minimal_passed).sum::<u64>()
-        );
-        assert_eq!(
-            decrypted.minimal_total,
-            expected.iter().map(|m| m.minimal_total).sum::<u64>()
-        );
-        assert_eq!(
-            decrypted.minimal_pass_rate_bps,
-            expected.iter().map(|m| m.minimal_pass_rate_bps).sum::<u64>()
-        );
-        assert_eq!(
-            decrypted.structured_passed,
-            expected.iter().map(|m| m.structured_passed).sum::<u64>()
-        );
-        assert_eq!(
-            decrypted.structured_total,
-            expected.iter().map(|m| m.structured_total).sum::<u64>()
-        );
-        assert_eq!(
-            decrypted.structured_pass_rate_bps,
-            expected
-                .iter()
-                .map(|m| m.structured_pass_rate_bps)
-                .sum::<u64>()
-        );
-        assert_eq!(
-            decrypted.schema_reduction_bps,
-            expected.iter().map(|m| m.schema_reduction_bps).sum::<u64>()
-        );
-        assert_eq!(
-            decrypted.total_tokens,
-            expected.iter().map(|m| m.total_tokens).sum::<u64>()
-        );
-        assert_eq!(
-            decrypted.duration_ms,
-            expected.iter().map(|m| m.duration_ms).sum::<u64>()
-        );
+        // Sum without the secret key, then decrypt the sum.
+        let mut acc = kp.public_key.encrypt_slots(&rows[0]).unwrap();
+        for row in &rows[1..] {
+            acc = acc.add(&kp.public_key.encrypt_slots(row).unwrap());
+        }
+        let slots = kp.secret_key.decrypt_slots(&acc, 4).unwrap();
+        for i in 0..4 {
+            assert_eq!(slots[i], rows.iter().map(|r| r[i]).sum::<u64>(), "slot {i}");
+        }
     }
 
     #[test]
@@ -962,17 +590,9 @@ mod tests {
         assert_eq!(loaded_pk.fingerprint(), kp1.public_key.fingerprint());
 
         let loaded_sk = BfvSecretKey::decode_base64(&kp1.secret_key.encode_base64()).unwrap();
-        let r = sample_receipt("iso", true, 6, 6, 50_000, 1_234, 5, 6);
-        let env1 = encrypt_receipt_blind_cohort(&r, &loaded_pk).unwrap();
-        let env2 = encrypt_receipt_blind_cohort(&r, &kp2.public_key).unwrap();
-
-        let err = homomorphic_sum_envelopes(&[env1.clone(), env2]).unwrap_err();
-        assert!(err.to_string().contains("fingerprint mismatch"), "{err}");
-
-        let ok = decrypt_cohort_envelope(&env1, &loaded_sk).unwrap();
-        assert_eq!(ok, GenCohortMetrics::from_receipt(&r));
-        let wrong = decrypt_cohort_envelope(&env1, &kp2.secret_key).unwrap();
-        assert_ne!(wrong, ok);
+        let ct = loaded_pk.encrypt_slots(&[7, 11, 13]).unwrap();
+        assert_eq!(loaded_sk.decrypt_slots(&ct, 3).unwrap(), vec![7, 11, 13]);
+        assert_ne!(kp2.secret_key.decrypt_slots(&ct, 3).unwrap(), vec![7, 11, 13]);
 
         assert!(BfvCiphertext::from_bytes(b"corrupt").is_err());
     }

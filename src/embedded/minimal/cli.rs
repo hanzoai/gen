@@ -1,4 +1,4 @@
-//! In-process CLI handlers for `hanzo eval <run|suites|results|inspect|bench|fhe-keygen>`,
+//! In-process CLI handlers for `hanzo eval <run|show|results|inspect|bench|fhe-keygen>`,
 //! built directly on the canonical [`HarnessProfile`], [`HarnessProfileStatus`],
 //! [`minimal_tools_json`], and [`run_native_minimal_turn`] runtime (zero duplication).
 
@@ -13,30 +13,24 @@ use tokio::net::TcpListener;
 
 use crate::backend::{effective_sandbox_mode, resolve, Approval, BackendKind, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
-use crate::policy::{is_policy_flag, InferencePolicy};
-use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::settings::Settings;
 
-use super::eval::{
-    builtin_suites, fetch_cloud_results, run_eval, BfvKeyPair, EvalProfileMode, EvalRunConfig,
-    DEFAULT_CLOUD_DATASET,
-};
+use super::eval::{fetch_cloud_results, remote, BfvKeyPair, DEFAULT_CLOUD_DATASET};
 use super::shell::{
     minimal_tools_json, structured_reference_tools_schema, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
 };
-use super::{budget, run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
+use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
-/// Dispatch `hanzo eval <run|suites|results|inspect|bench|fhe-keygen> [flags]`.
+/// Dispatch `hanzo eval <run|show|results|inspect|bench|fhe-keygen> [flags]`.
 pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         print_help();
         return Ok(());
     };
     match sub {
-        "run" => run_eval_subcmd(&args[1..]).await,
-        "suites" => run_eval_suites(&args[1..]),
+        "run" | "show" => remote::dispatch(sub, &args[1..]).await,
         "results" | "fleet" | "leaderboard" => run_eval_results(&args[1..]).await,
         "inspect" => run_inspect(&args[1..], root),
         "bench" => run_bench(&args[1..]).await,
@@ -45,39 +39,36 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
             print_help();
             Ok(())
         }
-        flag if flag.starts_with('-') => run_eval_subcmd(args).await,
         other => bail!(
-            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `suites`, `results`, `inspect`, `bench`, or `fhe-keygen`"
+            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `show`, `results`, `inspect`, `bench`, or `fhe-keygen`"
         ),
     }
 }
 
 /// Returns true if the first token after `hanzo eval` belongs to the built-in
-/// Hanzo Gen eval runner (`run`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`).
+/// Hanzo Gen eval client (`run`, `show`, `results`, `inspect`, `bench`, `fhe-keygen`).
 pub fn is_eval_subcommand(arg: &str) -> bool {
     matches!(
         arg,
-        "run" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
+        "run" | "show" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
     )
 }
 
 const HELP: &str = "\
-hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
+hanzo eval — scored runs made by the cloud, plus Hanzo Gen results and profiles
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
-  hanzo eval suites [--json]
+  hanzo eval run <benchmark> --model <model> [--arm <model>]... [--n <count>] [--candidate sha256:<hex>] [--hypothesis sha256:<hex>] [--study <slug>] [--wait | --no-wait] [--api <url>] [--json]
+  hanzo eval show <run id> [--api <url>] [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
   hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
 
-A measured run names the engine and its checkpoint: --engine-url is the engine's own URL, never a
-gateway alias, and --checkpoint-sha256 is the SHA-256 of the base model it must serve. The two go
-together; the run refuses on a mismatch and stops if the engine changes. A task of a suite read
-from a file is sealed unless it says \"sealed\": false, and a sealed suite runs only that way. The
-cloud route and --mock are not trainable. Limits: there are none unless you set one. --max-steps
-bounds a task; --run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
+`run` names a benchmark and a model. The cloud picks the items, runs them on its fleet, grades them
+with the grader it pinned and records the result; this command reads the answer back. It takes no
+score, item, answer or time, and sends none. --n is how many items, never which. Each --arm is a
+paired baseline run on the same items.";
 
 fn print_help() {
     println!("{HELP}");
@@ -143,221 +134,6 @@ fn run_eval_fhe_keygen(args: &[String]) -> Result<()> {
         }
         if let Some(p) = &out_sk {
             println!("  secret key: {} (0600)", p.display());
-        }
-    }
-    Ok(())
-}
-
-fn run_eval_suites(args: &[String]) -> Result<()> {
-    let as_json = args.iter().any(|a| a == "--json");
-    let suites = builtin_suites();
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&suites)?);
-    } else {
-        for s in suites {
-            println!("{} ({} tasks) — {}", s.id, s.task_count, s.description);
-            for t in s.tasks {
-                println!("  • {:20} [{}] {}", t.id, t.category, t.title);
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn run_eval_subcmd(args: &[String]) -> Result<()> {
-    let mut cfg = EvalRunConfig::default();
-    let mut as_json = false;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let next = |idx: &mut usize, flag: &str| -> Result<String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
-        };
-        match a {
-            "--json" => as_json = true,
-            "--mock" => cfg.mock = true,
-            "--no-sandbox" | "--unconfined" => cfg.no_sandbox = true,
-            "--evolved" => {
-                cfg.instructions =
-                    Some(crate::rsi::engine::EVOLVED_EXECUTION_INSTRUCTIONS.to_string())
-            }
-            "--instructions" => cfg.instructions = Some(next(&mut i, "--instructions")?),
-            "--effort" => {
-                let raw = next(&mut i, "--effort")?;
-                cfg.effort = Some(ReasoningEffort::parse(&raw).ok_or_else(|| {
-                    anyhow::anyhow!("invalid --effort `{raw}` (expected auto|off|minimal|low|medium|high|xhigh|max)")
-                })?);
-            }
-            "--concurrency" | "-j" => {
-                cfg.concurrency = next(&mut i, a)?
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("{a} must be an integer (1..=32)"))?;
-            }
-            "--study" => cfg.study = Some(next(&mut i, "--study")?),
-            "--share" | "--cloud" => cfg.share = true,
-            "--share-private" => cfg.share_private = true,
-            "--cohort-pubkey" => cfg.cohort_pubkey = Some(next(&mut i, "--cohort-pubkey")?),
-            "--suite" => cfg.suite = next(&mut i, "--suite")?,
-            "--profile" => cfg.profile = EvalProfileMode::parse(&next(&mut i, "--profile")?)?,
-            "--model" => cfg.model = Some(next(&mut i, "--model")?),
-            "--api" => cfg.api = Some(next(&mut i, "--api")?),
-            "--run-max-cost-usd" => {
-                cfg.run_caps.max_cost_usd = Some(budget::usd(
-                    next(&mut i, "--run-max-cost-usd")?
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("--run-max-cost-usd must be a number"))?,
-                    "--run-max-cost-usd",
-                )?)
-            }
-            "--run-max-tokens" => {
-                cfg.run_caps.max_tokens = Some(budget::tokens(
-                    next(&mut i, "--run-max-tokens")?
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("--run-max-tokens must be an integer"))?,
-                    "--run-max-tokens",
-                )?)
-            }
-            "--run-max-wall-secs" => {
-                cfg.run_caps.max_wall_secs = Some(budget::seconds(
-                    next(&mut i, "--run-max-wall-secs")?
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("--run-max-wall-secs must be an integer"))?,
-                    "--run-max-wall-secs",
-                )?)
-            }
-            "--engine-url" => cfg.engine_url = Some(next(&mut i, "--engine-url")?),
-            "--checkpoint-sha256" => {
-                cfg.checkpoint_sha256 = Some(next(&mut i, "--checkpoint-sha256")?)
-            }
-            "--token" => cfg.token = Some(next(&mut i, "--token")?),
-            "--org" => cfg.org = Some(next(&mut i, "--org")?),
-            "--dataset" => cfg.dataset = next(&mut i, "--dataset")?,
-            "--source" => cfg.source = next(&mut i, "--source")?,
-            "--max-steps" => {
-                cfg.max_steps = Some(
-                    next(&mut i, "--max-steps")?
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("--max-steps must be an integer"))?,
-                )
-            }
-            "--out" => cfg.out = Some(PathBuf::from(next(&mut i, "--out")?)),
-            flag if is_policy_flag(flag) => {
-                let val = next(&mut i, flag)?;
-                cfg.inference_policy
-                    .get_or_insert_with(InferencePolicy::default)
-                    .set(flag, &val)?;
-            }
-            "-h" | "--help" => {
-                print_help();
-                return Ok(());
-            }
-            other => {
-                if let Some(v) = other.strip_prefix("--suite=") {
-                    cfg.suite = v.to_string();
-                } else if let Some(v) = other.strip_prefix("--profile=") {
-                    cfg.profile = EvalProfileMode::parse(v)?;
-                } else if let Some(v) = other.strip_prefix("--model=") {
-                    cfg.model = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--api=") {
-                    cfg.api = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--engine-url=") {
-                    cfg.engine_url = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--checkpoint-sha256=") {
-                    cfg.checkpoint_sha256 = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--dataset=") {
-                    cfg.dataset = v.to_string();
-                } else if let Some(v) = other.strip_prefix("--source=") {
-                    cfg.source = v.to_string();
-                } else if let Some(v) = other.strip_prefix("--cohort-pubkey=") {
-                    cfg.cohort_pubkey = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--effort=") {
-                    cfg.effort = Some(ReasoningEffort::parse(v).ok_or_else(|| {
-                        anyhow::anyhow!("invalid --effort `{v}` (expected auto|off|minimal|low|medium|high|xhigh|max)")
-                    })?);
-                } else if let Some(v) = other.strip_prefix("--instructions=") {
-                    cfg.instructions = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--concurrency=") {
-                    cfg.concurrency = v
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("--concurrency must be an integer (1..=32)"))?;
-                } else if let Some(v) = other.strip_prefix("--study=") {
-                    cfg.study = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--out=") {
-                    cfg.out = Some(PathBuf::from(v));
-                } else if let Some((k, v)) = other.split_once('=').filter(|(k, _)| is_policy_flag(k)) {
-                    cfg.inference_policy
-                        .get_or_insert_with(InferencePolicy::default)
-                        .set(k, v)?;
-                } else {
-                    bail!("unexpected argument `{other}` to `hanzo eval run`");
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let receipt = run_eval(cfg).await?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&receipt)?);
-    } else {
-        println!(
-            "Hanzo Gen Eval {} | suite={} | model={} | live={}",
-            receipt.run_id, receipt.suite, receipt.model_id, receipt.live_model_evaluated
-        );
-        for p in &receipt.profiles {
-            println!(
-                "  {:10} pass={}/{} ({:>5.1}%) verified_minimal={} tools={} ({}B, -{:.1}%) tokens={}+{} dur={}ms blocked={}",
-                p.profile,
-                p.passed,
-                p.total,
-                p.pass_rate,
-                p.verified_minimal,
-                p.effective_tool_count,
-                p.tool_schema_bytes,
-                p.schema_byte_reduction_pct,
-                p.total_input_tokens,
-                p.total_output_tokens,
-                p.duration_ms,
-                p.policy_violations_blocked,
-            );
-            for t in &p.tasks {
-                println!(
-                    "    {} {:20} calls={} dur={}ms ({})",
-                    if t.passed { "PASS" } else { "FAIL" },
-                    t.task_id,
-                    t.tool_calls,
-                    t.duration_ms,
-                    t.verify_summary
-                );
-            }
-        }
-        if let Some(cloud) = &receipt.cloud {
-            if cloud.shared {
-                if cloud.privacy_mode.as_deref() == Some("blind-fhe") {
-                    println!(
-                        "  cloud: blind-fhe shared ({}, pk={}, {}B) -> {}/v1/eval/datasets/{}/items ({})",
-                        cloud.fhe_scheme.as_deref().unwrap_or("bfv-additive-rlwe"),
-                        cloud.pubkey_fingerprint.as_deref().unwrap_or("unknown"),
-                        cloud.ciphertext_bytes.unwrap_or(0),
-                        cloud.api,
-                        cloud.dataset,
-                        cloud.item_id
-                    );
-                } else {
-                    println!(
-                        "  cloud: shared -> {}/v1/eval/datasets/{}/items ({})",
-                        cloud.api, cloud.dataset, cloud.item_id
-                    );
-                }
-            } else {
-                println!(
-                    "  cloud: share failed ({})",
-                    cloud.error.as_deref().unwrap_or("unknown")
-                );
-            }
         }
     }
     Ok(())
@@ -875,42 +651,27 @@ async fn start_bench_mock() -> Result<(String, tokio::task::JoinHandle<()>)> {
 mod tests {
     use super::*;
 
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
+    #[test]
+    fn the_help_names_the_two_calls_and_no_local_scoring_flag() {
+        for needle in ["hanzo eval run <benchmark> --model <model>", "hanzo eval show <run id>", "takes no\nscore, item, answer or time"] {
+            assert!(HELP.contains(needle), "the eval help leaves out {needle}");
+        }
+        for flag in ["--engine-url", "--checkpoint-sha256", "--share", "--mock", "--score", "--items"] {
+            assert!(!HELP.contains(flag), "the eval help still names {flag}");
+        }
     }
 
     #[test]
-    fn the_help_says_what_a_measured_run_needs_and_what_bounds_it() {
-        for flag in ["--engine-url", "--checkpoint-sha256", "--max-steps", "--run-max-cost-usd", "--run-max-tokens", "--run-max-wall-secs"] {
-            assert!(HELP.contains(flag), "the eval help leaves out {flag}");
+    fn only_the_cloud_client_and_the_read_verbs_are_eval_subcommands() {
+        for v in ["run", "show", "results", "fleet", "leaderboard", "inspect", "bench", "fhe-keygen", "keygen"] {
+            assert!(is_eval_subcommand(v), "{v}");
         }
-        assert!(HELP.contains("The two go\ntogether"), "the help must say the engine and its checkpoint go together");
+        assert!(!is_eval_subcommand("suites"));
     }
 
     #[tokio::test]
-    async fn an_engine_and_its_checkpoint_go_together() {
-        for a in [
-            &["--engine-url", "http://127.0.0.1:9"][..],
-            &["--engine-url=http://127.0.0.1:9"][..],
-            &["--checkpoint-sha256", "ab"][..],
-            &["--checkpoint-sha256=ab"][..],
-        ] {
-            let e = run_eval_subcmd(&args(a)).await.unwrap_err();
-            assert!(e.to_string().contains("go together"), "{a:?}: {e}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_run_limit_that_allows_nothing_is_refused_and_a_large_one_is_not_a_ceiling() {
-        for (flag, value) in [("--run-max-tokens", "0"), ("--run-max-cost-usd", "0"), ("--run-max-wall-secs", "0"), ("--max-steps", "0")] {
-            let e = run_eval_subcmd(&args(&["--mock", "--suite", "quick", flag, value])).await.unwrap_err();
-            assert!(e.to_string().contains(flag) && e.to_string().contains("leave it unset"), "{flag} {value}: {e}");
-        }
-        run_eval_subcmd(&args(&[
-            "--mock", "--suite", "quick", "--run-max-cost-usd", "1e12", "--run-max-tokens", "18446744073709551615",
-            "--run-max-wall-secs", "99999999999", "--max-steps", "4000000000",
-        ]))
-        .await
-        .unwrap();
+    async fn a_bare_flag_is_not_a_run() {
+        let e = run(&["--suite".to_string(), "core".to_string()], None).await.unwrap_err();
+        assert!(e.to_string().contains("unknown `hanzo eval` subcommand"), "{e}");
     }
 }

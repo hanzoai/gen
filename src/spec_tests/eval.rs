@@ -4,14 +4,13 @@ use serde_json::{json, Value};
 
 use super::{check, fixture, schema};
 use crate::embedded::minimal::confined::Sandbox;
-use crate::embedded::minimal::eval::provenance::{check_contention_rate, Stamp};
+use crate::embedded::minimal::eval::provenance::Stamp;
+use crate::embedded::minimal::identity;
 use crate::embedded::minimal::eval::sealed;
 use crate::embedded::minimal::eval::workspace::grade;
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::embedded::minimal::eval::suites::parse_suite;
-use crate::embedded::minimal::eval::{
-    check_infra_rate, load_suite, run_eval, EvalRunConfig, EvalTaskResult, EvalTaskSpec,
-};
+use crate::embedded::minimal::eval::{check_infra_rate, load_suite, EvalTaskResult, EvalTaskSpec};
 
 #[test]
 fn manifests_match_the_fixture() {
@@ -71,22 +70,6 @@ fn sealed_rows_match_the_fixture() {
 }
 
 #[test]
-fn trainable_matches_the_fixture() {
-    for c in fixture("receipt")["trainable"].as_array().unwrap() {
-        let tasks: Vec<EvalTaskSpec> = c["sealed_flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .map(|(i, s)| spec_of(&json!({ "id": format!("t{i}"), "title": "", "category": "", "prompt": "", "verifyCommand": "true", "sealed": s })))
-            .collect();
-        let got = sealed::trainable(c["live"].as_bool().unwrap(), c["verified"].as_bool().unwrap(), c["builtin"].as_bool().unwrap(), c["confined"].as_bool().unwrap(), &tasks);
-        assert_eq!(got, c["trainable"].as_bool().unwrap(), "{c}");
-        assert_eq!(sealed::any(&tasks), c["sealed"].as_bool().unwrap(), "{c}");
-    }
-}
-
-#[test]
 fn outcomes_and_infra_rates_match_the_fixture() {
     let before = Stamp::host_before();
     let stamp = Stamp {
@@ -94,20 +77,17 @@ fn outcomes_and_infra_rates_match_the_fixture() {
         engine_build: None,
         trainable: false,
         pinned_model: None,
+        identities: Default::default(),
         thresholds: HostContentionThresholds::functional_mock(),
         sandbox: Sandbox::Absent,
     };
     for c in fixture("receipt")["outcome"].as_array().unwrap() {
         let ids: Vec<String> = c["request_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-        let got = stamp.measure(c["passed"].as_bool().unwrap(), ids, None, c["transport_error"].as_bool().unwrap(), &before);
+        let got = stamp.measure(c["passed"].as_bool().unwrap(), ids, None, c["transport_error"].as_bool().unwrap(), &[], &before);
         assert_eq!(serde_json::to_value(got.outcome).unwrap(), c["outcome"], "{c}");
     }
     for c in fixture("receipt")["infra_rate"].as_array().unwrap() {
         let r = check_infra_rate(c["infra"].as_u64().unwrap() as usize, c["total"].as_u64().unwrap() as usize);
-        assert_eq!(r.is_ok(), c["ok"].as_bool().unwrap(), "{c}");
-    }
-    for c in fixture("receipt")["contention_rate"].as_array().unwrap() {
-        let r = check_contention_rate(c["contended"].as_u64().unwrap() as usize, c["total"].as_u64().unwrap() as usize);
         assert_eq!(r.is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
 }
@@ -124,12 +104,14 @@ fn a_contended_sample_is_not_scored_and_not_trainable_as_the_fixture_says() {
             engine_build: None,
             trainable: c["run_trainable"].as_bool().unwrap(),
             pinned_model: None,
+            identities: Default::default(),
             thresholds,
             sandbox: Sandbox::Absent,
         };
         let answered = c["outcome"] == "pass";
         let ids = if answered { vec!["r1".to_string()] } else { Vec::new() };
-        let got = stamp.measure(answered, ids, None, !answered, &Stamp::host_before());
+        let engine = identity::parse(&json!({ "served_identity": { "engine": { "checkpoint_sha256": "ab".repeat(32) } } }));
+        let got = stamp.measure(answered, ids, None, !answered, &[engine], &Stamp::host_before());
         assert_eq!(got.scored(), c["scored"].as_bool().unwrap(), "{c}");
         assert_eq!(got.trainable, c["trainable"].as_bool().unwrap(), "{c}");
     }
@@ -144,27 +126,6 @@ fn the_receipt_schema_accepts_and_refuses_what_the_fixture_says() {
     }
     for c in fx["schema"]["receipt_invalid"].as_array().unwrap() {
         assert!(!check(&c["instance"], &sch, "$").is_empty(), "accepted: {}", c["why"]);
-    }
-}
-
-#[test]
-fn a_receipt_the_harness_writes_meets_the_schema() {
-    let receipt = tokio::runtime::Runtime::new().unwrap().block_on(run_eval(EvalRunConfig {
-        suite: "quick".into(),
-        mock: true,
-        ..Default::default()
-    }))
-    .unwrap();
-    let json = serde_json::to_value(&receipt).unwrap();
-    assert_eq!(check(&json, &schema("eval-receipt"), "$"), Vec::<String>::new());
-    assert_eq!(json["engine"]["verified"], false);
-    assert_eq!(json["trainable"], false, "a mock is never training data");
-    let tasks = json["profiles"][0]["tasks"].as_array().unwrap();
-    assert!(!tasks.is_empty());
-    for t in tasks {
-        assert_eq!(t["outcome"], "pass");
-        assert!(!t["requestIds"].as_array().unwrap().is_empty(), "every scored sample names its model call");
-        assert_eq!(t["trainable"], false);
     }
 }
 

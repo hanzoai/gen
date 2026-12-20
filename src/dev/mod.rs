@@ -444,6 +444,8 @@ fn usage(u: &Value) -> Usage {
         duration_ms: None,
         served_model: None,
         request_ids: Vec::new(),
+        served_identity: Vec::new(),
+        runtime_state: Vec::new(),
     }
 }
 
