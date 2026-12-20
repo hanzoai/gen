@@ -49,7 +49,7 @@ pub(super) struct Verdict {
 /// [`grade_workspace`] after nothing of the model's is left running in `ws`; a host that cannot
 /// grade, or cannot stop what the model started, gives a [`Verdict`] with no measurement.
 pub(super) async fn verdict(ws: &Path, task: &EvalTaskSpec, sandbox: Sandbox) -> Result<Verdict> {
-    let left = reap::sweep(&reap::tag(ws)).await;
+    let left = reap::sweep(&reap::tag(ws), 0).await;
     let graded = if left > 0 {
         Err(NotMeasured(format!("{left} process(es) the model started are still running and could not be stopped")).into())
     } else {
@@ -439,14 +439,14 @@ mod tests {
         let python = crate::exe::find("python3").unwrap();
         let script = "import subprocess; subprocess.Popen(['sleep', '300'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)";
         assert!(crate::exe::command(python).args(["-c", script]).env(reap::VAR, &tag).current_dir(ws.path()).status().unwrap().success());
-        assert_eq!(reap::carriers(&tag).len(), 1);
+        assert_eq!(reap::carriers(&tag, 0).len(), 1);
         let mut t = builtin("json-transform");
         t.verify_command = "true".into();
         t.grader_files.clear();
         t.expected_stdout = None;
         let v = verdict(ws.path(), &t, sandbox).await.unwrap();
-        let left = reap::carriers(&tag);
-        let _ = reap::sweep(&tag).await;
+        let left = reap::carriers(&tag, 0);
+        let _ = reap::sweep(&tag, 0).await;
         assert!(left.is_empty(), "{left:?} was still running when the grader started");
         assert!(v.passed && v.not_measured.is_none(), "{}", v.summary);
     }

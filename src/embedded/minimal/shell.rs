@@ -12,6 +12,8 @@ use crate::backend::{Approval, Launch, Scratch};
 use crate::contract::PLATFORM_SHELL_TOOL_NAME;
 use crate::root::Root;
 
+use super::reap;
+
 /// Default per-command timeout when the model omits `timeout_secs` (no 30s cap).
 pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 
@@ -406,8 +408,8 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     strip_secrets(cmd.as_std_mut());
-    let tag = super::reap::tag(workspace);
-    cmd.env(super::reap::VAR, &tag);
+    let tag = reap::tag(workspace);
+    cmd.env(reap::VAR, &tag);
     if let Some(hist) = history_file {
         cmd.env("GEN_HISTORY_FILE", hist);
     }
@@ -417,6 +419,8 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         cleanup: Scratch::default(),
         readonly: None,
     };
+    // A command in a pid namespace of its own cannot leave anything behind: the namespace ends with it.
+    let mut pid_namespace = false;
     if policy.is_read_only() {
         let recipe = crate::runner::readonly::Recipe {
             workspace: workspace.to_path_buf(),
@@ -424,12 +428,13 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         };
         recipe.guard(&mut launch)?;
     } else if !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access") {
-        guard_workspace_write(&mut launch, root, workspace, history_file, session_tmp);
+        pid_namespace = guard_workspace_write(&mut launch, root, workspace, history_file, session_tmp);
     }
 
     #[cfg(unix)]
     launch.command.process_group(0);
 
+    let started = reap::now_secs();
     let child = launch
         .command
         .spawn()
@@ -451,8 +456,8 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         }
     }
     drop(launch.cleanup);
-    if confined {
-        let left = super::reap::sweep(&tag).await;
+    if confined && !pid_namespace {
+        let left = reap::sweep(&tag, started).await;
         if left > 0 {
             bail!("{left} process(es) the command started are still running and could not be stopped");
         }
@@ -505,14 +510,16 @@ pub(crate) fn guard_workspace_write(
     workspace: &Path,
     history_file: Option<&Path>,
     session_tmp: Option<&Path>,
-) {
+) -> bool {
+    #[allow(unused_mut)]
+    let mut pid_ns = false;
     #[cfg(target_os = "linux")]
     {
         if !bwrap_workspace_supported() {
-            return;
+            return false;
         }
         let Some(bwrap) = crate::exe::find("bwrap") else {
-            return;
+            return false;
         };
         let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         let mut prefix: Vec<std::ffi::OsString> = vec![
@@ -556,12 +563,13 @@ pub(crate) fn guard_workspace_write(
         }
         prefix.extend(["--die-with-parent".into(), "--".into()]);
         wrap_launch_command(launch, &bwrap, &prefix, Some(Path::new("/tmp")));
+        pid_ns = true;
     }
 
     #[cfg(target_os = "macos")]
     {
         let Some(sb) = crate::exe::find("sandbox-exec") else {
-            return;
+            return false;
         };
         let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         let mut rw_dirs: Vec<PathBuf> = vec![ws_canon.clone()];
@@ -639,6 +647,8 @@ pub(crate) fn guard_workspace_write(
     {
         let _ = (launch, root, workspace, history_file, session_tmp);
     }
+
+    pid_ns
 }
 
 /// Return the dedicated parent directory for `$GEN_HISTORY_FILE` when it is
@@ -872,8 +882,8 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let out = run(ws.path(), "workspace-write", DETACH).await;
         assert!(out.output.contains("started"), "{}", out.output);
-        let left = reap::carriers(&reap::tag(ws.path()));
-        let _ = reap::sweep(&reap::tag(ws.path())).await;
+        let left = reap::carriers(&reap::tag(ws.path()), 0);
+        let _ = reap::sweep(&reap::tag(ws.path()), 0).await;
         assert!(left.is_empty(), "{left:?} outlived the command that started it");
     }
 
@@ -883,8 +893,8 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let out = run(ws.path(), "danger-full-access", DETACH).await;
         assert!(out.output.contains("started"), "{}", out.output);
-        let found = reap::carriers(&reap::tag(ws.path()));
-        let left = reap::sweep(&reap::tag(ws.path())).await;
+        let found = reap::carriers(&reap::tag(ws.path()), 0);
+        let left = reap::sweep(&reap::tag(ws.path()), 0).await;
         assert_eq!(found.len(), 1, "the trusted command's process is still there");
         assert_eq!(left, 0, "and is found and stopped when the tag is swept");
     }
