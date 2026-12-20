@@ -35,8 +35,9 @@ pub(super) async fn run_task_structured(
     let root = Root::at(root_dir.path());
     let ws = prepare_workspace(task, stamp.sandbox).await?;
     let store = SessionStore::open(&root, &format!("struct_{}", task.id))?;
+    let max_steps = max_steps_override.or(task.max_steps);
     let policy = MinimalPolicy {
-        max_steps: max_steps_override.unwrap_or(task.max_steps),
+        max_steps,
         default_command_timeout_secs: task.timeout_secs.min(60),
         max_command_timeout_secs: task.timeout_secs.max(60),
         ..Default::default()
@@ -141,8 +142,7 @@ pub(super) async fn run_task_structured(
         }
         step += 1;
         let stop = budget::exceeded(step, policy.max_steps)
-            .then(|| format!("step budget exceeded ({step} > {})", policy.effective_max_steps()))
-            .or_else(|| repeat.tripped(policy.max_repeat_failures));
+            .then(|| format!("step limit exceeded ({step} > {})", policy.max_steps.unwrap_or_default()));
         if let Some(msg) = stop {
             policy_violations += 1;
             agent_ok = false;
@@ -186,7 +186,8 @@ pub(super) async fn run_task_structured(
                             {
                                 Ok(o) => {
                                     repeat.observe(command, o.exit_code != 0 || o.timed_out);
-                                    format!("exit_code: {}\n{}", o.exit_code, o.output)
+                                    let note = repeat.nudge().map(|n| format!("\n{n}")).unwrap_or_default();
+                                    format!("exit_code: {}\n{}{note}", o.exit_code, o.output)
                                 }
                                 Err(e) => format!("error: {e}"),
                             }
@@ -291,6 +292,7 @@ pub(super) async fn run_task_structured(
         duration_ms,
         policy_violations_blocked: policy_violations,
         verified_minimal: false,
+        max_steps,
         error: run_error.or(graded.not_measured),
         stamped,
     })

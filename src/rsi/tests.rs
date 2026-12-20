@@ -407,7 +407,7 @@ fn a_run_cap_stops_the_run_between_tasks() {
     });
     one.caps.max_cost_usd = Some(2.5);
     let err = run_recursive_si(&one, &tasks, &exec).unwrap_err().to_string();
-    assert!(err.contains("run budget ceiling exceeded"), "{err}");
+    assert!(err.contains("run budget limit exceeded"), "{err}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 
     // A route that reports no cost is bounded by the tokens it reports.
@@ -421,7 +421,7 @@ fn a_run_cap_stops_the_run_between_tasks() {
     });
     one.caps = RunCaps { max_cost_usd: Some(1.0), max_tokens: Some(2_500), max_wall_secs: None };
     let err = run_recursive_si(&one, &tasks, &unpriced).unwrap_err().to_string();
-    assert!(err.contains("token ceiling"), "{err}");
+    assert!(err.contains("token limit"), "{err}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 
     // A task that takes longer than the wall cap stops the run before the next one.
@@ -433,7 +433,7 @@ fn a_run_cap_stops_the_run_between_tasks() {
     });
     one.caps = RunCaps { max_cost_usd: None, max_tokens: None, max_wall_secs: Some(1) };
     let err = run_recursive_si(&one, &tasks, &slow).unwrap_err().to_string();
-    assert!(err.contains("wall-clock ceiling"), "{err}");
+    assert!(err.contains("wall-clock limit"), "{err}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 

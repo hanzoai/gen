@@ -61,15 +61,18 @@ pub enum RsiSubcommand {
         /// Optional output path to write the sealed RecursiveSiReport JSON
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Stop the run once it has spent this many dollars (default 200); a call with no price counts by tokens
+        /// Stop the run once it has spent this many dollars (unset: no limit); a call with no price counts by tokens
         #[arg(long)]
         run_max_cost_usd: Option<f64>,
-        /// Stop the run once the model calls have used this many tokens (default 50000000)
+        /// Stop the run once the model calls have used this many tokens (unset: no limit)
         #[arg(long)]
         run_max_tokens: Option<u64>,
-        /// Stop the run after this many seconds (default 21600, at most 86400)
+        /// Stop the run after this many seconds (unset: no limit)
         #[arg(long)]
         run_max_wall_secs: Option<u64>,
+        /// Most model rounds one task may take (unset: no limit)
+        #[arg(long)]
+        max_steps: Option<u32>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -172,17 +175,19 @@ pub async fn run(cli: RsiCli) -> Result<()> {
             run_max_cost_usd,
             run_max_tokens,
             run_max_wall_secs,
+            max_steps,
             json: as_json,
         } => {
+            let max_steps = max_steps.map(|n| budget::steps(n, "--max-steps")).transpose()?;
             let mut caps = RunCaps::default();
             if let Some(usd) = run_max_cost_usd {
-                caps.max_cost_usd = Some(budget::check_usd(usd, budget::HARD_RUN_MAX_COST_USD, "--run-max-cost-usd")?);
+                caps.max_cost_usd = Some(budget::usd(usd, "--run-max-cost-usd")?);
             }
             if let Some(tokens) = run_max_tokens {
-                caps.max_tokens = Some(budget::check_tokens(tokens, budget::HARD_RUN_MAX_TOKENS, "--run-max-tokens")?);
+                caps.max_tokens = Some(budget::tokens(tokens, "--run-max-tokens")?);
             }
             if let Some(secs) = run_max_wall_secs {
-                caps.max_wall_secs = Some(budget::check_wall(secs, "--run-max-wall-secs")?);
+                caps.max_wall_secs = Some(budget::seconds(secs, "--run-max-wall-secs")?);
             }
             let parsed_tracks = match tracks {
                 Some(raw) => raw
@@ -224,6 +229,7 @@ pub async fn run(cli: RsiCli) -> Result<()> {
                 tracks: parsed_tracks.clone(),
                 arms: parsed_arms,
                 sandbox: sandbox_policy,
+                max_steps,
                 caps,
             };
 

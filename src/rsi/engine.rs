@@ -145,7 +145,7 @@ impl RsiTaskExecutor for EngineExecutor {
                     &spec,
                     &self.engine,
                     &self.token,
-                    None,
+                    cfg.max_steps,
                     self.thresholds.clone(),
                     self.sandbox,
                     arm_instructions,

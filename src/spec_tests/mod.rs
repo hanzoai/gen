@@ -112,7 +112,7 @@ fn pattern_matches(pattern: &str, s: &str) -> bool {
 
 /// The violations of `instance` against the subset of JSON Schema the spec uses:
 /// `type`, `const`, `enum`, `required`, `properties`, `additionalProperties: false`,
-/// `items`, `minimum`, `minLength`, `maxLength`, `minItems`, `pattern`, `not`, `allOf` and `if`/`then`/`else`.
+/// `items`, `minimum`, `exclusiveMinimum`, `minLength`, `maxLength`, `minItems`, `pattern`, `not`, `allOf` and `if`/`then`/`else`.
 /// `pattern` is the one form `^[<class>]{<n>}$`; any other is a spec error, not a silent pass.
 /// The Python mirror implements the same subset (`hanzo_gen.spec.check`).
 pub(super) fn check(instance: &Value, sch: &Value, at: &str) -> Vec<String> {
@@ -140,6 +140,11 @@ pub(super) fn check(instance: &Value, sch: &Value, at: &str) -> Vec<String> {
     if let (Some(n), Some(min)) = (instance.as_f64(), sch.get("minimum").and_then(Value::as_f64)) {
         if !instance.is_boolean() && n < min {
             bad.push(format!("{at}: below {min}"));
+        }
+    }
+    if let (Some(n), Some(min)) = (instance.as_f64(), sch.get("exclusiveMinimum").and_then(Value::as_f64)) {
+        if !instance.is_boolean() && n <= min {
+            bad.push(format!("{at}: not above {min}"));
         }
     }
     if let Some(s) = instance.as_str() {

@@ -164,7 +164,7 @@ pub struct Options {
     pub effort: Option<ReasoningEffort>,
     /// Harness execution profile (`--profile`): `adaptive` (default), `minimal`, or `structured`.
     pub profile: Option<HarnessProfile>,
-    /// Per-turn ceilings raised or lowered for this session (`--max-steps`, `--max-wall-secs`, `--max-cost-usd`, `--max-tokens`).
+    /// Per-turn limits set for this session, none unless given (`--max-steps`, `--max-wall-secs`, `--max-cost-usd`, `--max-tokens`).
     pub limits: embedded::minimal::Limits,
     pub task: Option<String>,
     pub passthrough: Vec<String>,

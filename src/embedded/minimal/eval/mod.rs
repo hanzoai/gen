@@ -80,8 +80,9 @@ pub struct EvalTaskSpec {
     pub expected_stdout: Option<String>,
     #[serde(default = "default_task_timeout_secs")]
     pub timeout_secs: u64,
-    #[serde(default = "default_task_max_steps")]
-    pub max_steps: u32,
+    /// Most model rounds this task may take. Absent: no limit.
+    #[serde(default)]
+    pub max_steps: Option<u32>,
     /// Setup files that are the verifier's: put back from the setup text, outside the
     /// workspace the model writes in, before the verifier runs. Each must be a setup file.
     #[serde(default)]
@@ -106,10 +107,6 @@ fn default_task_sealed() -> bool {
 
 fn default_task_timeout_secs() -> u64 {
     60
-}
-
-fn default_task_max_steps() -> u32 {
-    super::DEFAULT_MAX_STEPS
 }
 
 /// Summary descriptor for a suite (returned by `hanzo eval suites --json`).
@@ -229,6 +226,10 @@ pub struct EvalTaskResult {
     pub duration_ms: u64,
     pub policy_violations_blocked: u64,
     pub verified_minimal: bool,
+    /// The step limit this task ran under: the run's `--max-steps`, else the manifest's `maxSteps`.
+    /// `None` is no limit.
+    #[serde(default)]
+    pub max_steps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// How the sample was measured: outcome, request ids, checkpoint, build, contention, trainable.
@@ -312,9 +313,23 @@ pub struct EvalReceipt {
     /// Every grader and setup script ran in the kernel sandbox of `confined.rs`. A run against an
     /// engine, and a trainable one, are made only when this is true.
     pub confined: bool,
+    /// The limits the run was held to. `null` is no limit, and it is what a run has unless it was
+    /// given one.
+    #[serde(default)]
+    pub limits: EvalLimits,
     pub profiles: Vec<EvalProfileResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud: Option<EvalCloudShareReceipt>,
+}
+
+/// What a run was limited to, as its receipt states it. `None` is no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalLimits {
+    pub max_steps: Option<u32>,
+    pub run_max_cost_usd: Option<f64>,
+    pub run_max_tokens: Option<u64>,
+    pub run_max_wall_secs: Option<u64>,
 }
 
 /// One distributed run item read back from Hanzo Cloud.
@@ -406,8 +421,9 @@ pub(crate) async fn run_task_minimal_with_instructions(
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
     let ws = prepare_workspace(task, stamp.sandbox).await?;
+    let max_steps = max_steps_override.or(task.max_steps);
     let policy = MinimalPolicy {
-        max_steps: max_steps_override.unwrap_or(task.max_steps),
+        max_steps,
         default_command_timeout_secs: task.timeout_secs.min(60),
         max_command_timeout_secs: task.timeout_secs.max(60),
         approval: Approval::Auto,
@@ -466,6 +482,7 @@ pub(crate) async fn run_task_minimal_with_instructions(
                 .profile_status
                 .as_ref()
                 .is_some_and(|s| s.verified_minimal),
+            max_steps,
             error: res.error.or(graded.not_measured),
             stamped,
         })
@@ -491,6 +508,7 @@ pub(crate) async fn run_task_minimal_with_instructions(
             duration_ms,
             policy_violations_blocked: 0,
             verified_minimal: false,
+            max_steps,
             error: Some(err.to_string()),
             stamped,
         })
@@ -649,7 +667,7 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         check_cloud_egress_env()?;
     }
     if let Some(n) = cfg.max_steps {
-        budget::check(n, "--max-steps")?;
+        budget::steps(n, "--max-steps")?;
     }
     let (suite_name, tasks) = load_suite(&cfg.suite)?;
     let sealed = sealed::any(&tasks);
@@ -842,6 +860,12 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         sealed,
         trainable,
         confined: stamp.sandbox.is_kernel(),
+        limits: EvalLimits {
+            max_steps: cfg.max_steps,
+            run_max_cost_usd: cfg.run_caps.max_cost_usd,
+            run_max_tokens: cfg.run_caps.max_tokens,
+            run_max_wall_secs: cfg.run_caps.max_wall_secs,
+        },
         engine: EvalEngine {
             verified: engine.is_some(),
             checkpoint_sha256: stamp.checkpoint_sha256.clone(),

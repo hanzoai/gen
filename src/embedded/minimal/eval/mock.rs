@@ -292,7 +292,7 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("run token ceiling exceeded"), "{err:#}");
+        assert!(err.to_string().contains("run token limit exceeded"), "{err:#}");
         let fine = run_eval(EvalRunConfig { suite: "quick".to_string(), mock: true, ..Default::default() }).await;
         assert!(fine.is_ok(), "the default run caps do not stop a quick suite");
     }

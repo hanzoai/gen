@@ -54,8 +54,7 @@ pub use shell::{
     bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
     structured_reference_tools_schema, ApprovalFn, CommandGuardFn, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_COMPACTION_TRIGGER_BYTES,
-    DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_STEPS, HARD_MAX_STEPS,
-    HARD_MAX_COMMAND_TIMEOUT_SECS,
+    DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_COMMAND_TIMEOUT_SECS,
 };
 pub use budget::Limits;
 pub use store::{format_live_meter, SessionStore, WorkingContext};
@@ -700,15 +699,9 @@ pub(crate) async fn run_with_project_memory(
         }
 
         step += 1;
-        let step_stop = budget::exceeded(step, params.policy.max_steps)
-            .then(|| {
-                format!(
-                    "step budget ceiling exceeded ({} > max_steps {})",
-                    step,
-                    params.policy.effective_max_steps()
-                )
-            })
-            .or_else(|| repeat_guard.tripped(params.policy.max_repeat_failures));
+        let step_stop = budget::exceeded(step, params.policy.max_steps).then(|| {
+            format!("step limit exceeded ({step} > max_steps {})", params.policy.max_steps.unwrap_or_default())
+        });
         if let Some(err) = step_stop {
             policy_violations += 1;
             store.append_audit(&json!({ "kind": "policy-violation", "reason": err }))?;
@@ -894,7 +887,7 @@ pub(crate) async fn run_with_project_memory(
                 params.policy.compaction_trigger_bytes,
                 run_started.elapsed().as_secs(),
             );
-            let step_warning = budget::warning(step, params.policy.max_steps);
+            let repeat_note = repeat_guard.nudge();
             let mut tool_payload = json!({
                 "exit_code": exec.exit_code,
                 "timed_out": exec.timed_out,
@@ -904,8 +897,8 @@ pub(crate) async fn run_with_project_memory(
                 "output": exec.output,
                 "meter": meter_line,
             });
-            if let Some(warning) = step_warning {
-                tool_payload["warning"] = json!(warning);
+            if let Some(note) = repeat_note {
+                tool_payload["note"] = json!(note);
             }
             store.append_audit(&json!({
                 "kind": "shell-exec",

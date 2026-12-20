@@ -152,10 +152,10 @@ OPTIONS:
       --skip-git-repo-check          Skip git repository trust check
       --effort <LEVEL>               Reasoning effort: auto | off | minimal | low | medium | high | xhigh | max
       --profile <PROFILE>            Harness profile: adaptive | minimal | structured
-      --max-steps <N>                Most model rounds in the turn (default 100, at most 1000)
-      --max-wall-secs <N>            Most seconds the turn may run (default 1800, at most 86400)
-      --max-cost-usd <N>             Most dollars the turn may spend when the route reports cost (default 20)
-      --max-tokens <N>               Most tokens the turn may use, input and output (default 2000000)
+      --max-steps <N>                Most model rounds in the turn (unset: no limit)
+      --max-wall-secs <N>            Most seconds the turn may run (unset: no limit)
+      --max-cost-usd <N>             Most dollars the turn may spend when the route reports cost (unset: no limit)
+      --max-tokens <N>               Most tokens the turn may use, input and output (unset: no limit)
       --resume <SESSION_ID>          Resume a previous native session
       --api <URL>                    Override Hanzo gateway / OpenAI-compatible API URL
       --brand <BRAND>                Auth brand (default: hanzo)

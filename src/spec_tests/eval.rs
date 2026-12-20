@@ -23,7 +23,7 @@ fn manifests_match_the_fixture() {
                 assert_eq!(got.len(), want.len(), "{name}");
                 for (g, w) in got.iter().zip(want) {
                     assert_eq!(g.id, w["id"].as_str().unwrap(), "{name}");
-                    assert_eq!(g.max_steps as u64, w["maxSteps"].as_u64().unwrap(), "{name}");
+                    assert_eq!(g.max_steps.map(u64::from), w["maxSteps"].as_u64(), "{name}");
                     assert_eq!(g.timeout_secs, w["timeoutSecs"].as_u64().unwrap(), "{name}");
                     assert_eq!(g.sealed, w["sealed"].as_bool().unwrap(), "{name}");
                     assert_eq!(g.expected_stdout.as_deref(), w["expectedStdout"].as_str(), "{name}");
@@ -53,7 +53,7 @@ fn built_in_suites_match_the_fixture() {
         let got: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
         let want: Vec<&str> = ids.as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert_eq!(got, want, "{name}");
-        assert!(tasks.iter().all(|t| t.max_steps as u64 == fx["max_steps"].as_u64().unwrap()), "{name}");
+        assert!(tasks.iter().all(|t| t.max_steps.map(u64::from) == fx["max_steps"].as_u64()), "{name}");
     }
 }
 

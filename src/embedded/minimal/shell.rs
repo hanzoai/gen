@@ -24,13 +24,6 @@ pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
 /// Default combined stdout+stderr byte budget before deterministic spill-to-file.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
-/// Default maximum model/tool iterations per interactive turn. An eval suite
-/// that needs more says so per suite; nothing raises the default globally.
-pub const DEFAULT_MAX_STEPS: u32 = 100;
-
-/// Absolute ceiling on model/tool iterations: no policy, flag or manifest may exceed it.
-pub const HARD_MAX_STEPS: u32 = 1000;
-
 /// Default working-context byte threshold triggering automatic compaction.
 pub const DEFAULT_COMPACTION_TRIGGER_BYTES: usize = 200 * 1024;
 
@@ -46,13 +39,13 @@ pub struct MinimalPolicy {
     pub default_command_timeout_secs: u64,
     pub max_command_timeout_secs: u64,
     pub max_output_bytes: usize,
-    pub max_steps: u32,
+    /// Most model rounds in the turn. `None` is no limit, and it is the default.
+    pub max_steps: Option<u32>,
+    /// Most dollars the turn may spend (when the route reports cost). `None`: no limit.
     pub max_cost_usd: Option<f64>,
-    /// Wall-clock ceiling for the whole run; `None` removes it.
+    /// Most seconds the turn may run. `None`: no limit.
     pub max_wall_secs: Option<u64>,
-    /// Abort after this many identical consecutive failing commands; `None` removes it.
-    pub max_repeat_failures: Option<u32>,
-    /// Token ceiling for the run: what bounds a route that reports no cost. `None` removes it.
+    /// Most tokens the turn may use, input and output. `None`: no limit.
     pub max_tokens: Option<u64>,
     /// A run pinned to a verified engine: every response must name exactly this model.
     pub pinned_model: Option<String>,
@@ -89,7 +82,6 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("max_steps", &self.max_steps)
             .field("max_cost_usd", &self.max_cost_usd)
             .field("max_wall_secs", &self.max_wall_secs)
-            .field("max_repeat_failures", &self.max_repeat_failures)
             .field("max_tokens", &self.max_tokens)
             .field("pinned_model", &self.pinned_model)
             .field("sandbox_mode", &self.sandbox_mode)
@@ -110,11 +102,10 @@ impl Default for MinimalPolicy {
             default_command_timeout_secs: DEFAULT_COMMAND_TIMEOUT_SECS,
             max_command_timeout_secs: DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-            max_steps: DEFAULT_MAX_STEPS,
-            max_cost_usd: Some(super::budget::DEFAULT_MAX_COST_USD),
-            max_wall_secs: Some(super::budget::DEFAULT_MAX_WALL_SECS),
-            max_repeat_failures: Some(super::budget::DEFAULT_MAX_REPEAT_FAILURES),
-            max_tokens: Some(super::budget::DEFAULT_MAX_TOKENS),
+            max_steps: None,
+            max_cost_usd: None,
+            max_wall_secs: None,
+            max_tokens: None,
             pinned_model: None,
             sandbox_mode: "workspace-write".to_string(),
             read_only: false,
@@ -139,11 +130,6 @@ impl MinimalPolicy {
     pub fn effective_max_timeout_secs(&self) -> u64 {
         self.max_command_timeout_secs
             .clamp(1, HARD_MAX_COMMAND_TIMEOUT_SECS)
-    }
-
-    /// Effective step ceiling (always `1..=HARD_MAX_STEPS`).
-    pub fn effective_max_steps(&self) -> u32 {
-        super::budget::effective(self.max_steps)
     }
 
     /// Whether read-only containment is required.

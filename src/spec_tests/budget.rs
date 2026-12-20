@@ -1,11 +1,10 @@
-//! Step budget, spend/wall/loop caps, retry judgement, SSE reassembly, request ids.
+//! Step, spend and wall limits, the repeat-failure note, retry judgement, SSE reassembly, request ids.
 
 use serde_json::Value;
 
 use super::fixture;
 use crate::embedded::minimal::budget::{self, RepeatGuard, RunCaps};
 use crate::embedded::minimal::protocol::request_id;
-use crate::embedded::minimal::shell::{DEFAULT_MAX_STEPS, HARD_MAX_STEPS};
 use crate::embedded::minimal::store::{
     embedded_failure, is_retryable_http_status, is_retryable_malformed_json_body, judge_response,
     reassemble_sse_chat_completion, HTTP_RETRY_BACKOFFS_MS,
@@ -17,33 +16,27 @@ fn u32_of(v: &Value) -> u32 {
 }
 
 #[test]
-fn step_budget_matches_the_fixture() {
+fn step_limits_match_the_fixture() {
     let fx = fixture("steps");
-    assert_eq!(DEFAULT_MAX_STEPS, u32_of(&fx["default_max_steps"]));
-    assert_eq!(HARD_MAX_STEPS, u32_of(&fx["hard_max_steps"]));
-    for c in fx["effective"].as_array().unwrap() {
-        assert_eq!(budget::effective(u32_of(&c["configured"])), u32_of(&c["effective"]), "{c}");
-    }
+    assert!(fx["default_max_steps"].is_null());
     for c in fx["exceeded"].as_array().unwrap() {
-        assert_eq!(budget::exceeded(u32_of(&c["step"]), u32_of(&c["ceiling"])), c["exceeded"].as_bool().unwrap(), "{c}");
-    }
-    for c in fx["warning"].as_array().unwrap() {
-        assert_eq!(budget::warning(u32_of(&c["step"]), u32_of(&c["ceiling"])).as_deref(), c["warning"].as_str(), "{c}");
+        let limit = c["limit"].as_u64().map(|n| n as u32);
+        assert_eq!(budget::exceeded(u32_of(&c["step"]), limit), c["exceeded"].as_bool().unwrap(), "{c}");
     }
     for c in fx["check"].as_array().unwrap() {
-        assert_eq!(budget::check(u32_of(&c["value"]), "value").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+        assert_eq!(budget::steps(u32_of(&c["value"]), "value").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
 }
 
 #[test]
-fn a_default_policy_is_bounded_in_steps_spend_time_and_repetition() {
+fn a_default_policy_has_no_limit_of_any_kind() {
     let caps = &fixture("steps")["caps"];
     let p = MinimalPolicy::default();
-    assert_eq!(p.max_steps, DEFAULT_MAX_STEPS);
-    assert_eq!(p.max_cost_usd, caps["default_max_cost_usd"].as_f64());
-    assert_eq!(p.max_wall_secs, caps["default_max_wall_secs"].as_u64());
-    assert_eq!(p.max_repeat_failures, caps["default_max_repeat_failures"].as_u64().map(|n| n as u32));
-    assert_eq!(p.max_tokens, caps["default_max_tokens"].as_u64());
+    assert_eq!(p.max_steps, None);
+    assert_eq!(p.max_cost_usd, caps["default_caps"]["max_cost_usd"].as_f64());
+    assert_eq!(p.max_wall_secs, caps["default_caps"]["max_wall_secs"].as_u64());
+    assert_eq!(p.max_tokens, caps["default_caps"]["max_tokens"].as_u64());
+    assert!(caps["default_caps"].as_object().unwrap().values().all(Value::is_null));
 }
 
 #[test]
@@ -58,28 +51,23 @@ fn caps_match_the_fixture() {
     for c in caps["tokens"].as_array().unwrap() {
         assert_eq!(budget::tokens_exceeded(c["used"].as_u64().unwrap(), c["cap"].as_u64()).as_deref(), c["message"].as_str(), "{c}");
     }
-    assert_eq!(budget::HARD_MAX_WALL_SECS, caps["hard_max_wall_secs"].as_u64().unwrap());
-    for c in caps["check_wall"].as_array().unwrap() {
-        assert_eq!(budget::check_wall(c["secs"].as_u64().unwrap(), "secs").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+    for c in caps["check_seconds"].as_array().unwrap() {
+        assert_eq!(budget::seconds(c["secs"].as_u64().unwrap(), "secs").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
     for c in caps["check_usd"].as_array().unwrap() {
-        assert_eq!(budget::check_usd(c["usd"].as_f64().unwrap(), c["ceiling"].as_f64().unwrap(), "usd").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+        assert_eq!(budget::usd(c["usd"].as_f64().unwrap(), "usd").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
-    assert_eq!(budget::HARD_MAX_COST_USD, caps["hard_max_cost_usd"].as_f64().unwrap());
-    assert_eq!(budget::HARD_MAX_TOKENS, caps["hard_max_tokens"].as_u64().unwrap());
-    assert_eq!(budget::HARD_RUN_MAX_COST_USD, caps["hard_run_max_cost_usd"].as_f64().unwrap());
-    assert_eq!(budget::HARD_RUN_MAX_TOKENS, caps["hard_run_max_tokens"].as_u64().unwrap());
     for c in caps["check_tokens"].as_array().unwrap() {
-        assert_eq!(budget::check_tokens(c["tokens"].as_u64().unwrap(), c["ceiling"].as_u64().unwrap(), "tokens").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
+        assert_eq!(budget::tokens(c["tokens"].as_u64().unwrap(), "tokens").is_ok(), c["ok"].as_bool().unwrap(), "{c}");
     }
     for c in caps["normalise"].as_array().unwrap() {
         assert_eq!(budget::normalise_command(c["command"].as_str().unwrap()), c["normalised"].as_str().unwrap(), "{c}");
     }
     let run = &caps["run"];
     let defaults = RunCaps::default();
-    assert_eq!(defaults.max_cost_usd, run["default_max_cost_usd"].as_f64());
-    assert_eq!(defaults.max_tokens, run["default_max_tokens"].as_u64());
-    assert_eq!(defaults.max_wall_secs, run["default_max_wall_secs"].as_u64());
+    assert_eq!(defaults.max_cost_usd, run["default_caps"]["max_cost_usd"].as_f64());
+    assert_eq!(defaults.max_tokens, run["default_caps"]["max_tokens"].as_u64());
+    assert_eq!(defaults.max_wall_secs, run["default_caps"]["max_wall_secs"].as_u64());
     for c in run["cases"].as_array().unwrap() {
         let caps = RunCaps {
             max_cost_usd: c["caps"]["max_cost_usd"].as_f64(),
@@ -89,12 +77,13 @@ fn caps_match_the_fixture() {
         let got = budget::run_exceeded(c["spent_usd"].as_f64().unwrap(), c["tokens"].as_u64().unwrap(), c["elapsed_secs"].as_u64().unwrap(), &caps);
         assert_eq!(got.as_deref(), c["message"].as_str(), "{}", c["name"]);
     }
+    assert_eq!(budget::REPEAT_NUDGE_EVERY as u64, caps["repeat_nudge_every"].as_u64().unwrap());
     for c in caps["repeat"].as_array().unwrap() {
         let mut g = RepeatGuard::default();
         for s in c["sequence"].as_array().unwrap() {
             g.observe(s["command"].as_str().unwrap(), s["failed"].as_bool().unwrap());
         }
-        assert_eq!(g.tripped(c["cap"].as_u64().map(|n| n as u32)).as_deref(), c["message"].as_str(), "{}", c["name"]);
+        assert_eq!(g.nudge().as_deref(), c["note"].as_str(), "{}", c["name"]);
     }
 }
 

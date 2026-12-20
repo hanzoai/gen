@@ -23,7 +23,6 @@ use super::eval::{
 use super::shell::{
     minimal_tools_json, structured_reference_tools_schema, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
-    DEFAULT_MAX_STEPS,
 };
 use super::{budget, run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
@@ -75,8 +74,8 @@ A measured run names the engine and its checkpoint: --engine-url is the engine's
 gateway alias, and --checkpoint-sha256 is the SHA-256 of the base model it must serve. The two go
 together; the run refuses on a mismatch and stops if the engine changes. A task of a suite read
 from a file is sealed unless it says \"sealed\": false, and a sealed suite runs only that way. The
-cloud route and --mock are not trainable. Limits: --max-steps (default 100, at most 1000) bounds a
-task; --run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
+cloud route and --mock are not trainable. Limits: there are none unless you set one. --max-steps
+bounds a task; --run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
 
 fn print_help() {
     println!("{HELP}");
@@ -186,25 +185,23 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
             "--model" => cfg.model = Some(next(&mut i, "--model")?),
             "--api" => cfg.api = Some(next(&mut i, "--api")?),
             "--run-max-cost-usd" => {
-                cfg.run_caps.max_cost_usd = Some(budget::check_usd(
+                cfg.run_caps.max_cost_usd = Some(budget::usd(
                     next(&mut i, "--run-max-cost-usd")?
                         .parse()
                         .map_err(|_| anyhow::anyhow!("--run-max-cost-usd must be a number"))?,
-                    budget::HARD_RUN_MAX_COST_USD,
                     "--run-max-cost-usd",
                 )?)
             }
             "--run-max-tokens" => {
-                cfg.run_caps.max_tokens = Some(budget::check_tokens(
+                cfg.run_caps.max_tokens = Some(budget::tokens(
                     next(&mut i, "--run-max-tokens")?
                         .parse()
                         .map_err(|_| anyhow::anyhow!("--run-max-tokens must be an integer"))?,
-                    budget::HARD_RUN_MAX_TOKENS,
                     "--run-max-tokens",
                 )?)
             }
             "--run-max-wall-secs" => {
-                cfg.run_caps.max_wall_secs = Some(budget::check_wall(
+                cfg.run_caps.max_wall_secs = Some(budget::seconds(
                     next(&mut i, "--run-max-wall-secs")?
                         .parse()
                         .map_err(|_| anyhow::anyhow!("--run-max-wall-secs must be an integer"))?,
@@ -438,7 +435,7 @@ struct InspectBoundaries {
     default_command_timeout_secs: u64,
     max_command_timeout_secs: u64,
     max_output_bytes: usize,
-    max_steps: u32,
+    max_steps: Option<u32>,
     model_editable_history_env: String,
     immutable_audit_trail: bool,
 }
@@ -593,7 +590,7 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
             default_command_timeout_secs: DEFAULT_COMMAND_TIMEOUT_SECS,
             max_command_timeout_secs: DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-            max_steps: DEFAULT_MAX_STEPS,
+            max_steps: None,
             model_editable_history_env: "GEN_HISTORY_FILE".to_string(),
             immutable_audit_trail: true,
         },
@@ -862,12 +859,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_run_cap_past_its_hard_ceiling_is_refused_before_anything_runs() {
-        let past_cost = (budget::HARD_RUN_MAX_COST_USD + 1.0).to_string();
-        let past_tokens = (budget::HARD_RUN_MAX_TOKENS + 1).to_string();
-        for (flag, value) in [("--run-max-cost-usd", past_cost.as_str()), ("--run-max-tokens", past_tokens.as_str()), ("--run-max-tokens", "0"), ("--run-max-cost-usd", "0")] {
+    async fn a_run_limit_that_allows_nothing_is_refused_and_a_large_one_is_not_a_ceiling() {
+        for (flag, value) in [("--run-max-tokens", "0"), ("--run-max-cost-usd", "0"), ("--run-max-wall-secs", "0"), ("--max-steps", "0")] {
             let e = run_eval_subcmd(&args(&["--mock", "--suite", "quick", flag, value])).await.unwrap_err();
-            assert!(e.to_string().contains(flag) && e.to_string().contains("must be"), "{flag} {value}: {e}");
+            assert!(e.to_string().contains(flag) && e.to_string().contains("leave it unset"), "{flag} {value}: {e}");
         }
+        run_eval_subcmd(&args(&[
+            "--mock", "--suite", "quick", "--run-max-cost-usd", "1e12", "--run-max-tokens", "18446744073709551615",
+            "--run-max-wall-secs", "99999999999", "--max-steps", "4000000000",
+        ]))
+        .await
+        .unwrap();
     }
 }

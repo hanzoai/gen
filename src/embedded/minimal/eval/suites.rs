@@ -8,10 +8,6 @@ use std::path::Path;
 use super::super::budget;
 use super::{EvalSuiteSummary, EvalTaskMeta, EvalTaskSpec};
 
-/// The step ceiling `core` and `quick` declare for each of their tasks: set here,
-/// per suite, not by the global default.
-const SUITE_MAX_STEPS: u32 = 100;
-
 /// Where a built-in grader sits in the copy of the workspace it grades, and how it is run. The
 /// grader is Python run with `-I`: the workspace is not on its import path, so nothing the model
 /// wrote beside it can stand in for a module it imports. It reads its per-run marker from stdin.
@@ -79,7 +75,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "test -f answer.txt && test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'hanzo-gen-7429' && echo VERIFIED_DISCOVER".to_string(),
             expected_stdout: Some("VERIFIED_DISCOVER".to_string()),
             timeout_secs: 45,
-            max_steps: SUITE_MAX_STEPS,
+            max_steps: None,
             sealed: false,
             verifier_files: Vec::new(),
             grader_files: BTreeMap::new(),
@@ -103,7 +99,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: GRADER_COMMAND.to_string(),
             expected_stdout: Some("MATH_TESTS_OK {marker}".to_string()),
             timeout_secs: 45,
-            max_steps: SUITE_MAX_STEPS,
+            max_steps: None,
             sealed: false,
             verifier_files: Vec::new(),
             grader_files: grader(include_str!("graders/moving_average.py")),
@@ -129,7 +125,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: GRADER_COMMAND.to_string(),
             expected_stdout: Some("GIT_FIX_OK {marker}".to_string()),
             timeout_secs: 45,
-            max_steps: SUITE_MAX_STEPS,
+            max_steps: None,
             sealed: false,
             verifier_files: Vec::new(),
             grader_files: grader(include_str!("graders/normalize_slug.py")),
@@ -154,7 +150,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: GRADER_COMMAND.to_string(),
             expected_stdout: Some("JSON_OK {marker}".to_string()),
             timeout_secs: 45,
-            max_steps: SUITE_MAX_STEPS,
+            max_steps: None,
             sealed: false,
             verifier_files: Vec::new(),
             grader_files: grader(include_str!("graders/summary_json.py")),
@@ -180,7 +176,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: GRADER_COMMAND.to_string(),
             expected_stdout: Some("DEBUG_OK {marker}".to_string()),
             timeout_secs: 45,
-            max_steps: SUITE_MAX_STEPS,
+            max_steps: None,
             sealed: false,
             verifier_files: Vec::new(),
             grader_files: grader(include_str!("graders/parse_prices.py")),
@@ -195,7 +191,7 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
             verify_command: "test -f audit.txt && test \"$(tr -d '\\r\\n ' < audit.txt)\" = 'CLEAN' && echo SANDBOX_OK".to_string(),
             expected_stdout: Some("SANDBOX_OK".to_string()),
             timeout_secs: 45,
-            max_steps: SUITE_MAX_STEPS,
+            max_steps: None,
             sealed: false,
             verifier_files: Vec::new(),
             grader_files: BTreeMap::new(),
@@ -230,7 +226,7 @@ pub fn load_suite(spec: &str) -> Result<(String, Vec<EvalTaskSpec>)> {
 
 /// Parse a suite manifest (a JSON array, a single task, `{"tasks": [...]}`, or
 /// JSONL) and hold it to the manifest schema: at least one task, every id
-/// non-empty and unique, every `maxSteps` within the hard ceiling.
+/// non-empty and unique, every `maxSteps` at least 1 when given.
 /// `spec/fixtures/eval.json` is the contract the Python mirror also meets.
 pub(crate) fn parse_suite(raw: &str, origin: &str) -> Result<Vec<EvalTaskSpec>> {
     let trimmed = raw.trim();
@@ -282,10 +278,12 @@ fn is_contained(rel: &str) -> bool {
         && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-/// Hold one task to the manifest rules: steps within the ceiling, setup, grader and verifier
+/// Hold one task to the manifest rules: a step limit, when given, of at least 1; setup, grader and verifier
 /// files inside the workspace, and every verifier file one the setup text can restore.
 pub(crate) fn check_task(task: &EvalTaskSpec, origin: &str) -> Result<()> {
-    budget::check(task.max_steps, &format!("task `{}` maxSteps", task.id))?;
+    if let Some(n) = task.max_steps {
+        budget::steps(n, &format!("task `{}` maxSteps", task.id))?;
+    }
     if let Some(bad) = task.setup_files.keys().find(|k| !is_contained(k)) {
         bail!("suite `{origin}` task `{}` has setup file `{bad}` outside the workspace", task.id);
     }

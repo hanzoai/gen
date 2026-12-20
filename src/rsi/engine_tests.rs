@@ -261,18 +261,16 @@ async fn rsi_run_with_no_engine_emits_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_cap_past_its_hard_ceiling_is_refused_before_the_engine_is_asked() {
+async fn a_limit_that_allows_nothing_is_refused_before_the_engine_is_asked() {
     let dir = tempfile::tempdir().unwrap();
-    let past_cost = (crate::embedded::minimal::budget::HARD_RUN_MAX_COST_USD + 1.0).to_string();
-    let past_tokens = (crate::embedded::minimal::budget::HARD_RUN_MAX_TOKENS + 1).to_string();
-    for (flag, value) in [("--run-max-cost-usd", past_cost.as_str()), ("--run-max-tokens", past_tokens.as_str())] {
-        // Nothing listens on port 9: a refusal about the cap means the cap was read first.
+    for flag in ["--run-max-cost-usd", "--run-max-tokens", "--run-max-wall-secs", "--max-steps"] {
+        // Nothing listens on port 9: a refusal about the limit means the limit was read first.
         let tasks = dir.path().join("tasks.json");
-        let argv: Vec<String> = ["run", "--engine-url", "http://127.0.0.1:9", "--checkpoint-sha256", SHA, "--tasks", tasks.to_str().unwrap(), flag, value]
+        let argv: Vec<String> = ["run", "--engine-url", "http://127.0.0.1:9", "--checkpoint-sha256", SHA, "--tasks", tasks.to_str().unwrap(), flag, "0"]
             .map(String::from)
             .to_vec();
         let err = cli::run_argv(&argv, dir.path()).await.unwrap_err();
-        assert!(err.to_string().contains(flag) && err.to_string().contains("must be"), "{flag}: {err:#}");
+        assert!(err.to_string().contains(flag) && err.to_string().contains("leave it unset"), "{flag}: {err:#}");
     }
 }
 
@@ -420,7 +418,7 @@ async fn a_turn_on_a_route_that_reports_no_cost_stops_at_its_token_cap() {
     // Each call reports 12 + 3 tokens and no cost: the spend cap can never trip, the token cap does.
     let res = one_turn(&url, MinimalPolicy { max_tokens: Some(10), ..Default::default() }).await;
     assert!(!res.ok);
-    assert!(res.error.as_deref().is_some_and(|e| e.contains("token ceiling exceeded")), "{:?}", res.error);
+    assert!(res.error.as_deref().is_some_and(|e| e.contains("token limit exceeded")), "{:?}", res.error);
     assert_eq!(seen.chats.load(Ordering::SeqCst), 1, "no second call after the cap");
     let free = one_turn(&url, MinimalPolicy::default()).await;
     assert!(free.ok, "the default cap does not stop an ordinary turn: {:?}", free.error);

@@ -791,3 +791,73 @@ async fn adaptive_native_selects_verified_minimal_and_strips_routing_secrets_fro
         "routing credential must never leak into model shell env"
     );
 }
+
+fn shell_call(command: &str) -> (u16, Value) {
+    (
+        200,
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "tc",
+                        "type": "function",
+                        "function": { "name": "shell", "arguments": json!({ "command": command }).to_string() }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        }),
+    )
+}
+
+async fn turn_with(server: &MockModelServer, policy: MinimalPolicy) -> EmbeddedTurnResult {
+    let root_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(StaticHost::local(server.base_url()));
+    let mut req = EmbeddedTurnRequest::new(Root::at(root_dir.path()), ws_dir.path(), "Keep going");
+    req.profile = HarnessProfile::Minimal;
+    req.minimal_policy = Some(MinimalPolicy { sandbox_mode: "danger-full-access".into(), ..policy });
+    run_embedded_turn(host, req).await.unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_turn_with_no_limit_runs_past_a_thousand_steps_and_finishes_when_the_model_does() {
+    let server = MockModelServer::start(vec![shell_call("true"); 1100]).await;
+    let res = turn_with(&server, MinimalPolicy::default()).await;
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.tool_calls, 1100, "{res:?}");
+    assert_eq!(server.captured_json().len(), 1101, "1100 rounds of tools, then the model's last word");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_step_limit_a_caller_sets_still_stops_the_turn() {
+    let server = MockModelServer::start(vec![shell_call("true"); 50]).await;
+    let res = turn_with(&server, MinimalPolicy { max_steps: Some(7), ..Default::default() }).await;
+    assert!(!res.ok, "{res:?}");
+    let error = res.error.as_deref().unwrap_or_default();
+    assert!(error.contains("step limit exceeded (8 > max_steps 7)"), "{error}");
+    assert_eq!(res.tool_calls, 7, "{res:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_that_keeps_failing_earns_the_model_a_note_and_the_turn_goes_on() {
+    let server = MockModelServer::start(vec![shell_call("false"); 12]).await;
+    let res = turn_with(&server, MinimalPolicy::default()).await;
+    assert!(res.ok, "the run is never ended for it: {res:?}");
+    assert_eq!(res.tool_calls, 12);
+    let bodies = server.captured_json();
+    let notes: Vec<usize> = bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b["messages"].as_array().unwrap().iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("failed 5 times in a row"))))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(notes.first(), Some(&5), "the note first reaches the model in the request after the fifth failure");
+    let last = bodies.last().unwrap()["messages"].to_string();
+    assert!(last.contains("failed 10 times in a row"), "and again after the tenth");
+}

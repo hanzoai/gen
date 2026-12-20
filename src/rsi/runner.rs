@@ -63,7 +63,10 @@ pub struct RsiRunConfig {
     pub tracks: Vec<RsiTrack>,
     pub arms: Vec<AblationArm>,
     pub sandbox: SandboxIsolationPolicy,
-    /// Spend, token and wall-clock ceilings for the whole run.
+    /// Most model rounds one task may take. `None` is no limit.
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    /// Spend, token and wall-clock limits for the whole run. `None` is no limit.
     #[serde(default)]
     pub caps: RunCaps,
 }
@@ -98,6 +101,7 @@ impl RsiRunConfig {
             tracks: RsiTrack::ALL.to_vec(),
             arms: AblationArm::ALL.to_vec(),
             sandbox: SandboxIsolationPolicy::default(),
+            max_steps: None,
             caps: RunCaps::default(),
         }
     }
@@ -121,6 +125,15 @@ pub struct TrackArmSummary {
     pub efficiency: EfficiencyMetrics,
 }
 
+/// What a run was limited to, as its report states it. `None` is no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct RsiLimits {
+    pub max_steps: Option<u32>,
+    pub run_max_cost_usd: Option<f64>,
+    pub run_max_tokens: Option<u64>,
+    pub run_max_wall_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecursiveSiReport {
     pub spec_version: String,
@@ -129,6 +142,9 @@ pub struct RecursiveSiReport {
     pub sandbox: SandboxIsolationPolicy,
     /// A task of the run is test-set content: this report is private and never trainable.
     pub sealed: bool,
+    /// The limits the run was held to. `None` is no limit.
+    #[serde(default)]
+    pub limits: RsiLimits,
     pub summaries: Vec<TrackArmSummary>,
     pub per_track_attribution: BTreeMap<String, WeightVsSystemAttribution>,
     pub global_attribution: Option<WeightVsSystemAttribution>,
@@ -390,6 +406,12 @@ pub fn analyze_outcomes(
         model_id: cfg.model_id.clone(),
         sandbox: cfg.sandbox.clone(),
         sealed: false,
+        limits: RsiLimits {
+            max_steps: cfg.max_steps,
+            run_max_cost_usd: cfg.caps.max_cost_usd,
+            run_max_tokens: cfg.caps.max_tokens,
+            run_max_wall_secs: cfg.caps.max_wall_secs,
+        },
         summaries,
         per_track_attribution,
         global_attribution,
