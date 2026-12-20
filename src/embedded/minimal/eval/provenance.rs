@@ -8,7 +8,6 @@
 //! `spec/schema/eval-receipt.json` is the contract.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 use crate::embedded::minimal::confined::Sandbox;
 use crate::embedded::minimal::identity::{self, Seen, ServedIdentity};
@@ -141,19 +140,6 @@ pub fn check_infra_rate(infra: usize, total: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse a run whose contended samples (a busy host, or a host that could not be measured) are
-/// more than [`MAX_INFRA_PER_MILLE`] of its tasks. They are left out of every rate, so too many
-/// of them would leave a rate that describes a few quiet moments.
-pub fn check_contention_rate(contended: usize, total: usize) -> anyhow::Result<()> {
-    if total > 0 && contended * 1000 > total * MAX_INFRA_PER_MILLE {
-        anyhow::bail!(
-            "{contended} of {total} tasks ran on a contended or unmeasured host (more than {}%); refusing to report rates for a run that was not measured on a quiet host",
-            MAX_INFRA_PER_MILLE / 10
-        );
-    }
-    Ok(())
-}
-
 impl Stamped {
     /// The runtime state the engine named across the task's calls, as [`identity::union`] folds it.
     pub(crate) fn with_runtime_state(mut self, state: Vec<String>) -> Self {
@@ -165,53 +151,6 @@ impl Stamped {
     pub fn scored(&self) -> bool {
         self.outcome != TaskOutcome::InfraError && !self.host_contention.invalidated
     }
-}
-
-/// Percent of `total` that `passed`, to two places; 0 when nothing was scored.
-pub fn pass_rate(passed: usize, total: usize) -> f64 {
-    if total > 0 {
-        ((passed as f64 / total as f64) * 10_000.0).round() / 100.0
-    } else {
-        0.0
-    }
-}
-
-/// The samples that reported one set of identities, and how they did.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IdentityGroup {
-    /// The digests every sample of the group reported, sorted. Empty: the samples that carried
-    /// none, the unidentified.
-    pub identity: Vec<String>,
-    /// Samples in the group, scored or not.
-    pub count: usize,
-    pub passed: usize,
-    /// Samples in the group that count toward a rate.
-    pub total: usize,
-    pub pass_rate: f64,
-}
-
-/// Group `samples` by the set of identities they reported, unidentified first.
-pub fn by_identity<'a>(samples: impl IntoIterator<Item = &'a Stamped>) -> Vec<IdentityGroup> {
-    let mut groups: BTreeMap<Vec<String>, IdentityGroup> = BTreeMap::new();
-    for s in samples {
-        let mut identity = s.served_identity.clone();
-        identity.sort();
-        let g = groups.entry(identity.clone()).or_insert(IdentityGroup {
-            identity,
-            count: 0,
-            passed: 0,
-            total: 0,
-            pass_rate: 0.0,
-        });
-        g.count += 1;
-        g.total += usize::from(s.scored());
-        g.passed += usize::from(s.scored() && s.outcome == TaskOutcome::Pass);
-    }
-    groups
-        .into_values()
-        .map(|g| IdentityGroup { pass_rate: pass_rate(g.passed, g.total), ..g })
-        .collect()
 }
 
 #[cfg(test)]
@@ -290,40 +229,6 @@ mod tests {
         assert!(row.get("requestIds").is_some());
         let row = serde_json::to_value(&none).unwrap();
         assert!(row.get("served_identity").is_none(), "empty is left out, never null");
-    }
-
-    #[test]
-    fn samples_are_grouped_by_the_set_of_identities_they_reported() {
-        let before = Stamp::host_before();
-        let run = stamp();
-        let (e, v) = (engine().unwrap().digest(), vendor().unwrap().digest());
-        let sample = |passed: bool, ids: &[&str], served: &[Option<ServedIdentity>]| {
-            run.measure(passed, ids.iter().map(|s| s.to_string()).collect(), None, false, served, &before)
-        };
-        let samples = vec![
-            sample(true, &["a"], &[engine()]),
-            sample(false, &["b"], &[engine()]),
-            sample(true, &["c"], &[vendor(), engine()]),
-            sample(true, &["d"], &[engine(), vendor()]),
-            sample(true, &["e"], &[None]),
-            sample(false, &[], &[]),
-        ];
-        let groups = by_identity(&samples);
-        assert!(v < e, "the groups come out in the order of their digests");
-        assert_eq!(
-            groups,
-            vec![
-                IdentityGroup { identity: Vec::new(), count: 2, passed: 1, total: 1, pass_rate: 100.0 },
-                IdentityGroup { identity: vec![v, e.clone()], count: 2, passed: 2, total: 2, pass_rate: 100.0 },
-                IdentityGroup { identity: vec![e], count: 2, passed: 1, total: 2, pass_rate: 50.0 },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_run_on_a_busy_host_is_refused() {
-        assert!(check_contention_rate(1, 20).is_ok());
-        assert!(check_contention_rate(2, 20).is_err());
     }
 
     #[test]

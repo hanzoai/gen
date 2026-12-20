@@ -199,11 +199,6 @@ fn core_tasks() -> Vec<EvalTaskSpec> {
     ]
 }
 
-/// Whether `spec` names one of our own built-in suites rather than a file.
-pub(crate) fn is_builtin(spec: &str) -> bool {
-    matches!(spec.trim(), "" | "core" | "quick")
-}
-
 /// Load a built-in suite (`core` / `quick`) or a custom JSON / JSONL file path.
 pub fn load_suite(spec: &str) -> Result<(String, Vec<EvalTaskSpec>)> {
     match spec.trim() {

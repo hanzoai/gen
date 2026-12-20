@@ -16,7 +16,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 |---|---|
 | `src/lib.rs`, `lifecycle.rs`, `routing.rs`, `stream.rs`, `render.rs`, `supervise/` | `run(host, opts)`: resolve route, link the cloud session, equip MCP + kit, launch, stream, supervise, finalize, print the summary. `Options`, `warn`. |
 | `src/a2ui/` | Native Google A2UI 1.0 protocol types (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`), Hanzo catalog (`https://hanzo.ai/a2ui/catalog/v1`), zero-trust validator, `render_ui` agent tool + `gen __a2ui` stdio MCP server, fenced ```` ```a2ui ```` extraction, and incoming `a2ui.action` user actions. |
-| `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process driver for `hanzod`, Hanzo Desktop, Mobile, and `hanzo eval` (`minimal/` single-tool `shell` loop: SSE streaming with `read_timeout(180s)`/`timeout(720s)` + truncated-stream retry, no default step limit (an opt-in `--max-steps` bounds a turn), a repeated-failure note to the model, per-task & once-per-step mid-task HTTP `401` IAM token refresh, and `hanzo-gen-results` eval dataset collector). |
+| `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process driver for `hanzod`, Hanzo Desktop, Mobile, and `hanzo eval` (`minimal/` single-tool `shell` loop: SSE streaming with `read_timeout(180s)`/`timeout(720s)` + truncated-stream retry, no default step limit (an opt-in `--max-steps` bounds a turn), a repeated-failure note to the model, per-task & once-per-step mid-task HTTP `401` IAM token refresh, and the `hanzo eval run|show` cloud client). |
 | `src/wsp/`, `src/autopilot/`, `src/rsi/` | Native Rust weight-space projection primitives (`wsp`), surgical autopilot + decontam (`autopilot`), and `RecursiveSI v1` runner (`rsi`). |
 | `src/args.rs` | `Args` (the clap flags), `Args::dev(command)` (tool is a flag), `Args::into_options`, `expand` (`--<agent>` → `--backend <agent>`). |
 | `src/host.rs` | `Host` trait, `Account`, `Profile`, `Provider`, `BRAND`, `token(brand)`, `claim` (THE owner/name validator, the CLI's too), and `host::Command` (the standalone host). |
@@ -36,7 +36,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/summary.rs`, `savings.rs`, `ledger.rs` | end-of-session block; prices/tallies/meter rows/number formatting (the console uses them too); MCP tool-call ledger. |
 | `src/private.rs` | THE owner-only atomic file write (`write`, `create`). The CLI writes its credential store and config through it. |
 | `src/theme.rs`, `home.rs`, `tier.rs` | Claude theme + config home per route; model tiers. |
-| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (opt-in step, cost, token, wall and run limits, `Limits` flags, repeat-failure note), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
+| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (opt-in step, cost, token, wall and run limits, `Limits` flags, repeat-failure note), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (`remote.rs`: the cloud client behind `hanzo eval run|show`; `cloud.rs`: the placement guard, the credential and the `results` read; the task runner RSI drives: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`; `fhe.rs`: BFV keys and sums). |
 | `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`hanzo rsi`; the `gen` binary is the same code). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
 | `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
 | `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
@@ -137,7 +137,9 @@ built binary. On Windows only Ctrl-C is held.
 (eval task, eval receipt, RSI outcome, RSI seal) and `fixtures/*.json` (golden vectors for
 stats, step and run caps, retry and SSE, manifests and grading, sealed receipts and sample
 provenance, the select/report split, RSI seals and analysis, the autopilot cache key and
-decontamination, the checkpoint pin). `src/spec_tests/` runs every fixture through the Rust
+decontamination, the checkpoint pin). No Rust command writes an eval receipt now: `eval-receipt` and
+the `trainable` and `contention_rate` cases of `receipt.json` stay for the vendored copies.
+`src/spec_tests/` runs every fixture through the Rust
 code (in-crate, because it reaches crate-private items). hanzoai/python-sdk `pkg/hanzo-gen`
 vendors a copy under `hanzo_gen/spec/` and passes the same fixtures; the `hanzo` CLI is the
 only user surface, Python is a sketch.
@@ -155,7 +157,7 @@ What the contract fixes, and the code enforces:
   them from above; a long-horizon run may take a million steps. `--max-steps`,
   `--max-wall-secs`, `--max-cost-usd`, `--max-tokens` or `-c max_steps=...` on `gen exec`, the
   REPL and the app-server (`budget::Limits`), `maxSteps` in a manifest task, `--max-steps` on
-  `eval run` and `rsi run`, and `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
+  `rsi run`, and `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
   for a whole run (`RunCaps`) are opt-in: unset is unlimited, and one that is set is held only
   to be at least 1 (a positive, finite number of dollars). An account's spend is bounded by the
   platform's spend cap at the billing layer, not by the harness. The cost cap trips only when
@@ -163,9 +165,8 @@ What the contract fixes, and the code enforces:
   says which one. A command that keeps failing never ends a run: after the same command (as
   `normalise_command` spells it: whitespace and trailing separators dropped) fails 5 times in
   a row, and at every multiple of 5, the tool result carries a `note` to the model, and the
-  turn goes on. Receipts state the limits in force: an eval receipt has `limits` (`maxSteps`,
-  `runMaxCostUsd`, `runMaxTokens`, `runMaxWallSecs`) and a `maxSteps` on every task row, an
-  RSI report has `limits`; `null` is no limit. One command's own timeout is not a run limit
+  turn goes on. An RSI report states the limits in force in `limits`, and a task row has a `maxSteps`;
+  `null` is no limit. One command's own timeout is not a run limit
   and stays (`HARD_MAX_COMMAND_TIMEOUT_SECS`).
 - **The grader is not the model's.** A manifest task may name `verifierFiles` (setup files
   put back from `setupFiles` before grading; one with no setup text is refused) and
@@ -208,29 +209,34 @@ What the contract fixes, and the code enforces:
   where the host keeps it; the model's shell strips every
   credential name instead (`shell::STRIPPED_SHELL_ENV`, including `HANZO_ENGINE_TOKEN`,
   `HANZO_LOCAL_ENGINE_TOKEN`, `ENGINE_GATEWAY_SHARED_SECRET`,
-  `HANZO_GATEWAY_SHARED_SECRET`, one list). The receipt carries `confined`; a run of the RSI engine
+  `HANZO_GATEWAY_SHARED_SECRET`, one list). A run of the RSI engine
   executor (`EngineExecutor::connect`) is refused on a host with no kernel sandbox before the
-  engine is asked, and `trainable` needs `confined`. An eval run on such a host still runs,
-  `confined: false`. The Linux recipe has
+  engine is asked, and `trainable` needs `confined`. The Linux recipe has
   not run on any host without production load (nor `--unshare-pid`, the PATH binds or
   `prctl`); the macOS profile has.
 - **Sealed and trainable.** A task is sealed unless it says `"sealed": false`; a suite
-  read from a file is sealed (its receipt is private and not trainable), and a plaintext
-  `--share` of a sealed suite is refused. A sealed task's receipt row says
-  `sealed` for the title, `exit=<code>` for the summary and `sealed` for the error.
-  `trainable` is true only when the run was live, the suite is built in (`core`, `quick`),
-  every task is not sealed, the graders were confined, and every sample is scored, uncontended
-  and had an engine serve every call of it (a sample answered by a vendor through an alias,
-  or by a call that stated no identity, is not). Receipt `hanzo-gen-eval/v2` carries
-  `identities` (digest to value, every distinct identity the run saw); every sample carries
-  `outcome` (`pass`, `fail`, `infra_error`), `requestIds`, `served_identity`, `runtime_state`,
-  `checkpointSha256`, `engineBuild` (both only the RSI engine path sets), `hostContention`
-  and `trainable`; a scored sample has at least one request id. A 404, a timeout or a refusal on any call of
-  a task, not only the first, is an `infra_error`, never a failed item; a run with more than
-  5% of them is refused. A sample taken while the host was contended is `invalidated`: it
-  is out of `passRate` and the Wilson interval, counted in `contended`, and a run with more
-  than 5% of them is refused. A receipt through the gateway alias or the mock is allowed
-  and is not trainable.
+  read from a file is sealed. A sealed task's result row says
+  `sealed` for the title, `exit=<code>` for the summary and `sealed` for the error
+  (`sealed::conceal`). A sample is `trainable` only when the run was live, the graders were
+  confined, and the sample is scored, uncontended and had an engine serve every call of it (a
+  sample answered by a vendor through an alias, or by a call that stated no identity, is not).
+  Every sample carries `outcome` (`pass`, `fail`, `infra_error`), `requestIds`,
+  `served_identity`, `runtime_state`, `checkpointSha256`, `engineBuild` (both only the RSI
+  engine path sets), `hostContention` and `trainable`; a scored sample has at least one request
+  id. A 404, a timeout or a refusal on any call of a task, not only the first, is an
+  `infra_error`, never a failed item. A sample taken while the host was contended is
+  `invalidated`. The task runner (`run_task_on_engine_with_instructions`) is the RSI
+  executor's: no command of `hanzo eval` scores, files a run or writes a receipt.
+- **A score is made by the cloud.** `hanzo eval run <benchmark> --model <m> [--arm
+  <model>[@provider]]... [--n N] [--candidate sha256:..] [--hypothesis sha256:..]` is
+  `POST /v1/eval/runs` and, with `--wait` (the default on a terminal), `GET /v1/eval/runs/{id}`
+  until `complete`, `partial` or `failed`; `hanzo eval show <id>` is the GET (`eval/remote.rs`).
+  The body holds exactly the fields set; no flag takes a score, item, gold, answer or time, and
+  a test fails if one is accepted. The call is signed in as the caller (`resolve_cloud_auth`:
+  `HANZO_API_KEY` or `HANZO_TOKEN`, else the IAM account token) and goes only to an https
+  origin or to this host, and is refused under sovereign, air-gapped or local-only placement, and the table prints what the server sent: an absent field reads `-`,
+  never 0, and a reply's control characters are not printed. An arm's `served` is `{kind,
+  digest, identity?}`; render what is present.
 - **Served identity.** Identity is a fact the response states, not a mode of the run. A
   chat-completion response carries a top-level `served_identity`: `{"engine":{
   "checkpoint_sha256", "adapter_sha256"?, "binary_sha256"?}}` or `{"provider":{"provider",
@@ -238,20 +244,15 @@ What the contract fixes, and the code enforces:
   keys and non-64-lowercase-hex digests rejected, absent stays absent). A response with none,
   or an invalid one, records nothing for that call; an identity is never inferred from
   `model`. `ServedIdentity::digest` is SHA-256 over the canonical JSON of the parsed value
-  (compact, keys sorted bytewise), and only gen hashes. The call loop (minimal and
-  structured, and an SSE stream, which `reassemble_sse_chat_completion` carries it through,
+  (compact, keys sorted bytewise), and only gen hashes. The call loop (an SSE stream, which `reassemble_sse_chat_completion` carries it through,
   and a retried cut-off stream, `Abandoned`) pushes one `Option<ServedIdentity>` per call onto
   `Usage.served_identity` (never serialised). A sample's `served_identity` is the array of
   the distinct digests its calls reported, first seen first (more than one: the identity
-  changed inside the task; absent: none carried one); the receipt's `identities` is
-  `{digest: value}` for every one seen, and each profile's `byIdentity` groups its samples by
-  the set (`count`, `passed`, `total`, `passRate`; empty `identity` is the unidentified).
-  `usage.run.runtime_state` (an array of state names) is folded across a sample's calls into
+  changed inside the task; absent: none carried one); `usage.run.runtime_state` (an array of state names) is folded across a sample's calls into
   its sorted distinct `runtime_state`, absent when none; no boolean is stored, because
   reproducibility is derived by the reader. The run is never refused or stopped for an
-  identity change. `eval run` has no engine flags: point `--api` at an engine to measure it.
-  `learning::engine_identity` (`verify`, `VerifiedEngine::recheck`, `ensure_response_model`,
-  `Drift`) is the RSI engine executor's gate only: `eval run` never calls it, and the pin
+  identity change. `learning::engine_identity` (`verify`, `VerifiedEngine::recheck`, `ensure_response_model`,
+  `Drift`) is the RSI engine executor's gate only: `hanzo eval` never calls it, and the pin
   (`Stamp.pinned_model`, `MinimalPolicy.pinned_model`, and the `Drift` pass-through in the
   task loop) is set only by `run_task_on_engine_with_instructions`, the entry the RSI
   executor uses.
@@ -273,8 +274,8 @@ What the contract fixes, and the code enforces:
   products in f64, so 12/0/0/12 is about +-7.58 pp and 130k+ pairs do not overflow) 95% interval on the paired difference (`delta_pp_lower`,
   `delta_pp_upper`) are reported, the arm is unlabelled and out of attribution, and its
   efficiency has no `delta_pp_vs_baseline` (an `Option`, `None` when there is no decided
-  comparison, never 0.0). A sealed task's `error` in an RSI outcome is concealed as in the
-  eval receipt (`sealed::conceal`).
+  comparison, never 0.0). A sealed task's `error` in an RSI outcome is concealed as in an
+  eval result row (`sealed::conceal`).
 - **The split.** Select and report share no id, no family, no prompt digest and no near
   duplicate. A prompt is `normalise`d (case folded, whitespace collapsed, digits masked)
   before it is hashed, and two prompts whose word trigrams overlap at 0.8 or more

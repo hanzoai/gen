@@ -301,40 +301,16 @@ async fn gateway_status_in_success_envelope_uses_existing_retry_budget() {
         }
     });
     let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(3)).build().unwrap();
-    let send = |budget| send_http_with_backoff(&http, &url, "", None, "{}", budget);
-    let (code, text) = send(&[1]).await.unwrap();
+    async fn send(http: &reqwest::Client, url: &str, budget: &[u64]) -> (u16, String) {
+        let (code, text, _, _) = send_http_attempts(http, url, "", None, &[], "{}", budget).await.unwrap();
+        (code, text)
+    }
+    let (code, text) = send(&http, &url, &[1]).await;
     assert_eq!(code, 200);
     assert!(text.contains("choices"));
-    assert_eq!(send(&[1]).await.unwrap().0, 403);
-    assert_eq!(send(&[]).await.unwrap().0, 503);
+    assert_eq!(send(&http, &url, &[1]).await.0, 403);
+    assert_eq!(send(&http, &url, &[]).await.0, 503);
     server.await.unwrap();
-}
-
-/// Send an HTTP POST JSON request with up to 4 bounded exponential-backoff
-/// retries (`500ms, 1s, 2s, 4s`) on transient HTTP `429`/`500`/`502`/`503`/`504`
-/// and transport errors. Non-retryable client errors (`400`/`401`/`403`/`404`)
-/// return immediately on the first attempt.
-pub(super) async fn send_http_with_retry(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    org: Option<&str>,
-    body_json: &str,
-) -> Result<(u16, String)> {
-    send_http_with_backoff(http, url, token, org, body_json, &HTTP_RETRY_BACKOFFS_MS).await
-}
-
-pub(super) async fn send_http_with_backoff(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    org: Option<&str>,
-    body_json: &str,
-    backoffs_ms: &[u64],
-) -> Result<(u16, String)> {
-    let (code, body, _) =
-        send_http_with_backoff_headers(http, url, token, org, &[], body_json, backoffs_ms).await?;
-    Ok((code, body))
 }
 
 /// Whether an HTTP response is an OpenAI-compatible Server-Sent Events stream.
@@ -621,21 +597,7 @@ pub(crate) fn abandoned_stream(code: u16, headers: &[(String, String)], text: &s
     })
 }
 
-pub(super) async fn send_http_with_backoff_headers(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    org: Option<&str>,
-    extra_headers: &[(String, String)],
-    body_json: &str,
-    backoffs_ms: &[u64],
-) -> Result<(u16, String, Vec<(String, String)>)> {
-    let (code, body, headers, _) =
-        send_http_attempts(http, url, token, org, extra_headers, body_json, backoffs_ms).await?;
-    Ok((code, body, headers))
-}
-
-/// As [`send_http_with_backoff_headers`], and the id and usage of every cut-off stream it retried past.
+/// Send an HTTP POST JSON request, retrying with the given backoffs; returns the id and usage of every cut-off stream it retried past.
 pub(super) async fn send_http_attempts(
     http: &reqwest::Client,
     url: &str,
@@ -796,7 +758,7 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("http://{addr}/v1/chat/completions");
-        let (code, text, _) = send_http_with_backoff_headers(
+        let (code, text, _, _) = send_http_attempts(
             &client,
             &url,
             "tok",
@@ -887,7 +849,7 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("http://{addr}/v1/chat/completions");
-        let (code, text, _) = send_http_with_backoff_headers(
+        let (code, text, _, _) = send_http_attempts(
             &client,
             &url,
             "tok",
@@ -944,7 +906,7 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("http://{addr}/v1/chat/completions");
-        let (code, text, _) = send_http_with_backoff_headers(
+        let (code, text, _, _) = send_http_attempts(
             &client,
             &url,
             "tok",

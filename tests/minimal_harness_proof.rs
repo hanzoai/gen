@@ -823,7 +823,7 @@ async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stde
 }
 
 #[test]
-fn cli_eval_refuses_share_and_share_private_under_sovereign_airgapped_local_only() {
+fn cli_eval_refuses_the_cloud_under_sovereign_airgapped_local_only() {
     let cases: &[(&str, &str)] = &[
         ("HANZO_PLACEMENT", "sovereign"),
         ("HANZO_AIRGAPPED", "1"),
@@ -832,9 +832,11 @@ fn cli_eval_refuses_share_and_share_private_under_sovereign_airgapped_local_only
         ("HANZO_LOCAL_ONLY", "true"),
     ];
     for &(env_key, env_val) in cases {
-        for flag in ["--share", "--share-private"] {
+        for call in [&["run", "gpqa-diamond", "--model", "zen7"][..], &["show", "ev_1"][..], &["results"][..]] {
+            let verb = call[0];
             let out = std::process::Command::new(gen_bin())
-                .args(["eval", "run", "--mock", "--suite", "quick", flag])
+                .arg("eval")
+                .args(call)
                 .env_remove("HANZO_PLACEMENT")
                 .env_remove("HANZO_AIRGAPPED")
                 .env_remove("HANZO_LOCAL_ONLY")
@@ -843,13 +845,13 @@ fn cli_eval_refuses_share_and_share_private_under_sovereign_airgapped_local_only
                 .expect("run hanzo eval");
             assert!(
                 !out.status.success(),
-                "expected fail-closed refusal for {flag} with {env_key}={env_val}, stdout={}",
+                "expected fail-closed refusal for `eval {verb}` with {env_key}={env_val}, stdout={}",
                 String::from_utf8_lossy(&out.stdout)
             );
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 stderr.contains("PLACEMENT_POLICY_DENIED"),
-                "expected PLACEMENT_POLICY_DENIED for {flag} with {env_key}={env_val}, got: {stderr}"
+                "expected PLACEMENT_POLICY_DENIED for `eval {verb}` with {env_key}={env_val}, got: {stderr}"
             );
         }
     }
