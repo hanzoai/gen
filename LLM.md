@@ -12,6 +12,10 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 
 ## Shape
 
+`gen rsi orchestrate --plan plan.json --out archive.json` compares pinned checkpoints
+in Rust. The plan and archive stay private. Only selection items affect the Pareto
+frontier. Report items measure held-out performance. Neither local result authorizes promotion.
+
 | file | what |
 |---|---|
 | `src/lib.rs`, `lifecycle.rs`, `routing.rs`, `stream.rs`, `render.rs`, `supervise/` | `run(host, opts)`: resolve route, link the cloud session, equip MCP + kit, launch, stream, supervise, finalize, print the summary. `Options`, `warn`. |

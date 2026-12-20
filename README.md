@@ -116,6 +116,32 @@ hanzo --gemini "summarize this repository"
 - **Local / offline runs**: pass `--no-link` to skip cloud session streaming while preserving local execution and `hanzo dev · session summary` formatting.
 - **Running the test suite (`Linux` / `WSL2`)**: the CI suite tests UNIX signal and `HOME` isolation invariants (`hanzo.yml`). On Windows hosts, run the Linux test matrix inside WSL2 (`cargo test --locked`) in addition to native Windows checks (`cargo test --locked --test multi_agent_harness_matrix --test filesize`).
 
+## Compare checkpoints
+
+Run `gen rsi orchestrate --plan plan.json --out archive.json` inside a managed
+experiment. Each engine must serve its own pinned checkpoint on a direct engine
+URL. The command uses the same native harness, sandbox and per-checkpoint limits
+for every engine. It runs the existing frozen arm on each checkpoint, including
+previously edited or trained weights. It does not modify weights.
+
+The JSON plan contains a `run_id`, a `baseline`, a nonempty `candidates` array,
+and positive integer `max_steps`, `max_tokens` and `max_wall_secs` limits.
+Each engine needs a unique `name`, `engine_url` and `checkpoint_sha256`.
+Supply any engine credential through `HANZO_ENGINE_TOKEN` only.
+
+Add a `dimensions` array. Each entry has a lowercase dotted `name` such as
+`science.physics`, a `target_pct` from 0 to 100, an optional `protected` flag,
+and a `tasks` array in the same format as `gen rsi run --tasks`. Use distinct
+item IDs across the plan and separate families and prompts for the `select`
+and `report` splits. Each dimension needs both splits. Tracks describe the
+execution task. Dimensions describe what the task measures.
+
+The private archive contains the per-engine reports, paired rates, Wilson
+intervals, McNemar comparisons and gaps to each target. The exploratory
+Pareto frontier uses complete selection pairs only, excludes protected
+regressions and requires improvement on at least one axis. Held-out outcomes
+never rank candidates. The local archive cannot authorize promotion or publication.
+
 ## Build
 
 ```sh
