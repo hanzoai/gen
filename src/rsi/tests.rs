@@ -3,6 +3,14 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::embedded::minimal::budget::RunCaps;
 use crate::embedded::minimal::eval::HostContention;
+use crate::receipt::emit::Reach;
+use crate::receipt::{verify, Inputs, State};
+
+/// What is wrong with the schema or a hash of a receipt: check 1 of `hanzo eval verify`, empty when it holds.
+fn receipt_flaws(report: &RecursiveSiReport) -> Vec<String> {
+    let (checks, _) = verify(&report.receipt, &Inputs { ledger: None, chain: None });
+    if checks[0].state == State::Pass { Vec::new() } else { checks[0].reasons.clone() }
+}
 
 #[test]
 fn sandbox_policy_enforces_hanzo_vm_and_rejects_docker_runc_orbstack_colima() {
@@ -135,6 +143,10 @@ fn answered(task: &RsiTask, arm: AblationArm, passed: bool) -> ItemOutcome {
         usd_cost_micros: Some(1_000),
         watt_hours_micros: None,
         tokens: Some(10),
+        input_tokens: 6,
+        output_tokens: 4,
+        cached_tokens: 0,
+        duration_ms: 20,
         engine_build: "1.7.110@abcdef0".into(),
         host_contention: HostContention { invalidated: false, detail: "idle".into() },
         trainable: false,
@@ -183,7 +195,7 @@ fn rate_by_arm(arm: AblationArm, idx: usize) -> bool {
 }
 
 #[test]
-fn full_six_by_six_matrix_run_and_anti_tamper_seal_verification() {
+fn full_six_by_six_matrix_run_and_receipt_verification() {
     let c = cfg("rsi-full-matrix-1");
     let tasks = tasks_for(&c.tracks, 24, 4);
     assert_eq!((c.tracks.len(), c.arms.len()), (6, 6));
@@ -205,7 +217,7 @@ fn full_six_by_six_matrix_run_and_anti_tamper_seal_verification() {
     assert_eq!(report.summaries.len(), 36);
     assert_eq!(report.per_track_attribution.len(), 6);
     assert!(report.global_attribution.is_some());
-    assert!(report.verify_seal().is_ok());
+    assert_eq!(receipt_flaws(&report), Vec::<String>::new());
     for track in RsiTrack::ALL {
         assert!(report.per_track_attribution.contains_key(track.as_str()));
     }
@@ -218,9 +230,10 @@ fn full_six_by_six_matrix_run_and_anti_tamper_seal_verification() {
         .filter(|s| s.arm != AblationArm::FrozenBaseline)
         .all(|s| s.mcnemar_vs_baseline.is_some() && s.comparison_refused.is_none()));
 
-    // Tamper with a single item outcome bit -> AntiTamperSeal MUST fail!
-    report.outcomes[0].passed = !report.outcomes[0].passed;
-    assert!(report.verify_seal().is_err());
+    // Tamper with a single item outcome -> the receipt MUST fail!
+    let was = report.receipt["samples"][0]["outcome"].clone();
+    report.receipt["samples"][0]["outcome"] = if was == "pass" { "fail".into() } else { "pass".into() };
+    assert!(!receipt_flaws(&report).is_empty());
 }
 
 #[test]
@@ -386,7 +399,7 @@ fn two_outcomes_for_one_item_are_refused() {
 
     // The same holds one level down, for outcomes handed to the analysis directly.
     let o = answered(&tasks[0], AblationArm::FrozenBaseline, true);
-    let err = analyze_outcomes(&one, vec![o.clone(), o]).unwrap_err().to_string();
+    let err = analyze_outcomes(&one, &tasks, vec![o.clone(), o], Reach::Mock, "2026-12-01T00:00:00Z").unwrap_err().to_string();
     assert!(err.contains("more than one outcome"), "{err}");
 }
 
@@ -449,12 +462,12 @@ fn selection_outcomes_never_reach_the_statistics() {
         assert_eq!(s.wilson_95.total, 24, "only the report items per track are counted");
         assert_eq!(s.wilson_95.passes, 0, "the select items it passed do not lift the score");
     }
-    assert!(report.verify_seal().is_ok());
+    assert_eq!(receipt_flaws(&report), Vec::<String>::new());
 
-    // Relabelling a select outcome as a report outcome breaks the seal.
+    // Relabelling a select outcome as a report outcome breaks the receipt.
     let i = report.outcomes.iter().position(|o| o.split == Split::Select).unwrap();
-    report.outcomes[i].split = Split::Report;
-    assert!(report.verify_seal().is_err());
+    report.receipt["samples"][i]["split"] = "report".into();
+    assert!(!receipt_flaws(&report).is_empty());
 }
 
 #[test]

@@ -25,6 +25,7 @@ use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::learning::engine_identity::VerifiedEngine;
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::reasoning::ReasoningEffort;
+use crate::receipt::emit::{self, Reach};
 use crate::root::Root;
 
 use super::confined::Sandbox;
@@ -686,6 +687,18 @@ pub async fn run_eval(cfg: EvalRunConfig) -> Result<EvalReceipt> {
 /// [`run_eval`] with the graders run in `sandbox`. A run against an engine refuses anything but the
 /// kernel sandbox, and the receipt says whether it had it.
 pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<EvalReceipt> {
+    Ok(run_eval_record_in(cfg, sandbox).await?.0)
+}
+
+/// [`run_eval`], and the `hanzo-run-receipt/v1` of the run beside the internal result: the record
+/// `--out` writes and `--json` prints.
+pub async fn run_eval_record(cfg: EvalRunConfig) -> Result<(EvalReceipt, serde_json::Value)> {
+    let sandbox = if cfg.no_sandbox { Sandbox::Host } else { Sandbox::detect() };
+    run_eval_record_in(cfg, sandbox).await
+}
+
+async fn run_eval_record_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<(EvalReceipt, serde_json::Value)> {
+    let started_at = chrono::Utc::now().to_rfc3339();
     let sandbox = if cfg.no_sandbox { Sandbox::Host } else { sandbox };
     let concurrency = cfg.concurrency.max(1);
     if concurrency > 32 {
@@ -876,6 +889,16 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         cloud: None,
     };
 
+    let reach = if cfg.mock {
+        Reach::Mock
+    } else if receipt.engine.verified {
+        Reach::Loopback
+    } else {
+        Reach::Gateway
+    };
+    let harness = crate::receipt::hash::running_binary().context("reading the running binary to name the harness")?;
+    let record = emit::eval::from_eval(&receipt, &tasks, is_builtin(&cfg.suite), reach, &harness, &started_at).map_err(anyhow::Error::msg)?;
+
     // Always write the local diagnostic receipt when `--out` is set so multi-hour
     // runs never discard per-task outcomes/errors before refusing invalid rates.
     if let Some(out_path) = &cfg.out {
@@ -884,7 +907,7 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
                 std::fs::create_dir_all(parent)?;
             }
         }
-        std::fs::write(out_path, serde_json::to_vec_pretty(&receipt)?)
+        std::fs::write(out_path, serde_json::to_vec_pretty(&record)?)
             .with_context(|| format!("writing receipt to {}", out_path.display()))?;
     }
 
@@ -934,13 +957,6 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         }
     }
 
-    if receipt.cloud.is_some() {
-        if let Some(out_path) = &cfg.out {
-            std::fs::write(out_path, serde_json::to_vec_pretty(&receipt)?)
-                .with_context(|| format!("updating receipt with cloud status {}", out_path.display()))?;
-        }
-    }
-
-    Ok(receipt)
+    Ok((receipt, record))
 }
 

@@ -1,6 +1,6 @@
 //! Model-agnostic native Rust `RecursiveSI v1` runner across all 6 tracks and
 //! all 6 ablation arms, enforcing native `hanzo-vm` sandbox isolation and
-//! emitting cryptographically sealed reports (`AntiTamperSeal`).
+//! emitting the run as a `hanzo-run-receipt/v1`.
 
 use std::collections::BTreeMap;
 
@@ -8,10 +8,10 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::embedded::minimal::budget::{RunBudget, RunCaps};
+use crate::receipt::emit::{rsi::from_rsi, Reach};
 
 use super::spec::{
-    AblationArm, AntiTamperSeal, ItemOutcome, RsiTrack, SandboxIsolationPolicy,
-    RECURSIVE_SI_SPEC_VERSION,
+    AblationArm, ItemOutcome, RsiTrack, SandboxIsolationPolicy, RECURSIVE_SI_SPEC_VERSION,
 };
 use super::split::{ensure_disjoint, Entry, Split};
 use super::stats::{
@@ -148,15 +148,11 @@ pub struct RecursiveSiReport {
     pub summaries: Vec<TrackArmSummary>,
     pub per_track_attribution: BTreeMap<String, WeightVsSystemAttribution>,
     pub global_attribution: Option<WeightVsSystemAttribution>,
+    /// Every item's outcome, in run order; what the run measured is `receipt`.
+    #[serde(skip)]
     pub outcomes: Vec<ItemOutcome>,
-    pub seal: AntiTamperSeal,
-}
-
-impl RecursiveSiReport {
-    pub fn verify_seal(&self) -> Result<()> {
-        self.sandbox.validate()?;
-        self.seal.verify(&self.outcomes)
-    }
+    /// The run as a `hanzo-run-receipt/v1`: what `hanzo eval verify` reads.
+    pub receipt: serde_json::Value,
 }
 
 /// Pluggable task executor for the native `gen` agentic loop inside `hanzo-vm`.
@@ -167,6 +163,11 @@ pub trait RsiTaskExecutor: Send + Sync {
         task: &RsiTask,
         arm: AblationArm,
     ) -> Result<ItemOutcome>;
+
+    /// How the engine behind this executor is reached. An executor that does not say is a mock.
+    fn reach(&self) -> Reach {
+        Reach::Mock
+    }
 }
 
 /// Native `gen` harness executor binding `RecursiveSI v1` tasks to the
@@ -205,13 +206,14 @@ where
 
 /// Run the model-agnostic `RecursiveSI v1` evaluation matrix, compute paired
 /// McNemar p-values, Wilson 95% CIs, `$/pp`, `kWh/pp`, weight-vs-system
-/// attribution, and seal the report with `AntiTamperSeal`.
+/// attribution, and write the run's receipt.
 pub fn run_recursive_si(
     cfg: &RsiRunConfig,
     tasks: &[RsiTask],
     executor: &dyn RsiTaskExecutor,
 ) -> Result<RecursiveSiReport> {
     // Fail-closed: refuse docker/runc/orbstack/colima, and an unattested checkpoint, before executing a single task.
+    let started_at = chrono::Utc::now().to_rfc3339();
     cfg.validate()?;
     let mut seen = std::collections::BTreeSet::new();
     if let Some(t) = tasks.iter().find(|t| !seen.insert(t.item_id.as_str())) {
@@ -250,22 +252,25 @@ pub fn run_recursive_si(
         }
     }
 
-    let mut report = analyze_outcomes(cfg, outcomes)?;
+    let mut report = analyze_outcomes(cfg, tasks, outcomes, executor.reach(), &started_at)?;
     report.sealed = sealed;
     Ok(report)
 }
 
-/// Analyze a set of raw `ItemOutcome` records into a fully sealed `RecursiveSiReport`.
+/// Analyze a set of raw `ItemOutcome` records over `tasks` into a `RecursiveSiReport` and its receipt.
 ///
 /// - Every scored outcome must carry the model call behind it; one that does not is refused.
-/// - Statistics read `Report` outcomes only; `Select` outcomes are sealed with the
+/// - Statistics read `Report` outcomes only; `Select` outcomes are in the receipt with the
 ///   rest but never counted, so nothing reported was chosen on.
 /// - Infra errors are counted, never scored; more than [`MAX_INFRA_PER_MILLE`] of the
 ///   reported items refuses the run.
 /// - A comparison that is refused (see [`compare`]) is not labelled, and keeps its arm out of attribution.
 pub fn analyze_outcomes(
     cfg: &RsiRunConfig,
+    tasks: &[RsiTask],
     outcomes: Vec<ItemOutcome>,
+    reach: Reach,
+    started_at: &str,
 ) -> Result<RecursiveSiReport> {
     cfg.validate()?;
     let mut seen = std::collections::BTreeSet::new();
@@ -391,14 +396,7 @@ pub fn analyze_outcomes(
         .collect();
     let global_attribution = compute_weight_vs_system_attribution(&global_rates);
 
-    let seal = AntiTamperSeal::seal(
-        &cfg.run_id,
-        &cfg.model_id,
-        &cfg.checkpoint_sha256,
-        &cfg.harness_sha256,
-        &cfg.sandbox.runtime,
-        &outcomes,
-    );
+    let receipt = from_rsi(cfg, tasks, &outcomes, reach, started_at, &chrono::Utc::now().to_rfc3339()).map_err(anyhow::Error::msg)?;
 
     Ok(RecursiveSiReport {
         spec_version: RECURSIVE_SI_SPEC_VERSION.to_string(),
@@ -416,7 +414,7 @@ pub fn analyze_outcomes(
         per_track_attribution,
         global_attribution,
         outcomes,
-        seal,
+        receipt,
     })
 }
 

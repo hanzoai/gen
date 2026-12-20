@@ -1,7 +1,7 @@
 //! Native Rust `gen rsi` (`RecursiveSI v1` runner) — 6-track x
 //! 6-ablation-arm harness, every outcome from a model call on a verified engine, with fail-closed `hanzo-vm` isolation, exact paired
 //! McNemar & Wilson 95% CI statistics, `$/pp` & `kWh/pp` efficiency,
-//! weight-vs-system attribution, and SHA-256 `AntiTamperSeal`.
+//! weight-vs-system attribution, and the run as a `hanzo-run-receipt/v1`.
 
 pub mod cli;
 pub mod engine;
@@ -19,8 +19,7 @@ pub use runner::{
     TrackArmSummary,
 };
 pub use spec::{
-    AblationArm, AntiTamperSeal, ItemOutcome, RsiTrack, SandboxIsolationPolicy,
-    RECURSIVE_SI_SPEC_VERSION,
+    AblationArm, ItemOutcome, RsiTrack, SandboxIsolationPolicy, RECURSIVE_SI_SPEC_VERSION,
 };
 pub use split::Split;
 pub use stats::{

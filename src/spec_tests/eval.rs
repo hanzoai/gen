@@ -1,4 +1,4 @@
-//! Suite manifests, grading, sealed receipts, sample provenance and the receipt schema.
+//! Suite manifests, grading, sealed receipts and sample provenance.
 
 use serde_json::{json, Value};
 
@@ -136,19 +136,7 @@ fn a_contended_sample_is_not_scored_and_not_trainable_as_the_fixture_says() {
 }
 
 #[test]
-fn the_receipt_schema_accepts_and_refuses_what_the_fixture_says() {
-    let sch = schema("eval-receipt");
-    let fx = fixture("receipt");
-    for inst in fx["schema"]["receipt_valid"].as_array().unwrap() {
-        assert!(check(inst, &sch, "$").is_empty(), "{:?}", check(inst, &sch, "$"));
-    }
-    for c in fx["schema"]["receipt_invalid"].as_array().unwrap() {
-        assert!(!check(&c["instance"], &sch, "$").is_empty(), "accepted: {}", c["why"]);
-    }
-}
-
-#[test]
-fn a_receipt_the_harness_writes_meets_the_schema() {
+fn a_receipt_the_harness_writes_says_what_it_measured() {
     let receipt = tokio::runtime::Runtime::new().unwrap().block_on(run_eval(EvalRunConfig {
         suite: "quick".into(),
         mock: true,
@@ -156,7 +144,6 @@ fn a_receipt_the_harness_writes_meets_the_schema() {
     }))
     .unwrap();
     let json = serde_json::to_value(&receipt).unwrap();
-    assert_eq!(check(&json, &schema("eval-receipt"), "$"), Vec::<String>::new());
     assert_eq!(json["engine"]["verified"], false);
     assert_eq!(json["trainable"], false, "a mock is never training data");
     let tasks = json["profiles"][0]["tasks"].as_array().unwrap();

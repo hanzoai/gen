@@ -9,13 +9,13 @@ use serde_json::{json, Value};
 
 use super::engine::{ensure_live_arms, harness_sha256, EngineExecutor, LIVE_ARMS};
 use crate::embedded::minimal::budget::{self, RunCaps};
-use super::runner::{run_recursive_si, RecursiveSiReport, RsiRunConfig, RsiTask};
+use super::runner::{run_recursive_si, RsiRunConfig, RsiTask};
 use super::spec::{AblationArm, RsiTrack, SandboxIsolationPolicy, RECURSIVE_SI_SPEC_VERSION};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "rsi",
-    about = "Native Rust RecursiveSI v1 runner (6 tracks x 6 ablation arms, hanzo-vm isolation, McNemar/Wilson/attribution/anti-tamper seal)"
+    about = "Native Rust RecursiveSI v1 runner (6 tracks x 6 ablation arms, hanzo-vm isolation, McNemar/Wilson/attribution, one run receipt)"
 )]
 pub struct RsiCli {
     #[command(subcommand)]
@@ -58,7 +58,7 @@ pub enum RsiSubcommand {
         /// Tasks JSON file (`Vec<RsiTask>`: item_id, track, family, prompt, verifier_cmd, split)
         #[arg(long)]
         tasks: PathBuf,
-        /// Optional output path to write the sealed RecursiveSiReport JSON
+        /// Optional output path to write the run's hanzo-run-receipt/v1 (`hanzo eval verify` reads it); `--json` prints the report with the receipt inside
         #[arg(long)]
         out: Option<PathBuf>,
         /// Stop the run once it has spent this many dollars (unset: no limit); a call with no price counts by tokens
@@ -74,13 +74,6 @@ pub enum RsiSubcommand {
         #[arg(long)]
         max_steps: Option<u32>,
         /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify the cryptographic AntiTamperSeal and sandbox policy of a saved RecursiveSI v1 report
-    VerifySeal {
-        #[arg(long)]
-        report: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -237,45 +230,19 @@ pub async fn run(cli: RsiCli) -> Result<()> {
             // The engine must still be the pinned one now; if not, nothing the run measured is written.
             executor.finish().await?;
             if let Some(out_path) = out {
-                std::fs::write(&out_path, serde_json::to_string_pretty(&report)?)?;
+                std::fs::write(&out_path, serde_json::to_string_pretty(&report.receipt)?)?;
             }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "{} run={} model={} sandbox={} summaries={} seal={}",
+                    "{} run={} model={} sandbox={} summaries={} receipt={}",
                     report.spec_version,
                     report.run_id,
                     report.model_id,
                     report.sandbox.runtime,
                     report.summaries.len(),
-                    &report.seal.seal_sha256[..16]
-                );
-            }
-            Ok(())
-        }
-        RsiSubcommand::VerifySeal {
-            report,
-            json: as_json,
-        } => {
-            let raw = std::fs::read_to_string(&report)
-                .with_context(|| format!("reading report {}", report.display()))?;
-            let parsed: RecursiveSiReport = serde_json::from_str(&raw)?;
-            parsed.verify_seal()?;
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "verified": true,
-                        "run_id": parsed.run_id,
-                        "sandbox": parsed.sandbox.runtime,
-                        "seal_sha256": parsed.seal.seal_sha256
-                    }))?
-                );
-            } else {
-                println!(
-                    "verified=true run={} sandbox={} seal={}",
-                    parsed.run_id, parsed.sandbox.runtime, parsed.seal.seal_sha256
+                    report.receipt["chain"]["receipt_sha256"].as_str().unwrap_or_default().get(..16).unwrap_or_default()
                 );
             }
             Ok(())

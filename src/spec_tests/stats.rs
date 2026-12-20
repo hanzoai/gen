@@ -106,3 +106,23 @@ fn comparisons_that_cannot_be_labelled_are_refused_as_the_fixture_says() {
         }
     }
 }
+
+#[test]
+fn power_and_the_items_a_design_needs_match_the_fixture() {
+    use crate::receipt::power::{n_required, power_ppm};
+    let f = &fixture("stats")["power"];
+    for c in f["n_required"].as_array().unwrap() {
+        let got = n_required(c["delta_ppt"].as_u64().unwrap(), c["d_ppm"].as_u64().unwrap(), c["target_ppm"].as_u64().unwrap());
+        assert_eq!(got.map(|n| n as u64), c["n_required"].as_u64(), "{c}");
+    }
+    for c in f["power"].as_array().unwrap() {
+        assert_eq!(power_ppm(u(&c["n"]), c["delta_ppt"].as_u64().unwrap(), c["d_ppm"].as_u64().unwrap()), c["power_ppm"].as_u64().unwrap(), "{c}");
+    }
+}
+
+#[test]
+fn the_sign_test_over_lineages_matches_the_fixture() {
+    for c in fixture("stats")["sign_test"].as_array().unwrap() {
+        assert_eq!(crate::receipt::verify::sign_test_ppm(u(&c["positive"]), u(&c["n"])), c["p_ppm"].as_u64(), "{c}");
+    }
+}

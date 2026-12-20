@@ -25,6 +25,7 @@
 
 pub mod a2ui;
 pub mod agents;
+pub mod audit;
 pub mod app_server;
 pub mod args;
 pub mod autopilot;
@@ -56,6 +57,7 @@ pub mod native;
 mod native_repl;
 pub mod private;
 pub mod proc;
+pub mod receipt;
 pub mod reasoning;
 pub mod root;
 pub mod rsi;

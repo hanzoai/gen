@@ -256,7 +256,6 @@ mod tests {
         assert!(!open.confined && !open.trainable);
         let value = serde_json::to_value(&open).unwrap();
         assert_eq!(value["confined"], false);
-        assert_eq!(crate::spec_tests::check(&value, &crate::spec_tests::schema("eval-receipt"), "$"), Vec::<String>::new());
         let detected = run_eval(cfg()).await.unwrap();
         assert_eq!(detected.confined, Sandbox::detect().is_kernel());
         if detected.confined {

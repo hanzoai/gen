@@ -18,6 +18,7 @@ use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::wsp::math::sha256_hex_bytes;
 
 use super::runner::{RsiRunConfig, RsiTask, RsiTaskExecutor};
+use crate::receipt::emit::Reach;
 use super::spec::{AblationArm, ItemOutcome};
 
 /// The arms this build can run natively on a verified engine checkpoint.
@@ -111,6 +112,10 @@ pub fn ensure_live_arms(arms: &[AblationArm]) -> Result<()> {
 }
 
 impl RsiTaskExecutor for EngineExecutor {
+    fn reach(&self) -> Reach {
+        Reach::Loopback
+    }
+
     fn execute_task(&self, cfg: &RsiRunConfig, task: &RsiTask, arm: AblationArm) -> Result<ItemOutcome> {
         cfg.sandbox.validate()?;
         ensure_live_arms(&[arm])?;
@@ -175,6 +180,10 @@ fn outcome_of(task: &RsiTask, arm: AblationArm, r: &EvalTaskResult) -> ItemOutco
         model_calls: u32::try_from(r.stamped.request_ids.len()).unwrap_or(u32::MAX),
         request_ids: r.stamped.request_ids.clone(),
         usd_cost_micros: r.stamped.cost_usd.map(|c| (c * 1_000_000.0).round() as u64),
+        input_tokens: r.input_tokens,
+        output_tokens: r.output_tokens,
+        cached_tokens: r.cached_tokens,
+        duration_ms: r.duration_ms,
         // Power is not measured in-process: unknown, never zero.
         watt_hours_micros: None,
         tokens: Some(r.input_tokens.saturating_add(r.output_tokens)).filter(|n| *n > 0),

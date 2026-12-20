@@ -224,8 +224,8 @@ async fn every_outcome_is_a_model_call_the_engine_counted() {
     let by = |id: &str| report.outcomes.iter().find(|o| o.item_id == id).unwrap();
     assert!(by("rep-0").passed, "the verifier said pass");
     assert!(!by("rep-1").passed, "the verifier said fail");
-    assert_eq!(report.seal.checkpoint_sha256, SHA);
-    assert!(report.verify_seal().is_ok());
+    assert_eq!(report.receipt["engine"]["base_model_sha256"], SHA);
+    assert_eq!(report.receipt["engine"]["url_class"], "loopback");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -441,7 +441,7 @@ async fn paired_frozen_and_harness_evolution_arms_run_natively_with_seal() {
     let report = run_recursive_si(&cfg, &tasks, &exec).unwrap();
     assert_eq!(report.outcomes.len(), 4);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert!(report.verify_seal().is_ok());
+    assert_eq!(report.receipt["samples"].as_array().map(Vec::len), Some(4));
     assert!(report.outcomes.iter().any(|o| o.arm == AblationArm::FrozenBaseline));
     assert!(report.outcomes.iter().any(|o| o.arm == AblationArm::HarnessEvolution));
 }

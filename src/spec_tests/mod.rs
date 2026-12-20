@@ -19,6 +19,9 @@ mod budget;
 mod eval;
 mod rsi;
 mod stats;
+mod verify;
+mod verify_cases;
+mod verify_world;
 
 pub(super) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("spec")
@@ -75,137 +78,10 @@ pub(super) fn digest() -> String {
     crate::wsp::math::hex_encode(&Sha256::digest(manifest.as_bytes()))
 }
 
-fn is(value: &Value, kind: &str) -> bool {
-    match kind {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|f| f.fract() == 0.0),
-        "number" => value.is_number(),
-        "null" => value.is_null(),
-        other => panic!("unsupported schema type `{other}`"),
-    }
-}
-
-/// Whether `s` is exactly `n` characters from the class of `^[<class>]{<n>}$` (`a-b` ranges and single characters).
-fn pattern_matches(pattern: &str, s: &str) -> bool {
-    let (class, count) = pattern
-        .strip_prefix("^[")
-        .and_then(|p| p.strip_suffix("}$"))
-        .and_then(|p| p.split_once("]{"))
-        .unwrap_or_else(|| panic!("unsupported schema pattern `{pattern}`"));
-    let count: usize = count.parse().unwrap_or_else(|_| panic!("unsupported schema pattern `{pattern}`"));
-    let class: Vec<char> = class.chars().collect();
-    let (mut ranges, mut i) = (Vec::new(), 0);
-    while i < class.len() {
-        if i + 2 < class.len() && class[i + 1] == '-' {
-            ranges.push((class[i], class[i + 2]));
-            i += 3;
-        } else {
-            ranges.push((class[i], class[i]));
-            i += 1;
-        }
-    }
-    s.chars().count() == count && s.chars().all(|c| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi))
-}
-
-/// The violations of `instance` against the subset of JSON Schema the spec uses:
-/// `type`, `const`, `enum`, `required`, `properties`, `additionalProperties: false`,
-/// `items`, `minimum`, `exclusiveMinimum`, `minLength`, `maxLength`, `minItems`, `pattern`, `not`, `allOf` and `if`/`then`/`else`.
-/// `pattern` is the one form `^[<class>]{<n>}$`; any other is a spec error, not a silent pass.
-/// The Python mirror implements the same subset (`hanzo_gen.spec.check`).
+/// The violations of `instance` against `sch`: the validator of `receipt::schema`, which the Python
+/// mirror implements as `hanzo_gen.spec.check`.
 pub(super) fn check(instance: &Value, sch: &Value, at: &str) -> Vec<String> {
-    let mut bad = Vec::new();
-    if let Some(t) = sch.get("type") {
-        let kinds: Vec<&str> = match t {
-            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-            Value::String(s) => vec![s.as_str()],
-            _ => Vec::new(),
-        };
-        if !kinds.iter().any(|k| is(instance, k)) {
-            return vec![format!("{at}: expected {t}")];
-        }
-    }
-    if let Some(c) = sch.get("const") {
-        if instance != c {
-            bad.push(format!("{at}: expected {c}"));
-        }
-    }
-    if let Some(Value::Array(e)) = sch.get("enum") {
-        if !e.contains(instance) {
-            bad.push(format!("{at}: not one of {e:?}"));
-        }
-    }
-    if let (Some(n), Some(min)) = (instance.as_f64(), sch.get("minimum").and_then(Value::as_f64)) {
-        if !instance.is_boolean() && n < min {
-            bad.push(format!("{at}: below {min}"));
-        }
-    }
-    if let (Some(n), Some(min)) = (instance.as_f64(), sch.get("exclusiveMinimum").and_then(Value::as_f64)) {
-        if !instance.is_boolean() && n <= min {
-            bad.push(format!("{at}: not above {min}"));
-        }
-    }
-    if let Some(s) = instance.as_str() {
-        let n = s.chars().count() as u64;
-        if n < sch.get("minLength").and_then(Value::as_u64).unwrap_or(0) {
-            bad.push(format!("{at}: too short"));
-        }
-        if n > sch.get("maxLength").and_then(Value::as_u64).unwrap_or(n) {
-            bad.push(format!("{at}: too long"));
-        }
-        if let Some(p) = sch.get("pattern").and_then(Value::as_str) {
-            if !pattern_matches(p, s) {
-                bad.push(format!("{at}: does not match {p}"));
-            }
-        }
-    }
-    if let Some(obj) = instance.as_object() {
-        let props = sch.get("properties").and_then(Value::as_object);
-        for k in sch.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-            if !obj.contains_key(k) {
-                bad.push(format!("{at}.{k}: required"));
-            }
-        }
-        if sch.get("additionalProperties") == Some(&Value::Bool(false)) {
-            for k in obj.keys() {
-                if !props.is_some_and(|p| p.contains_key(k)) {
-                    bad.push(format!("{at}.{k}: not allowed"));
-                }
-            }
-        }
-        for (k, sub) in props.into_iter().flatten() {
-            if let Some(v) = obj.get(k) {
-                bad.extend(check(v, sub, &format!("{at}.{k}")));
-            }
-        }
-    }
-    if let Some(arr) = instance.as_array() {
-        if (arr.len() as u64) < sch.get("minItems").and_then(Value::as_u64).unwrap_or(0) {
-            bad.push(format!("{at}: too few items"));
-        }
-        if let Some(items) = sch.get("items") {
-            for (i, item) in arr.iter().enumerate() {
-                bad.extend(check(item, items, &format!("{at}[{i}]")));
-            }
-        }
-    }
-    if let Some(sub) = sch.get("not") {
-        if check(instance, sub, at).is_empty() {
-            bad.push(format!("{at}: matches what the schema forbids"));
-        }
-    }
-    for sub in sch.get("allOf").and_then(Value::as_array).into_iter().flatten() {
-        bad.extend(check(instance, sub, at));
-    }
-    if let Some(cond) = sch.get("if") {
-        let branch = if check(instance, cond, at).is_empty() { "then" } else { "else" };
-        if let Some(b) = sch.get(branch) {
-            bad.extend(check(instance, b, at));
-        }
-    }
-    bad
+    crate::receipt::schema::check(instance, sch, at)
 }
 
 #[test]

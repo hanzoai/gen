@@ -1,17 +1,16 @@
-//! The selection/report split and RecursiveSI: vocabulary, sandbox, seal, analysis.
+//! The selection/report split and RecursiveSI: vocabulary, sandbox, the run's receipt, analysis.
 
 use std::str::FromStr;
 
 use serde_json::Value;
 
-use super::{check, close, fixture, schema};
+use super::{close, fixture};
 use crate::learning::engine_identity::pin;
 use crate::learning::runtime::EngineLearningIdentity;
 use crate::rsi::split::{assign, ensure_disjoint, normalise, Entry, Split};
-use crate::rsi::{
-    analyze_outcomes, AblationArm, AntiTamperSeal, ItemOutcome, RsiRunConfig, RsiTrack,
-    SandboxIsolationPolicy,
-};
+use crate::receipt::emit::Reach;
+use crate::receipt::{verify, Inputs, State};
+use crate::rsi::{analyze_outcomes, AblationArm, ItemOutcome, RsiRunConfig, RsiTask, RsiTrack, SandboxIsolationPolicy};
 
 #[test]
 fn the_split_assigns_the_same_side_in_every_language() {
@@ -83,52 +82,48 @@ fn outcomes(v: &Value) -> Vec<ItemOutcome> {
     serde_json::from_value(v.clone()).unwrap()
 }
 
-#[test]
-fn the_seal_matches_the_fixture_and_catches_every_tamper() {
-    let seal = &fixture("rsi")["seal"];
-    let a = &seal["args"];
-    let rows = outcomes(&seal["outcomes"]);
-    let got = AntiTamperSeal::seal(
-        a["run_id"].as_str().unwrap(),
-        a["model_id"].as_str().unwrap(),
-        a["checkpoint_sha256"].as_str().unwrap(),
-        a["harness_sha256"].as_str().unwrap(),
-        a["sandbox_runtime"].as_str().unwrap(),
-        &rows,
-    );
-    assert_eq!(serde_json::to_value(&got).unwrap(), seal["expect"]);
-    assert!(got.verify(&rows).is_ok());
-    for t in seal["tamper"].as_array().unwrap() {
-        assert!(got.verify(&outcomes(&t["outcomes"])).is_err(), "{}", t["name"]);
-    }
-    let mut reversed = rows.clone();
-    reversed.reverse();
-    assert!(got.verify(&reversed).is_ok(), "order does not matter");
+/// One task per distinct item of `outcomes`: the fixtures name the items and nothing else.
+fn tasks_of(outcomes: &[ItemOutcome]) -> Vec<RsiTask> {
+    let mut seen = std::collections::BTreeSet::new();
+    outcomes
+        .iter()
+        .filter(|o| seen.insert((o.track, o.item_id.clone())))
+        .map(|o| RsiTask {
+            item_id: o.item_id.clone(),
+            track: o.track,
+            family: format!("family of {}", o.item_id),
+            prompt: format!("distinct task text number {} of {}", o.item_id, o.track),
+            verifier_cmd: "true".into(),
+            split: o.split,
+            setup_files: Default::default(),
+            verifier_files: Vec::new(),
+            grader_files: Default::default(),
+            sealed: false,
+        })
+        .collect()
+}
+
+fn analyse(cfg: &RsiRunConfig, outcomes: Vec<ItemOutcome>) -> anyhow::Result<crate::rsi::RecursiveSiReport> {
+    analyze_outcomes(cfg, &tasks_of(&outcomes), outcomes, Reach::Mock, "2026-12-01T00:00:00Z")
+}
+
+/// What is wrong with the schema or a hash of a receipt: check 1 of `hanzo eval verify`, empty when it holds.
+fn receipt_flaws(receipt: &Value) -> Vec<String> {
+    let (checks, _) = verify(receipt, &Inputs { ledger: None, chain: None });
+    if checks[0].state == State::Pass { Vec::new() } else { checks[0].reasons.clone() }
 }
 
 #[test]
-fn the_rsi_schemas_accept_what_the_code_writes() {
-    let seal = &fixture("rsi")["seal"];
-    for o in seal["outcomes"].as_array().unwrap() {
-        assert_eq!(check(o, &schema("rsi-outcome"), "$"), Vec::<String>::new());
-        let round: ItemOutcome = serde_json::from_value(o.clone()).unwrap();
-        assert_eq!(check(&serde_json::to_value(round).unwrap(), &schema("rsi-outcome"), "$"), Vec::<String>::new());
+fn the_receipt_of_a_run_holds_and_every_tamper_breaks_it() {
+    let a = &fixture("rsi")["analyze"];
+    let report = analyse(&cfg_for(&strs(&a["tracks"]), &strs(&a["arms"])), outcomes(&a["outcomes"])).unwrap();
+    assert_eq!(report.receipt["kind"], "rsi");
+    assert_eq!(receipt_flaws(&report.receipt), Vec::<String>::new());
+    for (what, at, to) in [("an outcome", "/samples/0/outcome", "fail"), ("a split", "/samples/0/split", "select"), ("an item", "/samples/1/item_id", "RSI-Code/other")] {
+        let mut r = report.receipt.clone();
+        *r.pointer_mut(at).unwrap() = to.into();
+        assert!(!receipt_flaws(&r).is_empty(), "{what} was edited and the receipt still holds");
     }
-    assert_eq!(check(&seal["expect"], &schema("rsi-seal"), "$"), Vec::<String>::new());
-    // A trainable outcome ran on a quiet host and was answered.
-    let mut busy = seal["outcomes"][2].clone();
-    assert_eq!(busy["trainable"], true);
-    busy["host_contention"]["invalidated"] = true.into();
-    assert!(!check(&busy, &schema("rsi-outcome"), "$").is_empty());
-    let mut unanswered = seal["outcomes"][4].clone();
-    unanswered["trainable"] = true.into();
-    assert!(!check(&unanswered, &schema("rsi-outcome"), "$").is_empty());
-    // An outcome nothing answered, claiming a result, does not meet the schema either.
-    let mut bare = seal["outcomes"][0].clone();
-    bare["model_calls"] = 0.into();
-    assert!(!check(&bare, &schema("rsi-outcome"), "$").is_empty());
-    bare["infra_error"] = "HTTP 404".into();
-    assert!(check(&bare, &schema("rsi-outcome"), "$").is_empty(), "an infra error claims nothing");
 }
 
 fn cfg_for(tracks: &[&str], arms: &[&str]) -> RsiRunConfig {
@@ -145,7 +140,7 @@ fn strs(v: &Value) -> Vec<&str> {
 #[test]
 fn the_analysis_matches_the_fixture() {
     let a = &fixture("rsi")["analyze"];
-    let report = analyze_outcomes(&cfg_for(&strs(&a["tracks"]), &strs(&a["arms"])), outcomes(&a["outcomes"])).unwrap();
+    let report = analyse(&cfg_for(&strs(&a["tracks"]), &strs(&a["arms"])), outcomes(&a["outcomes"])).unwrap();
     let want = a["expect"].as_array().unwrap();
     assert_eq!(report.summaries.len(), want.len());
     for (s, w) in report.summaries.iter().zip(want) {
@@ -172,13 +167,13 @@ fn the_analysis_matches_the_fixture() {
     }
     assert_eq!(a["attribution"], "none");
     assert!(report.per_track_attribution.is_empty() && report.global_attribution.is_none(), "three arms of six: attribution is unknown");
-    assert!(report.verify_seal().is_ok());
+    assert_eq!(receipt_flaws(&report.receipt), Vec::<String>::new());
 }
 
 #[test]
 fn analyses_that_cannot_stand_are_refused() {
     for c in fixture("rsi")["analyze_refused"].as_array().unwrap() {
-        let err = analyze_outcomes(&cfg_for(&["RSI-Code"], &["frozen_baseline", "rag"]), outcomes(&c["outcomes"])).unwrap_err().to_string();
+        let err = analyse(&cfg_for(&["RSI-Code"], &["frozen_baseline", "rag"]), outcomes(&c["outcomes"])).unwrap_err().to_string();
         let needle = match c["error"].as_str().unwrap() {
             "no_model_call" => "no model call behind it",
             "infra_rate" => "never reached the model",

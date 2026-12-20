@@ -39,6 +39,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (opt-in step, cost, token, wall and run limits, `Limits` flags, repeat-failure note), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
 | `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`hanzo rsi`; the `gen` binary is the same code). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
 | `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
+| `src/receipt/`, `src/audit/` | the run receipt and `hanzo eval verify|register`: `build.rs` (derives every hash), `hash.rs`, `schema.rs`, `emit/` (`eval` and `rsi` write the record), `verify/` (the eleven checks), `chain.rs` (the A-Chain receipt reader), `ledger.rs`, `power.rs`; `audit/` is the CLI side (`verify`, `register`, the ledger routes). |
 | `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
 | `src/testmock.rs`, `tests/filesize.rs`, `tests/signals.rs` | `#[cfg(test)]` hand-rolled cloud over TCP; `<= 1,000`-line file size gate; signal relay integration suite. |
 
@@ -134,10 +135,11 @@ built binary. On Windows only Ctrl-C is held.
 ## The harness contract
 
 `spec/` is the one description of the harness that Rust and Python share: `schema/*.json`
-(eval task, eval receipt, RSI outcome, RSI seal) and `fixtures/*.json` (golden vectors for
-stats, step and run caps, retry and SSE, manifests and grading, sealed receipts and sample
-provenance, the select/report split, RSI seals and analysis, the autopilot cache key and
-decontamination, the checkpoint pin). `src/spec_tests/` runs every fixture through the Rust
+(eval task, `hanzo-run-receipt/v1`), `fixtures/*.json` (golden vectors for stats and power, the sign test over lineages,
+step and run caps, retry and SSE, manifests and grading, sealed receipts and sample
+provenance, the select/report split, RSI analysis, the autopilot cache key and
+decontamination, the checkpoint pin, and `verify.json`: golden runs and one mutation per
+audit failure). `src/spec_tests/` runs every fixture through the Rust
 code (in-crate, because it reaches crate-private items). hanzoai/python-sdk `pkg/hanzo-gen`
 vendors a copy under `hanzo_gen/spec/` and passes the same fixtures; the `hanzo` CLI is the
 only user surface, Python is a sketch.
@@ -147,6 +149,8 @@ only user surface, Python is a sketch.
 fixture, write the new digest, copy `spec/` to python-sdk `pkg/hanzo-gen/hanzo_gen/spec/`
 (`spec/ORIGIN` there names this commit and is outside the digest), set `PINNED_DIGEST` in
 `hanzo_gen/spec.py` (`spec.digest(Path("spec"))` prints it), and make both suites pass.
+`spec/fixtures/verify.json` is written by `cargo test --lib write_the_verify_fixture --
+--ignored` from `src/spec_tests/verify_{world,cases}.rs`; a test fails when it is stale.
 
 What the contract fixes, and the code enforces:
 
@@ -163,9 +167,9 @@ What the contract fixes, and the code enforces:
   says which one. A command that keeps failing never ends a run: after the same command (as
   `normalise_command` spells it: whitespace and trailing separators dropped) fails 5 times in
   a row, and at every multiple of 5, the tool result carries a `note` to the model, and the
-  turn goes on. Receipts state the limits in force: an eval receipt has `limits` (`maxSteps`,
-  `runMaxCostUsd`, `runMaxTokens`, `runMaxWallSecs`) and a `maxSteps` on every task row, an
-  RSI report has `limits`; `null` is no limit. One command's own timeout is not a run limit
+  turn goes on. Receipts state the limits in force: a run receipt has `limits` (`max_steps`,
+  `run_max_cost_usd_micros`, `run_max_tokens`, `run_max_wall_secs`, ...); `null` is no limit and a
+  limit is recorded, never enforced by the verifier. One command's own timeout is not a run limit
   and stays (`HARD_MAX_COMMAND_TIMEOUT_SECS`).
 - **The grader is not the model's.** A manifest task may name `verifierFiles` (setup files
   put back from `setupFiles` before grading; one with no setup text is refused) and
@@ -190,7 +194,9 @@ What the contract fixes, and the code enforces:
   confined mode the group is killed and `reap::sweep` stops anything else carrying the
   command's tag, a `GEN_COMMAND_OF=<workspace>` variable in its environment (Linux:
   `/proc/*/environ`; macOS: `KERN_PROCARGS2`, which the kernel hides for Apple's own
-  binaries) or, on macOS, a working directory inside the workspace (`proc_pidinfo`). A
+  binaries) or, on macOS, a working directory inside the workspace (`proc_pidinfo`). In a
+  pid namespace the group kill is the whole sweep and no process table is read (a run may take
+  a million steps); elsewhere only processes younger than the command are looked at. A
   process left that cannot be stopped fails the command. Grading sweeps again first
   (`verdict`), and a process left there is `NotMeasured`. `danger-full-access` is the
   policy's own choice: the command may leave things running and is swept afterwards. On
@@ -211,7 +217,8 @@ What the contract fixes, and the code enforces:
   `HANZO_GATEWAY_SHARED_SECRET`, one list). The receipt carries `confined`; a run against an
   engine (`run_eval`, `EngineExecutor::connect`) is refused on a host with no kernel
   sandbox before the engine is asked, and `trainable` and `engine.verified` need
-  `confined`. A mock run on such a host still runs, `confined: false`. The Linux recipe has
+  `confined`. In a run receipt a sample's `confined` is `true`, `false` (check 8 fails) or
+  `null` (check 8 is unknown). A mock run on such a host still runs, `confined: false`. The Linux recipe has
   not run on any host without production load (nor `--unshare-pid`, the PATH binds or
   `prctl`); the macOS profile has.
 - **Sealed and trainable.** A task is sealed unless it says `"sealed": false`; a suite
@@ -220,8 +227,9 @@ What the contract fixes, and the code enforces:
   `sealed` for the title, `exit=<code>` for the summary and `sealed` for the error.
   `trainable` is true only when the run was live, the engine was verified, the suite is
   built in (`core`, `quick`), every task is not sealed, and every sample is scored and
-  uncontended. Receipt `hanzo-gen-eval/v2` carries `engine {verified, checkpointSha256,
-  engineBuild}` (the digest is 64 hex, never all zero); every sample carries `outcome`
+  uncontended. `EvalReceipt` (`hanzo-gen-eval/v2`, internal: the cloud share and the FHE share
+  read it; `hanzo eval run --out|--json` write the run receipt instead) carries `engine
+  {verified, checkpointSha256, engineBuild}` (the digest is 64 hex, never all zero); every sample carries `outcome`
   (`pass`, `fail`, `infra_error`), `requestIds`, `checkpointSha256`, `engineBuild`,
   `hostContention` and `trainable`; a verified receipt carries the digest on every task; a
   scored sample has at least one request id. A 404, a timeout or a refusal on any call of
@@ -244,8 +252,11 @@ What the contract fixes, and the code enforces:
   with no model call (`check_evidence`) is refused, and a test fails if one is produced.
   An outcome carries `tokens`, `engine_build`, `host_contention` and `trainable` (never
   true for an infra error or an invalidated sample) and no digest of the grader's output;
-  the seal needs a real 64-hex checkpoint and harness hash (the harness is the SHA-256 of
-  the running binary). A task id seen twice is refused. Infra errors and contended samples
+  a run needs a real 64-hex checkpoint and harness hash (the harness is the SHA-256 of
+  the running binary). The run is one `hanzo-run-receipt/v1` of kind `rsi` (`receipt/emit/rsi.rs`:
+  arms are the ablation arms, an item is `<track>/<id>`, every outcome a sample with its split;
+  `--out` writes it, `--json` prints the report with it inside); the seal and `verify-seal` are
+  gone, `hanzo eval verify <file>` replaces them. A task id seen twice is refused. Infra errors and contended samples
   are counted apart, and more than 5% of either refuses the report.
 - **Comparisons.** `stats::compare` refuses a self-paired run (the two arms share a run
   id or a request id), fewer than 20 paired items and a baseline that passes nothing; those
@@ -266,9 +277,123 @@ What the contract fixes, and the code enforces:
   overlap before it runs.
 - **Spec validator.** The mini JSON-Schema validator in both languages knows `type`,
   `const`, `enum`, `required`, `properties`, `additionalProperties: false`, `items`,
-  `minimum`, `minLength`, `maxLength`, `minItems`, `not`, `allOf`, `if/then/else` and
-  `pattern` of the form `^[class]{n}$` only; any other pattern panics the Rust validator,
-  so a schema cannot ask for a check nothing makes.
+  `minimum`, `maximum`, `exclusiveMinimum`, `minLength`, `maxLength`, `minItems`, `not`, `allOf`,
+  `if/then/else`, `$ref` to `#/$defs/<name>` and `pattern` of the form `^[class]{n}$` only; any
+  other pattern, type or `$ref` is reported as a violation (never a pass), so a schema cannot
+  ask for a check nothing makes. `receipt::schema` is the one implementation.
+
+## The run receipt and `hanzo eval verify`
+
+One record for any run: `hanzo-run-receipt/v1` (`spec/schema/run-receipt.json`, `src/receipt/`).
+`hanzo eval run --out|--json` writes it (`receipt/emit/eval.rs`: role `smoke`, arms are the
+profiles) and `hanzo rsi run --out` writes it (kind `rsi`, arms are the ablation arms);
+`hanzo eval verify <receipt|run id|sha256:..>` recomputes everything from it. The noun for a
+run is `eval`; a benchmark is the item set an eval runs over, with no command of its own.
+`EvalReceipt` (`hanzo-gen-eval/v2`) stays as the internal row the cloud share and the FHE share
+read; the seal and `verify-seal` are gone. Receipts, schema and hashes: snake_case, no floats (rates
+are ppm/ppt/micros integers, decimal sampling parameters are strings), every digest 64 lowercase
+hex with no prefix and never all zero. Limits (`limits`) are recorded and never enforced by the verifier.
+
+- **Hashes** (`receipt/hash.rs`, mirrored by `hanzo_gen/run_receipt.py`): canonical JSON is sorted
+  keys, no spaces, UTF-8; a tag is followed by a NUL byte and a 64-hex digest enters as its 32 bytes.
+  `genesis = H("hanzo-sample-genesis-v1" || design_hash || base_model_sha256 || harness binary)`
+  (a run that measured no checkpoint enters 32 zero bytes); `sample_sha256 = H("hanzo-sample-v1" ||
+  prev || canon(sample without prev_sha256, sample_sha256))`; `receipt_sha256 =
+  H("hanzo-receipt-v1" || canon(receipt without chain.receipt_sha256))`; item lists hash as
+  `H(canon([{id, input_sha256}] sorted by id))`; `design_hash = H(canon(claim.design))` and is what
+  a hypothesis is registered under. The harness fills facts; `receipt::build::finish` derives every
+  hash, the verifier recomputes the same ones. A sample carries `calls {n, request_ids[]}` (every
+  engine request id of its calls). `started_at` is the harness's own clock when the run began; the
+  registration check compares the ledger's `registered_at` with it, so nothing at L1 vouches for it.
+- **Verdict.** Eleven ordered checks, each `pass`, `fail`, `unknown` or `skip`; unknown never
+  passes. `INVALID` (any fail, exit 12) > `INCONCLUSIVE` (any unknown, or an insignificant
+  contrast; exit 11) > `SMOKE-ONLY` (underpowered, a smoke role, or a method claim with fewer than
+  five lineages; exit 10) > `VERIFIED@L1` or `VERIFIED@L2` (exit 0); 2 is usage. The verifier
+  re-derives the level and never reads the one a receipt claims. `--json` prints the verdict,
+  failing `codes`, `reasons`, recomputed `stats` and every check; a verified run adds its `level`,
+  its `scope` (what the level holds against) and `l2` (what keeps it off L2). More than twenty reasons
+  in one check end in "and N more".
+- **The checks.** 1 receipt (schema, every hash and the sample chain recomputed; each sample's
+  `calls.n` equals its request ids and no request id belongs to two samples; a sealed dataset has no
+  trainable sample; a report names its grader id and digest and a clean benchmark commit);
+  2 engine identity (`verified`, `url_class` loopback or lan, never the gateway alias or the mock;
+  at least two probes that agree; samples carry the pinned checkpoint and build; the design's
+  engine pin); 3 pre-registration (report role only: the hypothesis is named, its arms, configs,
+  report list and repeats are the design's, the ledger's hypothesis carries this `design_hash` and
+  was registered before `started_at`; no ledger is unknown); 4 completeness (every registered item
+  and repeat, nothing dropped, the list hashes); 5 arm parity (configs differ only on the declared
+  treatment paths; a different `config.passes` without `compute_matched` is "no equal-compute
+  control"; limit-hit rates within 5 points; with `compute_matched`, tokens and call counts within
+  [0.8, 1.25]); 6 infra errors (at most 5% per arm, `infra_reported` counted, busy-host samples at
+  most 5%, a fail with no call or an empty answer is infra counted as a fail, the native score
+  equals the recorded one, at most 5% of contrast pairs lost); 7 select/report split (no shared id,
+  family or normalised prompt digest); 8 selection (a lineage lists every generation it tried; its
+  rule is `last_generation` or `best_select_score`; laws are not drawn from report families; ledger
+  select receipts are role `select`, did not read report items and carry the stated scores);
+  9 touches (the ledger's `reports` count against the benchmark's report set; a reuse is declared
+  in the multiplicity or fails); 10 statistics (Wilson per arm, exact McNemar and Newcombe per
+  contrast, Bonferroni, power; integers within 1 of the claim; a `claim_class: "method"` needs at
+  least five lineages and is judged by the exact two-sided sign test over lineage deltas);
+  11 chain receipts (the level slot, below).
+- **Level 2, from the A-Chain** (`receipt/chain.rs`, `verify/level.rs`; the reader is unverified
+  until the engine to hanzod to A-Chain wiring on `feat/attest-achain` lands, and nothing here signs
+  or logs). L1 is the harness's own record: nothing but the harness vouches that the model calls
+  were made. L2 holds only when every request of the pre-registered plan (`design.requests`, one
+  `{arm, item, repeat, prompt_hash}` each) has exactly one `AInferenceReceipt`
+  (`lux/chains/aivm/receipts.go`) whose `modelSpecHash` is the design's `chain.model_spec_hash` and
+  whose registry `WeightHash` is `chain.weight_hash`, the Merkle proof (`export.go`,
+  `quorum_merkle.go`) verifies against a committed `receipt_root`, and the hardware attestation is
+  valid at `settledAtHeight`. An extra receipt for a planned prompt is an attempt and fails; a plan
+  that is not the run's samples, another model, a different weight hash, a proof that fails, a root
+  never committed or an attestation not valid at the settle height fail (`INVALID [11]`). No plan, no
+  reader, a receipt the chain lacks or a chain that cannot be reached skip: the run stays L1 and the
+  reasons are listed in `l2`. L2 holds against a cheating client or harness; it does not hold
+  against an A-Chain that settles wrong answers. The reader is the `Chain` trait (`receipts`,
+  `weight_hash`, `root_committed`, `attested_at`, each found, missing or unreachable);
+  `ChainSnapshot` reads a file (`--chain <file>`: `receipts` by prompt hash with `proof {index,
+  siblings}` and `root`, `weights`, `roots`, `attested` by height; an absent section is unreachable).
+  The encoding is the one pinned in receipts.go: version, ids, requester, the three hashes, status,
+  `n`, `threshold`, the two roots, fee and height in 355 bytes; receipt hash `keccak256("lux/
+  aivmbridge/receipt/v1" || encoding)`; leaf `keccak256(receipt hash)`, nodes `keccak256(left ||
+  right)`, an odd tail duplicated. Fixtures come from that documented encoding and were not run
+  against Go output. Open: the hardware `Attestation` (`TEEQuoteDigest`, `Measurement`, expiry) to
+  a height, whether the registry `WeightHash` is the engine's `base_model_sha256`, and the join of a
+  sample's completion to `CanonicalOutputHash`.
+- **Registration** (`hanzo eval register <design.json> [--out <lock>] [--api <url>]`,
+  `audit/register.rs`). `design.json` is the `claim.design` object plus `role`, `statement`,
+  `null_hypothesis`, `gate_ref`. It refuses a missing field, a role other than report or select,
+  even or zero repeats, a report with no contrasts or no `power {delta_ppt, discordance_ppm,
+  target_ppm}`, and a report list smaller than `n_required` for that power. It POSTs
+  `/v1/science/hypotheses` (`{statement, null_hypothesis, gate_ref, dataset_refs, design}`),
+  expects `{id, registered_at}` and writes `design.lock.json`. Not built: `hanzo eval run --design
+  <lock>`, so the harness's own receipts stay role `smoke` and check 3 applies to a receipt that
+  carries a design from elsewhere.
+- **RSI rules** (`verify/rsi.rs`): a lineage lists every generation it tried and the one it selected
+  by a stated rule that reads select scores only; a law is not drawn from a report family; the
+  report set is touched once unless the reuse is declared and counted in the multiplicity; an arm
+  that spends more than the control needs an equal-compute control; a method claim needs five
+  lineages.
+- **Where the ledger is read** (`audit/ledger.rs`; unverified against a live server): `GET
+  /v1/research/verify-input?hypothesis_id=&benchmark=&receipts=` returns a snapshot with sections
+  `hypotheses` (id, `design_hash`, `registered_at`), `reports` (touches of the benchmark's report
+  set) and `receipts` (stored select receipts by sha256); an absent section is unreachable (check
+  unknown), an absent key is missing. `GET /v1/research/receipts/<id|sha256>` returns a stored
+  receipt. `--ledger <file>` supplies a snapshot, `--offline` supplies none.
+- **Server contract, not implemented here** (`/v1/science/review`, hanzo-inc/cloud): given a receipt
+  artifact (sha256) it recomputes in Go checks 1, 3, 4, 6, 9 and 10 from the artifact and the ledger;
+  the ledger-only facts (3, 9) are authoritative there. Checks 2, 5, 7, 8 and 11 are recomputed by
+  `hanzo eval verify`, whose `--json` output is stored as an artifact keyed to the receipt; the
+  server accepts a stored client verdict only when its overlapping checks (1, 3, 4, 6, 9, 10) equal
+  its own. It returns `checks[]` (`code, detail, run_id, benchmark_id, check, state`) and `verdict`.
+  `POST /v1/science/hypotheses` hashes the `design` into the hypothesis hash, answers `{id,
+  registered_at}`, and refuses an underpowered report design. Qualify and promote need `VERIFIED@L2`
+  and a replication receipt by a different principal with the same `design_hash`. The five-rule gate
+  takes derived values, not posted booleans: evidence refs are the receipt artifact, `holdout_blind`
+  is checks 7, 8 and 9 passing, `provenance_clean` is check 1 passing, `was_replicated` is a second
+  VERIFIED receipt of another `recordedBy` with the same design hash.
+- **Python mirror** (`hanzo_gen/{run_receipt,chain,verify,power}.py`): runs the same `verify.json`
+  (patch interpreter and `reseal` in `tests/test_verify.py`) and the stats, sign-test and Keccak vectors.
+  `hanzo_gen/chain.py` carries a pure-Python Keccak-f[1600].
 
 ## Rules
 

@@ -5,7 +5,7 @@
 //! feed training. A sample whose model never answered (a 404, a timeout, no
 //! request id) is `infra_error`: neither a pass nor a fail, and left out of every rate.
 //!
-//! `spec/schema/eval-receipt.json` is the contract.
+//! `spec/fixtures/receipt.json` is the contract; `hanzo-run-receipt/v1` carries it out of the run.
 
 use serde::{Deserialize, Serialize};
 

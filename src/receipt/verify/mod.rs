@@ -1,0 +1,289 @@
+//! `hanzo eval verify`: the eleven ordered checks of a run receipt.
+//!
+//! Each check is a pure function of the receipt and, where it needs one, a snapshot of the ledger,
+//! and answers pass, fail, unknown or skip. Unknown never passes. The verifier never reads
+//! `receipt.stats`, except to compare it with what it recomputes.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+
+use super::chain::Chain;
+use super::ledger::Ledger;
+
+mod fold;
+mod identity;
+mod level;
+mod rsi;
+mod stats;
+
+pub use fold::Verdict;
+pub use stats::sign_test_ppm;
+
+/// What `verify` is given besides the receipt. An absent ledger reads `unknown` where it is needed;
+/// an absent chain leaves the level at L1.
+pub struct Inputs<'a> {
+    pub ledger: Option<&'a dyn Ledger>,
+    pub chain: Option<&'a dyn Chain>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Pass,
+    Fail,
+    Unknown,
+    Skip,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Pass => "pass",
+            State::Fail => "fail",
+            State::Unknown => "unknown",
+            State::Skip => "skip",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub id: u8,
+    pub name: &'static str,
+    pub rule: &'static str,
+    pub state: State,
+    pub evidence: Value,
+    pub reasons: Vec<String>,
+}
+
+impl Check {
+    pub fn to_json(&self) -> Value {
+        json!({"id": self.id, "name": self.name, "state": self.state.as_str(), "rule": self.rule, "evidence": self.evidence, "reasons": self.reasons})
+    }
+}
+
+/// A check being built: reasons it failed, reasons it could not be decided, and its evidence.
+pub(crate) struct Out {
+    id: u8,
+    name: &'static str,
+    rule: &'static str,
+    fails: Vec<String>,
+    unknowns: Vec<String>,
+    evidence: Map<String, Value>,
+}
+
+impl Out {
+    pub fn new(id: u8, name: &'static str, rule: &'static str) -> Self {
+        Self { id, name, rule, fails: Vec::new(), unknowns: Vec::new(), evidence: Map::new() }
+    }
+    pub fn fail(&mut self, why: impl Into<String>) {
+        self.fails.push(why.into());
+    }
+    pub fn unknown(&mut self, why: impl Into<String>) {
+        self.unknowns.push(why.into());
+    }
+    pub fn ev(&mut self, key: &str, value: Value) {
+        self.evidence.insert(key.to_string(), value);
+    }
+    pub fn skip(self, why: &str) -> Check {
+        Check { id: self.id, name: self.name, rule: self.rule, state: State::Skip, evidence: Value::Object(self.evidence), reasons: vec![why.to_string()] }
+    }
+    /// The check that decides a level: a violation fails, a fact not shown only keeps the level down.
+    pub fn done_level(self) -> Check {
+        let state = if !self.fails.is_empty() {
+            State::Fail
+        } else if !self.unknowns.is_empty() {
+            State::Skip
+        } else {
+            State::Pass
+        };
+        let reasons = capped(self.fails).into_iter().chain(capped(self.unknowns)).collect();
+        Check { id: self.id, name: self.name, rule: self.rule, state, evidence: Value::Object(self.evidence), reasons }
+    }
+    pub fn done(self) -> Check {
+        let state = if !self.fails.is_empty() {
+            State::Fail
+        } else if !self.unknowns.is_empty() {
+            State::Unknown
+        } else {
+            State::Pass
+        };
+        let reasons = capped(self.fails).into_iter().chain(capped(self.unknowns)).collect();
+        Check { id: self.id, name: self.name, rule: self.rule, state, evidence: Value::Object(self.evidence), reasons }
+    }
+}
+
+/// Offending items can be many: the first twenty are enough to act on, and the rest are counted.
+fn capped(mut why: Vec<String>) -> Vec<String> {
+    let more = why.len().saturating_sub(20);
+    why.truncate(20);
+    if more > 0 {
+        why.push(format!("and {more} more"));
+    }
+    why
+}
+
+pub(crate) fn st(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+pub(crate) fn num(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+pub(crate) fn list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// Milliseconds-free epoch nanoseconds of an RFC 3339 time.
+pub(crate) fn epoch_ns(s: &str) -> Option<i128> {
+    let t = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+    Some(i128::from(t.timestamp()) * 1_000_000_000 + i128::from(t.timestamp_subsec_nanos()))
+}
+
+/// Whether the RFC 6901 pointer `ptr` is `path` or lies under it.
+pub(crate) fn under(path: &str, ptr: &str) -> bool {
+    ptr == path || ptr.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The pointers (RFC 6901) of the leaves where `a` and `b` differ; arrays are compared whole.
+pub(crate) fn leaf_diffs(a: &Value, b: &Value, at: &str, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let keys: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for k in keys {
+                let here = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
+                leaf_diffs(x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null), &here, out);
+            }
+        }
+        _ if a != b => out.push(at.to_string()),
+        _ => {}
+    }
+}
+
+/// How one item came out for one arm, over its repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Item {
+    Pass,
+    Fail,
+    /// Any repeat was an infra error: the item was not measured.
+    Infra,
+}
+
+/// The shared reading of a receipt every check works from.
+pub(crate) struct Ctx<'a> {
+    pub r: &'a Value,
+    pub inp: &'a Inputs<'a>,
+    pub design: &'a Value,
+    pub role: &'a str,
+    pub samples: &'a [Value],
+}
+
+impl<'a> Ctx<'a> {
+    fn new(r: &'a Value, inp: &'a Inputs<'a>) -> Self {
+        Self { r, inp, design: &r["claim"]["design"], role: st(&r["claim"]["role"]), samples: list(&r["samples"]) }
+    }
+
+    pub fn arms(&self) -> &'a [Value] {
+        list(&self.r["arms"])
+    }
+
+    /// The split the claim reads; a smoke run reads every sample.
+    pub fn side(&self) -> Option<&'a str> {
+        match self.role {
+            "report" => Some("report"),
+            "select" => Some("select"),
+            _ => None,
+        }
+    }
+
+    pub fn arm_samples(&self, arm: &str) -> Vec<&'a Value> {
+        self.samples.iter().filter(|s| st(&s["arm"]) == arm && self.side().is_none_or(|side| st(&s["split"]) == side)).collect()
+    }
+
+    /// Per item of an arm: pass, fail (majority; a tie fails) or not measured, and whether the host was busy.
+    pub fn items(&self, arm: &str) -> BTreeMap<String, (Item, bool)> {
+        let mut by: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+        for s in self.arm_samples(arm) {
+            by.entry(st(&s["item_id"]).to_string()).or_default().push(s);
+        }
+        by.into_iter()
+            .map(|(id, rows)| {
+                let infra = rows.iter().any(|s| st(&s["outcome"]) == "infra_error");
+                let passes = rows.iter().filter(|s| st(&s["outcome"]) == "pass").count();
+                let contended = rows.iter().any(|s| s["host_contention"]["invalidated"].as_bool() == Some(true));
+                let item = if infra {
+                    Item::Infra
+                } else if passes * 2 > rows.len() {
+                    Item::Pass
+                } else {
+                    Item::Fail
+                };
+                (id, (item, contended))
+            })
+            .collect()
+    }
+
+    pub fn contrasts(&self) -> &'a [Value] {
+        list(&self.design["contrasts"])
+    }
+
+    pub fn arm(&self, id: &str) -> Option<&'a Value> {
+        self.arms().iter().find(|a| st(&a["id"]) == id)
+    }
+
+    /// The list hash and count of the items an arm was run on: from its own sample rows.
+    pub fn arm_list(&self, arm: &str) -> (String, usize) {
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        for s in self.arm_samples(arm) {
+            seen.entry(st(&s["item_id"]).to_string()).or_insert_with(|| st(&s["item_input_sha256"]).to_string());
+        }
+        let rows: Vec<(String, String)> = seen.into_iter().collect();
+        (super::hash::list_sha256(&rows), rows.len())
+    }
+
+    /// The registered list of the claim's role: the design's, else the benchmark's own.
+    pub fn registered_list(&self) -> (String, u64) {
+        let side = self.side().unwrap_or("report");
+        let from_design = &self.design["items"][side];
+        if from_design["list_sha256"].is_string() {
+            return (st(&from_design["list_sha256"]).to_string(), num(&from_design["n"]));
+        }
+        let items = &self.r["benchmark"]["items"];
+        (st(&items["list_sha256"]).to_string(), num(&items["n"]))
+    }
+}
+
+/// Run the eleven checks, in order, and fold them into a verdict.
+pub fn verify(receipt: &Value, inputs: &Inputs<'_>) -> (Vec<Check>, Verdict) {
+    let ctx = Ctx::new(receipt, inputs);
+    let checks = vec![
+        identity::receipt(&ctx),
+        identity::engine(&ctx),
+        identity::registration(&ctx),
+        identity::completeness(&ctx),
+        identity::parity(&ctx),
+        identity::infra(&ctx),
+        rsi::split(&ctx),
+        rsi::selection(&ctx),
+        rsi::touches(&ctx),
+        stats::statistics(&ctx),
+        level::chain(&ctx),
+    ];
+    let v = fold::verdict(&checks);
+    (checks, v)
+}
+
+/// The JSON `hanzo eval verify --json` prints.
+pub fn report(checks: &[Check], v: &Verdict) -> Value {
+    json!({
+        "verdict": v.verdict,
+        "level": v.level,
+        "codes": v.codes,
+        "reasons": v.reasons,
+        "checks": checks.iter().map(Check::to_json).collect::<Vec<_>>(),
+        "stats": v.stats,
+        "scope": v.scope,
+        "l2": v.l2,
+    })
+}

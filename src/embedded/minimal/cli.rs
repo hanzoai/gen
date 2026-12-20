@@ -18,7 +18,7 @@ use crate::root::Root;
 use crate::settings::Settings;
 
 use super::eval::{
-    builtin_suites, fetch_cloud_results, run_eval, BfvKeyPair, EvalProfileMode, EvalRunConfig,
+    builtin_suites, fetch_cloud_results, run_eval_record, BfvKeyPair, EvalProfileMode, EvalRunConfig,
     DEFAULT_CLOUD_DATASET,
 };
 use super::shell::{
@@ -40,13 +40,14 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
         "inspect" => run_inspect(&args[1..], root),
         "bench" => run_bench(&args[1..]).await,
         "fhe-keygen" | "keygen" => run_eval_fhe_keygen(&args[1..]),
+        "verify" | "register" => crate::audit::run(sub, &args[1..]).await,
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
         }
         flag if flag.starts_with('-') => run_eval_subcmd(args).await,
         other => bail!(
-            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `suites`, `results`, `inspect`, `bench`, or `fhe-keygen`"
+            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `suites`, `results`, `inspect`, `bench`, `verify`, `register`, or `fhe-keygen`"
         ),
     }
 }
@@ -56,7 +57,7 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
 pub fn is_eval_subcommand(arg: &str) -> bool {
     matches!(
         arg,
-        "run" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
+        "run" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen" | "verify" | "register"
     )
 }
 
@@ -69,6 +70,8 @@ USAGE:
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
+  hanzo eval register <design.json> [--out <design.lock.json>] [--api <url>]
+  hanzo eval verify <receipt.json | run id | sha256:...> [--ledger <file> | --offline] [--chain <file>] [--api <url>] [--json]
   hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
 
 A measured run names the engine and its checkpoint: --engine-url is the engine's own URL, never a
@@ -288,9 +291,9 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
         i += 1;
     }
 
-    let receipt = run_eval(cfg).await?;
+    let (receipt, record) = run_eval_record(cfg).await?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        println!("{}", serde_json::to_string_pretty(&record)?);
     } else {
         println!(
             "Hanzo Gen Eval {} | suite={} | model={} | live={}",

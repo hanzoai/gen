@@ -4,16 +4,13 @@
 //! - 6 canonical ablation arms (`frozen_baseline`, `rag`, `persistent_memory`,
 //!   `neural_edit`, `harness_evolution`, `unrestricted_combined`)
 //! - Fail-closed `hanzo-vm` isolation policy (rejects `docker`, `runc`, `orbstack`, `colima`)
-//! - Canonical SHA-256 `AntiTamperSeal`
+//! - The outcome of one item, which the run's `hanzo-run-receipt/v1` records
 
 use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-use crate::wsp::math::hex_encode;
 
 use crate::embedded::minimal::eval::HostContention;
 
@@ -230,7 +227,7 @@ impl SandboxIsolationPolicy {
 }
 
 // ---------------------------------------------------------------------------
-// Anti-tamper cryptographic seal
+// One item's outcome
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +252,14 @@ pub struct ItemOutcome {
     pub watt_hours_micros: Option<u64>,
     /// Tokens the item used, input and output; `None` when the route reported none.
     pub tokens: Option<u64>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
     /// `<engine_version>@<git_rev>` of the engine that answered.
     pub engine_build: String,
     /// Was the host busy (or unmeasurable) while the item ran. Such an item is not scored.
@@ -284,152 +289,6 @@ impl ItemOutcome {
                 self.arm,
                 self.model_calls,
                 self.request_ids.len()
-            );
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AntiTamperSeal {
-    pub spec_version: String,
-    pub run_id: String,
-    pub model_id: String,
-    pub checkpoint_sha256: String,
-    pub harness_sha256: String,
-    pub sandbox_runtime: String,
-    pub outcomes_sha256: String,
-    pub seal_sha256: String,
-}
-
-impl AntiTamperSeal {
-    pub fn compute_outcomes_digest(outcomes: &[ItemOutcome]) -> String {
-        let mut sorted = outcomes.to_vec();
-        sorted.sort_by(|a, b| {
-            a.track
-                .cmp(&b.track)
-                .then_with(|| a.arm.cmp(&b.arm))
-                .then_with(|| a.item_id.cmp(&b.item_id))
-        });
-        let mut h = Sha256::new();
-        for o in &sorted {
-            for s in [
-                o.track.as_str(),
-                o.arm.as_str(),
-                o.item_id.as_str(),
-                o.split.as_str(),
-                o.engine_build.as_str(),
-                o.host_contention.detail.as_str(),
-            ] {
-                h.update((s.len() as u64).to_le_bytes());
-                h.update(s.as_bytes());
-            }
-            h.update([u8::from(o.passed)]);
-            match &o.infra_error {
-                Some(e) => {
-                    h.update([1u8]);
-                    h.update((e.len() as u64).to_le_bytes());
-                    h.update(e.as_bytes());
-                }
-                None => h.update([0u8]),
-            }
-            h.update(o.model_calls.to_le_bytes());
-            h.update((o.request_ids.len() as u64).to_le_bytes());
-            for id in &o.request_ids {
-                h.update((id.len() as u64).to_le_bytes());
-                h.update(id.as_bytes());
-            }
-            h.update([u8::from(o.host_contention.invalidated), u8::from(o.trainable)]);
-            for v in [o.usd_cost_micros, o.watt_hours_micros, o.tokens] {
-                match v {
-                    Some(n) => {
-                        h.update([1u8]);
-                        h.update(n.to_le_bytes());
-                    }
-                    None => h.update([0u8]),
-                }
-            }
-        }
-        hex_encode(&h.finalize())
-    }
-
-    pub fn seal(
-        run_id: &str,
-        model_id: &str,
-        checkpoint_sha256: &str,
-        harness_sha256: &str,
-        sandbox_runtime: &str,
-        outcomes: &[ItemOutcome],
-    ) -> Self {
-        let outcomes_sha256 = Self::compute_outcomes_digest(outcomes);
-        let seal_sha256 = Self::compute_seal_hash(
-            RECURSIVE_SI_SPEC_VERSION,
-            run_id,
-            model_id,
-            checkpoint_sha256,
-            harness_sha256,
-            sandbox_runtime,
-            &outcomes_sha256,
-        );
-        Self {
-            spec_version: RECURSIVE_SI_SPEC_VERSION.to_string(),
-            run_id: run_id.to_string(),
-            model_id: model_id.to_string(),
-            checkpoint_sha256: checkpoint_sha256.to_string(),
-            harness_sha256: harness_sha256.to_string(),
-            sandbox_runtime: sandbox_runtime.to_string(),
-            outcomes_sha256,
-            seal_sha256,
-        }
-    }
-
-    fn compute_seal_hash(
-        spec_version: &str,
-        run_id: &str,
-        model_id: &str,
-        checkpoint_sha256: &str,
-        harness_sha256: &str,
-        sandbox_runtime: &str,
-        outcomes_sha256: &str,
-    ) -> String {
-        let mut h = Sha256::new();
-        for field in [
-            spec_version,
-            run_id,
-            model_id,
-            checkpoint_sha256,
-            harness_sha256,
-            sandbox_runtime,
-            outcomes_sha256,
-        ] {
-            h.update((field.len() as u64).to_le_bytes());
-            h.update(field.as_bytes());
-        }
-        hex_encode(&h.finalize())
-    }
-
-    /// Verify that neither the metadata nor any item outcome has been tampered with.
-    pub fn verify(&self, outcomes: &[ItemOutcome]) -> Result<()> {
-        let recomputed_outcomes = Self::compute_outcomes_digest(outcomes);
-        if recomputed_outcomes != self.outcomes_sha256 {
-            bail!(
-                "anti-tamper seal FAILED: outcomes digest mismatch (expected {}, computed {recomputed_outcomes})",
-                self.outcomes_sha256
-            );
-        }
-        let recomputed_seal = Self::compute_seal_hash(
-            &self.spec_version,
-            &self.run_id,
-            &self.model_id,
-            &self.checkpoint_sha256,
-            &self.harness_sha256,
-            &self.sandbox_runtime,
-            &self.outcomes_sha256,
-        );
-        if recomputed_seal != self.seal_sha256 {
-            bail!(
-                "anti-tamper seal FAILED: header digest mismatch (expected {}, computed {recomputed_seal})",
-                self.seal_sha256
             );
         }
         Ok(())
