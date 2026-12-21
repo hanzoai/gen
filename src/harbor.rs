@@ -451,9 +451,9 @@ impl HarnessBenchmarkMetric {
                         .to_string(),
                 );
             }
-            if self.model_facing_tool_count != 1 {
+            if !(1..=2).contains(&self.model_facing_tool_count) {
                 violations.push(format!(
-                    "verified_minimal == true requires model_facing_tool_count == 1, got {}",
+                    "verified_minimal == true requires model_facing_tool_count in 1..=2, got {}",
                     self.model_facing_tool_count
                 ));
             }
@@ -908,9 +908,9 @@ mod tests {
             assert!((a.cache_hit_ratio - b.cache_hit_ratio).abs() < 1e-12);
         }
 
-        // Reject invalid metric claiming verified_minimal with 2 tools.
+        // Reject invalid metric claiming verified_minimal with 3 tools.
         let mut bad = loaded.metrics[1].clone();
-        bad.model_facing_tool_count = 2;
+        bad.model_facing_tool_count = 3;
         assert!(HarnessComparisonReport::build("bad", "7053144", vec![bad]).is_err());
     }
 }

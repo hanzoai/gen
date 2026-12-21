@@ -705,7 +705,7 @@ async fn run_bench(args: &[String]) -> Result<()> {
     };
 
     // Run a real serialized minimal turn against a loopback mock server to prove
-    // effective_tool_count == 1, live meter, and boundary enforcement.
+    // verified minimal tool count (shell + repl), live meter, and boundary enforcement.
     let (mock_url, _server) = start_bench_mock().await?;
     let root_dir = tempfile::tempdir()?;
     let ws_dir = tempfile::tempdir()?;

@@ -5,7 +5,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::contract::{
-    HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus, PLATFORM_SHELL_TOOL_NAME,
+    HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus, PLATFORM_REPL_TOOL_NAME,
+    PLATFORM_SHELL_TOOL_NAME,
 };
 use crate::event::Usage;
 use crate::policy::InferencePolicy;
@@ -78,8 +79,8 @@ pub fn build_verified_minimal_request_with_policy(
     );
     if !status.verified_minimal
         || status.verification_status != HarnessVerificationStatus::VerifiedMinimal
-        || status.model_facing_tool_count != 1
-        || status.tool_names.as_slice() != [PLATFORM_SHELL_TOOL_NAME]
+        || status.model_facing_tool_count != 2
+        || status.tool_names.as_slice() != [PLATFORM_SHELL_TOOL_NAME, PLATFORM_REPL_TOOL_NAME]
     {
         bail!(
             "native minimal invariant violated on serialized request: tools={:?} count={}",

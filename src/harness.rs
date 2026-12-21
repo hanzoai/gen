@@ -22,7 +22,7 @@ use crate::root::Root;
 
 pub use crate::contract::{
     parse_cli_profile, HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus,
-    PLATFORM_SHELL_TOOL_NAME,
+    PLATFORM_REPL_TOOL_NAME, PLATFORM_SHELL_TOOL_NAME,
 };
 
 /// One account the harness can run as.

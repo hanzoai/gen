@@ -180,7 +180,7 @@ mod tests {
 
         assert_eq!(minimal.profile, "minimal");
         assert!(minimal.verified_minimal);
-        assert_eq!(minimal.effective_tool_count, 1);
+        assert_eq!(minimal.effective_tool_count, 2);
         assert_eq!(minimal.passed, 6);
         assert_eq!(minimal.total, 6);
         assert_eq!(minimal.pass_rate, 100.0);

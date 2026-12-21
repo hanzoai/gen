@@ -24,8 +24,11 @@ use std::str::FromStr;
 
 use super::ConformanceCheck;
 
-/// Canonical name of the single platform shell tool exposed in native minimal mode.
+/// Canonical name of the platform shell tool exposed in native minimal mode.
 pub const PLATFORM_SHELL_TOOL_NAME: &str = "shell";
+
+/// Canonical name of the persistent stateful workspace REPL tool exposed in native minimal mode.
+pub const PLATFORM_REPL_TOOL_NAME: &str = "repl";
 
 /// Harness execution profile configured via `--profile` or `~/.hanzo/settings.json`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -160,12 +163,30 @@ pub struct HarnessProfileStatus {
     pub fallback_reason: Option<String>,
 }
 
-/// Whether `name` identifies the single platform shell tool.
+/// Whether `name` identifies the platform shell tool.
 pub fn is_platform_shell_tool(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
         "shell" | "bash" | "sh" | "powershell"
     )
+}
+
+/// Whether `name` identifies the persistent stateful workspace REPL tool.
+pub fn is_platform_repl_tool(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(PLATFORM_REPL_TOOL_NAME)
+}
+
+/// Whether `tool_names` is a valid verified minimal tool set: either `[shell]`
+/// or the compact native pair `[shell, repl]` (no duplicates, no extra tools).
+pub fn is_minimal_tool_set(tool_names: &[String]) -> bool {
+    match tool_names {
+        [only] => is_platform_shell_tool(only),
+        [a, b] => {
+            (is_platform_shell_tool(a) && is_platform_repl_tool(b))
+                || (is_platform_repl_tool(a) && is_platform_shell_tool(b))
+        }
+        _ => false,
+    }
 }
 
 /// Extract tool names from a serialized OpenAI-compatible `tools` JSON array.
@@ -193,8 +214,9 @@ impl HarnessProfileStatus {
     /// JSON array sent by the native engine.
     ///
     /// `verified_minimal` is set to `true` **iff**:
-    /// - `tools` is a JSON array with `len() == 1`
-    /// - the single extracted tool name is the platform shell tool
+    /// - `tools` is a JSON array whose extracted tool names form a valid minimal set
+    ///   (`[shell]` or `[shell, repl]`) with no extra tools
+    /// - `model_facing_tool_count == tool_names.len()`
     /// - `tool_schema_bytes > 0`
     pub fn from_serialized_native_tools(
         requested_profile: HarnessProfile,
@@ -206,12 +228,11 @@ impl HarnessProfileStatus {
         let tool_names = extract_tool_names(tools);
         let model_facing_tool_count = tools.as_array().map_or(0, Vec::len);
         let tool_schema_bytes = serialized_tool_schema_bytes(tools);
-        let is_single_shell = model_facing_tool_count == 1
-            && tool_names.len() == 1
-            && is_platform_shell_tool(&tool_names[0])
+        let is_minimal = model_facing_tool_count == tool_names.len()
+            && is_minimal_tool_set(&tool_names)
             && tool_schema_bytes > 0;
 
-        let (effective_profile, verified_minimal, verification_status) = if is_single_shell {
+        let (effective_profile, verified_minimal, verification_status) = if is_minimal {
             (
                 HarnessProfile::Minimal,
                 true,
@@ -287,15 +308,17 @@ impl HarnessProfileStatus {
                     "verified_minimal == true requires effective_profile == 'minimal'".to_string(),
                 );
             }
-            if self.model_facing_tool_count != 1 {
+            if !(1..=2).contains(&self.model_facing_tool_count)
+                || self.model_facing_tool_count != self.tool_names.len()
+            {
                 violations.push(format!(
-                    "verified_minimal == true requires model_facing_tool_count == 1, got {}",
-                    self.model_facing_tool_count
+                    "verified_minimal == true requires model_facing_tool_count in 1..=2 matching tool_names, got count={} names={:?}",
+                    self.model_facing_tool_count, self.tool_names
                 ));
             }
-            if self.tool_names.len() != 1 || !is_platform_shell_tool(&self.tool_names[0]) {
+            if !is_minimal_tool_set(&self.tool_names) {
                 violations.push(format!(
-                    "verified_minimal == true requires tool_names to contain only platform shell, got {:?}",
+                    "verified_minimal == true requires tool_names to be [shell] or [shell, repl], got {:?}",
                     self.tool_names
                 ));
             }

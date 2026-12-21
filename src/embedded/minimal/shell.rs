@@ -186,9 +186,12 @@ pub fn platform_shell_tool_schema() -> Value {
     })
 }
 
-/// Single-element JSON array containing ONLY the platform shell tool.
+/// Compact native minimal tool pair: platform `shell` + persistent stateful `repl`.
 pub fn minimal_tools_json() -> Value {
-    Value::Array(vec![platform_shell_tool_schema()])
+    Value::Array(vec![
+        platform_shell_tool_schema(),
+        super::repl::platform_repl_tool_schema(),
+    ])
 }
 
 /// Reference structured multi-tool schema manifest for deterministic
