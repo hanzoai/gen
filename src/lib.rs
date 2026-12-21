@@ -29,6 +29,7 @@ pub mod app_server;
 pub mod args;
 pub mod autopilot;
 pub mod backend;
+pub mod bench_suite;
 pub mod catalog;
 mod claude;
 pub mod context;
