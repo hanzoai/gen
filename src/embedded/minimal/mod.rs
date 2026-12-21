@@ -43,7 +43,7 @@ pub mod protocol;
 pub(crate) mod shell;
 pub(crate) mod store;
 mod request;
-mod transport;
+pub(crate) mod transport;
 
 pub use protocol::{
     build_native_request, build_native_request_with_policy, build_native_system_prompt,
