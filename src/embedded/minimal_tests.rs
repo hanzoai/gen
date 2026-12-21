@@ -1,7 +1,7 @@
 use super::*;
 use crate::contract::{
     serialized_tool_schema_bytes, HarnessProfile, HarnessVerificationStatus,
-    PLATFORM_SHELL_TOOL_NAME,
+    PLATFORM_REPL_TOOL_NAME, PLATFORM_SHELL_TOOL_NAME,
 };
 use crate::embedded::minimal::{
     bound_and_spill_output, clamp_timeout, minimal_tools_json, structured_reference_tools_schema,
@@ -119,25 +119,26 @@ impl MockModelServer {
     }
 }
 
-fn assert_serialized_minimal_single_shell_tool(body: &Value, label: &str) {
+fn assert_serialized_minimal_tools(body: &Value, label: &str) {
     let tools = body["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("{label}: serialized request missing tools array: {body}"));
     assert_eq!(
         tools.len(),
-        1,
-        "{label}: minimal profile MUST serialize exactly 1 tool, got {}: {tools:?}",
+        2,
+        "{label}: minimal profile MUST serialize exactly 2 tools (shell + repl), got {}: {tools:?}",
         tools.len()
     );
-    let name = tools[0]
-        .pointer("/function/name")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t.pointer("/function/name").and_then(Value::as_str).unwrap_or(""))
+        .collect();
     assert_eq!(
-        name, PLATFORM_SHELL_TOOL_NAME,
-        "{label}: sole tool must be platform shell, got '{name}'"
+        names,
+        vec![PLATFORM_SHELL_TOOL_NAME, PLATFORM_REPL_TOOL_NAME],
+        "{label}: minimal tools must be [shell, repl], got {names:?}"
     );
-    // Ensure zero forbidden non-shell tool schemas leaked into the wire payload.
+    // Ensure zero forbidden non-minimal tool schemas leaked into the wire payload.
     let tools_str = serde_json::to_string(tools).unwrap();
     for forbidden in [
         "file_edit",
@@ -287,8 +288,8 @@ async fn minimal_serialized_json_exposes_only_shell_across_initial_resume_and_co
     assert_eq!(st1.verification_status, HarnessVerificationStatus::VerifiedMinimal);
     assert_eq!(st1.requested_profile, HarnessProfile::Minimal);
     assert_eq!(st1.effective_profile, HarnessProfile::Minimal);
-    assert_eq!(st1.model_facing_tool_count, 1);
-    assert_eq!(st1.tool_names, vec!["shell"]);
+    assert_eq!(st1.model_facing_tool_count, 2);
+    assert_eq!(st1.tool_names, vec!["shell", "repl"]);
     assert!(st1.validate().passed);
     assert!(res1
         .profile_events
@@ -339,7 +340,7 @@ async fn minimal_serialized_json_exposes_only_shell_across_initial_resume_and_co
         "turn3-post-compaction",
     ];
     for (body, label) in captured.iter().zip(labels.iter()) {
-        assert_serialized_minimal_single_shell_tool(body, label);
+        assert_serialized_minimal_tools(body, label);
         // Stable system prompt prefix preserved across every single request (prefix-cache efficiency).
         assert_eq!(
             body["messages"][0]["role"], "system",
@@ -373,8 +374,8 @@ fn minimal_tool_schema_bytes_is_strictly_smaller_than_structured() {
     let min_bytes = serialized_tool_schema_bytes(&min_tools);
     let structured_bytes = serialized_tool_schema_bytes(&structured_tools);
 
-    assert_eq!(min_tools.as_array().unwrap().len(), 1);
-    assert!(structured_tools.as_array().unwrap().len() > 1);
+    assert_eq!(min_tools.as_array().unwrap().len(), 2);
+    assert!(structured_tools.as_array().unwrap().len() > 2);
     assert!(min_bytes > 0);
     assert!(
         min_bytes < structured_bytes,
@@ -761,15 +762,15 @@ async fn adaptive_native_selects_verified_minimal_and_strips_routing_secrets_fro
         status.verification_status,
         HarnessVerificationStatus::VerifiedMinimal
     );
-    assert_eq!(status.model_facing_tool_count, 1);
-    assert_eq!(status.tool_names, vec!["shell"]);
+    assert_eq!(status.model_facing_tool_count, 2);
+    assert_eq!(status.tool_names, vec!["shell", "repl"]);
     assert!(status.fallback_reason.is_none());
     assert!(status.validate().passed);
 
     let captured = server.captured_json();
     assert_eq!(captured.len(), 2);
-    assert_serialized_minimal_single_shell_tool(&captured[0], "adaptive-turn1");
-    assert_serialized_minimal_single_shell_tool(&captured[1], "adaptive-turn1-post-tool");
+    assert_serialized_minimal_tools(&captured[0], "adaptive-turn1");
+    assert_serialized_minimal_tools(&captured[1], "adaptive-turn1-post-tool");
 
     let env_tool_msg: Value = serde_json::from_str(
         captured[1]["messages"]
@@ -965,4 +966,132 @@ fn agency_first_defaults_uncap_timeouts_disable_auto_compact_and_revert_bad_hist
     let err = store.sync_model_history_edit(&mut ctx, &snap).unwrap_err();
     assert!(err.contains("reverted"), "{err}");
     assert_eq!(std::fs::read(&store.working_context_path).unwrap(), snap);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn minimal_native_repl_persists_state_across_steps_resets_and_rejects_lang_p() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let root = Root::at(root_dir.path());
+
+    let server = MockModelServer::start(vec![
+        // Step 1: set x = 21 in default py repl
+        (
+            200,
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_r1",
+                            "type": "function",
+                            "function": {
+                                "name": "repl",
+                                "arguments": r#"{"code":"x = 21\nimport math"}"#
+                            }
+                        }]
+                    }
+                }]
+            }),
+        ),
+        // Step 2: evaluate x * 2 on the warm kernel + reject invalid lang "p"
+        (
+            200,
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            {
+                                "id": "call_r2",
+                                "type": "function",
+                                "function": {
+                                    "name": "repl",
+                                    "arguments": r#"{"code":"x * 2"}"#
+                                }
+                            },
+                            {
+                                "id": "call_bad_lang",
+                                "type": "function",
+                                "function": {
+                                    "name": "repl",
+                                    "arguments": r#"{"code":"1+1","lang":"p"}"#
+                                }
+                            }
+                        ]
+                    }
+                }]
+            }),
+        ),
+        // Step 3: reset kernel and confirm x is gone
+        (
+            200,
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_r3",
+                            "type": "function",
+                            "function": {
+                                "name": "repl",
+                                "arguments": r#"{"code":"x","reset":true}"#
+                            }
+                        }]
+                    }
+                }]
+            }),
+        ),
+        (
+            200,
+            json!({
+                "choices": [{ "message": { "role": "assistant", "content": "repl-verified" } }]
+            }),
+        ),
+    ])
+    .await;
+
+    let host = Arc::new(StaticHost::local(server.base_url()));
+    let mut req = EmbeddedTurnRequest::new(root.clone(), ws_dir.path(), "Run stateful python");
+    req.profile = HarnessProfile::Minimal;
+    let res = run_embedded_turn(host, req).await.unwrap();
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.text.as_deref(), Some("repl-verified"));
+    assert_eq!(res.tool_calls, 4);
+
+    let captured = server.captured_json();
+    assert_eq!(captured.len(), 4);
+    let final_msgs = captured[3]["messages"].as_array().unwrap();
+    let msg_for = |id: &str| -> Value {
+        let content = final_msgs
+            .iter()
+            .find(|m| m["tool_call_id"] == id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        serde_json::from_str(content).unwrap()
+    };
+    let r1 = msg_for("call_r1");
+    let r2 = msg_for("call_r2");
+    let r3 = msg_for("call_r3");
+    assert_eq!(r1["exit_code"], 0);
+    assert_eq!(r2["exit_code"], 0);
+    assert_eq!(r2["output"].as_str().unwrap().trim(), "42");
+    assert_eq!(r1["pid"], r2["pid"], "step 2 must reuse warm py kernel PID");
+    assert_eq!(r3["exit_code"], 1);
+    assert_eq!(r3["reset"], true);
+    assert!(r3["output"].as_str().unwrap().contains("NameError"));
+    assert_ne!(r3["pid"], r1["pid"], "reset must spawn fresh py kernel PID");
+
+    let bad_lang_content = final_msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_bad_lang")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(bad_lang_content.contains("invalid repl lang 'p'"), "{bad_lang_content}");
 }

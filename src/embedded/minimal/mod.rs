@@ -22,7 +22,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::backend::{Approval, Route, Routing};
-use crate::contract::{HarnessProfile, HarnessProfileStatus, PLATFORM_SHELL_TOOL_NAME};
+use crate::contract::{
+    HarnessProfile, HarnessProfileStatus, PLATFORM_REPL_TOOL_NAME, PLATFORM_SHELL_TOOL_NAME,
+};
 use crate::event::{Kind, ProfilePhase, Usage};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
@@ -40,15 +42,28 @@ pub(crate) mod confined;
 pub(crate) mod reap;
 pub mod eval;
 pub mod protocol;
+pub mod repl;
+pub mod rsi;
 pub(crate) mod shell;
 pub(crate) mod store;
+pub mod toolkit;
 mod request;
 pub(crate) mod transport;
 
 pub use protocol::{
-    build_native_request, build_native_request_with_policy, build_native_system_prompt,
-    extract_served_model, load_output_schema, validate_output_against_schema, EventSink,
-    NativeTurnEvent, MAX_SCHEMA_RETRIES, NO_TOOLS_SYSTEM_PROMPT,
+    build_native_request, build_native_request_with_policy, build_native_request_with_toolkit,
+    build_native_system_prompt, build_native_system_prompt_with_toolkit, extract_served_model,
+    load_output_schema, validate_output_against_schema, EventSink, NativeTurnEvent,
+    MAX_SCHEMA_RETRIES, NO_TOOLS_SYSTEM_PROMPT,
+};
+pub use repl::{
+    platform_repl_tool_schema, ReplExecOutcome, ReplExecRequest, ReplLang, ReplPool,
+};
+pub use rsi::{execute_rsi_tool, is_rsi_tool, rsi_tool_schema, RsiExecCtx, RSI_PRIMITIVE_TOOLS};
+pub use toolkit::{
+    canonical_tool_name, execute_domain_tool, is_domain_tool, parse_cli_toolkit, schema_for_tool,
+    toolkit_system_prompt_section, toolkit_tools_json, ToolkitAccounting, ToolkitName, ToolkitSpec,
+    MOUNT_TOOL_NAME,
 };
 pub use shell::{
     bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
@@ -58,7 +73,10 @@ pub use shell::{
 };
 pub use budget::Limits;
 pub use store::{format_live_meter, SessionStore, WorkingContext};
-pub use request::{build_verified_minimal_request, build_verified_minimal_request_with_policy};
+pub use request::{
+    build_verified_minimal_request, build_verified_minimal_request_with_policy,
+    build_verified_toolkit_request_with_policy,
+};
 pub(crate) use request::accumulate_usage;
 use request::inject_http_stream_fields;
 pub(crate) use transport::build_http_client;
@@ -76,13 +94,12 @@ const MAX_OVERFLOW_COMPACTIONS: u32 = 3;
 pub const MINIMAL_SYSTEM_PROMPT: &str = "\
 You run inside a minimal loop: each turn sends this conversation to you, executes the tool call you make, and returns the result. Nothing else is decided for you. How you approach the task, how you structure your work, and how you manage your context are yours to decide.
 
-Tool: `shell` — the sole execution primitive (bash/sh on Unix, powershell on Windows). Parameters:
-- `command` (string, required): shell command to execute.
-- `timeout_secs` (integer, optional): command timeout in seconds (default 120s, up to 86400s for long jobs).
-- `workdir` (string, optional): subdirectory to run in.
+Tools:
+- `shell`: run workspace commands (bash/sh on Unix, powershell on Windows). Parameters: `command` (required), `timeout_secs` (optional, default 120s, up to 86400s), `workdir` (optional subdirectory).
+- `repl`: run stateful code in a persistent confined workspace REPL keeping variables and imports warm across calls. Parameters: `code` (required), `lang` (optional: `py` default, `ts`, `js`, `rs`, `go`, `cpp`, `sh`), `reset` (optional bool), `timeout_secs` (optional).
 Combined stdout/stderr returns inline up to the output cap; larger output spills to a scratch file.
 
-Context: your editable conversation history is stored in native message JSON at `$GEN_HISTORY_FILE`, written before each command. Edit it directly to prune, condense, or reorganize earlier turns; if modified, your version is sent on the next turn (and reverted with an error if malformed). To inspect an image, insert a native `image_url` part into `$GEN_HISTORY_FILE`.
+Context: your editable conversation history is stored in native message JSON at `$GEN_HISTORY_FILE`, written before each call. Edit it directly to prune, condense, or reorganize earlier turns; if modified, your version is sent on the next turn (and reverted with an error if malformed). To inspect an image, insert a native `image_url` part into `$GEN_HISTORY_FILE`.
 
 Meter: each tool result appends a `[meter]` line reporting turn, tokens, context size, cost, and elapsed time. Reply without calling a tool when the task is complete.";
 
@@ -162,8 +179,9 @@ pub(crate) async fn run_with_project_memory(
         .unwrap_or_else(new_session_id);
 
     let store = SessionStore::open(params.root, &session_id)?;
-    let system_prompt = build_native_system_prompt(
+    let system_prompt = build_native_system_prompt_with_toolkit(
         params.policy.no_tools,
+        &params.policy.toolkit,
         if params.learning.is_some() && !endpoint.is_loopback_http() {
             None
         } else {
@@ -208,14 +226,30 @@ pub(crate) async fn run_with_project_memory(
     let initial_tools = if params.policy.no_tools {
         Value::Array(Vec::new())
     } else {
-        minimal_tools_json()
+        toolkit_tools_json(&params.policy.toolkit)
+    };
+    let initial_fallback = if params.policy.no_tools {
+        Some("no-tools mode omits all model tools".to_string())
+    } else if !params.policy.toolkit.is_default_minimal()
+        && matches!(
+            params.requested_profile,
+            HarnessProfile::Minimal | HarnessProfile::Adaptive
+        )
+    {
+        Some(format!(
+            "composable toolkit '{}' enables {} tools",
+            params.policy.toolkit.canonical_expr(),
+            params.policy.toolkit.tool_names().len()
+        ))
+    } else {
+        None
     };
     let mut latest_status = HarnessProfileStatus::from_serialized_native_tools(
         params.requested_profile,
         &initial_tools,
         &endpoint.provider,
         &params.policy.sandbox_mode,
-        params.policy.no_tools.then(|| "no-tools mode omits all model tools".to_string()),
+        initial_fallback,
     );
     emit_profile_event(
         if is_resume { ProfilePhase::Resume } else { ProfilePhase::Start },
@@ -266,6 +300,8 @@ pub(crate) async fn run_with_project_memory(
     let mut attach_stream_options = true;
     let mut step: u32 = 0;
     let mut repeat_guard = budget::RepeatGuard::default();
+    let mut repl_pool = repl::ReplPool::new();
+    let mut active_toolkit = params.policy.toolkit.clone();
     let mut last_auth_refresh_step: Option<u32> = None;
     let mut msg_seq: u32 = 0;
     let run_started = std::time::Instant::now();
@@ -372,12 +408,13 @@ pub(crate) async fn run_with_project_memory(
         } else {
             None
         };
-        let request = build_native_request_with_policy(
+        let request = build_native_request_with_toolkit(
             params.requested_profile,
             params.model,
             &ctx.messages,
             params.effort,
             inference_policy.as_ref(),
+            &active_toolkit,
             &endpoint.provider,
             &params.policy.sandbox_mode,
             params.policy.no_tools,
@@ -740,7 +777,22 @@ pub(crate) async fn run_with_project_memory(
         for (call_idx, tc) in tool_calls.iter().enumerate() {
             let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
             let tool_name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-            if tool_name != PLATFORM_SHELL_TOOL_NAME {
+            if !active_toolkit.allows_tool(tool_name) {
+                let denial = if active_toolkit.is_default_minimal() {
+                    format!("policy_violation: tool '{tool_name}' is not permitted in minimal profile; only 'shell' and 'repl' are allowed")
+                } else if active_toolkit.is_lazy()
+                    && active_toolkit.mountable_tools().contains(&tool_name)
+                {
+                    format!(
+                        "policy_violation: tool '{tool_name}' is lazy and not mounted yet; call mount_tool({{\"name\":\"{tool_name}\"}}) first"
+                    )
+                } else {
+                    format!(
+                        "policy_violation: tool '{tool_name}' is not permitted in toolkit '{}'; allowed: {:?}",
+                        active_toolkit.canonical_expr(),
+                        active_toolkit.tool_names()
+                    )
+                };
                 record_policy_denial(
                     &store,
                     &mut ctx,
@@ -749,8 +801,8 @@ pub(crate) async fn run_with_project_memory(
                     step,
                     call_id,
                     tool_name,
-                    "denied: non-shell tool",
-                    format!("policy_violation: tool '{tool_name}' is not permitted in minimal profile; only 'shell' is allowed"),
+                    "denied: non-minimal tool",
+                    denial,
                 )?;
                 continue;
             }
@@ -764,13 +816,334 @@ pub(crate) async fn run_with_project_memory(
                     }));
                     actions.push(EmbeddedAction {
                         kind: "tool_call".to_string(),
-                        name: PLATFORM_SHELL_TOOL_NAME.to_string(),
+                        name: tool_name.to_string(),
                         summary: error,
                         failed: true,
                     });
                     continue;
                 }
             };
+
+            if tool_name == toolkit::MOUNT_TOOL_NAME {
+                let target = parsed_args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let label = format!("mount_tool({target})");
+                let (failed, payload_val) = match active_toolkit.mount(target) {
+                    Ok(v) => (false, json!({ "ok": true, "tool": tool_name, "result": v })),
+                    Err(e) => (true, json!({ "ok": false, "tool": tool_name, "error": e.to_string() })),
+                };
+                let meter_line = protocol::format_live_meter_with_cost(
+                    ctx.turn,
+                    acc_usage.input_tokens.unwrap_or(0),
+                    acc_usage.output_tokens.unwrap_or(0),
+                    acc_usage.cache_read_tokens.unwrap_or(0),
+                    ctx.estimated_bytes(),
+                    params.policy.compaction_trigger_bytes,
+                    run_started.elapsed().as_secs(),
+                    acc_usage.total_cost_usd,
+                );
+                let mut tool_payload = payload_val;
+                tool_payload["meter"] = json!(meter_line);
+                store.append_audit(&json!({
+                    "kind": "mount-tool",
+                    "turn": ctx.turn,
+                    "step": step,
+                    "call_id": call_id,
+                    "target": target,
+                    "ok": !failed,
+                    "active_tools": active_toolkit.tool_names(),
+                }))?;
+                actions.push(EmbeddedAction {
+                    kind: "tool_call".to_string(),
+                    name: tool_name.to_string(),
+                    summary: label,
+                    failed,
+                });
+                ctx.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": serde_json::to_string(&tool_payload).unwrap_or_default(),
+                }));
+                continue;
+            }
+
+            if rsi::is_rsi_tool(tool_name) || toolkit::is_domain_tool(tool_name) {
+                let op_name = parsed_args.get("op").and_then(Value::as_str).unwrap_or("op");
+                let label = format!("{tool_name}.{op_name}");
+                protocol::emit(
+                    sink,
+                    NativeTurnEvent::ToolStarted {
+                        id: call_id.to_string(),
+                        command: label.clone(),
+                        workdir: params.cwd.display().to_string(),
+                    },
+                );
+                let tool_started = std::time::Instant::now();
+                let rsi_ctx = rsi::RsiExecCtx {
+                    workspace: params.cwd,
+                    sandbox_mode: &params.policy.sandbox_mode,
+                    toolkit: &active_toolkit,
+                    checkpoint_sha256: params.policy.pinned_model.as_deref(),
+                };
+                let outcome = if rsi::is_rsi_tool(tool_name) {
+                    rsi::execute_rsi_tool(&rsi_ctx, tool_name, &parsed_args).await
+                } else {
+                    toolkit::execute_domain_tool(&rsi_ctx, tool_name, &parsed_args)
+                };
+                let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
+                let (failed, exit_code, payload_val) = match outcome {
+                    Ok(v) => (false, 0, json!({ "ok": true, "tool": tool_name, "result": v })),
+                    Err(e) => (true, 1, json!({ "ok": false, "tool": tool_name, "error": e.to_string() })),
+                };
+                let out_str = serde_json::to_string(&payload_val).unwrap_or_default();
+                protocol::emit(
+                    sink,
+                    NativeTurnEvent::ToolCompleted {
+                        id: call_id.to_string(),
+                        command: label.clone(),
+                        workdir: params.cwd.display().to_string(),
+                        output: out_str.clone(),
+                        exit_code,
+                        timed_out: false,
+                        duration_ms: tool_duration_ms,
+                    },
+                );
+                repeat_guard.observe(&label, failed);
+                let meter_line = protocol::format_live_meter_with_cost(
+                    ctx.turn,
+                    acc_usage.input_tokens.unwrap_or(0),
+                    acc_usage.output_tokens.unwrap_or(0),
+                    acc_usage.cache_read_tokens.unwrap_or(0),
+                    ctx.estimated_bytes(),
+                    params.policy.compaction_trigger_bytes,
+                    run_started.elapsed().as_secs(),
+                    acc_usage.total_cost_usd,
+                );
+                let mut tool_payload = payload_val;
+                tool_payload["meter"] = json!(meter_line);
+                if let Some(note) = repeat_guard.nudge() {
+                    tool_payload["note"] = json!(note);
+                }
+                store.append_audit(&json!({
+                    "kind": "toolkit-exec",
+                    "turn": ctx.turn,
+                    "step": step,
+                    "call_id": call_id,
+                    "tool": tool_name,
+                    "op": op_name,
+                    "ok": !failed,
+                    "duration_ms": tool_duration_ms,
+                }))?;
+                if let Some((client, sid)) = params.cloud {
+                    let _ = client
+                        .event(
+                            sid,
+                            Kind::ToolCall,
+                            json!({
+                                "name": tool_name,
+                                "id": call_id,
+                                "input": parsed_args,
+                                "exitCode": exit_code,
+                                "isError": failed,
+                            }),
+                        )
+                        .await;
+                }
+                actions.push(EmbeddedAction {
+                    kind: "tool_call".to_string(),
+                    name: tool_name.to_string(),
+                    summary: crate::stream::cut(&label, 240),
+                    failed,
+                });
+                ctx.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": serde_json::to_string(&tool_payload).unwrap_or_default(),
+                }));
+                continue;
+            }
+
+            if tool_name == PLATFORM_REPL_TOOL_NAME {
+                let code = parsed_args["code"].as_str().unwrap().trim();
+                let lang = repl::ReplLang::parse(parsed_args.get("lang").and_then(Value::as_str))?;
+                let reset = parsed_args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+                let req_timeout = parsed_args.get("timeout_secs").and_then(Value::as_u64);
+
+                if params.policy.approval == Approval::Ask {
+                    let approved = params
+                        .policy
+                        .approval_hook
+                        .as_ref()
+                        .is_some_and(|hook| hook(code));
+                    if !approved {
+                        record_policy_denial(
+                            &store,
+                            &mut ctx,
+                            &mut actions,
+                            &mut policy_violations,
+                            step,
+                            call_id,
+                            PLATFORM_REPL_TOOL_NAME,
+                            &crate::stream::cut(code, 160),
+                            "policy_violation: repl execution denied by external approval policy (--ask)".to_string(),
+                        )?;
+                        continue;
+                    }
+                }
+
+                if let Some(guard) = &params.policy.command_guard {
+                    if let Err(reason) = guard(code) {
+                        record_policy_denial(
+                            &store,
+                            &mut ctx,
+                            &mut actions,
+                            &mut policy_violations,
+                            step,
+                            call_id,
+                            PLATFORM_REPL_TOOL_NAME,
+                            &crate::stream::cut(code, 160),
+                            format!("policy_violation: repl code blocked by guard: {reason}"),
+                        )?;
+                        continue;
+                    }
+                }
+
+                let effective_timeout = clamp_timeout(req_timeout, &params.policy);
+                let spill_file = store.spill_path(ctx.turn, step, call_idx);
+                let hist_snapshot = store.snapshot_context(&ctx)?;
+                let label = format!("repl({}): {}", lang.as_str(), crate::stream::cut(code.lines().next().unwrap_or(""), 160));
+                protocol::emit(
+                    sink,
+                    NativeTurnEvent::ToolStarted {
+                        id: call_id.to_string(),
+                        command: label.clone(),
+                        workdir: params.cwd.display().to_string(),
+                    },
+                );
+                let tool_started = std::time::Instant::now();
+                let exec = repl_pool
+                    .execute(repl::ReplExecRequest {
+                        root: params.root,
+                        workspace: params.cwd,
+                        lang,
+                        code,
+                        reset,
+                        timeout: effective_timeout,
+                        policy: &params.policy,
+                        spill_path: &spill_file,
+                        history_file: Some(&store.working_context_path),
+                        session_tmp: Some(&store.tmp_dir),
+                    })
+                    .await?;
+                let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
+                protocol::emit(
+                    sink,
+                    NativeTurnEvent::ToolCompleted {
+                        id: call_id.to_string(),
+                        command: label.clone(),
+                        workdir: params.cwd.display().to_string(),
+                        output: exec.output.clone(),
+                        exit_code: exec.exit_code,
+                        timed_out: exec.timed_out,
+                        duration_ms: tool_duration_ms,
+                    },
+                );
+                let mut context_edit_error: Option<String> = None;
+                match store.sync_model_history_edit(&mut ctx, &hist_snapshot) {
+                    Ok(true) => {
+                        store.append_audit(&json!({
+                            "kind": "context-edited-by-model",
+                            "turn": ctx.turn,
+                            "step": step,
+                            "messages_after": ctx.messages.len(),
+                        }))?;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        context_edit_error = Some(err);
+                    }
+                }
+
+                let failed = exec.exit_code != 0 || exec.timed_out;
+                repeat_guard.observe(&label, failed);
+                let meter_line = protocol::format_live_meter_with_cost(
+                    ctx.turn,
+                    acc_usage.input_tokens.unwrap_or(0),
+                    acc_usage.output_tokens.unwrap_or(0),
+                    acc_usage.cache_read_tokens.unwrap_or(0),
+                    ctx.estimated_bytes(),
+                    params.policy.compaction_trigger_bytes,
+                    run_started.elapsed().as_secs(),
+                    acc_usage.total_cost_usd,
+                );
+                let repeat_note = repeat_guard.nudge();
+                let mut tool_payload = json!({
+                    "lang": exec.lang.as_str(),
+                    "pid": exec.pid,
+                    "reset": exec.reset_applied,
+                    "exit_code": exec.exit_code,
+                    "timed_out": exec.timed_out,
+                    "timeout_secs": effective_timeout.as_secs(),
+                    "raw_bytes": exec.raw_bytes,
+                    "spill_path": exec.spill_path.as_ref().map(|p| p.display().to_string()),
+                    "output": exec.output,
+                    "meter": meter_line,
+                });
+                if let Some(note) = repeat_note {
+                    tool_payload["note"] = json!(note);
+                }
+                if let Some(err) = context_edit_error {
+                    tool_payload["context_edit_error"] = json!(err);
+                }
+                store.append_audit(&json!({
+                    "kind": "repl-exec",
+                    "turn": ctx.turn,
+                    "step": step,
+                    "call_id": call_id,
+                    "lang": exec.lang.as_str(),
+                    "reset": reset,
+                    "pid": exec.pid,
+                    "code": code,
+                    "requested_timeout_secs": req_timeout,
+                    "effective_timeout_secs": effective_timeout.as_secs(),
+                    "exit_code": exec.exit_code,
+                    "timed_out": exec.timed_out,
+                    "raw_bytes": exec.raw_bytes,
+                    "spill_path": exec.spill_path.as_ref().map(|p| p.display().to_string()),
+                }))?;
+
+                if let Some((client, sid)) = params.cloud {
+                    let _ = client
+                        .event(
+                            sid,
+                            Kind::ToolCall,
+                            json!({
+                                "name": PLATFORM_REPL_TOOL_NAME,
+                                "id": call_id,
+                                "input": { "lang": exec.lang.as_str(), "code": code, "reset": reset, "timeout_secs": effective_timeout.as_secs() },
+                                "exitCode": exec.exit_code,
+                                "isError": failed,
+                            }),
+                        )
+                        .await;
+                }
+
+                actions.push(EmbeddedAction {
+                    kind: "tool_call".to_string(),
+                    name: PLATFORM_REPL_TOOL_NAME.to_string(),
+                    summary: crate::stream::cut(&label, 240),
+                    failed,
+                });
+                ctx.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": serde_json::to_string(&tool_payload).unwrap_or_default(),
+                }));
+                continue;
+            }
+
             let command = parsed_args["command"].as_str().unwrap().trim();
             let req_timeout = parsed_args.get("timeout_secs").and_then(Value::as_u64);
             let req_workdir = parsed_args.get("workdir").and_then(Value::as_str);

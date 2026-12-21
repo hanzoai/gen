@@ -40,7 +40,11 @@ pub(super) fn arguments(call: &Value) -> Result<Value, String> {
         "file_read" => &["path"],
         "file_edit" => &["path", "old_text", "new_text"],
         "shell" => &["command"],
+        "repl" => &["code"],
         "grep_search" => &["pattern"],
+        "corpus" | "probe" | "edit" | "quant" | "memory" | "harness" | "eval" | "fs" | "code"
+        | "hanzo" | "browser" | "computer" => &["op"],
+        "mount_tool" => &["name"],
         _ => &[],
     };
     for key in required {
@@ -63,6 +67,28 @@ pub(super) fn arguments(call: &Value) -> Result<Value, String> {
             .is_some_and(|v| v.as_u64().unwrap_or(0) == 0)
         {
             return Err("Retry shell with a positive integer timeout_secs.".into());
+        }
+    }
+    if name == "repl" {
+        if let Some(v) = args.get("lang") {
+            let Some(s) = v.as_str() else {
+                return Err(
+                    "Retry repl with string lang in [py, ts, js, rs, go, cpp, sh] or omit lang."
+                        .into(),
+                );
+            };
+            if let Err(err) = super::repl::ReplLang::parse(Some(s)) {
+                return Err(format!("Retry repl: {err}"));
+            }
+        }
+        if args.get("reset").is_some_and(|v| !v.is_boolean()) {
+            return Err("Retry repl with a boolean reset flag or omit reset.".into());
+        }
+        if args
+            .get("timeout_secs")
+            .is_some_and(|v| v.as_u64().unwrap_or(0) == 0)
+        {
+            return Err("Retry repl with a positive integer timeout_secs.".into());
         }
     }
     Ok(args)
@@ -118,6 +144,35 @@ mod tests {
             assert!(
                 arguments(&json!({"function":{"name":"shell","arguments":args.to_string()}}))
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_repl_options_and_lang_p_are_rejected() {
+        for args in [
+            json!({"code":" "}),
+            json!({"code":"1+1","lang":"p"}),
+            json!({"code":"1+1","lang":"python"}),
+            json!({"code":"1+1","lang":123}),
+            json!({"code":"1+1","reset":"yes"}),
+            json!({"code":"1+1","timeout_secs":0}),
+        ] {
+            assert!(
+                arguments(&json!({"function":{"name":"repl","arguments":args.to_string()}}))
+                    .is_err(),
+                "expected error for {args}"
+            );
+        }
+        for valid in [
+            json!({"code":"1+1"}),
+            json!({"code":"1+1","lang":"py","reset":true,"timeout_secs":10}),
+            json!({"code":"console.log(1)","lang":"js"}),
+        ] {
+            assert!(
+                arguments(&json!({"function":{"name":"repl","arguments":valid.to_string()}}))
+                    .is_ok(),
+                "expected ok for {valid}"
             );
         }
     }

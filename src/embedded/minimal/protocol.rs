@@ -12,7 +12,8 @@ use crate::event::Usage;
 use crate::policy::InferencePolicy;
 use crate::reasoning::ReasoningEffort;
 
-use super::request::build_verified_minimal_request_with_policy;
+use super::request::build_verified_toolkit_request_with_policy;
+use super::toolkit::{toolkit_system_prompt_section, ToolkitSpec};
 
 /// Maximum corrective retries when the model returns output that does not
 /// conform to `--output-schema`. Bounded so schema enforcement can never hang.
@@ -223,6 +224,36 @@ pub fn build_native_request_with_policy(
     output_schema: Option<&Value>,
     attach_response_format: bool,
 ) -> Result<(String, HarnessProfileStatus)> {
+    build_native_request_with_toolkit(
+        requested_profile,
+        model,
+        messages,
+        effort,
+        inference_policy,
+        &ToolkitSpec::solve(),
+        provider,
+        sandbox_mode,
+        no_tools,
+        output_schema,
+        attach_response_format,
+    )
+}
+
+/// Variant of [`build_native_request_with_policy`] that honors a composable [`ToolkitSpec`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_native_request_with_toolkit(
+    requested_profile: HarnessProfile,
+    model: &str,
+    messages: &[Value],
+    effort: Option<ReasoningEffort>,
+    inference_policy: Option<&InferencePolicy>,
+    toolkit: &ToolkitSpec,
+    provider: &str,
+    sandbox_mode: &str,
+    no_tools: bool,
+    output_schema: Option<&Value>,
+    attach_response_format: bool,
+) -> Result<(String, HarnessProfileStatus)> {
     if no_tools {
         let mut body = json!({
             "model": model,
@@ -250,22 +281,23 @@ pub fn build_native_request_with_policy(
         return Ok((serialized, status));
     }
 
-    let (base_serialized, status) = build_verified_minimal_request_with_policy(
+    let (base_serialized, status) = build_verified_toolkit_request_with_policy(
         requested_profile,
         model,
         messages,
         effort,
         inference_policy,
+        toolkit,
         provider,
         sandbox_mode,
     )?;
     if attach_response_format {
         if let Some(schema) = output_schema {
             let mut body: Value = serde_json::from_str(&base_serialized)
-                .context("parsing verified minimal request")?;
+                .context("parsing verified toolkit request")?;
             body["response_format"] = response_format_for_schema(schema);
             let serialized = serde_json::to_string(&body)
-                .context("serializing minimal request with response_format")?;
+                .context("serializing toolkit request with response_format")?;
             return Ok((serialized, status));
         }
     }
@@ -369,12 +401,34 @@ pub fn build_native_system_prompt(
     extra_instructions: Option<&str>,
     output_schema: Option<&Value>,
 ) -> String {
+    build_native_system_prompt_with_toolkit(
+        no_tools,
+        &ToolkitSpec::solve(),
+        extra_instructions,
+        output_schema,
+    )
+}
+
+/// Build the system prompt for a native turn, honoring `--no-tools`, active [`ToolkitSpec`],
+/// extra instructions, and optional `--output-schema`. Byte-identical to
+/// [`build_native_system_prompt`] for default `solve`.
+pub fn build_native_system_prompt_with_toolkit(
+    no_tools: bool,
+    toolkit: &ToolkitSpec,
+    extra_instructions: Option<&str>,
+    output_schema: Option<&Value>,
+) -> String {
     let base = if no_tools {
         NO_TOOLS_SYSTEM_PROMPT
     } else {
         super::MINIMAL_SYSTEM_PROMPT
     };
     let mut parts = vec![base.to_string()];
+    if !no_tools {
+        if let Some(tk_section) = toolkit_system_prompt_section(toolkit) {
+            parts.push(tk_section);
+        }
+    }
     if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(extra.to_string());
     }

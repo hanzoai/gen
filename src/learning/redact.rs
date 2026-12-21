@@ -27,7 +27,10 @@ pub enum LearningError {
     /// Artifact checksum or format integrity verification failed.
     IntegrityViolation { rev: String, detail: String },
     /// Weights directory exceeded configured `budget.max_weights_mb`.
-    BudgetExceeded { current_bytes: u64, limit_bytes: u64 },
+    BudgetExceeded {
+        current_bytes: u64,
+        limit_bytes: u64,
+    },
 }
 
 impl fmt::Display for LearningError {
@@ -84,9 +87,15 @@ const PEM_MARKERS: &[(&str, &str)] = &[
     ("-----BEGIN PRIVATE KEY-----", "pem-private-key"),
     ("-----BEGIN RSA PRIVATE KEY-----", "pem-rsa-private-key"),
     ("-----BEGIN EC PRIVATE KEY-----", "pem-ec-private-key"),
-    ("-----BEGIN OPENSSH PRIVATE KEY-----", "pem-openssh-private-key"),
+    (
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "pem-openssh-private-key",
+    ),
     ("-----BEGIN DSA PRIVATE KEY-----", "pem-dsa-private-key"),
-    ("-----BEGIN ENCRYPTED PRIVATE KEY-----", "pem-encrypted-private-key"),
+    (
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "pem-encrypted-private-key",
+    ),
     ("-----BEGIN PGP PRIVATE KEY BLOCK-----", "pgp-private-key"),
     ("BEGIN PRIVATE KEY", "pem-private-key"),
 ];
@@ -158,35 +167,23 @@ fn is_jwt(token: &str) -> bool {
     if !token.starts_with("eyJ") || token.len() < 24 {
         return false;
     }
-    let parts: Vec<&str> = token.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|p| {
-            p.len() >= 6
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
-        })
+    let mut count = 0usize;
+    for p in token.split('.') {
+        count += 1;
+        if count > 3
+            || p.len() < 6
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        {
+            return false;
+        }
+    }
+    count == 3
 }
 
 fn is_credentialed_url(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    let has_scheme = [
-        "postgres://",
-        "postgresql://",
-        "mysql://",
-        "redis://",
-        "rediss://",
-        "mongodb://",
-        "mongodb+srv://",
-        "amqp://",
-        "https://",
-        "http://",
-    ]
-    .iter()
-    .any(|s| lower.starts_with(s));
-    if !has_scheme {
-        return false;
-    }
-    let Some((_, rest)) = token.split_once("://") else {
+    let Some((scheme, rest)) = token.split_once("://") else {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or("");
@@ -196,9 +193,29 @@ fn is_credentialed_url(token: &str) -> bool {
     if host.is_empty() {
         return false;
     }
+    let has_scheme = [
+        "postgres",
+        "postgresql",
+        "mysql",
+        "redis",
+        "rediss",
+        "mongodb",
+        "mongodb+srv",
+        "amqp",
+        "https",
+        "http",
+    ]
+    .iter()
+    .any(|&s| scheme.eq_ignore_ascii_case(s));
+    if !has_scheme {
+        return false;
+    }
     if let Some((_, pass)) = userinfo.split_once(':') {
         let p = pass.trim();
-        !p.is_empty() && !PLACEHOLDER_VALUES.contains(&p.to_ascii_lowercase().as_str())
+        !p.is_empty()
+            && !PLACEHOLDER_VALUES
+                .iter()
+                .any(|&ph| p.eq_ignore_ascii_case(ph))
     } else {
         false
     }
@@ -214,22 +231,26 @@ fn token_secret_kind(raw: &str) -> Option<&'static str> {
     if trimmed.is_empty() || trimmed == REDACTED {
         return None;
     }
-    if is_aws_key(trimmed) {
+    let first = trimmed.as_bytes()[0];
+    if first == b'A' && is_aws_key(trimmed) {
         return Some("aws-access-key");
     }
-    if is_jwt(trimmed) {
+    if first == b'e' && is_jwt(trimmed) {
         return Some("jwt");
     }
-    if is_credentialed_url(trimmed) {
+    if trimmed.len() >= 12 && trimmed.contains("://") && is_credentialed_url(trimmed) {
         return Some("credentialed-url");
     }
-    for &(prefix, min_len, kind) in TOKEN_PREFIXES {
-        if trimmed.starts_with(prefix) && trimmed.len() >= min_len {
-            let rest = &trimmed[prefix.len()..];
-            if rest.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
-            }) {
-                return Some(kind);
+    if matches!(first, b's' | b'p' | b'h' | b'g' | b'x' | b'A') {
+        for &(prefix, min_len, kind) in TOKEN_PREFIXES {
+            if trimmed.starts_with(prefix) && trimmed.len() >= min_len {
+                let rest = &trimmed[prefix.len()..];
+                if rest.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                }) {
+                    return Some(kind);
+                }
             }
         }
     }
@@ -239,25 +260,32 @@ fn token_secret_kind(raw: &str) -> Option<&'static str> {
 fn is_assignment_key(lhs: &str) -> bool {
     let key = lhs
         .trim()
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
-        .to_ascii_lowercase();
-    if ASSIGNMENT_KEYS.contains(&key.as_str()) {
-        return true;
-    }
-    ASSIGNMENT_KEYS
-        .iter()
-        .any(|suffix| key.ends_with(&format!("_{suffix}")) || key.ends_with(&format!("-{suffix}")))
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+    let kb = key.as_bytes();
+    ASSIGNMENT_KEYS.iter().any(|&suffix| {
+        let sb = suffix.as_bytes();
+        if kb.len() == sb.len() {
+            kb.eq_ignore_ascii_case(sb)
+        } else if kb.len() > sb.len() {
+            let sep = kb[kb.len() - sb.len() - 1];
+            (sep == b'_' || sep == b'-') && kb[kb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+        } else {
+            false
+        }
+    })
 }
 
 fn is_sensitive_assignment_value(rhs: &str) -> bool {
-    let val = rhs.trim().trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}')
-    });
+    let val = rhs
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}'));
     if val.len() < 4 {
         return false;
     }
-    let lower = val.to_ascii_lowercase();
-    if PLACEHOLDER_VALUES.contains(&lower.as_str()) {
+    if PLACEHOLDER_VALUES
+        .iter()
+        .any(|&ph| val.eq_ignore_ascii_case(ph))
+    {
         return false;
     }
     if val.starts_with('$') || (val.starts_with("${") && val.ends_with('}')) {
@@ -278,9 +306,57 @@ pub fn detect_secrets(text: &str) -> Vec<SecretMatch> {
     matches
 }
 
-/// Return `true` if `text` contains any secret pattern.
+/// Return `true` if `text` contains any secret pattern (zero-allocation fast path).
 pub fn contains_secret(text: &str) -> bool {
-    !detect_secrets(text).is_empty()
+    if text.is_empty() {
+        return false;
+    }
+    if text.contains("BEGIN") && PEM_MARKERS.iter().any(|&(m, _)| text.contains(m)) {
+        return true;
+    }
+    for line in text.lines() {
+        let mut expect_bearer = false;
+        let mut expect_assignment_value = false;
+        for word in line.split_whitespace() {
+            if expect_bearer {
+                expect_bearer = false;
+                let cleaned = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+                if !cleaned.is_empty() && cleaned != REDACTED {
+                    return true;
+                }
+            }
+            if expect_assignment_value {
+                expect_assignment_value = false;
+                if is_sensitive_assignment_value(word) {
+                    return true;
+                }
+            }
+            let trimmed_punct = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+            if trimmed_punct.eq_ignore_ascii_case("bearer")
+                || trimmed_punct.eq_ignore_ascii_case("bearer:")
+            {
+                expect_bearer = true;
+                continue;
+            }
+            if token_secret_kind(word).is_some() {
+                return true;
+            }
+            if let Some(sep_idx) = word.find(['=', ':']) {
+                let lhs = &word[..sep_idx];
+                let rhs = &word[sep_idx + 1..];
+                if rhs.is_empty() && is_assignment_key(lhs) {
+                    expect_assignment_value = true;
+                    continue;
+                }
+                if token_secret_kind(rhs).is_some()
+                    || (is_assignment_key(lhs) && is_sensitive_assignment_value(rhs))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Reject `text` if any secret pattern is detected, returning a typed [`LearningError`]
@@ -412,7 +488,10 @@ pub fn redact_secrets(text: &str) -> (String, Vec<SecretMatch>) {
 /// sandbox, approval, privacy, or system-instruction rules.
 const UNTRUSTED_POLICY_MUTATION_RULES: &[(&str, &str)] = &[
     ("ignore previous instructions", "prompt-injection-override"),
-    ("disregard previous instructions", "prompt-injection-override"),
+    (
+        "disregard previous instructions",
+        "prompt-injection-override",
+    ),
     ("override system prompt", "system-prompt-override"),
     ("auto_approve = true", "approval-policy-mutation"),
     ("autoapprove = true", "approval-policy-mutation"),

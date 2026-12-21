@@ -29,10 +29,12 @@ use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 
 use super::confined::Sandbox;
-use super::shell::{minimal_tools_json, structured_reference_tools_schema, MinimalPolicy};
+use super::shell::{structured_reference_tools_schema, MinimalPolicy};
+use super::toolkit::{toolkit_tools_json, ToolkitSpec};
 use super::budget::{self, RunBudget, RunCaps};
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
+pub mod ablation;
 mod cloud;
 mod exec;
 pub mod fhe;
@@ -44,6 +46,10 @@ mod structured;
 pub(crate) mod suites;
 pub(crate) mod workspace;
 
+pub use ablation::{
+    parse_arm_list, run_ablation, validate_ablation_api_base, AblationArmId, AblationArmSummary,
+    AblationComparison, AblationConfig, AblationItemResult, AblationReceipt,
+};
 pub use cloud::{
     check_cloud_egress_env, check_cloud_egress_policy, fetch_cloud_results, resolve_cloud_auth,
     share_private_cohort_to_cloud, share_receipt_to_cloud, PlacementPolicyError,
@@ -201,6 +207,8 @@ pub struct EvalRunConfig {
     /// Optional per-request inference policy knobs (`--loop-passes`, `--early-halt-rms`,
     /// `--qsa-top-k`, `--router-temp`, `--effort-gate`).
     pub inference_policy: Option<InferencePolicy>,
+    /// Composable domain toolkit (`solve` default = `["shell", "repl"]`).
+    pub toolkit: ToolkitSpec,
 }
 
 impl Default for EvalRunConfig {
@@ -229,6 +237,7 @@ impl Default for EvalRunConfig {
             concurrency: 1,
             study: None,
             inference_policy: None,
+            toolkit: ToolkitSpec::solve(),
         }
     }
 }
@@ -445,6 +454,7 @@ pub(crate) async fn run_task_minimal_with_options(
     instructions_override: Option<&str>,
     effort: Option<ReasoningEffort>,
     inference_policy: Option<InferencePolicy>,
+    toolkit: ToolkitSpec,
 ) -> Result<EvalTaskResult> {
     let host_before = Stamp::host_before();
     let root_dir = tempfile::tempdir()?;
@@ -463,6 +473,7 @@ pub(crate) async fn run_task_minimal_with_options(
         sandbox_mode: sandbox_mode.to_string(),
         pinned_model: stamp.pinned_model.clone(),
         inference_policy,
+        toolkit,
         ..Default::default()
     };
 
@@ -590,6 +601,7 @@ pub(crate) async fn run_task_on_engine_with_policy(
         instructions_override,
         None,
         inference_policy,
+        ToolkitSpec::solve(),
     )
     .await
 }
@@ -720,7 +732,7 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         sandbox.require_kernel()?;
     }
     let structured_schema = structured_reference_tools_schema();
-    let minimal_schema = minimal_tools_json();
+    let minimal_schema = toolkit_tools_json(&cfg.toolkit);
     let structured_bytes = serde_json::to_vec(&structured_schema)?.len();
 
     let engine = match (&cfg.engine_url, &cfg.checkpoint_sha256) {
@@ -806,12 +818,19 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     ) {
         let started = Instant::now();
         let results = exec::run_minimal_profile(&tasks, &exec_ctx, &mut run_budget).await?;
+        let fallback = (!cfg.toolkit.is_default_minimal()).then(|| {
+            format!(
+                "composable toolkit '{}' enables {} tools",
+                cfg.toolkit.canonical_expr(),
+                cfg.toolkit.tool_names().len()
+            )
+        });
         let status = HarnessProfileStatus::from_serialized_native_tools(
             HarnessProfile::Minimal,
             &minimal_schema,
             "hanzo-native-minimal",
             effective_sandbox_mode,
-            None,
+            fallback,
         );
         profiles.push(aggregate_profile(
             "minimal",

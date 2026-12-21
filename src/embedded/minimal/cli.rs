@@ -26,6 +26,7 @@ use super::shell::{
     minimal_tools_json, structured_reference_tools_schema, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
 };
+use super::toolkit::{toolkit_tools_json, ToolkitSpec};
 use super::{budget, run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
 /// Dispatch `hanzo eval <run|suites|results|inspect|bench|fhe-keygen> [flags]`.
@@ -36,28 +37,30 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
     };
     match sub {
         "run" => run_eval_subcmd(&args[1..]).await,
+        "ablation" => super::eval::ablation::run_cli(&args[1..]).await,
         "suites" => run_eval_suites(&args[1..]),
         "results" | "fleet" | "leaderboard" => run_eval_results(&args[1..]).await,
         "inspect" => run_inspect(&args[1..], root),
         "bench" => run_bench(&args[1..]).await,
         "fhe-keygen" | "keygen" => run_eval_fhe_keygen(&args[1..]),
+        "wedge" | "wedges" => crate::wedges::cli::run_argv(&args[1..]).await,
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
         }
         flag if flag.starts_with('-') => run_eval_subcmd(args).await,
         other => bail!(
-            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `suites`, `results`, `inspect`, `bench`, or `fhe-keygen`"
+            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `ablation`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`, or `wedge`"
         ),
     }
 }
 
 /// Returns true if the first token after `hanzo eval` belongs to the built-in
-/// Hanzo Gen eval runner (`run`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`).
+/// Hanzo Gen eval runner (`run`, `ablation`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`).
 pub fn is_eval_subcommand(arg: &str) -> bool {
     matches!(
         arg,
-        "run" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
+        "run" | "ablation" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen" | "wedge" | "wedges"
     )
 }
 
@@ -65,12 +68,14 @@ const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--toolkit <solve|rsi|factory|ops|a+b>] [--lazy] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval ablation [--arms <v0,v1,v2,v3,v4,v5,v6,v7,rsi>] [--baseline <arm>] [--suite <core|quick|path.json>] [--max-items <n>] (--mock | --api-base <url> [--checkpoint-sha256 <hex>]) [--model <id>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
-  hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
+  hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--toolkit <solve|rsi|factory|ops|a+b>] [--lazy] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
   hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
+  hanzo eval wedge <omniscience|gdp-pdf-mirror|terminal-bench> --suite <path.jsonl> --engine-url <url> --checkpoint-sha256 <64-hex> [--hmem-mode off|gate|combined] [--study <id>] [--baseline-receipt <path>] [--out <receipt.json>] [--json]
 
 A measured run names the engine and its checkpoint: --engine-url is the engine's own URL, never a
 gateway alias, and --checkpoint-sha256 is the SHA-256 of the base model it must serve. The two go
@@ -167,6 +172,7 @@ fn run_eval_suites(args: &[String]) -> Result<()> {
 async fn run_eval_subcmd(args: &[String]) -> Result<()> {
     let mut cfg = EvalRunConfig::default();
     let mut as_json = false;
+    let mut lazy_flag = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -202,6 +208,8 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
             "--cohort-pubkey" => cfg.cohort_pubkey = Some(next(&mut i, "--cohort-pubkey")?),
             "--suite" => cfg.suite = next(&mut i, "--suite")?,
             "--profile" => cfg.profile = EvalProfileMode::parse(&next(&mut i, "--profile")?)?,
+            "--toolkit" => cfg.toolkit = ToolkitSpec::parse(&next(&mut i, "--toolkit")?)?,
+            "--lazy" => lazy_flag = true,
             "--model" => cfg.model = Some(next(&mut i, "--model")?),
             "--api" => cfg.api = Some(next(&mut i, "--api")?),
             "--run-max-cost-usd" => {
@@ -259,6 +267,8 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     cfg.suite = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--profile=") {
                     cfg.profile = EvalProfileMode::parse(v)?;
+                } else if let Some(v) = other.strip_prefix("--toolkit=") {
+                    cfg.toolkit = ToolkitSpec::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--model=") {
                     cfg.model = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--api=") {
@@ -299,6 +309,9 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
         i += 1;
     }
 
+    if lazy_flag {
+        cfg.toolkit = cfg.toolkit.with_lazy(true);
+    }
     let receipt = run_eval(cfg).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
@@ -488,6 +501,8 @@ struct InspectOutput {
     profile: String,
     requested_profile: String,
     adaptive_selected_profile: Option<String>,
+    toolkit: String,
+    lazy_capabilities: Vec<String>,
     backend: String,
     model: String,
     native_runtime: bool,
@@ -503,6 +518,8 @@ struct InspectOutput {
 fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
     let mut as_json = false;
     let mut profile_flag: Option<HarnessProfile> = None;
+    let mut toolkit_spec = ToolkitSpec::solve();
+    let mut lazy_flag = false;
     let mut backend_kind = BackendKind::Dev;
     let mut model = crate::DEFAULT_MODEL.to_string();
     let mut ask = false;
@@ -520,6 +537,12 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
                 profile_flag = Some(HarnessProfile::parse(v)?);
                 i += 1;
             }
+            "--toolkit" => {
+                let v = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--toolkit requires a value"))?;
+                toolkit_spec = ToolkitSpec::parse(v)?;
+                i += 1;
+            }
+            "--lazy" => lazy_flag = true,
             "--backend" => {
                 let v = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--backend requires a value"))?;
                 backend_kind = BackendKind::parse(v)?;
@@ -542,6 +565,8 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
             other => {
                 if let Some(v) = other.strip_prefix("--profile=") {
                     profile_flag = Some(HarnessProfile::parse(v)?);
+                } else if let Some(v) = other.strip_prefix("--toolkit=") {
+                    toolkit_spec = ToolkitSpec::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--backend=") {
                     backend_kind = BackendKind::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--model=") {
@@ -558,6 +583,9 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
         i += 1;
     }
 
+    if lazy_flag {
+        toolkit_spec = toolkit_spec.with_lazy(true);
+    }
     if ask && no_sandbox {
         bail!("--ask and --no-sandbox are mutually exclusive");
     }
@@ -578,12 +606,20 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
     };
 
     let status = if native && effective == HarnessProfile::Minimal {
+        let tk_tools = toolkit_tools_json(&toolkit_spec);
+        let fallback = (!toolkit_spec.is_default_minimal()).then(|| {
+            format!(
+                "composable toolkit '{}' enables {} tools",
+                toolkit_spec.canonical_expr(),
+                toolkit_spec.tool_names().len()
+            )
+        });
         HarnessProfileStatus::from_serialized_native_tools(
             requested,
-            &minimal_tools_json(),
+            &tk_tools,
             "hanzo-native-minimal",
             &sandbox_mode,
-            None,
+            fallback,
         )
     } else if native {
         let fallback = (requested == HarnessProfile::Adaptive).then(|| {
@@ -614,6 +650,12 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
         },
         requested_profile: requested.as_str().to_string(),
         adaptive_selected_profile: adaptive_selected.map(|p| p.as_str().to_string()),
+        toolkit: toolkit_spec.canonical_expr(),
+        lazy_capabilities: toolkit_spec
+            .lazy_capabilities()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
         backend: backend_kind.as_str().to_string(),
         model,
         native_runtime: native && effective == HarnessProfile::Minimal,
@@ -705,7 +747,7 @@ async fn run_bench(args: &[String]) -> Result<()> {
     };
 
     // Run a real serialized minimal turn against a loopback mock server to prove
-    // effective_tool_count == 1, live meter, and boundary enforcement.
+    // verified minimal tool count (shell + repl), live meter, and boundary enforcement.
     let (mock_url, _server) = start_bench_mock().await?;
     let root_dir = tempfile::tempdir()?;
     let ws_dir = tempfile::tempdir()?;

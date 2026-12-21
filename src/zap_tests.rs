@@ -307,8 +307,8 @@ async fn minimal_tool_turn_resume_and_compaction_run_natively_over_zap_binary_fr
     let st1 = res1.profile_status.as_ref().unwrap();
     assert_eq!(st1.provider, "hanzo-zap-minimal");
     assert!(st1.verified_minimal);
-    assert_eq!(st1.model_facing_tool_count, 1);
-    assert_eq!(st1.tool_names, vec!["shell"]);
+    assert_eq!(st1.model_facing_tool_count, 2);
+    assert_eq!(st1.tool_names, vec!["shell", "repl"]);
     let sid = res1.backend_session_id.clone().unwrap();
 
     // Turn 2: session resume + overflow compaction over ZAP TCP binary frames.
@@ -332,11 +332,12 @@ async fn minimal_tool_turn_resume_and_compaction_run_natively_over_zap_binary_fr
     );
     for (i, r) in chat_reqs.iter().enumerate() {
         assert_eq!(r.header("x-hanzo-transport"), Some("zap"));
-        assert_eq!(r.header("x-hanzo-tool-count"), Some("1"));
+        assert_eq!(r.header("x-hanzo-tool-count"), Some("2"));
         let body: Value = serde_json::from_slice(&r.body).unwrap();
         let tools = body["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1, "ZAP request #{i} must have exactly 1 tool");
+        assert_eq!(tools.len(), 2, "ZAP request #{i} must have exactly 2 tools (shell + repl)");
         assert_eq!(tools[0].pointer("/function/name").and_then(Value::as_str), Some("shell"));
+        assert_eq!(tools[1].pointer("/function/name").and_then(Value::as_str), Some("repl"));
     }
 
     // Verify native binary `FRAME_HARNESS_PROFILE` events arrived for start, resume, and compaction!
@@ -351,8 +352,8 @@ async fn minimal_tool_turn_resume_and_compaction_run_natively_over_zap_binary_fr
     assert!(phases.contains(&ProfilePhase::Compaction), "missing Compaction ZAP frame: {phases:?}");
     for (_, st) in &profile_frames {
         assert!(st.verified_minimal);
-        assert_eq!(st.model_facing_tool_count, 1);
-        assert_eq!(st.tool_names, vec!["shell"]);
+        assert_eq!(st.model_facing_tool_count, 2);
+        assert_eq!(st.tool_names, vec!["shell", "repl"]);
         assert_eq!(st.provider, "hanzo-zap-minimal");
     }
 }

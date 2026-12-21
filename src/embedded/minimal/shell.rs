@@ -74,6 +74,8 @@ pub struct MinimalPolicy {
     pub event_sink: Option<super::protocol::EventSink>,
     /// Optional per-request inference policy knobs forwarded to the engine when non-empty.
     pub inference_policy: Option<crate::policy::InferencePolicy>,
+    /// Active composable domain toolkit (`solve` default = `["shell", "repl"]`).
+    pub toolkit: super::toolkit::ToolkitSpec,
 }
 
 impl std::fmt::Debug for MinimalPolicy {
@@ -96,6 +98,7 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("no_tools", &self.no_tools)
             .field("has_output_schema", &self.output_schema.is_some())
             .field("inference_policy", &self.inference_policy)
+            .field("toolkit", &self.toolkit)
             .finish()
     }
 }
@@ -126,6 +129,7 @@ impl Default for MinimalPolicy {
             retry_backoffs_ms: None,
             event_sink: None,
             inference_policy: None,
+            toolkit: super::toolkit::ToolkitSpec::solve(),
         }
     }
 }
@@ -186,9 +190,12 @@ pub fn platform_shell_tool_schema() -> Value {
     })
 }
 
-/// Single-element JSON array containing ONLY the platform shell tool.
+/// Compact native minimal tool pair: platform `shell` + persistent stateful `repl`.
 pub fn minimal_tools_json() -> Value {
-    Value::Array(vec![platform_shell_tool_schema()])
+    Value::Array(vec![
+        platform_shell_tool_schema(),
+        super::repl::platform_repl_tool_schema(),
+    ])
 }
 
 /// Reference structured multi-tool schema manifest for deterministic

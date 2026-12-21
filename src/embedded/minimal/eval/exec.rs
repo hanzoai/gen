@@ -94,6 +94,7 @@ pub(super) async fn run_minimal_profile(
                 ctx.instructions,
                 ctx.effort,
                 ctx.inference_policy,
+                ctx.cfg.toolkit.clone(),
             )
             .await?;
             settle(ctx.engine, ctx.cfg.token.as_ref(), run_budget, &result).await?;
@@ -149,6 +150,7 @@ pub(super) async fn run_minimal_profile(
                 instructions.as_deref(),
                 effort,
                 inference_policy,
+                cfg.toolkit.clone(),
             )
             .await?;
             Ok::<(usize, EvalTaskSpec, EvalTaskResult), anyhow::Error>((idx, task, res))

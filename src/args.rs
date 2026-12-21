@@ -140,6 +140,18 @@ pub struct Args {
     )]
     pub profile: Option<crate::contract::HarnessProfile>,
 
+    /// Composable domain toolkit: solve (default) | rsi | factory | ops (composable with `+`, e.g. `rsi+ops`)
+    #[arg(
+        long,
+        value_name = "TOOLKIT",
+        value_parser = crate::embedded::minimal::parse_cli_toolkit
+    )]
+    pub toolkit: Option<crate::embedded::minimal::ToolkitSpec>,
+
+    /// Progressive lazy tool mounting: start with core `shell`+`repl` + compact `mount_tool` loader
+    #[arg(long)]
+    pub lazy: bool,
+
     /// The task to run headless. Omit it for an interactive session.
     #[arg(value_name = "TASK")]
     pub positional: Option<String>,
@@ -245,6 +257,7 @@ impl Args {
             skip_project_memory: self.no_learn,
             effort: self.effort,
             profile: self.profile,
+            toolkit: self.toolkit.unwrap_or_default().with_lazy(self.lazy),
             limits: self.limits,
             inference_policy: self.inference_policy.validate()?,
             task,
