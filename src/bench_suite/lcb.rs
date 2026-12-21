@@ -1106,7 +1106,7 @@ pub fn workspace_leaks(problem: &CodingBenchProblem, solver_ws: &Path) -> Result
             let given_publicly = problem
                 .public_tests
                 .iter()
-                .any(|q| q.input == t.input && q.output == t.output);
+                .any(|q| q.input.trim() == t.input.trim() && q.output.trim() == t.output.trim());
             let (i, o) = (t.input.trim(), t.output.trim());
             if given_publicly || i.len() + o.len() < 12 {
                 continue;
