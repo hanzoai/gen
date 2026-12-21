@@ -179,15 +179,15 @@ pub struct RewardArgs {
     pub json: bool,
 }
 
-/// Extract Python source if wrapped in markdown fences; otherwise return trimmed code.
+/// Extract the candidate program from a model reply with the routine `solve` and `bench code`
+/// use. A reply with no fence at all that holds no recognizable program is taken as bare code
+/// (RL rollouts are often unfenced); a reply with fences never yields a fence line.
 pub fn extract_candidate_python(raw: &str) -> String {
-    if raw.contains("```") {
-        let extracted = extract_code_block(raw);
-        if !extracted.trim().is_empty() {
-            return extracted;
-        }
+    let extracted = extract_code_block(raw);
+    if extracted.is_empty() && !raw.contains("```") {
+        return raw.trim().to_string();
     }
-    raw.trim().to_string()
+    extracted
 }
 
 /// Detect degenerate LLM repetition collapse in candidate code.

@@ -309,6 +309,14 @@ What the contract fixes, and the code enforces:
   benchmark or RSI wrapper scripts. All suites, ablation arms, verification loops, and sealed
   statistical reports live natively in Rust inside `hanzoai/gen` (`hanzo eval`, `hanzo rsi`,
   `hanzo wsp`, `hanzo autopilot`).
+- **`gen bench code` rows must be re-gradable:** every private test is graded (a row graded on
+  fewer is `partial`, never a pass); each row keeps the candidate hash (source in
+  `<out>.candidates/<sha256>.py`), per-test verdicts, tool commit, executable SHA-256, endpoint-reported
+  model, and separate generation/grading limits and times. Problem choice is the full set or a seeded
+  platform x difficulty sample recorded in the summary. One extraction routine
+  (`solve::extract_code_block`) serves every arm; module prelude goes after the docstring and
+  `__future__` imports (`solve::with_python_preamble`). Functional-style problems are recorded as
+  `ungradable_functional`, not silently failed.
 
 ## Work
 

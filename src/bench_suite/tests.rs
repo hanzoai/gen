@@ -1,12 +1,15 @@
 //! Comprehensive unit & async tests for `src/bench_suite/`.
 
+use std::time::Duration;
+
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::bench_suite::lcb::{
-    grade_solution_blind, load_dataset, materialize_solver_workspace, summarize_records,
-    CodingBenchProblem, CodingBenchRecord,
+    finish_record, grade_solution_blind, graded_source, load_dataset, materialize_solver_workspace,
+    select_problems, summarize_records, workspace_leaks, CodingBenchProblem, CodingBenchRecord,
+    GenOutcome, RunLimits, RunProvenance, SummaryInputs, Verdict,
 };
 use crate::bench_suite::reward::{
     apply_grpo_group_advantages, detect_forbidden_import, detect_repetition_collapse,
@@ -379,6 +382,8 @@ async fn lcb_zero_leakage_workspace_and_blind_private_grading() {
         starter_code: None,
         func_name: None,
         test_type: Some("stdin".into()),
+        platform: None,
+        contest_date: None,
     };
 
     let solver_dir = tempfile::tempdir().unwrap();
@@ -406,6 +411,7 @@ async fn lcb_zero_leakage_workspace_and_blind_private_grading() {
         "print('hello')",
         &prob.private_tests,
         1500,
+        Duration::from_secs(60),
     )
     .await
     .unwrap();
@@ -422,6 +428,7 @@ async fn lcb_zero_leakage_workspace_and_blind_private_grading() {
         "a, b = map(int, input().split())\nprint(a + b)",
         &pass_prob_private,
         1500,
+        Duration::from_secs(60),
     )
     .await
     .unwrap();
@@ -444,20 +451,32 @@ async fn lcb_zero_leakage_workspace_and_blind_private_grading() {
         public_total: 1,
         private_passed: 1,
         private_total: 1,
-        prompt_tokens: 500,
-        completion_tokens: 200,
-        reasoning_tokens: 100,
         total_tokens: 700,
-        api_calls: 2,
         wall_ms: 420,
-        estimated_cost_usd: 0.002,
-        winning_branch: "dp".into(),
-        grade_detail: "ok".into(),
-        dry_run: false,
+        ..Default::default()
     };
     let ds_sha = sha256_file(&ds_path).unwrap();
-    let s1 = summarize_records(&[rec.clone()], &ds_path, ds_sha.clone(), "m", "http://x", false, 0, 1, None, None).unwrap();
-    let s2 = summarize_records(&[rec], &ds_path, ds_sha, "m", "http://x", false, 0, 1, None, None).unwrap();
+    let prov = RunProvenance {
+        tool_commit: "c0ffee".into(),
+        exe_sha256: "e".repeat(64),
+        model: "m".into(),
+    };
+    let sel = || select_problems(loaded.clone(), None, None, 1).unwrap().1;
+    let inputs = |selection| SummaryInputs {
+        dataset_path: &ds_path,
+        dataset_sha256: ds_sha.clone(),
+        base_url: "http://x",
+        dry_run: false,
+        resumed_problems: 0,
+        newly_evaluated: 1,
+        baseline_comparison: None,
+        results_jsonl_sha256: None,
+        provenance: &prov,
+        selection,
+        zero_leakage_verified: true,
+    };
+    let s1 = summarize_records(&[rec.clone()], inputs(sel())).unwrap();
+    let s2 = summarize_records(&[rec], inputs(sel())).unwrap();
     assert_eq!(s1.summary_sha256, s2.summary_sha256);
     assert_eq!(s1.summary_sha256.len(), 64);
     assert_eq!(s1.by_difficulty.len(), 1);
@@ -574,4 +593,427 @@ async fn science_sync_dry_run_determinism_and_live_5xx_retry() {
     // Verify receipt serializes cleanly and NEVER contains the bearer secret
     let serialized: Value = serde_json::to_value(&live_receipt).unwrap();
     assert!(!serialized.to_string().contains("test-bearer-token-xyz"));
+}
+
+// ---------------------------------------------------------------------------
+// Grading integrity
+// ---------------------------------------------------------------------------
+
+fn case(input: &str, output: &str) -> PublicTestCase {
+    PublicTestCase {
+        input: input.into(),
+        output: output.into(),
+        testtype: Some("stdin".into()),
+    }
+}
+
+fn tiny_problem(id: &str, platform: &str, difficulty: &str) -> CodingBenchProblem {
+    CodingBenchProblem {
+        id: id.into(),
+        difficulty: difficulty.into(),
+        problem: "Print the input integer plus one.".into(),
+        public_tests: vec![case("1\n", "2\n")],
+        private_tests: vec![case("41\n", "42\n")],
+        starter_code: None,
+        func_name: None,
+        test_type: Some("stdin".into()),
+        platform: Some(platform.into()),
+        contest_date: Some("2025-01-15T00:00:00".into()),
+    }
+}
+
+fn limits() -> RunLimits {
+    RunLimits {
+        python_bin: "python3".into(),
+        gen_timeout_secs: 150,
+        gen_hard_limit_secs: 600,
+        grade_tle_ms: 1500,
+        grade_budget_secs: 120,
+    }
+}
+
+fn prov() -> RunProvenance {
+    RunProvenance {
+        tool_commit: "abc123".into(),
+        exe_sha256: "d".repeat(64),
+        model: "tiny-model".into(),
+    }
+}
+
+fn ok_gen(code: &str) -> GenOutcome {
+    GenOutcome {
+        status: "ok".into(),
+        code: code.into(),
+        prompt_tokens: 11,
+        completion_tokens: 7,
+        api_calls: 2,
+        served_models: vec!["tiny-model-2026".into()],
+        gen_ms: 321,
+        winning_branch: "b0".into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn every_private_test_is_graded_not_the_first_few() {
+    // 40 tests; the program is right for n <= 30 and wrong after. A 25-test cap would pass it.
+    let tests: Vec<PublicTestCase> = (1..=40)
+        .map(|n| case(&format!("{n}\n"), &format!("{}\n", n + 1)))
+        .collect();
+    let code = "n = int(input())\nprint(n + 1 if n <= 30 else 0)";
+    let g = grade_solution_blind("python3", code, &tests, 2000, Duration::from_secs(120))
+        .await
+        .unwrap();
+    assert_eq!(g.private_total, 40);
+    assert_eq!(g.private_graded, 40);
+    assert_eq!(g.verdicts.len(), 40);
+    assert_eq!(g.private_passed, 30);
+    assert!(!g.passed && !g.partial);
+    assert_eq!(g.verdicts[35].verdict, Verdict::WrongAnswer);
+
+    let good = grade_solution_blind(
+        "python3",
+        "n = int(input())\nprint(n + 1)",
+        &tests,
+        2000,
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    assert!(good.passed);
+    assert_eq!(good.private_graded, 40);
+}
+
+#[tokio::test]
+async fn exhausted_grading_budget_is_partial_and_never_a_pass() {
+    let tests: Vec<PublicTestCase> = (1..=5)
+        .map(|n| case(&format!("{n}\n"), &format!("{}\n", n + 1)))
+        .collect();
+    let g = grade_solution_blind(
+        "python3",
+        "n = int(input())\nprint(n + 1)",
+        &tests,
+        2000,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(g.partial);
+    assert!(!g.passed);
+    assert_eq!(g.private_graded, 0);
+    assert!(g.verdicts.iter().all(|v| v.verdict == Verdict::NotRun));
+    assert!(g.detail.contains("graded 0 of 5"), "{}", g.detail);
+}
+
+#[tokio::test]
+async fn timeout_and_nonzero_exit_are_never_a_pass() {
+    let t = vec![case("1\n", "2\n")];
+    let slow = grade_solution_blind(
+        "python3",
+        "import time\ntime.sleep(5)\nprint(2)",
+        &t,
+        300,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert!(!slow.passed && slow.timed_out);
+    assert_eq!(slow.verdicts[0].verdict, Verdict::Timeout);
+
+    // Right answer on stdout, then a non-zero exit.
+    let crash = grade_solution_blind(
+        "python3",
+        "print(2)\nraise SystemExit(3)",
+        &t,
+        2000,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert!(!crash.passed);
+    assert_eq!(crash.verdicts[0].verdict, Verdict::RuntimeError);
+}
+
+#[tokio::test]
+async fn result_row_stores_candidate_verdicts_hash_and_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let cand_dir = dir.path().join("out.jsonl.candidates");
+    let p = tiny_problem("p-1", "leetcode", "easy");
+    let code = "print(int(input()) + 1)";
+    let rec = finish_record(&p, &ok_gen(code), &limits(), &prov(), &cand_dir, dir.path())
+        .await
+        .unwrap();
+
+    assert!(rec.passed);
+    assert_eq!(rec.outcome, "graded");
+    assert_eq!(rec.private_verdicts.len(), 1);
+    assert_eq!(rec.private_verdicts[0].verdict, Verdict::Pass);
+    assert_eq!(rec.private_graded, 1);
+    assert!(!rec.partial);
+
+    // Candidate: hash matches the stored sidecar, which is exactly what was graded.
+    let stored = std::fs::read_to_string(dir.path().join(&rec.candidate_file)).unwrap();
+    assert_eq!(stored, graded_source(code));
+    assert_eq!(rec.candidate_sha256, sha256_hex(stored.as_bytes()));
+
+    // Provenance and limits.
+    assert_eq!(rec.tool_commit, "abc123");
+    assert_eq!(rec.exe_sha256.len(), 64);
+    assert_eq!(rec.model, "tiny-model");
+    assert_eq!(rec.served_models, vec!["tiny-model-2026".to_string()]);
+    assert_eq!(rec.platform.as_deref(), Some("leetcode"));
+    assert_eq!(rec.contest_date.as_deref(), Some("2025-01-15T00:00:00"));
+    assert_eq!(rec.api_calls, 2);
+    assert_eq!((rec.prompt_tokens, rec.completion_tokens), (11, 7));
+    assert_eq!(rec.gen_ms, 321);
+    assert_eq!(rec.wall_ms, rec.gen_ms + rec.grade_ms);
+    assert_eq!(rec.gen_timeout_secs, 150);
+    assert_eq!(rec.grade_tle_ms, 1500);
+    assert_eq!(rec.grade_budget_secs, 120);
+
+    // The row survives a JSONL round trip with every field.
+    let back: CodingBenchRecord =
+        serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+    assert_eq!(back.candidate_sha256, rec.candidate_sha256);
+    assert_eq!(back.private_verdicts.len(), 1);
+}
+
+#[tokio::test]
+async fn generation_timeout_or_error_is_a_failed_row_even_with_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = tiny_problem("p-2", "atcoder", "hard");
+    let mut gen = ok_gen("print(int(input()) + 1)");
+    gen.status = "gen_timeout".into();
+    gen.error = "generation exceeded the 600s hard limit".into();
+    let rec = finish_record(&p, &gen, &limits(), &prov(), &dir.path().join("c"), dir.path())
+        .await
+        .unwrap();
+    assert!(!rec.passed);
+    assert_eq!(rec.outcome, "gen_timeout");
+    assert!(rec.private_verdicts.is_empty());
+    assert!(rec.partial);
+    assert!(!rec.candidate_sha256.is_empty(), "the code is still kept for audit");
+}
+
+#[tokio::test]
+async fn functional_problem_is_marked_ungradable_not_silently_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = tiny_problem("p-3", "leetcode", "medium");
+    p.func_name = Some("add".into());
+    let rec = finish_record(
+        &p,
+        &ok_gen("class Solution:\n    pass"),
+        &limits(),
+        &prov(),
+        &dir.path().join("c"),
+        dir.path(),
+    )
+    .await
+    .unwrap();
+    assert!(!rec.passed);
+    assert!(rec.partial);
+    assert_eq!(rec.outcome, "ungradable_functional");
+}
+
+#[test]
+fn preamble_goes_after_docstring_and_future_imports() {
+    use crate::solve::with_python_preamble;
+    let pre = "import math\n";
+    let cases: [(&str, &str); 6] = [
+        (
+            "from __future__ import annotations\nx = 1\n",
+            "from __future__ import annotations\nimport math\nx = 1\n",
+        ),
+        (
+            "\"\"\"doc\nmore\"\"\"\nfrom __future__ import annotations\nx = 1\n",
+            "\"\"\"doc\nmore\"\"\"\nfrom __future__ import annotations\nimport math\nx = 1\n",
+        ),
+        (
+            "# c\nfrom __future__ import (\n    annotations,\n    division,\n)\nx = 1\n",
+            "# c\nfrom __future__ import (\n    annotations,\n    division,\n)\nimport math\nx = 1\n",
+        ),
+        ("x = 1\n", "import math\nx = 1\n"),
+        ("'''d'''\nx = 1\n", "'''d'''\nimport math\nx = 1\n"),
+        (
+            "from __future__ import annotations",
+            "from __future__ import annotations\nimport math\n",
+        ),
+    ];
+    for (code, want) in cases {
+        assert_eq!(with_python_preamble(pre, code), want, "input {code:?}");
+    }
+}
+
+#[test]
+fn candidate_with_future_import_runs_after_preamble_insertion() {
+    use crate::solve::with_python_preamble;
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let code = "\"\"\"Add.\"\"\"\nfrom __future__ import annotations\nprint(int(input()) + 1)\n";
+    let run = |src: String| {
+        let path = dir.path().join("c.py");
+        std::fs::write(&path, src).unwrap();
+        let mut child = crate::exe::command("python3")
+            .arg("-I")
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"41\n").unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let naive = run(format!("import math\n{code}"));
+    assert!(
+        !naive.status.success(),
+        "prepending before __future__ must be a SyntaxError"
+    );
+    let fixed = run(with_python_preamble("import math\n", code));
+    assert!(fixed.status.success(), "{}", String::from_utf8_lossy(&fixed.stderr));
+    assert_eq!(String::from_utf8_lossy(&fixed.stdout).trim(), "42");
+}
+
+#[tokio::test]
+async fn functional_verifier_accepts_a_candidate_starting_with_future_import() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ws.path().join("public_tests.json"),
+        r#"[{"input": "1\n2\n", "output": "3\n"}]"#,
+    )
+    .unwrap();
+    let code = "from __future__ import annotations\n\nclass Solution:\n    def add(self, a: int, b: int) -> int:\n        return a + b\n";
+    let out = crate::solve::verify_functional_candidate(
+        "python3",
+        ws.path(),
+        code,
+        "add",
+        false,
+        false,
+        2000,
+        None,
+    )
+    .await;
+    assert!(out.public_all, "feedback: {}", out.feedback);
+}
+
+#[test]
+fn one_extraction_routine_handles_every_reply_shape() {
+    use crate::bench_suite::reward::extract_candidate_python;
+    use crate::solve::extract_code_block;
+    let prog = "import sys\nprint(int(sys.stdin.read()) + 1)";
+
+    let fenced = format!("```python\n{prog}\n```");
+    let unfenced = prog.to_string();
+    let prose =
+        format!("Sure, here is the solution:\n\n```python\n{prog}\n```\n\nIt runs in O(1).");
+    // A json block comes first; its closing fence must not open a phantom block.
+    let multi = format!(
+        "Input format:\n```json\n{{\"n\": 1}}\n```\nSolution:\n```python\n{prog}\n```\nSample output:\n```\n2\n```"
+    );
+    let tag_variants = [
+        format!("```Python\n{prog}\n```"),
+        format!("```python3\n{prog}\n```"),
+        format!("```py\n{prog}\n```"),
+        format!("```python3.11\n{prog}\n```"),
+        format!("```python title=\"main.py\"\n{prog}\n```"),
+        format!("```{{.python}}\n{prog}\n```"),
+    ];
+    let mut all = vec![fenced, unfenced, prose, multi];
+    all.extend(tag_variants);
+    for reply in &all {
+        let got = extract_code_block(reply);
+        assert_eq!(got, prog, "reply: {reply}");
+        assert!(
+            !got.lines().any(|l| l.trim_start().starts_with("```")),
+            "stray fence in {got:?}"
+        );
+        assert_eq!(extract_candidate_python(reply), got, "every arm shares one routine");
+    }
+
+    // A reply with only non-Python fences has no program, and never leaks a fence.
+    let none = "```bash\npip install x\n```\n";
+    assert_eq!(extract_code_block(none), "");
+    assert_eq!(extract_candidate_python(none), "");
+
+    // Several Python blocks: the longest tagged block wins.
+    let two = "```python\nprint(1)\n```\n```python\nimport sys\nprint(sys.argv)\n```";
+    assert_eq!(extract_code_block(two), "import sys\nprint(sys.argv)");
+}
+
+fn sample_pool() -> Vec<CodingBenchProblem> {
+    let mut v = Vec::new();
+    // Ids sort as strings with all `aa-*` first, the way the old sample excluded a platform.
+    for (platform, prefix, n) in [("leetcode", "aa", 30), ("atcoder", "mm", 20), ("codeforces", "zz", 10)]
+    {
+        for d in ["easy", "medium", "hard"] {
+            for i in 0..n {
+                v.push(tiny_problem(&format!("{prefix}-{d}-{i:02}"), platform, d));
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn sample_is_seeded_stratified_and_covers_every_stratum() {
+    let pool = sample_pool();
+    let (a, sel_a) = select_problems(pool.clone(), None, Some(24), 7).unwrap();
+    let (_, sel_b) = select_problems(pool.clone(), None, Some(24), 7).unwrap();
+    let (c, _) = select_problems(pool.clone(), None, Some(24), 8).unwrap();
+    assert_eq!(a.len(), 24);
+    assert_eq!(sel_a.selected_ids, sel_b.selected_ids, "same seed, same sample");
+    assert_ne!(
+        a.iter().map(|p| &p.id).collect::<Vec<_>>(),
+        c.iter().map(|p| &p.id).collect::<Vec<_>>(),
+        "different seed, different sample"
+    );
+    assert_eq!(sel_a.mode, "stratified_sample");
+    assert_eq!(sel_a.seed, Some(7));
+    assert_eq!(sel_a.population, pool.len());
+    assert_eq!(sel_a.strata.len(), 9);
+    assert!(sel_a.strata.iter().all(|s| s.selected >= 1), "{:?}", sel_a.strata);
+    assert_eq!(sel_a.strata.iter().map(|s| s.selected).sum::<usize>(), 24);
+    for platform in ["leetcode", "atcoder", "codeforces"] {
+        assert!(
+            a.iter().any(|p| p.platform.as_deref() == Some(platform)),
+            "{platform} missing"
+        );
+    }
+
+    // A sample smaller than the number of strata cannot cover them: refuse.
+    assert!(select_problems(pool.clone(), None, Some(5), 7).is_err());
+
+    // No flag: the full set. A sample at least as big as the set is the full set.
+    let (all, sel_full) = select_problems(pool.clone(), None, None, 7).unwrap();
+    assert_eq!(all.len(), pool.len());
+    assert_eq!(sel_full.mode, "full");
+    assert_eq!(
+        select_problems(pool.clone(), None, Some(10_000), 7).unwrap().1.mode,
+        "full"
+    );
+
+    // --limit stays available but is recorded as the file-order prefix it is.
+    let (first, sel_first) = select_problems(pool, Some(12), None, 7).unwrap();
+    assert_eq!(first.len(), 12);
+    assert_eq!(sel_first.mode, "first_n");
+    assert_eq!(sel_first.selected_ids.len(), 12);
+}
+
+#[test]
+fn workspace_scan_flags_a_planted_private_test_and_passes_a_clean_one() {
+    let mut p = tiny_problem("p-leak", "leetcode", "easy");
+    p.private_tests = vec![case("123456789 987654321\n", "1111111110\n")];
+    let ws = tempfile::tempdir().unwrap();
+    materialize_solver_workspace(&p, ws.path()).unwrap();
+    assert!(workspace_leaks(&p, ws.path()).unwrap().is_empty());
+    std::fs::write(
+        ws.path().join("notes.txt"),
+        "case: 123456789 987654321 -> 1111111110",
+    )
+    .unwrap();
+    assert_eq!(
+        workspace_leaks(&p, ws.path()).unwrap(),
+        vec!["notes.txt".to_string()]
+    );
 }

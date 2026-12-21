@@ -227,6 +227,25 @@ pub struct BranchStrategy {
     pub directive: String,
 }
 
+/// Model identifiers the endpoint reported in completion payloads during the current solve.
+/// One solve runs at a time per process (the bench loop is sequential); `execute_solve`
+/// clears it on entry and snapshots it into `SolveReport::served_models`.
+static SERVED_MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn record_served_model(ev: &Value) {
+    let Some(m) = ev.get("model").and_then(Value::as_str) else {
+        return;
+    };
+    if m.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = SERVED_MODELS.lock() {
+        if !g.iter().any(|x| x == m) {
+            g.push(m.to_string());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatCallOutcome {
     pub content: String,
@@ -391,6 +410,9 @@ pub struct SolveReport {
     pub schema: String,
     pub harness_label: String,
     pub model: String,
+    /// Model identifiers the endpoint itself reported (empty when it reported none).
+    #[serde(default)]
+    pub served_models: Vec<String>,
     pub base_url: String,
     pub test_type: String,
     pub lean: bool,
@@ -742,46 +764,200 @@ pub fn strip_think_tags(text: &str) -> String {
     out
 }
 
+/// Header imports the functional verifier makes available to a candidate.
+const FUNCTIONAL_PREAMBLE: &str = "from typing import *\nfrom collections import *\nfrom itertools import *\nfrom functools import *\nfrom heapq import *\nfrom bisect import *\nimport math, sys, re, json\nsys.setrecursionlimit(200000)\n\n";
+
+/// File the functional verifier executes: the candidate with `FUNCTIONAL_PREAMBLE` inserted.
+const FUNCTIONAL_PREPARED_FILE: &str = "_gen_solution_prepared.py";
+
+/// Byte offset just past a leading module docstring and any `from __future__ import ...`
+/// statements (with the comments and blank lines between them), or 0 when there are none.
+fn python_prologue_end(code: &str) -> usize {
+    fn blank_or_comment(rest: &str) -> bool {
+        let r = rest.trim();
+        r.is_empty() || r.starts_with('#')
+    }
+    let lines: Vec<&str> = code.split_inclusive('\n').collect();
+    let mut offsets = Vec::with_capacity(lines.len() + 1);
+    let mut acc = 0usize;
+    for l in &lines {
+        offsets.push(acc);
+        acc += l.len();
+    }
+    offsets.push(acc);
+
+    let mut end = 0usize;
+    let mut i = 0usize;
+    let mut docstring_possible = true;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        // Statements must start in column 0 to be part of the prologue.
+        if line.starts_with(char::is_whitespace) {
+            break;
+        }
+        if docstring_possible {
+            docstring_possible = false;
+            let body = t.trim_start_matches(['r', 'R', 'u', 'U']);
+            let triple = ["\"\"\"", "'''"].into_iter().find(|q| body.starts_with(q));
+            if let Some(q) = triple {
+                let mut j = i;
+                let mut tail = body[q.len()..].to_string();
+                loop {
+                    if let Some(pos) = tail.find(q) {
+                        if blank_or_comment(&tail[pos + q.len()..]) {
+                            end = offsets[j + 1];
+                            i = j + 1;
+                            break;
+                        }
+                        return end;
+                    }
+                    j += 1;
+                    if j >= lines.len() {
+                        return end;
+                    }
+                    tail = lines[j].to_string();
+                }
+                continue;
+            }
+            if let Some(q) = ['"', '\''].into_iter().find(|q| body.starts_with(*q)) {
+                let inner = &body[1..];
+                if let Some(pos) = inner.find(q) {
+                    if blank_or_comment(&inner[pos + 1..]) {
+                        end = offsets[i + 1];
+                        i += 1;
+                        continue;
+                    }
+                }
+                return end;
+            }
+        }
+        if t.starts_with("from __future__ import") {
+            let mut j = i;
+            let mut depth: i32 = 0;
+            loop {
+                let code_part = lines[j].split('#').next().unwrap_or("");
+                depth += code_part.matches('(').count() as i32;
+                depth -= code_part.matches(')').count() as i32;
+                let continued = code_part.trim_end().ends_with('\\');
+                if depth <= 0 && !continued {
+                    break;
+                }
+                j += 1;
+                if j >= lines.len() {
+                    return end;
+                }
+            }
+            end = offsets[j + 1];
+            i = j + 1;
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+/// Insert `preamble` into `code` after any module docstring and `__future__` imports, so a
+/// candidate that begins with `from __future__ import ...` stays valid Python.
+pub fn with_python_preamble(preamble: &str, code: &str) -> String {
+    let (head, tail) = code.split_at(python_prologue_end(code));
+    let mut out = String::with_capacity(preamble.len() + code.len() + 2);
+    out.push_str(head);
+    if !head.is_empty() && !head.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(preamble);
+    out.push_str(tail);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// True when a fence info string names Python (or names nothing).
+fn fence_is_python(info: &str) -> bool {
+    let first = info
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| c == '{' || c == '}' || c == '.')
+        .trim_start_matches("language-")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if first.is_empty() {
+        return true;
+    }
+    let rest = first
+        .strip_prefix("python")
+        .or_else(|| first.strip_prefix("py"));
+    matches!(rest, Some(r) if r.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
 /// Extract the primary Python code block from an LLM response, plus whether the
 /// code fence was left unclosed (a strong signal of mid-code truncation).
+///
+/// The one extraction routine for every arm. Python-tagged blocks win over untagged ones,
+/// then the longest wins; blocks tagged with another language are skipped whole; the result
+/// never contains a fence line.
 pub fn extract_code_block_with_meta(text: &str) -> (String, bool) {
     let clean = strip_think_tags(text);
-    let mut blocks: Vec<(String, bool)> = Vec::new();
+    // (code, unclosed, tagged)
+    let mut blocks: Vec<(String, bool, bool)> = Vec::new();
+    let mut saw_fence = false;
     let mut in_fence = false;
+    let mut python = false;
+    let mut tagged = false;
     let mut cur = String::new();
 
     for line in clean.lines() {
         let trimmed = line.trim();
         if !in_fence {
             if let Some(after) = trimmed.strip_prefix("```") {
-                let lang = after.trim().to_ascii_lowercase();
-                if lang.is_empty() || lang == "python" || lang == "py" || lang == "python3" {
-                    in_fence = true;
-                    cur.clear();
+                saw_fence = true;
+                let info = after.trim_start_matches('`').trim();
+                if info.contains("```") {
+                    continue; // one-line fence pair, not a block
                 }
+                in_fence = true;
+                python = fence_is_python(info);
+                tagged = !info.is_empty();
+                cur.clear();
             }
         } else if trimmed.starts_with("```") {
             let candidate = cur.trim().to_string();
-            if !candidate.is_empty() {
-                blocks.push((candidate, false));
+            if python && !candidate.is_empty() {
+                blocks.push((candidate, false, tagged));
             }
             cur.clear();
             in_fence = false;
-        } else {
+        } else if python {
             cur.push_str(line);
             cur.push('\n');
         }
     }
     // Recover unclosed code fence if truncated near end of stream.
-    if in_fence {
+    if in_fence && python {
         let candidate = cur.trim().to_string();
         if !candidate.is_empty() {
-            blocks.push((candidate, true));
+            blocks.push((candidate, true, tagged));
         }
     }
 
-    if let Some((best, unclosed)) = blocks.into_iter().max_by_key(|(b, _)| b.len()) {
+    if let Some((best, unclosed, _)) = blocks
+        .into_iter()
+        .max_by_key(|(b, _, tagged)| (*tagged, b.len()))
+    {
         return (best, unclosed);
+    }
+    if saw_fence {
+        // Fences exist but hold no Python: there is no program to extract.
+        return (String::new(), false);
     }
 
     let trimmed = clean.trim();
@@ -1240,6 +1416,7 @@ fn process_sse_line(
     let Ok(ev) = serde_json::from_str::<Value>(data) else {
         return false;
     };
+    record_served_model(&ev);
     if let Some(u) = ev.get("usage").and_then(Value::as_object) {
         if let Some(v) = u.get("prompt_tokens").and_then(Value::as_u64) {
             if v > 0 {
@@ -1308,6 +1485,7 @@ fn parse_non_streaming_completion(
             ..Default::default()
         };
     };
+    record_served_model(&val);
     let mut pt = val
         .pointer("/usage/prompt_tokens")
         .and_then(Value::as_u64)
@@ -1842,6 +2020,13 @@ pub async fn verify_functional_candidate(
         out.feedback = format!("failed writing solution.py: {e}");
         return out;
     }
+    if let Err(e) = std::fs::write(
+        ws.join(FUNCTIONAL_PREPARED_FILE),
+        with_python_preamble(FUNCTIONAL_PREAMBLE, code),
+    ) {
+        out.feedback = format!("failed writing {FUNCTIONAL_PREPARED_FILE}: {e}");
+        return out;
+    }
 
     let runner_path = ws.join("_gen_functional_verify.py");
     let script = build_functional_verifier_script(func_name, oracle_valid, max_valid, tle_ms);
@@ -1974,14 +2159,9 @@ def eq(a, b):
     return False
 
 def load_fn():
-    raw = Path("solution.py").read_text(encoding="utf-8", errors="replace")
-    preamble = (
-        "from typing import *\nfrom collections import *\nfrom itertools import *\n"
-        "from functools import *\nfrom heapq import *\nfrom bisect import *\n"
-        "import math, sys, re, json\nsys.setrecursionlimit(200000)\n\n"
-    )
+    prepared = Path("{FUNCTIONAL_PREPARED_FILE}").read_text(encoding="utf-8", errors="replace")
     ns = {{}}
-    exec(compile(preamble + raw, "solution.py", "exec"), ns)
+    exec(compile(prepared, "solution.py", "exec"), ns)
     if "Solution" in ns:
         return getattr(ns["Solution"](), FUNC_NAME)
     return ns[FUNC_NAME]
@@ -2268,7 +2448,7 @@ pub async fn validate_gen_cases_code(
     public_tests: &[PublicTestCase],
     is_functional: bool,
 ) -> (usize, usize, usize, Option<String>) {
-    let gen_src = format!("{PY_STAGE0_PREAMBLE}{gen_code}\n");
+    let gen_src = with_python_preamble(PY_STAGE0_PREAMBLE, gen_code);
     if let Err(e) = std::fs::write(stage0_dir.join("gen_cases_mod.py"), &gen_src) {
         return (0, 0, 0, Some(format!("write gen_cases_mod.py: {e}")));
     }
@@ -2595,7 +2775,7 @@ async fn validate_oracle_pub_code(
 
     if let Err(e) = std::fs::write(
         stage0_dir.join("oracle_mod.py"),
-        format!("{PY_STAGE0_PREAMBLE}{oracle_code}\n"),
+        with_python_preamble(PY_STAGE0_PREAMBLE, oracle_code),
     ) {
         fallback.syntax_err = format!("write oracle_mod.py: {e}");
         return fallback;
@@ -3209,7 +3389,7 @@ async fn run_stage0_oracle_only(
     if !out.best_code.trim().is_empty() {
         let _ = std::fs::write(
             stage0_dir.join("oracle_mod.py"),
-            format!("{PY_STAGE0_PREAMBLE}{}\n", out.best_code),
+            with_python_preamble(PY_STAGE0_PREAMBLE, &out.best_code),
         );
     }
     out
@@ -4013,6 +4193,9 @@ fn select_best_branch_idx(
 /// Run the full native Rust parallel solver v2 and return the complete telemetry report.
 pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     let t_start = Instant::now();
+    if let Ok(mut g) = SERVED_MODELS.lock() {
+        g.clear();
+    }
     let problem_text = std::fs::read_to_string(&cli.problem)
         .with_context(|| format!("reading problem file {}", cli.problem.display()))?;
     let starter_code = match &cli.starter_code {
@@ -4676,6 +4859,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         schema: "hanzo_gen_solve_report/v2".into(),
         harness_label,
         model: cli.model.clone(),
+        served_models: SERVED_MODELS.lock().map(|g| g.clone()).unwrap_or_default(),
         base_url: cli.base_url.clone(),
         test_type: if is_functional {
             "functional".into()
@@ -5547,5 +5731,16 @@ def gen_max_cases():
         let (c2, u2) = extract_code_block_with_meta(truncated);
         assert!(c2.contains("arr = [1, 2, 3"));
         assert!(u2, "unclosed fence must be flagged as truncated");
+    }
+
+    #[test]
+    fn served_model_is_taken_from_the_endpoint_payload() {
+        let body = r#"{"model":"endpoint-reported-id","choices":[{"message":{"content":"x"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+        let _ = parse_non_streaming_completion(body, 0, Duration::from_millis(1));
+        assert!(SERVED_MODELS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "endpoint-reported-id"));
     }
 }
