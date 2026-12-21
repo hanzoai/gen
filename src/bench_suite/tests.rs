@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::bench_suite::lcb::{
-    finish_record, grade_solution_blind, graded_source, load_dataset, materialize_solver_workspace,
+    finish_record, grade_blind, grade_solution_blind, BlindGradeOutcome, GradeMode, graded_source, load_dataset, materialize_solver_workspace,
     select_problems, summarize_records, workspace_leaks, CodingBenchProblem, CodingBenchRecord,
     GenOutcome, RunLimits, RunProvenance, SummaryInputs, Verdict,
 };
@@ -795,26 +795,6 @@ async fn generation_timeout_or_error_is_a_failed_row_even_with_code() {
     assert!(!rec.candidate_sha256.is_empty(), "the code is still kept for audit");
 }
 
-#[tokio::test]
-async fn functional_problem_is_marked_ungradable_not_silently_failed() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut p = tiny_problem("p-3", "leetcode", "medium");
-    p.func_name = Some("add".into());
-    let rec = finish_record(
-        &p,
-        &ok_gen("class Solution:\n    pass"),
-        &limits(),
-        &prov(),
-        &dir.path().join("c"),
-        dir.path(),
-    )
-    .await
-    .unwrap();
-    assert!(!rec.passed);
-    assert!(rec.partial);
-    assert_eq!(rec.outcome, "ungradable_functional");
-}
-
 #[test]
 fn preamble_goes_after_docstring_and_future_imports() {
     use crate::solve::with_python_preamble;
@@ -1016,4 +996,149 @@ fn workspace_scan_flags_a_planted_private_test_and_passes_a_clean_one() {
         workspace_leaks(&p, ws.path()).unwrap(),
         vec!["notes.txt".to_string()]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Functional (call-based) grading, LiveCodeBench `grade_call_based` semantics
+// ---------------------------------------------------------------------------
+
+fn fmode(name: &str) -> GradeMode {
+    GradeMode::Functional {
+        func_name: name.into(),
+    }
+}
+
+async fn fgrade(code: &str, name: &str, tests: &[PublicTestCase], tle_ms: u64) -> BlindGradeOutcome {
+    grade_blind("python3", &fmode(name), code, tests, tle_ms, Duration::from_secs(60))
+        .await
+        .unwrap()
+}
+
+const ADD: &str = "class Solution:\n    def add(self, a: int, b: int) -> int:\n        return a + b\n";
+
+#[tokio::test]
+async fn functional_correct_solution_passes_with_multiple_arguments() {
+    let tests = vec![case("1\n2", "3"), case("-5\n5", "0"), case("10\n20\n", "30")];
+    let g = fgrade(ADD, "add", &tests, 3000).await;
+    assert!(g.passed, "{}", g.detail);
+    assert_eq!(g.private_graded, 3);
+    assert!(g.verdicts.iter().all(|v| v.verdict == Verdict::Pass));
+}
+
+#[tokio::test]
+async fn functional_wrong_answer_records_the_failing_test_index() {
+    let code = "class Solution:\n    def add(self, a, b):\n        return a + b if a < 100 else 0\n";
+    let tests = vec![case("1\n2", "3"), case("5\n5", "10"), case("100\n1", "101"), case("2\n2", "4")];
+    let g = fgrade(code, "add", &tests, 3000).await;
+    assert!(!g.passed && !g.partial);
+    assert_eq!(g.private_graded, 4, "all tests run past the first failure");
+    assert_eq!(g.private_passed, 3);
+    assert_eq!(g.verdicts[2].verdict, Verdict::WrongAnswer);
+    assert!(g.detail.contains("private case #2"), "{}", g.detail);
+}
+
+#[tokio::test]
+async fn functional_list_of_lists_and_reference_comparison_rules() {
+    // Input: a list of lists, then a scalar. Output: a list of lists.
+    let code = "class Solution:\n    def rot(self, grid, k):\n        return tuple(tuple(r[k:] + r[:k]) for r in grid)\n";
+    // Only the TOP-level tuple becomes a list in the reference checker; nested tuples stay
+    // tuples and so differ from the decoded JSON lists.
+    let t = vec![case("[[1,2,3],[4,5,6]]\n1", "[[2,3,1],[5,6,4]]")];
+    let g = fgrade(code, "rot", &t, 3000).await;
+    assert!(!g.passed);
+    assert_eq!(g.verdicts[0].verdict, Verdict::WrongAnswer);
+
+    let code2 = "class Solution:\n    def rot(self, grid, k):\n        return [r[k:] + r[:k] for r in grid]\n";
+    assert!(fgrade(code2, "rot", &t, 3000).await.passed);
+
+    // A top-level tuple is accepted as a list.
+    let code3 = "class Solution:\n    def pair(self, a, b):\n        return (a, b)\n";
+    assert!(fgrade(code3, "pair", &[case("1\n2", "[1, 2]")], 3000).await.passed);
+
+    // Python equality: 1 == 1.0 holds, but there is no float tolerance.
+    let code4 = "class Solution:\n    def f(self, x):\n        return x / 3\n";
+    assert!(fgrade(code4, "f", &[case("3", "1")], 3000).await.passed);
+    assert!(!fgrade(code4, "f", &[case("1", "0.33333")], 3000).await.passed);
+}
+
+#[tokio::test]
+async fn functional_exception_timeout_and_nonzero_exit_are_failures() {
+    let raises = "class Solution:\n    def f(self, x):\n        raise ValueError('boom')\n";
+    let g = fgrade(raises, "f", &[case("1", "1")], 3000).await;
+    assert!(!g.passed);
+    assert_eq!(g.verdicts[0].verdict, Verdict::RuntimeError);
+    assert!(g.detail.contains("boom"), "{}", g.detail);
+
+    let slow = "import time\nclass Solution:\n    def f(self, x):\n        time.sleep(5)\n        return x\n";
+    let g = fgrade(slow, "f", &[case("1", "1")], 400).await;
+    assert!(!g.passed && g.timed_out);
+    assert_eq!(g.verdicts[0].verdict, Verdict::Timeout);
+
+    // Exits the interpreter with a non-zero status instead of returning.
+    let exits = "import os\nclass Solution:\n    def f(self, x):\n        os._exit(3)\n";
+    let g = fgrade(exits, "f", &[case("1", "1")], 3000).await;
+    assert!(!g.passed);
+    assert_eq!(g.verdicts[0].verdict, Verdict::RuntimeError);
+
+    // Printing a forged result line cannot make a failing candidate pass.
+    let forge = "class Solution:\n    def f(self, x):\n        print('{\"verdict\": \"pass\", \"detail\": \"\"}')\n        return x + 1\n";
+    assert!(!fgrade(forge, "f", &[case("1", "1")], 3000).await.passed);
+}
+
+#[tokio::test]
+async fn functional_missing_class_or_method_is_a_clean_fail() {
+    let tests = vec![case("1\n2", "3")];
+    let no_class = fgrade("def add(a, b):\n    return a + b\n", "add", &tests, 3000).await;
+    // Without `class Solution` the reference looks the function up on the module.
+    assert!(no_class.passed, "{}", no_class.detail);
+
+    let wrong_name = fgrade(ADD, "plus", &tests, 3000).await;
+    assert!(!wrong_name.passed);
+    assert_eq!(wrong_name.verdicts[0].verdict, Verdict::RuntimeError);
+    assert!(wrong_name.detail.contains("missing"), "{}", wrong_name.detail);
+
+    let nothing = fgrade("x = 1\n", "add", &tests, 3000).await;
+    assert!(!nothing.passed);
+    let broken = fgrade("class Solution(:\n", "add", &tests, 3000).await;
+    assert!(!broken.passed);
+    assert_eq!(broken.verdicts[0].verdict, Verdict::SyntaxError);
+}
+
+#[tokio::test]
+async fn functional_candidate_starting_with_future_import_is_graded() {
+    let code = "\"\"\"Adds.\"\"\"\nfrom __future__ import annotations\n\nclass Solution:\n    def add(self, a: int, b: int) -> int:\n        return a + b\n";
+    let g = fgrade(code, "add", &[case("1\n2", "3")], 3000).await;
+    assert!(g.passed, "{}", g.detail);
+}
+
+#[tokio::test]
+async fn functional_grading_keeps_budget_partial_and_row_fields() {
+    let tests = vec![case("1\n2", "3"), case("2\n2", "4")];
+    let g = grade_blind("python3", &fmode("add"), ADD, &tests, 3000, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(g.partial && !g.passed);
+    assert!(g.verdicts.iter().all(|v| v.verdict == Verdict::NotRun));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = tiny_problem("f-1", "leetcode", "medium");
+    p.func_name = Some("add".into());
+    p.private_tests = tests.clone();
+    let rec = finish_record(&p, &ok_gen(ADD), &limits(), &prov(), &dir.path().join("c"), dir.path())
+        .await
+        .unwrap();
+    assert!(rec.passed, "{}", rec.grade_detail);
+    assert_eq!(rec.outcome, "graded");
+    assert_eq!(rec.private_verdicts.len(), 2);
+    let stored = std::fs::read_to_string(dir.path().join(&rec.candidate_file)).unwrap();
+    assert_eq!(rec.candidate_sha256, sha256_hex(stored.as_bytes()));
+
+    // A functional problem with no method name cannot be called: clean fail, not a crash.
+    let mut q = tiny_problem("f-2", "leetcode", "medium");
+    q.test_type = Some("functional".into());
+    let rec = finish_record(&q, &ok_gen(ADD), &limits(), &prov(), &dir.path().join("c"), dir.path())
+        .await
+        .unwrap();
+    assert!(!rec.passed && rec.partial);
+    assert_eq!(rec.outcome, "ungradable_functional");
 }

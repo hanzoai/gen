@@ -133,7 +133,8 @@ pub struct CodingBenchRecord {
     pub winning_branch: String,
     pub grade_detail: String,
     pub dry_run: bool,
-    /// `graded`, `gen_error`, `gen_timeout`, `ungradable_functional`, `no_private_tests`, `dry_run`.
+    /// `graded`, `gen_error`, `gen_timeout`, `ungradable_functional` (functional problem with no
+    /// `func_name`), `no_private_tests`, `dry_run`.
     #[serde(default)]
     pub outcome: String,
     /// Fewer private tests were graded than exist (or none could be): never a pass.
@@ -497,12 +498,171 @@ fn no_grade(total: usize, detail: &str) -> BlindGradeOutcome {
     }
 }
 
-/// Blindly grade `solution_code` against EVERY private test in a fresh isolated directory.
+/// How a candidate is executed against one test.
+#[derive(Debug, Clone)]
+pub enum GradeMode {
+    /// Whole program: test input on stdin, expected stdout compared after whitespace
+    /// normalisation.
+    Stdin,
+    /// `class Solution` method `func_name` called with the JSON-decoded argument lines.
+    Functional { func_name: String },
+}
+
+/// Header the public LiveCodeBench checker prepends to call-based candidates
+/// (`lcb_runner/evaluation/testing_util.py`, `import_string`). Here it is inserted after any
+/// module docstring and `__future__` imports instead of before them.
+const FUNCTIONAL_GRADER_PREAMBLE: &str = "from string import *\nfrom re import *\nfrom datetime import *\nfrom collections import *\nfrom heapq import *\nfrom bisect import *\nfrom copy import *\nfrom math import *\nfrom random import *\nfrom statistics import *\nfrom itertools import *\nfrom functools import *\nfrom operator import *\nfrom io import *\nfrom sys import *\nfrom json import *\nfrom builtins import *\nfrom typing import *\nimport string\nimport re\nimport datetime\nimport collections\nimport heapq\nimport bisect\nimport copy\nimport math\nimport random\nimport statistics\nimport itertools\nimport functools\nimport operator\nimport io\nimport sys\nimport json\nsys.setrecursionlimit(50000)\n";
+
+/// Runs ONE call-based test in its own interpreter and prints one JSON result line.
+///
+/// Semantics follow the public LiveCodeBench `grade_call_based`: the target is `Solution()` when
+/// the source contains `class Solution`, else the module; each input line is one `json.loads`
+/// argument; the expected output is `json.loads`; a returned tuple becomes a list (top level
+/// only) and the result must satisfy Python `==` with the decoded expected value (no float
+/// tolerance, nested tuples stay tuples). A candidate's own prints go to the null device so they
+/// cannot forge the result line.
+const FUNCTIONAL_CASE_PY: &str = r#"import json, os, sys, types
+
+def main():
+    src_path, fn_name = sys.argv[1], sys.argv[2]
+    case = json.loads(sys.stdin.read())
+    real = sys.stdout
+    sys.stdout = open(os.devnull, "w")
+
+    def out(verdict, detail=""):
+        real.write(json.dumps({"verdict": verdict, "detail": detail[:300]}) + "\n")
+        real.flush()
+
+    try:
+        code = open(src_path, encoding="utf-8").read()
+        mod = types.ModuleType("tmp_sol")
+        exec(compile(code, "solution.py", "exec"), mod.__dict__)
+        target = mod.Solution() if "class Solution" in code else mod
+        method = getattr(target, fn_name, None)
+        # Module-level fallback: a name that only exists through the preamble's star imports
+        # (for example `operator.add`) is not the candidate's function.
+        if method is None or (target is mod and getattr(method, "__module__", None) != "tmp_sol"):
+            return out("missing", "no method " + fn_name)
+        lines = case["input"].split("\n")
+        while lines and lines[-1] == "":
+            lines.pop()
+        args = [json.loads(l) for l in lines]
+        expected = json.loads(case["output"])
+    except SyntaxError as e:
+        return out("syntax_error", repr(e))
+    except BaseException as e:
+        return out("runtime_error", repr(e))
+
+    try:
+        pred = method(*args)
+        if isinstance(pred, tuple):
+            pred = list(pred)
+        ok = bool(pred == expected)
+    except BaseException as e:
+        return out("runtime_error", repr(e))
+    if ok:
+        return out("pass")
+    return out("wrong_answer", "expected %r got %r" % (expected, pred))
+
+main()
+"#;
+
+/// Run one call-based test. Returns the same tuple as `run_isolated_python_case`:
+/// (passed, timed_out, is_syntax_error, elapsed_ms, detail), where a wrong answer's detail starts
+/// with `mismatch:`.
+async fn run_functional_case(
+    resolved_python: &Path,
+    solution_path: &Path,
+    harness_path: &Path,
+    cwd: &Path,
+    func_name: &str,
+    tc: &PublicTestCase,
+    tle_ms: u64,
+) -> Result<(bool, bool, bool, u64, String)> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let t0 = Instant::now();
+    let mut cmd = exe::tokio_command(resolved_python);
+    cmd.arg("-I")
+        .arg(harness_path)
+        .arg(solution_path)
+        .arg(func_name)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning `{}`", resolved_python.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = serde_json::json!({"input": tc.input, "output": tc.output}).to_string();
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let limit = Duration::from_millis(tle_ms.max(1));
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Err(_) => Ok((
+            false,
+            true,
+            false,
+            t0.elapsed().as_millis() as u64,
+            format!("timed out after {tle_ms}ms"),
+        )),
+        Ok(Err(e)) => Err(e.into()),
+        Ok(Ok(out)) => {
+            let ms = t0.elapsed().as_millis() as u64;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parsed = stdout
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+            let (verdict, detail) = match &parsed {
+                Some(v) if out.status.success() => (
+                    v["verdict"].as_str().unwrap_or("runtime_error").to_string(),
+                    v["detail"].as_str().unwrap_or("").to_string(),
+                ),
+                _ => (
+                    "runtime_error".to_string(),
+                    format!(
+                        "exit {:?}: {}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>()
+                    ),
+                ),
+            };
+            Ok(match verdict.as_str() {
+                "pass" => (true, false, false, ms, String::new()),
+                "wrong_answer" => (false, false, false, ms, format!("mismatch: {detail}")),
+                "syntax_error" => (false, false, true, ms, detail),
+                other => (false, false, false, ms, format!("{other}: {detail}")),
+            })
+        }
+    }
+}
+
+/// Blindly grade a whole-program (stdin) `solution_code`; see [`grade_blind`].
 ///
 /// A timeout, a non-zero exit, or a test that did not run is never a pass. `budget` bounds the
 /// whole grading phase; tests it leaves unrun are `NotRun` and make the outcome `partial`.
 pub async fn grade_solution_blind(
     python_bin: &str,
+    solution_code: &str,
+    private_tests: &[PublicTestCase],
+    tle_ms: u64,
+    budget: Duration,
+) -> Result<BlindGradeOutcome> {
+    grade_blind(python_bin, &GradeMode::Stdin, solution_code, private_tests, tle_ms, budget).await
+}
+
+/// Blindly grade `solution_code` against EVERY private test in a fresh isolated directory.
+///
+/// A timeout, a non-zero exit, or a test that did not run is never a pass. `budget` bounds the
+/// whole grading phase; tests it leaves unrun are `NotRun` and make the outcome `partial`.
+pub async fn grade_blind(
+    python_bin: &str,
+    mode: &GradeMode,
     solution_code: &str,
     private_tests: &[PublicTestCase],
     tle_ms: u64,
@@ -517,7 +677,20 @@ pub async fn grade_solution_blind(
 
     let grade_dir = tempfile::tempdir().context("creating blind grading tempdir")?;
     let script_path = grade_dir.path().join("blind_solution.py");
-    std::fs::write(&script_path, graded_source(solution_code))?;
+    let harness_path = grade_dir.path().join("functional_case.py");
+    match mode {
+        GradeMode::Stdin => std::fs::write(&script_path, graded_source(solution_code))?,
+        GradeMode::Functional { .. } => {
+            std::fs::write(
+                &script_path,
+                crate::solve::with_python_preamble(
+                    FUNCTIONAL_GRADER_PREAMBLE,
+                    &graded_source(solution_code),
+                ),
+            )?;
+            std::fs::write(&harness_path, FUNCTIONAL_CASE_PY)?;
+        }
+    }
     let resolved_python = exe::find(python_bin).unwrap_or_else(|| PathBuf::from(python_bin));
 
     let started = Instant::now();
@@ -535,16 +708,32 @@ pub async fn grade_solution_blind(
             });
             continue;
         }
-        let verdict = match run_isolated_python_case(
-            &resolved_python,
-            &script_path,
-            grade_dir.path(),
-            &tc.input,
-            &tc.output,
-            tle_ms,
-        )
-        .await
-        {
+        let ran = match mode {
+            GradeMode::Stdin => {
+                run_isolated_python_case(
+                    &resolved_python,
+                    &script_path,
+                    grade_dir.path(),
+                    &tc.input,
+                    &tc.output,
+                    tle_ms,
+                )
+                .await
+            }
+            GradeMode::Functional { func_name } => {
+                run_functional_case(
+                    &resolved_python,
+                    &script_path,
+                    &harness_path,
+                    grade_dir.path(),
+                    func_name,
+                    tc,
+                    tle_ms,
+                )
+                .await
+            }
+        };
+        let verdict = match ran {
             Ok((true, _, _, ms, _)) => CaseVerdict {
                 verdict: Verdict::Pass,
                 ms,
@@ -945,24 +1134,40 @@ pub async fn finish_record(
     let (outcome, grade) = if gen.status == "gen_timeout" || gen.status == "gen_error" {
         let g = no_grade(problem.private_tests.len(), &gen.error);
         (gen.status.clone(), g)
-    } else if is_functional(problem) {
-        let g = no_grade(
-            problem.private_tests.len(),
-            "functional problems are not graded by the stdin grader",
-        );
-        ("ungradable_functional".to_string(), g)
     } else if problem.private_tests.is_empty() {
         ("no_private_tests".to_string(), no_grade(0, "no private tests provided"))
     } else {
-        let g = grade_solution_blind(
-            &limits.python_bin,
-            &gen.code,
-            &problem.private_tests,
-            limits.grade_tle_ms,
-            Duration::from_secs(limits.grade_budget_secs),
-        )
-        .await?;
-        ("graded".to_string(), g)
+        let mode = if is_functional(problem) {
+            problem
+                .func_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| GradeMode::Functional { func_name: n.to_string() })
+        } else {
+            Some(GradeMode::Stdin)
+        };
+        match mode {
+            Some(mode) => {
+                let g = grade_blind(
+                    &limits.python_bin,
+                    &mode,
+                    &gen.code,
+                    &problem.private_tests,
+                    limits.grade_tle_ms,
+                    Duration::from_secs(limits.grade_budget_secs),
+                )
+                .await?;
+                ("graded".to_string(), g)
+            }
+            None => (
+                "ungradable_functional".to_string(),
+                no_grade(
+                    problem.private_tests.len(),
+                    "functional problem has no func_name, so the method cannot be called",
+                ),
+            ),
+        }
     };
     let grade_ms = t_grade.elapsed().as_millis() as u64;
 

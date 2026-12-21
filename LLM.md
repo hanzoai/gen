@@ -315,8 +315,11 @@ What the contract fixes, and the code enforces:
   model, and separate generation/grading limits and times. Problem choice is the full set or a seeded
   platform x difficulty sample recorded in the summary. One extraction routine
   (`solve::extract_code_block`) serves every arm; module prelude goes after the docstring and
-  `__future__` imports (`solve::with_python_preamble`). Functional-style problems are recorded as
-  `ungradable_functional`, not silently failed.
+  `__future__` imports (`solve::with_python_preamble`). Functional (`class Solution`) problems are
+  graded with the public LiveCodeBench `grade_call_based` rules: one `json.loads` argument per input
+  line, a top-level tuple result becomes a list, then Python `==` against the decoded expected value
+  (no float tolerance); one subprocess per test. A functional problem with no `func_name` is recorded
+  as `ungradable_functional`.
 
 ## Work
 
