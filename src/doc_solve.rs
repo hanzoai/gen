@@ -5368,17 +5368,22 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                     if let Some(u) = clean_messages.last_mut() {
                         if let Some(prev) = u.get("content").and_then(Value::as_str) {
                             u["content"] = json!(format!(
-                                "{prev}\n\nIMPORTANT: Output your final answer directly in plain prose or markdown right now. Do NOT output any XML tags or markup blocks."
+                                "{prev}\n\nIMPORTANT: Begin your reply immediately with 'Final Answer:' in plain prose or markdown. Do NOT output any XML tags or markup blocks."
                             ));
                         }
                     }
                 }
+                let attempt_effort = if clean_attempt == 1 {
+                    DocSolveEffort::None
+                } else {
+                    cli.effort
+                };
                 let pass = call_chat_streaming(
                     &client,
                     &url,
                     &cli.api_key,
                     &cli.model,
-                    cli.effort,
+                    attempt_effort,
                     final_max_tokens,
                     timeout,
                     clean_messages,
