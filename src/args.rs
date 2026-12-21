@@ -68,6 +68,10 @@ pub struct Args {
     #[command(flatten)]
     pub inference_policy: crate::policy::InferencePolicy,
 
+    /// Path to a Tier 1 Zen 8 / HMEM nonlinear TTT fast-state overlay artifact (`--zen8-overlay`).
+    #[arg(long, value_name = "FILE")]
+    pub zen8_overlay: Option<std::path::PathBuf>,
+
     /// Path to a JSON Schema file describing the expected final response shape.
     #[arg(long, value_name = "FILE")]
     pub output_schema: Option<std::path::PathBuf>,
@@ -247,6 +251,7 @@ impl Args {
             profile: self.profile,
             limits: self.limits,
             inference_policy: self.inference_policy.validate()?,
+            zen8_overlay: self.zen8_overlay,
             task,
             passthrough: self.passthrough,
             root,
