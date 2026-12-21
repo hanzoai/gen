@@ -725,6 +725,7 @@ dependencies = [
  "colored",
  "flate2",
  "hanzo-client",
+ "hanzo-rsi",
  "libc",
  "parquet",
  "rand 0.8.6",
@@ -738,6 +739,19 @@ dependencies = [
  "toml",
  "tracing",
  "which",
+]
+
+[[package]]
+name = "hanzo-rsi"
+version = "0.1.0"
+source = "git+https://git.hanzo.ai/hanzoai/rsi.git?rev=26f82beb168ac47b5524b591d909e5dc3e546fe9#26f82beb168ac47b5524b591d909e5dc3e546fe9"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

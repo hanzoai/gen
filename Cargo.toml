@@ -15,6 +15,7 @@ path = "src/main.rs"
 # The platform client the session, target and kit calls ride on: the same wire
 # the Hanzo CLI uses, consumed by pinned commit as that crate intends.
 hanzo-client = { git = "https://github.com/hanzoai/cli", rev = "6c3be2bd5a076684b82c926664822a501f6b4142" }
+hanzo-rsi = { git = "https://git.hanzo.ai/hanzoai/rsi.git", rev = "26f82beb168ac47b5524b591d909e5dc3e546fe9" }
 anyhow = "1.0"
 arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }

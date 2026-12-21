@@ -243,16 +243,8 @@ pub fn parse_cli_toolkit(raw: &str) -> std::result::Result<ToolkitSpec, String> 
     ToolkitSpec::parse(raw).map_err(|e| e.to_string())
 }
 
-/// Exact serialized tool schema accounting for a [`ToolkitSpec`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolkitAccounting {
-    pub toolkit: String,
-    pub effective_tool_count: usize,
-    pub tool_schema_bytes: usize,
-    pub tools: Vec<String>,
-    pub lazy_capabilities: Vec<String>,
-}
+/// Exact serialized tool schema accounting for a [`ToolkitSpec`] (re-exported from `hanzo-rsi`).
+pub use super::rsi::ToolkitAccounting;
 
 /// Build the OpenAI-compatible `tools` JSON array for `spec`.
 ///
