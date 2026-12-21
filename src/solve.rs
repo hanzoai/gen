@@ -2062,7 +2062,7 @@ async fn run_stage0_oracle(
 
         let prompt =
             build_oracle_prompt(problem_text, public_tests, is_functional, func_name, &prev_err);
-        let call_timeout = rem.min(Duration::from_secs(45)).max(Duration::from_secs(15));
+        let call_timeout = rem.min(Duration::from_secs(65)).max(Duration::from_secs(20));
         let res = stream_chat_completion(
             client,
             ChatRequestOpts {
@@ -2076,7 +2076,7 @@ async fn run_stage0_oracle(
                 temperature: if attempt == 0 { 0.0 } else { 0.15 },
                 max_tokens: 1800,
                 reasoning_effort: "low",
-                max_thinking_tokens: Some(320),
+                max_thinking_tokens: Some(160),
                 timeout: call_timeout,
             },
             None,
@@ -2308,7 +2308,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
 
     // ---- STAGE 0: Shared Brute-Force Oracle & Stress Generator ----
     let stage0_report = if cli.oracle && !public_tests.is_empty() {
-        let stage0_budget = Duration::from_secs((cli.timeout_secs / 3).clamp(25, 50));
+        let stage0_budget = Duration::from_secs((cli.timeout_secs / 2).clamp(40, 75));
         run_stage0_oracle(
             &client,
             &chat_url,
@@ -2404,7 +2404,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                         effort_r1.as_str(),
                         1800u32,
                         strategy.think_r1,
-                        rem.min(Duration::from_secs(90)).max(Duration::from_secs(35)),
+                        rem.min(Duration::from_secs(115)).max(Duration::from_secs(45)),
                     )
                 } else {
                     let base_code = if cur_code.trim().is_empty() {
@@ -2412,12 +2412,12 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                     } else {
                         &cur_code
                     };
-                    let base_think = if rnd == 2 { 450u32 } else { 650u32 };
+                    let base_think = if rnd == 2 { 380u32 } else { 480u32 };
                     let scaled = rem
                         .as_secs()
-                        .saturating_sub(15)
-                        .saturating_mul(6)
-                        .clamp(180, base_think as u64) as u32;
+                        .saturating_sub(25)
+                        .saturating_mul(4)
+                        .clamp(160, base_think as u64) as u32;
                     (
                         build_repair_prompt(
                             &shared_prefix_c,
@@ -2437,7 +2437,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                         if rnd == 2 { "low" } else { "medium" },
                         if rnd == 2 { 1900u32 } else { 2200u32 },
                         scaled,
-                        rem.min(Duration::from_secs(90)).max(Duration::from_secs(30)),
+                        rem.min(Duration::from_secs(110)).max(Duration::from_secs(40)),
                     )
                 };
 
@@ -2710,10 +2710,10 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                     json!({"role": "user", "content": s2_prompt}),
                 ],
                 temperature: 0.10,
-                max_tokens: 2600,
+                max_tokens: 2400,
                 reasoning_effort: "medium",
-                max_thinking_tokens: Some(850),
-                timeout: Duration::from_secs(60),
+                max_thinking_tokens: Some(450),
+                timeout: Duration::from_secs(105),
             },
             None,
         )
