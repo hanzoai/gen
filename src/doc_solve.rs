@@ -120,8 +120,16 @@ pub struct DocSolveCli {
     pub timeout_secs: u64,
 
     /// Top-K verbatim spans to retrieve across all documents
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 32)]
     pub top_k: usize,
+
+    /// Maximum character budget for the initial evidence packet (default 120000 chars ~ 30K tokens)
+    #[arg(long, default_value_t = 120_000)]
+    pub context_chars: usize,
+
+    /// Max pure-Rust `<search>` / auto-rescue retrieval rounds before finalizing
+    #[arg(long, default_value_t = 2)]
+    pub max_search_rounds: usize,
 
     /// Run full indexing + retrieval + exact-math + Kai gate with ZERO LLM call
     #[arg(long, default_value_t = false)]
@@ -1094,18 +1102,28 @@ pub fn evaluate_calc_expression(expr: &str) -> CalcResult {
 
 /// Extract all `<calc>...</calc>` expressions (case-insensitive) from text.
 pub fn extract_calc_blocks(text: &str) -> Vec<String> {
+    extract_xml_tag_blocks(text, "calc")
+}
+
+pub fn extract_search_blocks(text: &str) -> Vec<String> {
+    extract_xml_tag_blocks(text, "search")
+}
+
+fn extract_xml_tag_blocks(text: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
     let lower = text.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut search_from = 0usize;
-    while let Some(rel_start) = lower[search_from..].find("<calc>") {
-        let start = search_from + rel_start + "<calc>".len();
-        if let Some(rel_end) = lower[start..].find("</calc>") {
+    while let Some(rel_start) = lower[search_from..].find(&open) {
+        let start = search_from + rel_start + open.len();
+        if let Some(rel_end) = lower[start..].find(&close) {
             let end = start + rel_end;
-            let expr = text[start..end].trim();
-            if !expr.is_empty() {
-                out.push(expr.to_string());
+            let body = text[start..end].trim();
+            if !body.is_empty() {
+                out.push(body.to_string());
             }
-            search_from = end + "</calc>".len();
+            search_from = end + close.len();
         } else {
             break;
         }
@@ -4056,6 +4074,45 @@ impl<'a> HybridRetriever<'a> {
             }
         }
 
+        // Guaranteed per-document coverage floor so NO document in a multi-doc bundle is dropped!
+        let n_docs = self.index.doc_chunk_indices.len();
+        if n_docs > 1 && top_k >= n_docs {
+            let min_per_doc = if top_k >= n_docs * 3 { 2 } else { 1 };
+            let mut per_doc_counts: HashMap<&str, usize> = HashMap::new();
+            for &(ci, _, _, _) in &selected {
+                *per_doc_counts
+                    .entry(self.index.chunks[ci].doc_id.as_str())
+                    .or_insert(0) += 1;
+            }
+            let mut doc_ids: Vec<&String> = self.index.doc_chunk_indices.keys().collect();
+            doc_ids.sort();
+            for did in doc_ids {
+                let have = per_doc_counts.get(did.as_str()).copied().unwrap_or(0);
+                if have >= min_per_doc {
+                    continue;
+                }
+                let need = min_per_doc - have;
+                if let Some(cidxs) = self.index.doc_chunk_indices.get(did) {
+                    let mut doc_scored: Vec<(f64, usize)> = cidxs
+                        .iter()
+                        .copied()
+                        .filter(|ci| !seen_cidx.contains(ci))
+                        .map(|ci| {
+                            let sc = bm25_map.get(&ci).copied().unwrap_or(0.0)
+                                + exact_map.get(&ci).copied().unwrap_or(0.0) * 1.5
+                                + numeric_map.get(&ci).copied().unwrap_or(0.0) * 0.5;
+                            (sc, ci)
+                        })
+                        .collect();
+                    doc_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(sc, ci) in doc_scored.iter().take(need) {
+                        seen_cidx.insert(ci);
+                        selected.push((ci, sc.max(0.01), 1, vec!["doc_coverage_floor".to_string()]));
+                    }
+                }
+            }
+        }
+
         // Assemble final spans
         let mut all_q_toks = q_tokens.clone();
         for t in tokenize_keywords_unique(&hop2_terms.join(" ")) {
@@ -4067,7 +4124,7 @@ impl<'a> HybridRetriever<'a> {
         all_needles.extend(hop2_terms.iter().cloned());
 
         let mut spans = Vec::new();
-        for (c_idx, sc, hop, reasons) in selected.into_iter().take(top_k) {
+        for (c_idx, sc, hop, reasons) in selected.into_iter().take(top_k + n_docs * 2) {
             let ch = &self.index.chunks[c_idx];
             let tf_map = &self.index.chunk_term_counts[c_idx];
             let matched_terms: Vec<String> = all_q_toks
@@ -4815,13 +4872,14 @@ pub struct DocSolveReport {
 }
 
 const DOC_SOLVE_SYSTEM_PROMPT: &str = "\
-You are a precision document analyst paired with a pure-Rust exact rational arithmetic sandbox.\n\
+You are a precision document analyst paired with a pure-Rust zero-truncation document index and exact rational arithmetic sandbox.\n\
 Rules:\n\
 1. Answer ONLY from the verbatim spans, structured table cells, legal carveout clauses, and exact sandbox results provided.\n\
 2. Check ALL legal/policy carveout and exception clauses before stating whether a rule applies.\n\
-3. NEVER perform mental arithmetic for ratios, differences, percentages, totals, or rounding — emit `<calc>expression</calc>` blocks using exact numbers from the evidence (supported functions: `sum`, `mean`, `min`, `max`, `abs`, `yoy(new, old)`, `ratio(n, d)`, `ratio_diff(n1, d1, n2, d2)`, `pct_share(part, whole)`, `round_nearest(val, unit)`, `round(val, decimals)`, `weighted_avg`, `bps`).\n\
-4. Cite exact document/page/line tags from the evidence.\n\
-5. If required facts are absent from the provided documents, reply `NOT_ATTEMPTED` and name the missing evidence.";
+3. If any required table, financial statement, company, quarter, or passage is NOT yet shown in the initial packet, emit one or more `<search>exact keywords or table/company/quarter name</search>` tags — our pure-Rust index searches 100% of ALL documents in <2ms and returns the missing verbatim spans and table rows. NEVER reply `NOT_ATTEMPTED` without searching first!\n\
+4. NEVER perform mental arithmetic for ratios, differences, percentages, totals, or rounding — emit `<calc>expression</calc>` blocks using exact numbers from the evidence (supported functions: `sum`, `mean`, `min`, `max`, `abs`, `yoy(new, old)`, `ratio(n, d)`, `ratio_diff(n1, d1, n2, d2)`, `pct_share(part, whole)`, `round_nearest(val, unit)`, `round(val, decimals)`, `weighted_avg`, `bps`).\n\
+5. Cite exact document/page/line tags from the evidence.\n\
+6. Only reply `NOT_ATTEMPTED` if the required facts are genuinely absent even after searching the full document set.";
 
 pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
     let t_wall = Instant::now();
@@ -4887,6 +4945,7 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 m == "no_matching_spans_in_index" || m.starts_with("missing_identifier:")
             }));
 
+    let ctx_budget = cli.context_chars.max(16_000);
     let (verdict, abstained, answer) = if hard_abstain {
         (
             "NOT_ATTEMPTED".to_string(),
@@ -4894,7 +4953,7 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
             epistemic.abstention_message.clone(),
         )
     } else if cli.offline_retrieve_only {
-        let evidence = build_evidence_context(&index, &retrieval, &calc_results, 24_000);
+        let evidence = build_evidence_context(&index, &retrieval, &calc_results, ctx_budget);
         let offline_ans = if let Some(last_ok) = calc_results.iter().rev().find(|c| c.ok) {
             format!(
                 "{} (exact={})",
@@ -4906,102 +4965,144 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
         };
         ("RETRIEVED_OFFLINE".to_string(), false, offline_ans)
     } else {
-        let evidence = build_evidence_context(&index, &retrieval, &calc_results, 24_000);
+        let evidence = build_evidence_context(&index, &retrieval, &calc_results, ctx_budget);
         let timeout = Duration::from_secs(cli.timeout_secs.max(5));
         let client = build_http_client(false, timeout)?;
         let url = resolve_chat_url(&cli.base_url);
 
+        let doc_catalog: String = index
+            .documents
+            .values()
+            .map(|d| format!("- {} ({} pages, {} tables, {} chars)", d.source_name, d.page_count, d.table_count, d.char_count))
+            .collect::<Vec<_>>()
+            .join("\n");
+
         let gap_notice = if epistemic.should_abstain && !epistemic.missing_requirements.is_empty() {
             format!(
-                "\n\nEPISTEMIC GROUNDING NOTICE (verify carefully; if hypothetical scenario apply document rules, if factual figure is truly absent reply NOT_ATTEMPTED): {}",
+                "\n\nEPISTEMIC GROUNDING NOTICE (verify carefully; if hypothetical scenario apply document rules; if a table or figure is missing from this excerpt, emit `<search>...</search>` first): {}",
                 epistemic.missing_requirements.join("; ")
             )
         } else {
             String::new()
         };
         let user_msg = format!(
-            "{evidence}{gap_notice}\n\nQUESTION:\n{question}\n\nProvide a concise, grounded final answer. Emit `<calc>...</calc>` for any arithmetic so our exact-rational Rust engine verifies it."
+            "ALL INDEXED DOCUMENTS ({} total, 0 dropped — searchable via `<search>keywords</search>`):\n{doc_catalog}\n\n{evidence}{gap_notice}\n\nQUESTION:\n{question}\n\nIf any needed table, company, quarter, or clause is missing above, emit `<search>keywords</search>` to retrieve it from the full corpus. Emit `<calc>...</calc>` for any arithmetic. Otherwise state a concise, grounded final answer.",
+            index.documents.len()
         );
-        let pass1 = call_chat_streaming(
-            &client,
-            &url,
-            &cli.api_key,
-            &cli.model,
-            cli.effort,
-            cli.max_tokens,
-            timeout,
-            vec![
-                json!({"role": "system", "content": DOC_SOLVE_SYSTEM_PROMPT}),
-                json!({"role": "user", "content": user_msg}),
-            ],
-        )
-        .await;
-        api_calls += 1;
-        prompt_tokens += pass1.prompt_tokens;
-        completion_tokens += pass1.completion_tokens;
-        reasoning_tokens += pass1.reasoning_tokens;
-        llm_ms += pass1.wall_ms;
-        if pass1.error.is_some() {
-            err_out = pass1.error.clone();
-        }
+        let mut messages = vec![
+            json!({"role": "system", "content": DOC_SOLVE_SYSTEM_PROMPT}),
+            json!({"role": "user", "content": user_msg}),
+        ];
 
-        let mut final_text = pass1.content.trim().to_string();
+        let mut final_text = String::new();
+        let mut search_rounds_used = 0usize;
+        let max_total_rounds = cli.max_search_rounds.min(3) + 2;
 
-        // Detect `<calc>...</calc>` blocks and evaluate in pure-Rust exact rational arithmetic
-        let calc_exprs = extract_calc_blocks(&final_text);
-        if !calc_exprs.is_empty() && err_out.is_none() {
-            let mut new_calcs = Vec::with_capacity(calc_exprs.len());
-            let mut calc_summary = String::from("EXACT RUST RATIONAL VERIFICATION RESULTS:\n");
-            for expr in &calc_exprs {
-                let cr = evaluate_calc_expression(expr);
-                if cr.ok {
-                    calc_summary.push_str(&format!(
-                        "- `<calc>{}</calc>` => exact decimal: `{}`, exact fraction: `{}`\n",
-                        cr.expression,
-                        cr.decimal_value.as_deref().unwrap_or(""),
-                        cr.exact_fraction.as_deref().unwrap_or("")
-                    ));
-                } else {
-                    calc_summary.push_str(&format!(
-                        "- `<calc>{}</calc>` => ERROR: {}\n",
-                        cr.expression,
-                        cr.error.as_deref().unwrap_or("invalid")
-                    ));
-                }
-                new_calcs.push(cr);
-            }
-            calc_results.extend(new_calcs);
-
-            // 1 concise verification pass using the exact Rust-verified numbers
-            let verify_user = format!(
-                "{calc_summary}\nUsing these exact Rust-verified arithmetic results (zero rounding error) and the verbatim citations above, state the final concise answer to:\n{question}\nDo not emit any further `<calc>` tags."
-            );
-            let pass2 = call_chat_streaming(
+        for round_idx in 0..max_total_rounds {
+            let max_tok_this = if round_idx == max_total_rounds - 1 {
+                cli.max_tokens.min(1536)
+            } else {
+                cli.max_tokens
+            };
+            let pass = call_chat_streaming(
                 &client,
                 &url,
                 &cli.api_key,
                 &cli.model,
                 cli.effort,
-                cli.max_tokens.min(1024),
+                max_tok_this,
                 timeout,
-                vec![
-                    json!({"role": "system", "content": DOC_SOLVE_SYSTEM_PROMPT}),
-                    json!({"role": "user", "content": user_msg}),
-                    json!({"role": "assistant", "content": final_text}),
-                    json!({"role": "user", "content": verify_user}),
-                ],
+                messages.clone(),
             )
             .await;
             api_calls += 1;
-            prompt_tokens += pass2.prompt_tokens;
-            completion_tokens += pass2.completion_tokens;
-            reasoning_tokens += pass2.reasoning_tokens;
-            llm_ms += pass2.wall_ms;
-            if pass2.error.is_none() && !pass2.content.trim().is_empty() {
-                final_text = pass2.content.trim().to_string();
-            } else if pass2.error.is_some() {
-                err_out = pass2.error;
+            prompt_tokens += pass.prompt_tokens;
+            completion_tokens += pass.completion_tokens;
+            reasoning_tokens += pass.reasoning_tokens;
+            llm_ms += pass.wall_ms;
+            if pass.error.is_some() {
+                err_out = pass.error.clone();
+                break;
             }
+            let txt = pass.content.trim().to_string();
+            if !txt.is_empty() {
+                final_text = txt.clone();
+            }
+
+            let mut search_queries = extract_search_blocks(&txt);
+            let calc_exprs = extract_calc_blocks(&txt);
+
+            // Auto-rescue: if the model replied NOT_ATTEMPTED without using `<search>` yet,
+            // automatically query the full zero-truncation Rust index using its own missing-evidence terms!
+            if search_queries.is_empty()
+                && calc_exprs.is_empty()
+                && txt.contains("NOT_ATTEMPTED")
+                && search_rounds_used < cli.max_search_rounds
+            {
+                let cleaned: String = txt
+                    .replace("NOT_ATTEMPTED", " ")
+                    .replace("Missing evidence:", " ")
+                    .chars()
+                    .take(400)
+                    .collect();
+                let rescue_q = format!("{question} {cleaned}");
+                search_queries.push(rescue_q);
+            }
+
+            if (search_queries.is_empty() && calc_exprs.is_empty())
+                || round_idx + 1 >= max_total_rounds
+            {
+                break;
+            }
+
+            let mut feedback = String::new();
+            if !search_queries.is_empty() && search_rounds_used < cli.max_search_rounds {
+                search_rounds_used += 1;
+                feedback.push_str("=== PURE-RUST FULL-CORPUS SEARCH RESULTS (0 DOCS DROPPED) ===\n");
+                for sq in search_queries.iter().take(4) {
+                    let sub_ret = retriever.retrieve(sq, 12, true, true);
+                    let sub_ctx = build_evidence_context(&index, &sub_ret, &[], 28_000);
+                    feedback.push_str(&format!("\n-- Query: `{sq}` --\n{sub_ctx}\n"));
+                }
+            }
+
+            if !calc_exprs.is_empty() {
+                feedback.push_str("\n=== EXACT RUST RATIONAL VERIFICATION RESULTS ===\n");
+                for expr in &calc_exprs {
+                    let cr = evaluate_calc_expression(expr);
+                    if cr.ok {
+                        feedback.push_str(&format!(
+                            "- `<calc>{}</calc>` => exact decimal: `{}`, exact fraction: `{}`\n",
+                            cr.expression,
+                            cr.decimal_value.as_deref().unwrap_or(""),
+                            cr.exact_fraction.as_deref().unwrap_or("")
+                        ));
+                    } else {
+                        feedback.push_str(&format!(
+                            "- `<calc>{}</calc>` => ERROR: {}\n",
+                            cr.expression,
+                            cr.error.as_deref().unwrap_or("invalid")
+                        ));
+                    }
+                    calc_results.push(cr);
+                }
+            }
+
+            if feedback.is_empty() {
+                break;
+            }
+
+            messages.push(json!({"role": "assistant", "content": txt}));
+            let follow_up = if !calc_exprs.is_empty() && search_queries.is_empty() {
+                format!(
+                    "{feedback}\nUsing these exact Rust-verified arithmetic results (zero rounding error) and the verbatim citations above, state the final concise answer to:\n{question}\nDo not emit any further `<calc>` or `<search>` tags."
+                )
+            } else {
+                format!(
+                    "{feedback}\nUsing ALL newly retrieved spans and tables above (plus earlier evidence), answer:\n{question}\nEmit `<calc>...</calc>` for any arithmetic, or state the concise final answer now."
+                )
+            };
+            messages.push(json!({"role": "user", "content": follow_up}));
         }
 
         let is_model_abstain = final_text.contains("NOT_ATTEMPTED");
@@ -5461,6 +5562,8 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             max_tokens: 512,
             timeout_secs: 10,
             top_k: 8,
+            context_chars: 120_000,
+            max_search_rounds: 2,
             offline_retrieve_only: true,
             strict_abstain: false,
             calc: vec!["yoy(120, 100)".to_string(), "pct_share(25, 200)".to_string()],
