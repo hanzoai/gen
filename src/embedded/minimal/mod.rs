@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::backend::{Approval, Route};
+use crate::backend::{Approval, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus, PLATFORM_SHELL_TOOL_NAME};
 use crate::event::{Kind, ProfilePhase, Usage};
 use crate::reasoning::ReasoningEffort;
@@ -560,9 +560,7 @@ pub(crate) async fn run_with_project_memory(
         acc_usage
             .request_ids
             .extend(protocol::request_id(&resp_headers, &resp_json));
-        if let Some(u) = resp_json.get("usage") {
-            accumulate_usage(&mut acc_usage, u);
-        }
+        let used = resp_json.get("usage").map_or(0, |u| accumulate_usage(&mut acc_usage, u));
         if let Err(err) = protocol::check_finish(&resp_json) {
             protocol::emit(sink, NativeTurnEvent::Error { message: err.to_string() });
             return Err(err);
@@ -962,16 +960,19 @@ pub(crate) async fn run_with_project_memory(
             }));
         }
 
-        if params.policy.compaction_trigger_bytes > 0
-            && ctx.estimated_bytes() > params.policy.compaction_trigger_bytes
-            && ctx.compact()
-        {
+        // Leave room for tool results and the next reply. Counts across requests
+        // include repeated prefixes and cannot measure the current window.
+        let near_limit = matches!(params.routing.via(), Some(Routing::Gateway { context_window: n, .. })
+            if *n > 0 && used >= *n - *n / 10);
+        let byte_budget = params.policy.compaction_trigger_bytes > 0
+            && ctx.estimated_bytes() > params.policy.compaction_trigger_bytes;
+        if (near_limit || byte_budget) && ctx.compact() {
             store.append_audit(&json!({
                 "kind": "compaction",
                 "turn": ctx.turn,
                 "step": step,
                 "compactions": ctx.compactions,
-                "reason": "byte_budget",
+                "reason": if near_limit { "context_window" } else { "byte_budget" },
             }))?;
             emit_profile_event(
                 ProfilePhase::Compaction,

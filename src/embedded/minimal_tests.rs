@@ -863,6 +863,80 @@ async fn a_command_that_keeps_failing_earns_the_model_a_note_and_the_turn_goes_o
 }
 
 #[test]
+fn compaction_keeps_the_active_task_and_all_outstanding_tool_results() {
+    use super::minimal::WorkingContext;
+    let mut ctx = WorkingContext {
+        session_id: "tools".into(),
+        turn: 2,
+        compactions: 0,
+        messages: vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","content":"earlier".repeat(300)}),
+            json!({"role":"assistant","content":"finished"}),
+            json!({"role":"developer","content":"scope"}),
+            json!({"role":"user","content":"current".repeat(200)}),
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"result one"}),
+            json!({"role":"tool","tool_call_id":"b","content":"result two"}),
+        ],
+    };
+    let original = ctx.messages.clone();
+    assert!(ctx.compact());
+    assert_eq!(ctx.messages[0], original[0]);
+    assert!(ctx.messages.ends_with(&original[3..]));
+    let mut bytes = serde_json::to_vec(&original).unwrap().len();
+    loop {
+        let next = serde_json::to_vec(&ctx.messages).unwrap().len();
+        assert!(next < bytes);
+        bytes = next;
+        if !ctx.compact() {
+            break;
+        }
+    }
+    assert!(ctx.messages.ends_with(&original[3..]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn compact_before_overflow_uses_last_usage_and_keeps_parallel_calls() {
+    let shell = |id: &str, command: &str| json!({
+        "id": id, "type": "function",
+        "function": {"name": "shell", "arguments": json!({"command": command}).to_string()}
+    });
+    for (last, compact) in [(500_000, false), (930_000, true)] {
+        let server = MockModelServer::start(vec![
+            (200, json!({
+                "choices":[{"message":{"role":"assistant","tool_calls":[shell("a","printf '%02000d' 1")]}}],
+                "usage":{"prompt_tokens":500_000,"completion_tokens":25}
+            })),
+            (200, json!({
+                "choices":[{"message":{"role":"assistant","tool_calls":[shell("b","printf ok"),shell("c","printf end")]}}],
+                "usage":{"prompt_tokens":last,"completion_tokens":25}
+            })),
+            (200, json!({"choices":[{"message":{"role":"assistant","content":"done"}}]})),
+        ]).await;
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let mut req = EmbeddedTurnRequest::new(Root::at(root.path()), ws.path(), "complete both steps");
+        req.profile = HarnessProfile::Minimal;
+        req.model = Some("enso-pro".into());
+        let result = run_embedded_turn(Arc::new(StaticHost::local(server.base_url())), req).await.unwrap();
+        assert_eq!(result.text.as_deref(), Some("done"));
+        let bodies = server.captured_json();
+        assert_eq!(bodies.len(), 3);
+        let messages = bodies[2]["messages"].as_array().unwrap();
+        let tail = &messages[messages.len() - 3..];
+        assert_eq!(tail[0]["tool_calls"][0]["id"], "b");
+        assert_eq!(tail[0]["tool_calls"][1]["id"], "c");
+        assert_eq!(tail[1]["tool_call_id"], "b");
+        assert_eq!(tail[2]["tool_call_id"], "c");
+        assert!(messages.iter().any(|m| m["content"] == "complete both steps"));
+        assert_eq!(messages.iter().any(|m| m["tool_call_id"] == "a"), !compact);
+        assert_eq!(result.profile_events.iter().filter(|e| e["phase"] == "compaction").count(), usize::from(compact));
+    }
+}
+
+#[test]
 fn agency_first_defaults_uncap_timeouts_disable_auto_compact_and_revert_bad_history() {
     use super::minimal::protocol::format_live_meter_with_cost;
     use super::minimal::{DEFAULT_COMPACTION_TRIGGER_BYTES, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, WorkingContext};

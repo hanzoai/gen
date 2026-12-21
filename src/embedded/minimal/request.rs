@@ -100,7 +100,8 @@ pub(super) fn inject_http_stream_fields(body_json: &str, include_usage: bool) ->
     serde_json::to_string(&body).context("serializing SSE streaming minimal request")
 }
 
-pub(crate) fn accumulate_usage(acc: &mut Usage, u: &Value) {
+/// Accumulate billing totals and return the size of this exchange alone.
+pub(crate) fn accumulate_usage(acc: &mut Usage, u: &Value) -> u64 {
     let add_opt = |dst: &mut Option<u64>, val: Option<u64>| {
         if let Some(v) = val {
             *dst = Some(dst.unwrap_or(0).saturating_add(v));
@@ -131,4 +132,5 @@ pub(crate) fn accumulate_usage(acc: &mut Usage, u: &Value) {
     if let Some(c) = cost {
         acc.total_cost_usd = Some(acc.total_cost_usd.unwrap_or(0.0) + c);
     }
+    input.unwrap_or(0).saturating_add(output.unwrap_or(0))
 }

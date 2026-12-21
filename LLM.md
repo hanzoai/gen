@@ -101,6 +101,14 @@ unchanged.
 
 ## Where state lives
 
+After a tool exchange, the native loop compacts working history when the
+latest response accounts for at least 90% of the gateway model's context
+window. The optional byte budget still defaults to zero. On overflow,
+retry only if compaction shortens the serialized history. Keep system
+and developer messages, the current request and the last tool call with
+all its results. Excerpts stay in the assistant role. The audit transcript
+is separate.
+
 One `Root` per session, in `Options.root`, chosen by the launcher (`gen`'s main,
 the CLI's `commands::dev::session`, the `__mcp` proxy's own entry). Everything
 under it: `~/.hanzo/settings.json`, `~/.hanzo/sessions/*.jsonl` (ledgers),

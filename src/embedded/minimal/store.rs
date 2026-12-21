@@ -42,22 +42,32 @@ impl WorkingContext {
             .unwrap_or(0)
     }
 
-    /// Compact older non-system messages into a deterministic summary checkpoint
-    /// while preserving index 0 (the stable system prompt prefix for prefix caching)
-    /// and the most recent message(s). Does NOT touch the immutable audit transcript.
+    /// Keep instructions, the active request and the last tool exchange intact.
+    /// Each successful retry must reduce the serialized working context.
     pub fn compact(&mut self) -> bool {
-        if self.messages.len() <= 2 {
+        let Some(task) = self.messages.iter().rposition(|m| m["role"] == "user") else {
             return false;
-        }
-        let system = self.messages[0].clone();
-        let tail_keep = if self.messages.len() >= 4 { 2 } else { 1 };
-        let split_at = self.messages.len().saturating_sub(tail_keep);
-        if split_at <= 1 {
-            return false;
-        }
-        let dropped = &self.messages[1..split_at];
+        };
+        let tail = self.messages.iter().rposition(|m| m["role"] != "tool").unwrap_or(task);
+        let keep = |i: usize, m: &Value| {
+            i == task || i >= tail || matches!(m["role"].as_str(), Some("system" | "developer"))
+        };
+        let mut dropped = 0;
+        let mut bytes = 0;
+        let mut insert = 0;
         let mut bullets = Vec::new();
-        for msg in dropped {
+        for (i, msg) in self.messages.iter().enumerate() {
+            if keep(i, msg) {
+                continue;
+            }
+            if dropped == 0 {
+                insert = i;
+            }
+            dropped += 1;
+            bytes += msg.to_string().len();
+            if bullets.len() >= 8 {
+                continue;
+            }
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");
             let content = msg
                 .get("content")
@@ -70,26 +80,25 @@ impl WorkingContext {
             } else if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
                 bullets.push(format!("- [{role}] invoked {} tool call(s)", tcs.len()));
             }
-            if bullets.len() >= 8 {
-                break;
-            }
+        }
+        if dropped == 0 {
+            return false;
+        }
+        let mut i = 0;
+        self.messages.retain(|msg| {
+            let preserve = keep(i, msg);
+            i += 1;
+            preserve
+        });
+        // Quoted tool output must never become a new user instruction.
+        let summary = json!({
+            "role": "assistant",
+            "content": format!("Earlier context ({dropped} messages, excerpts only)\n{}", bullets.join("\n")),
+        });
+        if dropped > 1 && summary.to_string().len() < bytes {
+            self.messages.insert(insert, summary);
         }
         self.compactions += 1;
-        let summary = format!(
-            "[compacted working context #{}: summarized {} earlier message(s); immutable audit log preserved]\n{}",
-            self.compactions,
-            dropped.len(),
-            bullets.join("\n")
-        );
-        let tail = self.messages[split_at..].to_vec();
-        let mut next = Vec::with_capacity(2 + tail.len());
-        next.push(system);
-        next.push(json!({
-            "role": "user",
-            "content": summary,
-        }));
-        next.extend(tail);
-        self.messages = next;
         true
     }
 }
