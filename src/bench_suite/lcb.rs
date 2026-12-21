@@ -339,6 +339,11 @@ pub struct CodeBenchArgs {
     /// Validate dataset parsing, zero-leakage split, and stats pipeline without calling a live model server
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
+    /// Exit 0 when every selected problem passed, 1 when at least one did not, 2 on an error
+    /// (bad dataset or arguments, generation that could not reach the endpoint). For a caller
+    /// that evaluates one problem and needs only the answer
+    #[arg(long, default_value_t = false, conflicts_with = "dry_run")]
+    pub verdict: bool,
     /// OpenAI-compatible inference base URL
     #[arg(
         long,
@@ -1303,8 +1308,26 @@ async fn generate(args: &CodeBenchArgs, ws_files: &SolverWorkspaceFiles, problem
     }
 }
 
-/// Execute `gen bench code`.
-pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
+/// Exit status `--verdict` asks for: 2 when a generation errored or the endpoint never answered
+/// (nothing was measured), 1 when any problem did not pass, 0 otherwise.
+///
+/// A row with no code, no completion tokens and no model name echoed back means no response ever
+/// arrived: the solver reports that as an empty solution, which is a measurement of nothing.
+pub fn verdict_status(records: &[CodingBenchRecord]) -> i32 {
+    let silent = |r: &CodingBenchRecord| {
+        r.candidate_sha256.is_empty() && r.completion_tokens == 0 && r.served_models.is_empty() && !r.dry_run
+    };
+    if records.iter().any(|r| r.outcome == "gen_error" || (!r.passed && silent(r))) {
+        2
+    } else if records.iter().any(|r| !r.passed) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Execute `gen bench code`; the value is the status `--verdict` exits with.
+pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<i32> {
     let dataset_sha256 = sha256_file(&args.dataset)?;
     let (pool, narrowed) =
         super::narrow::narrow(load_dataset(&args.dataset)?, &args.only, args.losers.as_deref())?;
@@ -1470,5 +1493,5 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
             summary.total_cost_usd
         );
     }
-    Ok(())
+    Ok(verdict_status(&all_records))
 }

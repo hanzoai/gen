@@ -289,3 +289,101 @@ fn bench_sync_dry_run_emits_deterministic_sha256_receipt() {
     assert_eq!(j1["receipt_sha256"], j2["receipt_sha256"]);
     assert!(receipt.is_file());
 }
+
+/// Serve the same chat completion to every request on a loopback port; returns the base URL.
+fn serve_program(code: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = vec![0u8; 1 << 16];
+            let mut seen = 0;
+            // Read until the request body is complete.
+            loop {
+                let n = stream.read(&mut buf[seen..]).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                seen += n;
+                let head = String::from_utf8_lossy(&buf[..seen]).to_string();
+                if let Some(at) = head.find("\r\n\r\n") {
+                    let want = head[..at]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if seen >= at + 4 + want {
+                        break;
+                    }
+                }
+            }
+            let body = json!({
+                "model": "stub",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": format!("```python\n{code}\n```")}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+            })
+            .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+fn verdict_run(dir: &std::path::Path, base_url: &str, only: &str, extra: &[&str]) -> std::process::Output {
+    let ds = dir.join("d.jsonl");
+    let rows = [
+        json!({"id": "adds", "problem": "Add.", "public_tests": [{"input": "1 2\n", "output": "3\n"}],
+               "private_tests": [{"input": "4 5\n", "output": "9\n"}]}),
+        json!({"id": "mults", "problem": "Multiply.", "public_tests": [{"input": "1 2\n", "output": "2\n"}],
+               "private_tests": [{"input": "4 5\n", "output": "20\n"}]}),
+    ];
+    std::fs::write(&ds, rows.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n")).unwrap();
+    Command::new(gen_bin())
+        .args(["bench", "code", "--dataset", ds.to_str().unwrap(), "--out-jsonl"])
+        .arg(dir.join("out.jsonl"))
+        .args(["--only", only, "--base-url", base_url, "--parallel", "1", "--max-rounds", "1", "--verdict"])
+        .args(extra)
+        .output()
+        .expect("run gen bench code --verdict")
+}
+
+#[test]
+fn bench_code_verdict_exits_zero_on_pass_one_on_fail_two_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_program("a, b = map(int, input().split())\nprint(a + b)");
+    // The stub always adds: `adds` passes, `mults` fails.
+    let pass = verdict_run(dir.path(), &url, "adds", &[]);
+    assert_eq!(pass.status.code(), Some(0), "{}", String::from_utf8_lossy(&pass.stderr));
+    let fail = verdict_run(dir.path(), &url, "mults", &[]);
+    assert_eq!(fail.status.code(), Some(1), "{}", String::from_utf8_lossy(&fail.stderr));
+    let both = verdict_run(dir.path(), &url, "adds,mults", &[]);
+    assert_eq!(both.status.code(), Some(1));
+    // Without the flag a failed problem is still a clean exit.
+    let plain = Command::new(gen_bin())
+        .args(["bench", "code", "--dataset"])
+        .arg(dir.path().join("d.jsonl"))
+        .arg("--out-jsonl")
+        .arg(dir.path().join("plain.jsonl"))
+        .args(["--only", "mults", "--base-url", &url, "--parallel", "1", "--max-rounds", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(plain.status.code(), Some(0));
+    // Errors: an unknown id, a missing dataset, a bad flag, an endpoint nobody listens on.
+    assert_eq!(verdict_run(dir.path(), &url, "nope", &[]).status.code(), Some(2));
+    assert_eq!(verdict_run(dir.path(), &url, "adds", &["--bogus"]).status.code(), Some(2));
+    let missing = Command::new(gen_bin())
+        .args(["bench", "code", "--dataset", "/nonexistent/d.jsonl", "--out-jsonl"])
+        .arg(dir.path().join("m.jsonl"))
+        .arg("--verdict")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    let dead = verdict_run(dir.path(), "http://127.0.0.1:9", "adds", &[]);
+    assert_eq!(dead.status.code(), Some(2), "{}", String::from_utf8_lossy(&dead.stderr));
+}

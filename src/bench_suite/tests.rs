@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 
 use crate::bench_suite::lcb::{
     finish_record, grade_blind, grade_solution_blind, BlindGradeOutcome, GradeMode, graded_source, load_dataset, materialize_solver_workspace,
-    select_problems, summarize_records, workspace_leaks, CodingBenchProblem, CodingBenchRecord,
+    select_problems, summarize_records, verdict_status, workspace_leaks, CodingBenchProblem, CodingBenchRecord,
     GenOutcome, RunLimits, RunProvenance, SummaryInputs, Verdict,
 };
 use crate::bench_suite::reward::{
@@ -1345,4 +1345,24 @@ fn summary_counts_private_tests_loaded_and_graded() {
     assert_eq!(s.private_tests_loaded, 1332);
     assert_eq!(s.private_tests_graded, 55);
     assert_eq!(s.partial_problems, 1);
+}
+
+#[test]
+fn verdict_status_separates_a_failed_problem_from_a_broken_generation() {
+    let row = |passed: bool, outcome: &str| CodingBenchRecord {
+        passed,
+        outcome: outcome.into(),
+        served_models: vec!["m".into()],
+        ..Default::default()
+    };
+    assert_eq!(verdict_status(&[]), 0);
+    assert_eq!(verdict_status(&[row(true, "graded"), row(true, "graded")]), 0);
+    assert_eq!(verdict_status(&[row(true, "graded"), row(false, "graded")]), 1);
+    assert_eq!(verdict_status(&[row(false, "gen_timeout")]), 1);
+    assert_eq!(verdict_status(&[row(false, "graded"), row(false, "gen_error")]), 2);
+    // No code, no tokens, no model echoed back: the endpoint never answered.
+    let silent = CodingBenchRecord { outcome: "graded".into(), ..Default::default() };
+    assert_eq!(verdict_status(&[silent]), 2);
+    let answered = CodingBenchRecord { outcome: "graded".into(), served_models: vec!["m".into()], ..Default::default() };
+    assert_eq!(verdict_status(&[answered]), 1);
 }

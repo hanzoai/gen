@@ -87,7 +87,23 @@ pub enum BenchSubcommand {
 }
 
 /// Entrypoint invoked by `gen bench ...`.
+///
+/// `gen bench code --verdict` exits 0 when every problem passed, 1 when one failed, and 2 on any
+/// error, including a malformed command line, so a caller can tell a failed problem from a broken run.
 pub async fn run_argv(argv: &[String], root: Option<Root>) -> Result<()> {
+    let verdict = argv.first().map(String::as_str) == Some("code") && argv.iter().any(|a| a == "--verdict");
+    match dispatch(argv, root).await {
+        Ok(status) if verdict && status != 0 => std::process::exit(status),
+        Ok(_) => Ok(()),
+        Err(err) if verdict => {
+            eprintln!("Error: {err:#}");
+            std::process::exit(2)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn dispatch(argv: &[String], root: Option<Root>) -> Result<i32> {
     let mut full = Vec::with_capacity(argv.len() + 1);
     full.push("gen bench".to_string());
     full.extend_from_slice(argv);
@@ -101,15 +117,15 @@ pub async fn run_argv(argv: &[String], root: Option<Root>) -> Result<()> {
             ) =>
         {
             print!("{err}");
-            return Ok(());
+            return Ok(0);
         }
         Err(err) => return Err(err.into()),
     };
 
     match cli.command {
         BenchSubcommand::Code(args) => lcb::run_code_bench_cli(&args).await,
-        BenchSubcommand::Reward(args) => reward::run_reward_cli(&args).await,
-        BenchSubcommand::Stats(args) => stats::run_stats_cli(&args),
-        BenchSubcommand::Sync(args) => science_sync::run_science_sync_cli(&args, root.as_ref()).await,
+        BenchSubcommand::Reward(args) => reward::run_reward_cli(&args).await.map(|()| 0),
+        BenchSubcommand::Stats(args) => stats::run_stats_cli(&args).map(|()| 0),
+        BenchSubcommand::Sync(args) => science_sync::run_science_sync_cli(&args, root.as_ref()).await.map(|()| 0),
     }
 }
