@@ -5030,6 +5030,63 @@ Rules:\n\
 5. Cite exact document/page/line tags from the evidence.\n\
 6. Only reply `NOT_ATTEMPTED` if the required facts are genuinely absent even after searching the full document set.";
 
+const DOC_SOLVE_CLEAN_FINAL_SYSTEM_PROMPT: &str = "You are a precise financial, legal, and scientific document analyst. Answer the question concisely and directly using ONLY the provided evidence and verified calculations. Output plain text/markdown only.";
+
+/// Build a clean no-tools final synthesis message list with ZERO tool-tag instructions
+/// and ZERO prior assistant tool-call turns, combining initial evidence, all accumulated
+/// retrieved search snippets, all verified Rust rational calculation results, and the question.
+pub fn build_clean_final_synthesis_messages(
+    doc_catalog: &str,
+    doc_count: usize,
+    initial_evidence: &str,
+    search_feedback_history: &[String],
+    calc_feedback_history: &[String],
+    question: &str,
+) -> Vec<Value> {
+    let mut user_body = String::new();
+    user_body.push_str(&format!(
+        "ALL INDEXED DOCUMENTS ({doc_count} total, 0 dropped):\n{doc_catalog}\n\n"
+    ));
+    user_body.push_str(initial_evidence);
+    if !search_feedback_history.is_empty() {
+        user_body.push_str("\n\n=== ADDITIONAL RETRIEVED EVIDENCE ===\n");
+        for snippet in search_feedback_history {
+            user_body.push_str(snippet);
+            if !snippet.ends_with('\n') {
+                user_body.push('\n');
+            }
+        }
+    }
+    if !calc_feedback_history.is_empty() {
+        user_body.push_str("\n\n=== VERIFIED EXACT RATIONAL CALCULATIONS ===\n");
+        for entry in calc_feedback_history {
+            user_body.push_str(entry);
+            if !entry.ends_with('\n') {
+                user_body.push('\n');
+            }
+        }
+    }
+    user_body.push_str(&format!(
+        "\n\nQUESTION:\n{question}\n\nProvide a concise, exact, grounded final answer using ONLY the evidence and verified calculations above. Cite exact document/page/line references where available."
+    ));
+    vec![
+        json!({"role": "system", "content": DOC_SOLVE_CLEAN_FINAL_SYSTEM_PROMPT}),
+        json!({"role": "user", "content": user_body}),
+    ]
+}
+
+/// Compute the effective completion token budget for a `doc-solve` LLM pass.
+/// Honors `cli_max_tokens` on both follow-up and mandatory final synthesis passes
+/// without clamping to 1536 (preserving full reasoning + multi-row financial/legal tables
+/// when `--max-tokens 2048` or `4096` is configured).
+pub fn effective_doc_solve_max_tokens(cli_max_tokens: u32, _is_final_pass: bool) -> u32 {
+    if cli_max_tokens == 0 {
+        2048
+    } else {
+        cli_max_tokens
+    }
+}
+
 pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
     let t_wall = Instant::now();
 
@@ -5147,14 +5204,14 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
         let mut search_rounds_used = 0usize;
         let max_total_rounds = cli.max_search_rounds.min(3) + 2;
         let mut needs_final_pass = false;
-        let mut pending_final_calc_feedback = String::new();
+        let mut search_feedback_history: Vec<String> = Vec::new();
+        let mut calc_feedback_history: Vec<String> = Vec::new();
 
         for round_idx in 0..max_total_rounds {
-            let max_tok_this = if round_idx == max_total_rounds - 1 {
-                cli.max_tokens.min(1536)
-            } else {
-                cli.max_tokens
-            };
+            let max_tok_this = effective_doc_solve_max_tokens(
+                cli.max_tokens,
+                round_idx == max_total_rounds - 1,
+            );
             let pass = call_chat_streaming(
                 &client,
                 &url,
@@ -5211,18 +5268,23 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 for expr in &calc_exprs {
                     let cr = evaluate_calc_expression(expr);
                     if cr.ok {
+                        let dec = cr.decimal_value.as_deref().unwrap_or("");
+                        let frac = cr.exact_fraction.as_deref().unwrap_or("");
                         calc_feedback.push_str(&format!(
-                            "- `<calc>{}</calc>` => exact decimal: `{}`, exact fraction: `{}`\n",
+                            "- `<calc>{}</calc>` => exact decimal: `{dec}`, exact fraction: `{frac}`\n",
                             cr.expression,
-                            cr.decimal_value.as_deref().unwrap_or(""),
-                            cr.exact_fraction.as_deref().unwrap_or("")
+                        ));
+                        calc_feedback_history.push(format!(
+                            "- `{}` => exact decimal: `{dec}`, exact fraction: `{frac}`",
+                            cr.expression,
                         ));
                     } else {
+                        let cerr = cr.error.as_deref().unwrap_or("invalid");
                         calc_feedback.push_str(&format!(
-                            "- `<calc>{}</calc>` => ERROR: {}\n",
+                            "- `<calc>{}</calc>` => ERROR: {cerr}\n",
                             cr.expression,
-                            cr.error.as_deref().unwrap_or("invalid")
                         ));
+                        calc_feedback_history.push(format!("- `{}` => ERROR: {cerr}", cr.expression));
                     }
                     calc_results.push(cr);
                 }
@@ -5233,8 +5295,18 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
             let search_exhausted = !search_queries.is_empty() && search_rounds_used >= cli.max_search_rounds;
             let on_last_round = round_idx + 1 >= max_total_rounds;
             if on_last_round || (search_exhausted && calc_exprs.is_empty()) {
-                messages.push(json!({"role": "assistant", "content": txt}));
-                pending_final_calc_feedback = calc_feedback;
+                // Zero-LLM-cost pure-Rust retrieval (<2ms) so even final-round search terms
+                // enrich the clean no-tools synthesis prompt!
+                if !search_queries.is_empty() {
+                    for sq in search_queries.iter().take(2) {
+                        let clean_sq = strip_stray_tool_blocks(sq);
+                        let sub_ret = retriever.retrieve(&clean_sq, 10, true, true);
+                        let sub_ctx = build_evidence_context(&index, &sub_ret, &[], 20_000);
+                        search_feedback_history.push(format!(
+                            "-- Retrieved Excerpts (query: `{clean_sq}`) --\n{sub_ctx}"
+                        ));
+                    }
+                }
                 needs_final_pass = true;
                 break;
             }
@@ -5244,16 +5316,19 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 search_rounds_used += 1;
                 feedback.push_str("=== PURE-RUST FULL-CORPUS SEARCH RESULTS (0 DOCS DROPPED) ===\n");
                 for sq in search_queries.iter().take(4) {
-                    let sub_ret = retriever.retrieve(sq, 12, true, true);
+                    let clean_sq = strip_stray_tool_blocks(sq);
+                    let sub_ret = retriever.retrieve(&clean_sq, 12, true, true);
                     let sub_ctx = build_evidence_context(&index, &sub_ret, &[], 28_000);
-                    feedback.push_str(&format!("\n-- Query: `{sq}` --\n{sub_ctx}\n"));
+                    feedback.push_str(&format!("\n-- Query: `{clean_sq}` --\n{sub_ctx}\n"));
+                    search_feedback_history.push(format!(
+                        "-- Retrieved Excerpts (query: `{clean_sq}`) --\n{sub_ctx}"
+                    ));
                 }
             }
             feedback.push_str(&calc_feedback);
 
             if feedback.is_empty() {
                 if raw_has_tags {
-                    messages.push(json!({"role": "assistant", "content": txt}));
                     needs_final_pass = true;
                 }
                 break;
@@ -5272,39 +5347,62 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
             messages.push(json!({"role": "user", "content": follow_up}));
         }
 
-        // Mandatory final synthesis pass whenever search budget was exhausted or the final round
-        // still emitted `<search>` / `<calc>` / `<tool_call>` tags — guarantees we never return raw tool tags.
-        if needs_final_pass && err_out.is_none() {
-            let final_prompt = if pending_final_calc_feedback.is_empty() {
-                format!(
-                    "Search budget exhausted. Do NOT emit <search>, <calc>, or <tool_call> tags. Using ALL evidence and verified calculations already provided above, state your concise, exact final answer now for:\n{question}"
+        // Mandatory CLEAN NO-TOOLS final synthesis pass whenever search budget was exhausted,
+        // the final round emitted tool tags, OR the current `final_text` would become empty after
+        // stripping raw tool tags. Uses a fresh system/user prompt with ZERO tool instructions or
+        // prior assistant tool-call turns so the model cannot loop back into `<search>`/`<tool_call>`.
+        let needs_clean_recovery = needs_final_pass
+            || (has_tool_tags(&final_text) && strip_stray_tool_blocks(&final_text).trim().is_empty());
+        if needs_clean_recovery && err_out.is_none() {
+            let final_max_tokens = effective_doc_solve_max_tokens(cli.max_tokens, true);
+            for clean_attempt in 0..2 {
+                let mut clean_messages = build_clean_final_synthesis_messages(
+                    &doc_catalog,
+                    index.documents.len(),
+                    &evidence,
+                    &search_feedback_history,
+                    &calc_feedback_history,
+                    &question,
+                );
+                if clean_attempt == 1 {
+                    if let Some(u) = clean_messages.last_mut() {
+                        if let Some(prev) = u.get("content").and_then(Value::as_str) {
+                            u["content"] = json!(format!(
+                                "{prev}\n\nIMPORTANT: Output your final answer directly in plain prose or markdown right now. Do NOT output any XML tags or markup blocks."
+                            ));
+                        }
+                    }
+                }
+                let pass = call_chat_streaming(
+                    &client,
+                    &url,
+                    &cli.api_key,
+                    &cli.model,
+                    cli.effort,
+                    final_max_tokens,
+                    timeout,
+                    clean_messages,
                 )
-            } else {
-                format!(
-                    "{pending_final_calc_feedback}\nSearch budget exhausted. Do NOT emit <search>, <calc>, or <tool_call> tags. Using ALL evidence and verified calculations already provided above, state your concise, exact final answer now for:\n{question}"
-                )
-            };
-            messages.push(json!({"role": "user", "content": final_prompt}));
-            let pass = call_chat_streaming(
-                &client,
-                &url,
-                &cli.api_key,
-                &cli.model,
-                cli.effort,
-                cli.max_tokens.min(1536),
-                timeout,
-                messages,
-            )
-            .await;
-            api_calls += 1;
-            prompt_tokens += pass.prompt_tokens;
-            completion_tokens += pass.completion_tokens;
-            reasoning_tokens += pass.reasoning_tokens;
-            llm_ms += pass.wall_ms;
-            if pass.error.is_some() {
-                err_out = pass.error.clone();
-            } else {
+                .await;
+                api_calls += 1;
+                prompt_tokens += pass.prompt_tokens;
+                completion_tokens += pass.completion_tokens;
+                reasoning_tokens += pass.reasoning_tokens;
+                llm_ms += pass.wall_ms;
+                if pass.error.is_some() {
+                    err_out = pass.error.clone();
+                    break;
+                }
                 let txt = pass.content.trim().to_string();
+                let stripped = if has_tool_tags(&txt) {
+                    strip_stray_tool_blocks(&txt)
+                } else {
+                    txt.clone()
+                };
+                if !stripped.trim().is_empty() {
+                    final_text = stripped;
+                    break;
+                }
                 if !txt.is_empty() {
                     final_text = txt;
                 }
@@ -5901,9 +5999,13 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let idx = cnum.fetch_add(1, Ordering::SeqCst);
 
-                    let content = if req.contains("Search budget exhausted. Do NOT emit <search>, <calc>, or <tool_call> tags.") {
+                    let content = if req.contains("Output plain text/markdown only.") {
+                        assert!(
+                            !req.contains("<search>") && !req.contains("<tool_call>") && !req.contains("<calc>"),
+                            "clean final synthesis request must contain ZERO tool tags: {req}"
+                        );
                         sflag.store(true, Ordering::SeqCst);
-                        // Also include a stray `<tool_call>` to verify defensive stripping!
+                        // Also include a stray `<tool_call>` in the reply to verify defensive stripping!
                         "The approved budget for Project Kestrel is $14,750,000. <tool_call><function=search>stray</search></tool_call>"
                     } else if idx == 0 {
                         // Native tool_call XML variant on round 0 (uses budget 1/1)
@@ -5981,5 +6083,151 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             "final answer must never contain raw <search> tags: {:?}",
             rep.answer
         );
+    }
+
+    #[test]
+    fn test_effective_doc_solve_max_tokens_does_not_clamp_to_1536() {
+        assert_eq!(effective_doc_solve_max_tokens(2048, false), 2048);
+        assert_eq!(effective_doc_solve_max_tokens(2048, true), 2048);
+        assert_eq!(effective_doc_solve_max_tokens(4096, false), 4096);
+        assert_eq!(effective_doc_solve_max_tokens(4096, true), 4096);
+        assert_eq!(effective_doc_solve_max_tokens(8192, true), 8192);
+        assert_eq!(effective_doc_solve_max_tokens(256, true), 256);
+        assert_eq!(effective_doc_solve_max_tokens(0, true), 2048);
+    }
+
+    #[tokio::test]
+    async fn test_doc_solve_final_synthesis_honors_4096_max_tokens_without_1536_clamp() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let seen_max_tokens = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let call_num_srv = Arc::clone(&call_num);
+        let seen_srv = Arc::clone(&seen_max_tokens);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cnum = Arc::clone(&call_num_srv);
+                let seen = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(body_start) = req.find("\r\n\r\n") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[body_start + 4..]) {
+                            if let Some(mt) = v.get("max_tokens").and_then(|x| x.as_u64()) {
+                                seen.lock().unwrap().push(mt);
+                            }
+                        }
+                    }
+                    let idx = cnum.fetch_add(1, Ordering::SeqCst);
+                    let content = if req.contains("Output plain text/markdown only.") {
+                        "Final multi-row synthesis: FY2025 budget is $14,750,000."
+                    } else if idx == 0 {
+                        "<search>KST-904 budget</search>"
+                    } else {
+                        "<search>KST-904 milestones</search>"
+                    };
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {"content": content},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 40, "completion_tokens": 15}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let doc_path = tmp.path().join("doc.txt");
+        std::fs::write(
+            &doc_path,
+            "Project Kestrel (code KST-904) has an approved FY2025 budget of $14,750,000.\n",
+        )
+        .unwrap();
+
+        let cli = DocSolveCli {
+            docs: vec![doc_path],
+            question: Some("What is the approved FY2025 budget for Project Kestrel?".to_string()),
+            question_file: None,
+            base_url: format!("http://{addr}"),
+            model: "mock-model".to_string(),
+            api_key: String::new(),
+            effort: DocSolveEffort::Low,
+            max_tokens: 4096,
+            timeout_secs: 15,
+            top_k: 4,
+            context_chars: 20_000,
+            max_search_rounds: 1,
+            offline_retrieve_only: false,
+            strict_abstain: false,
+            calc: Vec::new(),
+            output: None,
+            report_json: None,
+            json: true,
+        };
+
+        let rep = execute_doc_solve(&cli).await.unwrap();
+        server.abort();
+
+        let observed = seen_max_tokens.lock().unwrap().clone();
+        assert_eq!(rep.api_calls, 3);
+        assert_eq!(observed.len(), 3);
+        assert!(
+            observed.iter().all(|&mt| mt == 4096),
+            "all passes (including final synthesis) must honor max_tokens=4096 without 1536 clamp: {observed:?}"
+        );
+    }
+
+    #[test]
+    fn test_clean_final_synthesis_messages_have_zero_tool_tags_and_include_history() {
+        let msgs = build_clean_final_synthesis_messages(
+            "- crocs_euipo.pdf (12 pages, 1 tables, 18000 chars)",
+            1,
+            "[Initial Evidence] Crocs Inc v EUIPO ruling summary.",
+            &[
+                "-- Retrieved Excerpts (query: `Crocs Inc v EUIPO design invalidity`) --\nGeneral Court Case T-651/16 upheld invalidity due to prior disclosure.".to_string(),
+                "-- Retrieved Excerpts (query: `Article 7 CDR prior disclosure`) --\nArticle 7(1) CDR applies where disclosure could reasonably become known in the EU.".to_string(),
+            ],
+            &[
+                "- `120 - 100` => exact decimal: `20`, exact fraction: `20`".to_string(),
+            ],
+            "What did the General Court hold in Crocs Inc v EUIPO?",
+        );
+
+        assert_eq!(msgs.len(), 2, "clean final synthesis must have ONLY system + user (zero assistant tool history)");
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+
+        let serialized = serde_json::to_string(&msgs).unwrap();
+        let lower = serialized.to_ascii_lowercase();
+        assert!(!lower.contains("<search"), "clean final prompt must contain ZERO <search> instructions/history: {serialized}");
+        assert!(!lower.contains("<tool_call"), "clean final prompt must contain ZERO <tool_call> instructions/history: {serialized}");
+        assert!(!lower.contains("<calc"), "clean final prompt must contain ZERO <calc> instructions/history: {serialized}");
+
+        // Must include initial evidence + ALL accumulated search snippets + ALL verified calcs + question
+        assert!(serialized.contains("crocs_euipo.pdf"));
+        assert!(serialized.contains("General Court Case T-651/16"));
+        assert!(serialized.contains("Article 7(1) CDR"));
+        assert!(serialized.contains("120 - 100"));
+        assert!(serialized.contains("exact decimal: `20`"));
+        assert!(serialized.contains("What did the General Court hold in Crocs Inc v EUIPO?"));
     }
 }

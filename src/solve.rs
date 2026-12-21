@@ -2439,11 +2439,11 @@ fn build_gen_cases_prompt(
     if is_functional {
         let (n_args, sig_hint) = infer_functional_arity(public_tests);
         format!(
-            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 65 lines, NO comments, NO blank lines, NO docstrings).\nCRITICAL RULE: NEVER write hardcoded literal test arrays, graphs, or tables! Build ALL cases via short Python loops and `random.Random(seed)` so output finishes fast and NEVER truncates.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS (for exact schema/types of `{func_name}`):\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining these 3 functions (each returning a list of tuples of EXACT length {n_args}, strictly obeying ALL problem constraints):\n1. `def gen_boundary_cases():` returns ~25-50 targeted adversarial edge/corner/stress-boundary tuples built via compact expressions/loops: minimum sizes (`n=0` if allowed, `n=1`, `n=2`, `n=3`), parameter extremes (`k=0`, `k=1`, `k=n-1`, `k=n`), all-zeros/min-values, all-equal, duplicate values, single-outlier, negative extremes (if allowed), sorted ascending, reverse-sorted, alternating/sawtooth, disconnected/chain/star/cycle topologies (if graph/tree), large prime/modulo wraparound boundaries, and already-satisfied/impossible cases.\n2. `def gen_small_cases(seed=42):` uses `rng = random.Random(seed)` to generate 300 VALID small-N random tuples (first 140 tiny `N <= 5` so even exponential brute-force oracles run <1ms each, next 100 with `N <= 7`, remaining 60 with `N <= 9`). NEVER call `rng.randint(a, b)` with `a > b`.\n3. `def gen_max_cases():` uses `rng = random.Random(123)` to generate 3 VALID max-constraint worst-case TLE tuples strictly hitting the ACTUAL stated upper bounds (NEVER shrink `N=10^5` down to `1000`!): (a) max `N` + uniform/all-equal/constant/maximal-tie worst-case structure, (b) max `N` + mid secondary param (`k=N//2` if `k<=N`) with strictly alternating / increasing-decreasing / sawtooth / deep-chain-tree / dense-graph adversarial pattern breaking `O(N*K)` & `O(N^2)`, (c) max `N` + max secondary param (`k=max_k`) with extreme value magnitudes."
+            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 75 lines, NO comments, NO blank lines, NO docstrings).\nCRITICAL RULE: NEVER write hardcoded literal test arrays, graphs, or tables! Build ALL cases via short Python loops and `random.Random(seed)` so output finishes fast and NEVER truncates.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS (for exact schema/types of `{func_name}`):\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining these 3 functions (each returning a list of tuples of EXACT length {n_args}, strictly obeying ALL problem constraints):\n1. `def gen_boundary_cases():` returns ~25-50 targeted adversarial edge/corner/stress-boundary tuples built via compact expressions/loops: minimum sizes (`n=0` if allowed, `n=1`, `n=2`, `n=3`), parameter extremes (`k=0`, `k=1`, `k=n-1`, `k=n`), all-zeros/min-values, all-equal, duplicate values, single-outlier, negative extremes (if allowed), huge-value extremes (`10^8..10^9` or max stated value bound with small `N <= 8`), sorted ascending, reverse-sorted, alternating/sawtooth, disconnected/chain/star/cycle topologies (if graph/tree), large prime/modulo wraparound boundaries (`10^9+7`, `998244353`, 64-bit integer overflow), and already-satisfied/impossible cases.\n2. `def gen_small_cases(seed=42):` uses `rng = random.Random(seed)` to generate 300 VALID small-N (`N <= 8`) tuples split across TWO MANDATORY REGIMES so brute force stays `<0.35s` while catching BOTH structural logic and modulo/overflow bugs:\n   (a) ~180 tiny-value brute-forceable cases (100 with `N <= 5` and 80 with `N <= 8`, small element values) for dense combinatorial/logic coverage; AND\n   (b) ~120 small-N (`N <= 8`) HUGE-VALUE & EXTREME-BOUNDARY cases (strictly within stated value bounds): huge element/parameter values in `10^8..10^9` (or near max stated value bound) to trigger `MOD 10^9+7` / `998244353` wraparound, negative modulo, and 64-bit overflow, plus negative extremes (if allowed), boundary `N=1`, all-equal, all-zero, strictly increasing, and strictly decreasing inputs. NEVER call `rng.randint(a, b)` with `a > b`.\n3. `def gen_max_cases():` uses `rng = random.Random(123)` to generate 3 VALID max-constraint worst-case TLE tuples strictly hitting the ACTUAL stated upper bounds (NEVER shrink `N=10^5` down to `1000`!): (a) max `N` + uniform/all-equal/constant/maximal-tie worst-case structure, (b) max `N` + mid secondary param (`k=N//2` if `k<=N`) with strictly alternating / increasing-decreasing / sawtooth / deep-chain-tree / dense-graph adversarial pattern breaking `O(N*K)` & `O(N^2)`, (c) max `N` + max secondary param (`k=max_k`) with extreme value magnitudes."
         )
     } else {
         format!(
-            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 65 lines, NO comments, NO blank lines) for the stdin/stdout problem below.\nCRITICAL RULE: NEVER write hardcoded literal test tables! Build ALL cases via compact Python loops and `random.Random(seed)`.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `def gen_boundary_cases() -> list[str]:` ~25-50 targeted adversarial edge/corner/stress-boundary stdin strings (`n=1,2,3`, `k=0,1,n-1,n`, all-zeros, all-equal, duplicates, negative extremes, sorted, reverse-sorted, alternating/sawtooth, chain/star/disconnected graphs, large prime/mod wraparound, impossible/already-satisfied).\n2. `def gen_small_cases(seed: int = 42) -> list[str]:` 300 valid small-N random stdin strings (first 140 `N <= 5`, next 100 `N <= 7`, last 60 `N <= 9`) via `random.Random(seed)`.\n3. `def gen_max_cases() -> list[str]:` 3 valid max-constraint worst-case TLE stdin strings via `random.Random(123)` hitting the ACTUAL stated upper bounds (NEVER shrink `N`!): (a) max `N` + uniform/all-equal/maximal-tie structure, (b) max `N` + mid param (`k=N//2`) with strictly alternating / increasing-decreasing / deep-tree / dense-graph adversarial pattern, (c) max `N` + max param with extreme value magnitudes."
+            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 75 lines, NO comments, NO blank lines) for the stdin/stdout problem below.\nCRITICAL RULE: NEVER write hardcoded literal test tables! Build ALL cases via compact Python loops and `random.Random(seed)`.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `def gen_boundary_cases() -> list[str]:` ~25-50 targeted adversarial edge/corner/stress-boundary stdin strings (`n=1,2,3`, `k=0,1,n-1,n`, all-zeros, all-equal, duplicates, negative extremes, huge-value extremes `10^8..10^9` with small `N <= 8`, sorted, reverse-sorted, alternating/sawtooth, chain/star/disconnected graphs, large prime/mod `10^9+7` wraparound & 64-bit overflow, impossible/already-satisfied).\n2. `def gen_small_cases(seed: int = 42) -> list[str]:` 300 valid small-N (`N <= 8`) stdin strings via `random.Random(seed)` split across TWO MANDATORY REGIMES so brute force stays `<0.35s` while catching BOTH structural logic and modulo/overflow bugs:\n   (a) ~180 tiny-value cases (100 with `N <= 5` and 80 with `N <= 8`, small values); AND\n   (b) ~120 small-N (`N <= 8`) HUGE-VALUE & EXTREME-BOUNDARY cases (strictly within stated value bounds): huge values in `10^8..10^9` (or near max stated value bound) to trigger `MOD 10^9+7` / `998244353` wraparound, negative modulo, and 64-bit overflow, plus negative extremes (if allowed), boundary `N=1`, all-equal, all-zero, strictly increasing, and strictly decreasing inputs.\n3. `def gen_max_cases() -> list[str]:` 3 valid max-constraint worst-case TLE stdin strings via `random.Random(123)` hitting the ACTUAL stated upper bounds (NEVER shrink `N`!): (a) max `N` + uniform/all-equal/maximal-tie structure, (b) max `N` + mid param (`k=N//2`) with strictly alternating / increasing-decreasing / deep-tree / dense-graph adversarial pattern, (c) max `N` + max param with extreme value magnitudes."
         )
     }
 }
@@ -2486,11 +2486,11 @@ fn build_oracle_only_prompt(
     if is_functional {
         let (n_args, sig_hint) = infer_functional_arity(public_tests);
         format!(
-            "Write a SINGLE compact, obviously-correct Python 3 brute-force oracle module (<= 75 lines) for differential testing of small inputs.\nBefore coding, carefully check the formal specification: exact operation order, tie-breaking rules, 0-vs-1 indexing, inclusive/exclusive bounds, and modulo/impossible sentinels.\n\nPROBLEM:\n{problem_text}{checklist}\n\nPUBLIC TESTS:\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True` (set False ONLY if multiple distinct outputs are valid; if False also define `def check_valid(args, out) -> bool:`).\n2. `def brute(*args):` (exact {n_args} positional args matching `{func_name}`): simple, obviously-correct naive/brute-force/backtracking/simulation implementation for small inputs (`N <= 9`) that passes 100% of the public tests.\nDo NOT define test generators here — ONLY `UNIQUE_OUTPUT` and `brute`."
+            "Write a SINGLE compact, obviously-correct Python 3 brute-force oracle module (<= 75 lines) for differential testing of small inputs.\nBefore coding, carefully check the formal specification: exact operation order, tie-breaking rules, 0-vs-1 indexing, inclusive/exclusive bounds, and modulo/impossible sentinels.\n\nPROBLEM:\n{problem_text}{checklist}\n\nPUBLIC TESTS:\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True` (set False ONLY if multiple distinct outputs are valid; if False also define `def check_valid(args, out) -> bool:`).\n2. `def brute(*args):` (exact {n_args} positional args matching `{func_name}`): simple, obviously-correct naive/brute-force/backtracking/simulation implementation for small inputs (`N <= 8`) that passes 100% of the public tests, stays `<0.35s` even when element values are huge (`10^8..10^9`, iterating over `N`/indices/subsets rather than value ranges), and applies exact modulo arithmetic when required.\nDo NOT define test generators here — ONLY `UNIQUE_OUTPUT` and `brute`."
         )
     } else {
         format!(
-            "Write a SINGLE compact, obviously-correct Python 3 brute-force oracle module (<= 75 lines) for differential testing of the stdin/stdout problem below.\nCarefully verify operation order, tie-breaking, indexing, and edge constraints.\n\nPROBLEM:\n{problem_text}{checklist}\n\nPUBLIC TESTS:\n{pub_preview}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True`\n2. `def brute(inp: str) -> str:` simple, obviously-correct naive/brute-force oracle for small inputs that passes 100% of the public tests.\nDo NOT define test generators here — ONLY `UNIQUE_OUTPUT` and `brute`."
+            "Write a SINGLE compact, obviously-correct Python 3 brute-force oracle module (<= 75 lines) for differential testing of the stdin/stdout problem below.\nCarefully verify operation order, tie-breaking, indexing, and edge constraints.\n\nPROBLEM:\n{problem_text}{checklist}\n\nPUBLIC TESTS:\n{pub_preview}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True`\n2. `def brute(inp: str) -> str:` simple, obviously-correct naive/brute-force oracle for small inputs (`N <= 8`) that passes 100% of the public tests, stays `<0.35s` even when element values are huge (`10^8..10^9`, iterating over `N`/indices/subsets rather than value ranges), and applies exact modulo arithmetic when required.\nDo NOT define test generators here — ONLY `UNIQUE_OUTPUT` and `brute`."
         )
     }
 }
@@ -2753,8 +2753,28 @@ if callable(getattr(gmod, "gen_small_cases", None)):
     except Exception as e:
         small_gen_err = f"gen_small_cases: {{type(e).__name__}}: {{e}}"[:200]
 
+def case_complexity(c):
+    if TESTTYPE != "functional":
+        s = str(c)
+        return (len(s.split()), len(s))
+    def count_elems(v, depth=0):
+        if depth > 4:
+            return 1
+        if isinstance(v, (list, tuple)):
+            if not v:
+                return 0
+            if isinstance(v[0], (list, tuple, str)):
+                return sum(count_elems(x, depth + 1) for x in v)
+            return len(v)
+        if isinstance(v, str):
+            return len(v)
+        if isinstance(v, dict):
+            return len(v)
+        return 1
+    return (sum(count_elems(arg) for arg in c), len(repr(c)))
+
 try:
-    small_raw.sort(key=lambda c: len(repr(c)))
+    small_raw.sort(key=case_complexity)
 except Exception:
     pass
 
@@ -3173,10 +3193,30 @@ else:
     p = Path("small_inputs.json")
     small_inputs = json.load(open(p, encoding="utf-8")) if p.is_file() else []
 
-# Sort smallest-first (stable) so tiny boundary & N<=5 cases ALWAYS finish in ms
+def case_complexity(c):
+    if TESTTYPE != "functional":
+        s = str(c)
+        return (len(s.split()), len(s))
+    def count_elems(v, depth=0):
+        if depth > 4:
+            return 1
+        if isinstance(v, (list, tuple)):
+            if not v:
+                return 0
+            if isinstance(v[0], (list, tuple, str)):
+                return sum(count_elems(x, depth + 1) for x in v)
+            return len(v)
+        if isinstance(v, str):
+            return len(v)
+        if isinstance(v, dict):
+            return len(v)
+        return 1
+    return (sum(count_elems(arg) for arg in c), len(repr(c)))
+
+# Sort smallest-N first (stable) so tiny AND small-N huge-value cases ALWAYS finish in ms
 # before any slow exponential N=10 case can eat the pair-building wall budget!
 indexed = list(enumerate(small_inputs[:350]))
-indexed.sort(key=lambda item: (len(repr(item[1])), item[0]))
+indexed.sort(key=lambda item: (case_complexity(item[1]), item[0]))
 
 oracle_pairs = []
 skipped_slow = 0
@@ -4298,10 +4338,693 @@ async fn run_branch_wave(
     })
 }
 
+/// Candidate slice passed into `probe_cross_branch_disagreements`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeCandidate<'a> {
+    pub branch_idx: usize,
+    pub code: &'a str,
+    pub tle_passed: bool,
+    pub runtime_ms: u64,
+}
+
+/// Output of the fast cross-branch differential fuzzing probe (Fix 4B).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrossBranchProbeResult {
+    pub probed_inputs: usize,
+    pub branch_outputs: HashMap<usize, Vec<(String, String)>>,
+    pub branch_sigs: HashMap<usize, String>,
+    pub disagreement: Option<(usize, usize, DisagreementCase, Vec<DisagreementCase>)>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ProbeCaseMetaJson {
+    idx: usize,
+    #[serde(default)]
+    is_max: bool,
+    input_bytes: usize,
+    input_preview: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ProbeCandRunJson {
+    /// `(case_idx, ok, out_preview, out_hash)`
+    results: Vec<(usize, bool, String, String)>,
+}
+
+/// Fast cross-branch differential fuzzing probe used whenever Stage-0 oracle pairs are unavailable
+/// (`oracle_pairs == 0` / `!oracle_valid`) AND `>= 2` branches pass 100% of public tests.
+/// Combines any available Stage-0 `boundary_cases`, `small_inputs`, `max_cases`, AND deterministic
+/// perturbed public-test inputs, runs all public-passing branches in isolated subprocesses, and
+/// surfaces the minimal distinguishing input `x*` + diverse extras to the Adjudicator whenever
+/// ANY two public-passing branches produce different outputs on a valid input.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_cross_branch_disagreements(
+    python_bin: &str,
+    stage0_dir: &Path,
+    temp_root: &Path,
+    public_tests: &[PublicTestCase],
+    is_functional: bool,
+    func_name: &str,
+    tle_ms: u64,
+    candidates: &[ProbeCandidate<'_>],
+) -> Result<CrossBranchProbeResult> {
+    let mut out = CrossBranchProbeResult::default();
+    if candidates.len() < 2 {
+        return Ok(out);
+    }
+
+    static PROBE_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_dir = temp_root.join(format!("diff_probe_{seq}"));
+    std::fs::create_dir_all(&probe_dir)?;
+    copy_stage0_artifacts(stage0_dir, &probe_dir);
+    std::fs::write(
+        probe_dir.join("public_tests.json"),
+        serde_json::to_string(public_tests).unwrap_or_else(|_| "[]".into()),
+    )?;
+
+    let (n_args, _) = infer_functional_arity(public_tests);
+    let mode_str = if is_functional { "functional" } else { "stdin" };
+    let build_script = format!(
+        r#"import ast, copy, json, pickle, random
+from pathlib import Path
+
+TESTTYPE = {mode_str:?}
+N_ARGS = {n_args}
+
+def pv(s):
+    s = s.strip()
+    try: return json.loads(s)
+    except Exception:
+        try: return ast.literal_eval(s)
+        except Exception: return s
+
+def type_tag(v):
+    if isinstance(v, bool): return "bool"
+    if isinstance(v, int): return "int"
+    if isinstance(v, float): return "float"
+    if isinstance(v, str): return "str"
+    if isinstance(v, list): return "list"
+    if isinstance(v, dict): return "dict"
+    return type(v).__name__
+
+def schema_ok(tup, expected_tags):
+    if len(tup) != N_ARGS:
+        return False
+    if not expected_tags or len(expected_tags) != N_ARGS:
+        return True
+    for val, want in zip(tup, expected_tags):
+        got = type_tag(val)
+        if want == "float" and got in ("int", "float"):
+            continue
+        if got != want:
+            return False
+    return True
+
+def mutate_value(v, rng, variant):
+    if isinstance(v, bool):
+        return (not v) if (variant % 2 == 1) else v
+    if isinstance(v, int):
+        if variant == 0: return v
+        if variant == 1: return max(0, v - 1) if v >= 0 else v - 1
+        if variant == 2: return v + 1
+        if variant == 3: return 0 if v >= 0 else -1
+        if variant == 4: return 1
+        if variant == 5: return -v
+        if variant == 6: return v * 2
+        if variant == 7: return v + 100000007 if v >= 0 else v - 100000007
+        return max(0, v + rng.randint(-3, 3)) if v >= 0 else v + rng.randint(-3, 3)
+    if isinstance(v, str):
+        if not v: return v
+        if variant == 1: return v[::-1]
+        if variant == 2: return v[0]
+        if variant == 3: return v[0] * len(v)
+        if variant == 4: return "".join(sorted(v))
+        if variant == 5: return "".join(sorted(v, reverse=True))
+        if variant == 6: return v + v
+        chars = list(v)
+        rng.shuffle(chars)
+        return "".join(chars)
+    if isinstance(v, list):
+        if not v: return v
+        if all(isinstance(x, int) and not isinstance(x, bool) for x in v):
+            if variant == 1: return list(reversed(v))
+            if variant == 2: return sorted(v)
+            if variant == 3: return sorted(v, reverse=True)
+            if variant == 4: return [v[0]] * len(v)
+            if variant == 5: return [v[0]]
+            if variant == 6: return [0] * len(v)
+            if variant == 7: return [-x for x in v]
+            if variant == 8: return [x + 1 for x in v]
+            if variant == 9: return [x - 1 for x in v]
+            if variant == 10: return v[:2] if len(v) >= 2 else v + v
+            if variant == 11: return v + list(reversed(v))
+            if variant == 12: return [x + 100000007 if x >= 0 else x - 100000007 for x in v]
+            cp = list(v)
+            rng.shuffle(cp)
+            return cp
+        if variant == 1: return list(reversed(v))
+        if variant == 2: return [copy.deepcopy(v[0])]
+        if variant == 3: return [copy.deepcopy(v[0])] * len(v)
+        return [mutate_value(x, rng, (variant % 6) + 1) for x in v]
+    return copy.deepcopy(v)
+
+def parse_int_line(line):
+    toks = line.split()
+    if not toks:
+        return None
+    vals = []
+    for t in toks:
+        try:
+            vals.append(int(t))
+        except Exception:
+            return None
+    return vals
+
+def synth_perturbed_public(pub_tests, expected_tags):
+    rng = random.Random(20261222)
+    out = []
+    seen = set()
+    def add_c(c):
+        key = repr(c)
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+
+    if TESTTYPE == "functional":
+        parsed = []
+        for t in pub_tests:
+            try:
+                arg_lines = [ln for ln in str(t["input"]).splitlines() if ln.strip() != ""]
+                args = tuple(pv(ln) for ln in arg_lines)
+                if schema_ok(args, expected_tags):
+                    parsed.append(args)
+            except Exception:
+                continue
+        for args in parsed:
+            # Single-argument targeted perturbations keep secondary params valid
+            for ai in range(len(args)):
+                for variant in range(1, 14):
+                    mut_list = list(copy.deepcopy(args))
+                    mut_list[ai] = mutate_value(mut_list[ai], rng, variant)
+                    tup = tuple(mut_list)
+                    if schema_ok(tup, expected_tags):
+                        add_c(tup)
+                    if len(out) >= 44:
+                        return out
+            # Joint perturbations across all arguments
+            for variant in range(1, 8):
+                tup = tuple(mutate_value(a, rng, variant) for a in args)
+                if schema_ok(tup, expected_tags):
+                    add_c(tup)
+                if len(out) >= 48:
+                    return out
+    else:
+        for t in pub_tests:
+            s = str(t.get("input", "")).strip()
+            if not s:
+                continue
+            lines = [ln.rstrip() for ln in s.splitlines() if ln.strip()]
+            if not lines:
+                continue
+            if len(lines) == 1:
+                vals = parse_int_line(lines[0])
+                if vals and len(vals) >= 2:
+                    cands = [
+                        list(reversed(vals)),
+                        sorted(vals),
+                        sorted(vals, reverse=True),
+                        [vals[0]] * len(vals),
+                        [vals[1], vals[0]] + vals[2:],
+                        vals[:-1] + [vals[-1] + 1],
+                        vals[:-1] + [max(0, vals[-1] - 1) if vals[-1] >= 0 else vals[-1] - 1],
+                        [-x for x in vals],
+                        [x + 100000007 if x >= 0 else x - 100000007 for x in vals],
+                    ]
+                    for v in cands:
+                        add_c(" ".join(str(x) for x in v) + "\n")
+                else:
+                    add_c(lines[0][::-1] + "\n")
+                    add_c("".join(sorted(lines[0])) + "\n")
+            else:
+                hdr = parse_int_line(lines[0])
+                for li in range(1, len(lines)):
+                    vals = parse_int_line(lines[li])
+                    if vals and len(vals) >= 2:
+                        cands = [
+                            list(reversed(vals)),
+                            sorted(vals),
+                            sorted(vals, reverse=True),
+                            [vals[0]] * len(vals),
+                            vals[1:] + vals[:1],
+                            [x + 1 for x in vals],
+                            [x - 1 for x in vals],
+                            [-x for x in vals],
+                            [0] * len(vals),
+                            [x + 100000007 if x >= 0 else x - 100000007 for x in vals],
+                        ]
+                        shuf = list(vals)
+                        rng.shuffle(shuf)
+                        cands.append(shuf)
+                        for v in cands:
+                            nl = list(lines)
+                            nl[li] = " ".join(str(x) for x in v)
+                            add_c("\n".join(nl) + "\n")
+                            if len(out) >= 48:
+                                return out
+                    elif len(lines[li]) >= 2:
+                        for sv in (lines[li][::-1], "".join(sorted(lines[li])), lines[li][0] * len(lines[li])):
+                            nl = list(lines)
+                            nl[li] = sv
+                            add_c("\n".join(nl) + "\n")
+                if len(lines) == 2 and hdr and len(hdr) >= 1:
+                    vals1 = parse_int_line(lines[1])
+                    if vals1 and len(vals1) == hdr[0] and hdr[0] >= 2:
+                        h1 = [1] + hdr[1:]
+                        add_c(" ".join(str(x) for x in h1) + "\n" + str(vals1[0]) + "\n")
+                        h2 = [2] + hdr[1:]
+                        add_c(" ".join(str(x) for x in h2) + "\n" + f"{{vals1[0]}} {{vals1[-1]}}\n")
+    return out[:48]
+
+pub_tests = json.load(open("public_tests.json"))
+expected_tags = []
+if TESTTYPE == "functional" and pub_tests:
+    arg_lines = [ln for ln in str(pub_tests[0]["input"]).splitlines() if ln.strip() != ""]
+    expected_tags = [type_tag(pv(ln)) for ln in arg_lines]
+
+def load_artifact(base):
+    p = Path(f"{{base}}.pkl" if TESTTYPE == "functional" else f"{{base}}.json")
+    if not p.is_file():
+        return []
+    try:
+        return pickle.load(open(p, "rb")) if TESTTYPE == "functional" else json.load(open(p, encoding="utf-8"))
+    except Exception:
+        return []
+
+boundary = load_artifact("boundary_cases")[:60]
+small = load_artifact("small_inputs")[:160]
+perturbed = synth_perturbed_public(pub_tests, expected_tags)
+max_cases = load_artifact("max_cases")[:3]
+
+seen = set()
+suite = []
+meta = []
+
+def push_case(c, is_max):
+    try:
+        raw_repr = repr(c) if TESTTYPE == "functional" else str(c)
+    except Exception:
+        return
+    if raw_repr in seen:
+        return
+    seen.add(raw_repr)
+    idx = len(suite)
+    suite.append((c, is_max))
+    meta.append({{
+        "idx": idx,
+        "is_max": is_max,
+        "input_bytes": len(raw_repr),
+        "input_preview": raw_repr[:360],
+    }})
+
+for c in boundary:
+    if len(suite) < 160:
+        push_case(c, False)
+for c in perturbed:
+    if len(suite) < 208:
+        push_case(c, False)
+for c in small:
+    if len(suite) < 220:
+        push_case(c, False)
+for c in max_cases:
+    push_case(c, True)
+
+if TESTTYPE == "functional":
+    with open("probe_suite.pkl", "wb") as fh:
+        pickle.dump(suite, fh)
+else:
+    with open("probe_suite.json", "w", encoding="utf-8") as fh:
+        json.dump(suite, fh)
+with open("probe_meta.json", "w", encoding="utf-8") as fh:
+    json.dump(meta, fh)
+print(json.dumps({{"count": len(suite)}}))
+"#
+    );
+
+    let builder_path = probe_dir.join("_build_probe_suite.py");
+    std::fs::write(&builder_path, build_script)?;
+    let resolved_bin = exe::find(python_bin).unwrap_or_else(|| PathBuf::from(python_bin));
+    let mut bcmd = exe::tokio_command(&resolved_bin);
+    bcmd.arg(&builder_path)
+        .current_dir(&probe_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let bchild = bcmd.spawn().context("spawning probe suite builder")?;
+    let bout = match tokio::time::timeout(Duration::from_secs(8), bchild.wait_with_output()).await {
+        Ok(Ok(o)) if o.status.success() => o,
+        _ => return Ok(out),
+    };
+    let _ = bout;
+    let meta_raw = match std::fs::read_to_string(probe_dir.join("probe_meta.json")) {
+        Ok(s) => s,
+        Err(_) => return Ok(out),
+    };
+    let metas: Vec<ProbeCaseMetaJson> = match serde_json::from_str(&meta_raw) {
+        Ok(m) => m,
+        Err(_) => return Ok(out),
+    };
+    if metas.is_empty() {
+        return Ok(out);
+    }
+    out.probed_inputs = metas.len();
+
+    let fn_json = serde_json::to_string(func_name).unwrap_or_else(|_| "\"solve\"".into());
+    let max_case_timeout_s = ((tle_ms as f64) / 1000.0).clamp(0.5, 2.0);
+    let runner_script = format!(
+        r#"import copy, hashlib, io, json, math, pickle, signal, sys, time
+from pathlib import Path
+
+sys.setrecursionlimit(200000)
+TESTTYPE = {mode_str:?}
+FUNC_NAME = {fn_json}
+MAX_CASE_TIMEOUT_S = {max_case_timeout_s:.3}
+SOL_PATH = sys.argv[1]
+
+class _CaseTimeout(Exception):
+    pass
+
+HAS_ITIMER = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
+if HAS_ITIMER:
+    def _alarm_handler(_s, _f):
+        raise _CaseTimeout()
+    signal.signal(signal.SIGALRM, _alarm_handler)
+
+def norm_s(s):
+    lines = [ln.rstrip() for ln in str(s).strip().splitlines()]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+def canonicalize(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        if math.isnan(v):
+            return "NaN"
+        if math.isinf(v):
+            return "Inf" if v > 0 else "-Inf"
+        r = round(v, 5)
+        return 0.0 if r == 0.0 else r
+    if isinstance(v, (list, tuple)):
+        return [canonicalize(x) for x in v]
+    return v
+
+raw_src = Path(SOL_PATH).read_text(encoding="utf-8", errors="replace")
+if TESTTYPE == "functional":
+    suite = pickle.load(open("probe_suite.pkl", "rb"))
+    preamble = (
+        "from typing import *\nfrom collections import *\nfrom itertools import *\n"
+        "from functools import *\nfrom heapq import *\nfrom bisect import *\n"
+        "import math, sys, re, json\nsys.setrecursionlimit(200000)\n\n"
+    )
+    ns = {{}}
+    exec(compile(preamble + raw_src, SOL_PATH, "exec"), ns)
+    fn = getattr(ns["Solution"](), FUNC_NAME) if "Solution" in ns else ns[FUNC_NAME]
+else:
+    suite = json.load(open("probe_suite.json", encoding="utf-8"))
+    code_obj = compile(raw_src, SOL_PATH, "exec")
+
+results = []
+t0 = time.monotonic()
+for idx, (inp, is_max) in enumerate(suite):
+    if time.monotonic() - t0 > 6.5:
+        break
+    lim = MAX_CASE_TIMEOUT_S if is_max else 0.35
+    try:
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, lim)
+        if TESTTYPE == "functional":
+            got = fn(*copy.deepcopy(inp))
+            out_str = repr(canonicalize(got))
+        else:
+            raw_bytes = str(inp).encode("utf-8")
+            fake_in = io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8")
+            raw_out_buf = io.BytesIO()
+            fake_out = io.TextIOWrapper(raw_out_buf, encoding="utf-8")
+            old_in, old_out = sys.stdin, sys.stdout
+            sys.stdin, sys.stdout = fake_in, fake_out
+            try:
+                exec(code_obj, {{"__name__": "__main__"}})
+            except SystemExit as se:
+                if se.code not in (None, 0):
+                    raise
+            finally:
+                try:
+                    fake_out.flush()
+                except Exception:
+                    pass
+                sys.stdin, sys.stdout = old_in, old_out
+            out_str = norm_s(raw_out_buf.getvalue().decode("utf-8", errors="replace"))
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+        h = hashlib.sha256(out_str.encode("utf-8")).hexdigest()[:16]
+        results.append([idx, True, out_str[:240], h])
+    except Exception:
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+        results.append([idx, False, "", ""])
+
+print(json.dumps({{"results": results}}))
+"#
+    );
+    let runner_path = probe_dir.join("_run_probe_cand.py");
+    std::fs::write(&runner_path, runner_script)?;
+
+    // Execute all public-passing candidates concurrently in isolated Python subprocesses.
+    let mut join_set: JoinSet<(usize, Option<ProbeCandRunJson>)> = JoinSet::new();
+    for cand in candidates {
+        let sol_file = probe_dir.join(format!("cand_{}.py", cand.branch_idx));
+        std::fs::write(&sol_file, format!("{}\n", cand.code))?;
+        let py_bin = resolved_bin.clone();
+        let rpath = runner_path.clone();
+        let pdir = probe_dir.clone();
+        let bidx = cand.branch_idx;
+        join_set.spawn(async move {
+            let mut cmd = exe::tokio_command(&py_bin);
+            cmd.arg(&rpath)
+                .arg(&sol_file)
+                .current_dir(&pdir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let Ok(child) = cmd.spawn() else {
+                return (bidx, None);
+            };
+            let parsed = match tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+            {
+                Ok(Ok(o)) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let last = stdout
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("");
+                    serde_json::from_str::<ProbeCandRunJson>(last).ok()
+                }
+                _ => None,
+            };
+            (bidx, parsed)
+        });
+    }
+
+    let mut per_branch: HashMap<usize, HashMap<usize, (String, String)>> = HashMap::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((bidx, Some(run))) = res {
+            use sha2::{Digest, Sha256};
+            let mut map: HashMap<usize, (String, String)> = HashMap::new();
+            let mut hasher = Sha256::new();
+            let mut outs: Vec<(String, String)> = Vec::new();
+            for (cidx, ok, out_preview, out_hash) in run.results {
+                if ok {
+                    if let Some(m) = metas.get(cidx) {
+                        if !m.is_max {
+                            hasher.update(cidx.to_le_bytes());
+                            hasher.update(b":");
+                            hasher.update(out_hash.as_bytes());
+                            hasher.update(b"\x1f");
+                            outs.push((m.input_preview.clone(), out_preview.clone()));
+                        }
+                    }
+                    map.insert(cidx, (out_preview, out_hash));
+                }
+            }
+            if !outs.is_empty() {
+                out.branch_sigs
+                    .insert(bidx, format!("{:x}", hasher.finalize()));
+                out.branch_outputs.insert(bidx, outs);
+            }
+            per_branch.insert(bidx, map);
+        }
+    }
+
+    // Rank candidates so TLE-passing + faster branches come first.
+    let mut ordered: Vec<&ProbeCandidate<'_>> = candidates.iter().collect();
+    ordered.sort_by_key(|c| (std::cmp::Reverse(c.tle_passed), c.runtime_ms, c.branch_idx));
+
+    // Compare pairwise across all public-passing branches; prefer a disagreeing pair where both
+    // passed TLE if one exists, otherwise any public-passing pair that disagrees on a valid input.
+    let mut best_disagreement: Option<(bool, usize, usize, DisagreementCase, Vec<DisagreementCase>)> =
+        None;
+    for i in 0..ordered.len() {
+        let Some(map_a) = per_branch.get(&ordered[i].branch_idx) else {
+            continue;
+        };
+        for j in (i + 1)..ordered.len() {
+            let Some(map_b) = per_branch.get(&ordered[j].branch_idx) else {
+                continue;
+            };
+            let mut diffs: Vec<DisagreementCase> = Vec::new();
+            for m in &metas {
+                if let (Some((out_a, hash_a)), Some((out_b, hash_b))) =
+                    (map_a.get(&m.idx), map_b.get(&m.idx))
+                {
+                    if hash_a != hash_b || out_a != out_b {
+                        diffs.push(DisagreementCase {
+                            case_idx: m.idx,
+                            input_repr: m.input_preview.clone(),
+                            output_a: out_a.clone(),
+                            output_b: out_b.clone(),
+                            input_bytes: m.input_bytes,
+                        });
+                    }
+                }
+            }
+            if diffs.is_empty() {
+                continue;
+            }
+            diffs.sort_by_key(|d| (d.input_bytes, d.case_idx));
+            let minimal = diffs[0].clone();
+            let extra = select_diverse_extra_disagreements(&diffs);
+            let both_tle = ordered[i].tle_passed && ordered[j].tle_passed;
+            let should_replace = match &best_disagreement {
+                None => true,
+                Some((prev_both_tle, _, _, prev_min, _)) => {
+                    (both_tle, std::cmp::Reverse(minimal.input_bytes))
+                        > (*prev_both_tle, std::cmp::Reverse(prev_min.input_bytes))
+                }
+            };
+            if should_replace {
+                best_disagreement = Some((
+                    both_tle,
+                    ordered[i].branch_idx,
+                    ordered[j].branch_idx,
+                    minimal,
+                    extra,
+                ));
+            }
+        }
+    }
+
+    if let Some((_, a_idx, b_idx, minimal, extra)) = best_disagreement {
+        out.disagreement = Some((a_idx, b_idx, minimal, extra));
+    }
+
+    Ok(out)
+}
+
+/// Evaluate cross-branch differential voting with Fix 4B's fallback differential probe whenever
+/// `oracle_pairs == 0` (`!oracle_valid`) AND `>= 2` branches pass all public tests.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_cross_branch_verdict_with_probe(
+    python_bin: &str,
+    stage0_dir: &Path,
+    temp_root: &Path,
+    public_tests: &[PublicTestCase],
+    is_functional: bool,
+    func_name: &str,
+    tle_ms: u64,
+    all_branches: &mut [BranchInternalResult],
+) -> CrossBranchVerdict {
+    let vote_inputs: Vec<(usize, &VerificationOutcome, &str)> = all_branches
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (i, &b.best_eval, b.best_code.as_str()))
+        .collect();
+    let mut verdict = analyze_cross_branch_votes(&vote_inputs);
+
+    let public_passing_count = all_branches
+        .iter()
+        .filter(|b| b.best_eval.public_all && !b.best_code.trim().is_empty())
+        .count();
+
+    if public_passing_count >= 2 && !matches!(verdict, CrossBranchVerdict::Disagreement { .. }) {
+        let probe_cands: Vec<ProbeCandidate<'_>> = all_branches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.best_eval.public_all && !b.best_code.trim().is_empty())
+            .map(|(i, b)| ProbeCandidate {
+                branch_idx: i,
+                code: b.best_code.as_str(),
+                tle_passed: b.best_eval.tle_passed,
+                runtime_ms: b.best_eval.runtime_ms,
+            })
+            .collect();
+
+        if let Ok(probe) = probe_cross_branch_disagreements(
+            python_bin,
+            stage0_dir,
+            temp_root,
+            public_tests,
+            is_functional,
+            func_name,
+            tle_ms,
+            &probe_cands,
+        )
+        .await
+        {
+            if let Some((branch_a_idx, branch_b_idx, minimal, extra)) = probe.disagreement {
+                return CrossBranchVerdict::Disagreement {
+                    branch_a_idx,
+                    branch_b_idx,
+                    minimal,
+                    extra,
+                };
+            }
+            if matches!(verdict, CrossBranchVerdict::InsufficientBranches { .. })
+                && probe.probed_inputs > 0
+            {
+                for (idx, sig) in &probe.branch_sigs {
+                    if let Some(br) = all_branches.get_mut(*idx) {
+                        if br.best_eval.fuzz_sig.is_none() {
+                            br.best_eval.fuzz_sig = Some(sig.clone());
+                            if let Some(outs) = probe.branch_outputs.get(idx) {
+                                br.best_eval.fuzz_count = outs.len();
+                                br.best_eval.fuzz_outputs = outs.clone();
+                            }
+                        }
+                    }
+                }
+                let refreshed: Vec<(usize, &VerificationOutcome, &str)> = all_branches
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (i, &b.best_eval, b.best_code.as_str()))
+                    .collect();
+                verdict = analyze_cross_branch_votes(&refreshed);
+            }
+        }
+    }
+
+    verdict
+}
+
 /// Mathematical Disagreement Adjudicator (`--effort xhigh`, `max_tokens = 8192`).
-/// Invoked when `oracle_valid == false` and two public+TLE-passing branches disagree on a
-/// small/boundary input `x*` (smallest by byte length). Hand-traces `x*`, proves the true
-/// output, identifies the bug, and emits/verifies a corrected `solution.py`.
+/// Invoked when `oracle_valid == false` and two public-passing branches disagree on a
+/// small/boundary/perturbed/max input `x*` (smallest by byte length). Hand-traces `x*`, proves the
+/// true output, identifies the bug, and emits/verifies a corrected `solution.py`.
 #[allow(clippy::too_many_arguments)]
 async fn run_mathematical_adjudicator(
     client: &reqwest::Client,
@@ -4358,8 +5081,13 @@ async fn run_mathematical_adjudicator(
         format!("\nAdditional small distinguishing inputs:\n{}\n", lines.join("\n"))
     };
 
+    let branch_qual = if branch_a.best_eval.tle_passed && branch_b.best_eval.tle_passed {
+        "passed ALL public tests and max-constraint TLE checks"
+    } else {
+        "passed ALL public tests"
+    };
     let mut prompt = format!(
-        "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nMATHEMATICAL DISAGREEMENT ADJUDICATION:\nTwo candidate solutions passed ALL public tests and max-constraint TLE checks, but DISAGREE on the smallest distinguishing input `x*` (by byte length):\n\nMINIMAL DISTINGUISHING INPUT x* (case #{}, {} bytes):\n{}\n\n- Candidate A ({}) output on x*: {}\n- Candidate B ({}) output on x*: {}\n{extra_block}\nCandidate A ({}):\n```python\n{}\n```\n\nCandidate B ({}):\n```python\n{}\n```\n\nINSTRUCTIONS:\n1. Carefully hand-trace `x*` strictly from the formal problem specification step by step to PROVE the exact true mathematical output of `x*`.\n2. Identify the exact bug in the wrong candidate (or in BOTH candidates if both contain flaws).\n3. Output ONLY a single complete, provably optimal, corrected ```python ... ``` solution passing `x*`, all boundary cases, and max constraints under {:.1}s.",
+        "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nMATHEMATICAL DISAGREEMENT ADJUDICATION:\nTwo candidate solutions {branch_qual}, but DISAGREE on the smallest distinguishing input `x*` (by byte length):\n\nMINIMAL DISTINGUISHING INPUT x* (case #{}, {} bytes):\n{}\n\n- Candidate A ({}) output on x*: {}\n- Candidate B ({}) output on x*: {}\n{extra_block}\nCandidate A ({}):\n```python\n{}\n```\n\nCandidate B ({}):\n```python\n{}\n```\n\nINSTRUCTIONS:\n1. Carefully hand-trace `x*` strictly from the formal problem specification step by step to PROVE the exact true mathematical output of `x*`.\n2. Identify the exact bug in the wrong candidate (or in BOTH candidates if both contain flaws).\n3. Output ONLY a single complete, provably optimal, corrected ```python ... ``` solution passing `x*`, all boundary cases, and max constraints under {:.1}s.",
         minimal.case_idx,
         minimal.input_bytes,
         truncate_chars(&minimal.input_repr, 360),
@@ -4876,15 +5604,21 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         }
     }
 
-    // ---- Post-Wave-1 Cross-Branch Differential Voting & Adjudicator (when `!oracle_valid`) ----
+    // ---- Post-Wave-1 Cross-Branch Differential Voting, Fallback Probe & Adjudicator (when `!oracle_valid`) ----
     let mut adjudicator_report = AdjudicatorReport::default();
-    if !oracle_valid && oracle_requested && k_branches > 1 {
-        let vote_inputs: Vec<(usize, &VerificationOutcome, &str)> = all_branches
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (i, &b.best_eval, b.best_code.as_str()))
-            .collect();
-        match analyze_cross_branch_votes(&vote_inputs) {
+    if !oracle_valid && k_branches > 1 && (oracle_requested || !early_cancelled) {
+        let w1_verdict = resolve_cross_branch_verdict_with_probe(
+            &cli.python_bin,
+            &stage0_dir,
+            temp_root.path(),
+            &public_tests,
+            is_functional,
+            &func_name,
+            cli.tle_ms,
+            &mut all_branches,
+        )
+        .await;
+        match w1_verdict {
             CrossBranchVerdict::UnanimousConsensus { winner_idx, .. } => {
                 consensus_won = true;
                 chosen_idx = winner_idx;
@@ -5103,14 +5837,20 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                 wave2_report.improved = true;
                 wave2_report.verified_all = chosen_ev.verified_all;
             }
-        } else if !oracle_valid && oracle_requested && k_branches > 1 {
-            // Pool ALL Wave 1 + Wave 2 branches for 200-case cross-branch differential voting!
-            let vote_inputs: Vec<(usize, &VerificationOutcome, &str)> = all_branches
-                .iter()
-                .enumerate()
-                .map(|(i, b)| (i, &b.best_eval, b.best_code.as_str()))
-                .collect();
-            match analyze_cross_branch_votes(&vote_inputs) {
+        } else if !oracle_valid && k_branches > 1 && (oracle_requested || !early_cancelled) {
+            // Pool ALL Wave 1 + Wave 2 branches for cross-branch differential voting + fallback probe!
+            let w2_verdict = resolve_cross_branch_verdict_with_probe(
+                &cli.python_bin,
+                &stage0_dir,
+                temp_root.path(),
+                &public_tests,
+                is_functional,
+                &func_name,
+                cli.tle_ms,
+                &mut all_branches,
+            )
+            .await;
+            match w2_verdict {
                 CrossBranchVerdict::UnanimousConsensus { winner_idx, .. } => {
                     consensus_won = true;
                     wave2_report.consensus_won = true;
@@ -6756,5 +7496,314 @@ def gen_max_cases():
         assert!(hint.contains("COUNTEREXAMPLE-GUIDED PARADIGM SWITCH"));
         assert!(hint.contains("Counterexample 0"));
         assert!(hint.contains("abandon that flawed assumption"));
+    }
+
+    #[tokio::test]
+    async fn stage0_gen_cases_prompt_enforces_small_n_huge_value_mod_regime() {
+        let tests = vec![PublicTestCase {
+            input: "[1, 2, 3]\n".into(),
+            output: "6\n".into(),
+            testtype: Some("functional".into()),
+        }];
+        let prob = "Return sum(a[i]*a[j]) mod (10^9 + 7).\nConstraints:\n1 <= n <= 10^5\n-10^9 <= a[i] <= 10^9\n";
+
+        // 1. Both functional and stdin generator prompts MUST mandate dual regimes in `gen_small_cases`:
+        //    tiny-value N<=8 AND small-N (N<=8) huge-value (10^8..10^9, MOD 10^9+7, negative extremes,
+        //    N=1, all-equal, all-zero, strictly increasing/decreasing).
+        for is_func in [true, false] {
+            let prompt =
+                build_gen_cases_prompt(prob, &tests, is_func, "solveMod", Some(100_000), "", "");
+            assert!(prompt.contains("TWO MANDATORY REGIMES"), "is_func={is_func}");
+            assert!(prompt.contains("10^8..10^9"), "is_func={is_func}");
+            assert!(prompt.contains("10^9+7"), "is_func={is_func}");
+            assert!(prompt.contains("negative extremes"), "is_func={is_func}");
+            assert!(prompt.contains("boundary `N=1`"), "is_func={is_func}");
+            assert!(prompt.contains("all-equal"), "is_func={is_func}");
+            assert!(prompt.contains("all-zero"), "is_func={is_func}");
+            assert!(prompt.contains("strictly increasing"), "is_func={is_func}");
+            assert!(prompt.contains("strictly decreasing"), "is_func={is_func}");
+        }
+
+        // 2. End-to-end Stage 0 validation: small-N huge-value cases MUST NOT be dropped by the 350 cap
+        //    and MUST catch a MOD 10^9+7 bug that passes 100% of tiny-value inputs (lcbv6_3737 pattern).
+        let td = tempfile::tempdir().unwrap();
+        let gen_code = r#"
+def gen_boundary_cases():
+    return [([0],), ([10**9],), ([10**9, 10**9],), ([999999937, 999999937, 999999937],)]
+def gen_small_cases(seed=42):
+    rng = random.Random(seed)
+    cases = []
+    # 340 tiny-value cases (N up to 8)
+    for _ in range(340):
+        n = rng.randint(1, 8)
+        cases.append(([rng.randint(1, 5) for _ in range(n)],))
+    # 40 small-N (N<=4) huge-value cases triggering MOD 10^9+7
+    for _ in range(40):
+        n = rng.randint(2, 4)
+        cases.append(([rng.randint(10**8, 10**9) for _ in range(n)],))
+    return cases
+def gen_max_cases():
+    return [([10**9] * 1000,)]
+"#;
+        let oracle_code = r#"
+UNIQUE_OUTPUT = True
+MOD = 10**9 + 7
+def brute(nums):
+    return sum(nums) % MOD
+"#;
+        let (n_bnd, n_sm, n_mx, err) =
+            validate_gen_cases_code("python3", td.path(), gen_code, &tests, true).await;
+        assert!(err.is_none(), "err={err:?}");
+        assert_eq!(n_bnd, 4);
+        assert!(n_sm >= 100);
+        assert_eq!(n_mx, 1);
+
+        let pub_val =
+            validate_oracle_pub_code("python3", td.path(), oracle_code, &tests, true).await;
+        assert!(pub_val.pub_all);
+        std::fs::write(
+            td.path().join("oracle_mod.py"),
+            format!("{PY_STAGE0_PREAMBLE}{oracle_code}\n"),
+        )
+        .unwrap();
+        let (n_pairs, pair_err) = build_oracle_pairs("python3", td.path(), true).await;
+        assert!(pair_err.is_none(), "pair_err={pair_err:?}");
+        assert!(n_pairs >= 100);
+
+        // Candidate forgetting `% (10**9 + 7)` passes all tiny-value cases, but MUST be caught by
+        // the small-N huge-value oracle pairs!
+        let missing_mod_sol = "class Solution:\n    def solveMod(self, nums):\n        return sum(nums)\n";
+        let ev_bad = verify_functional_candidate(
+            "python3",
+            td.path(),
+            missing_mod_sol,
+            "solveMod",
+            true,
+            true,
+            1500,
+            None,
+        )
+        .await;
+        assert!(ev_bad.public_all);
+        assert!(!ev_bad.oracle_all, "huge-value small-N oracle pair must catch missing MOD 10^9+7");
+    }
+
+    #[tokio::test]
+    async fn cross_branch_differential_probe_catches_disagreement_when_oracle_pairs_zero() {
+        // 1. Direct unit test (functional mode): NO small_inputs.pkl at all (`oracle_pairs == 0`),
+        //    two branches BOTH pass 2/2 public tests, yet disagree on perturbed public inputs!
+        let td = tempfile::tempdir().unwrap();
+        let stage0 = td.path().join("stage0");
+        std::fs::create_dir_all(&stage0).unwrap();
+        let pub_tests = vec![
+            PublicTestCase {
+                input: "[1, 2, 3]\n".into(),
+                output: "6\n".into(),
+                testtype: Some("functional".into()),
+            },
+            PublicTestCase {
+                input: "[2, 4, 6]\n".into(),
+                output: "12\n".into(),
+                testtype: Some("functional".into()),
+            },
+        ];
+        // Branch A has a hidden bug when nums is NOT strictly increasing (e.g. reversed/negative/equal)
+        let code_a = "class Solution:\n    def totalVal(self, nums):\n        if nums == sorted(nums) and len(set(nums)) == len(nums):\n            return sum(nums)\n        return 38846\n";
+        // Branch B computes the true sum
+        let code_b = "class Solution:\n    def totalVal(self, nums):\n        return sum(nums)\n";
+
+        let probe = probe_cross_branch_disagreements(
+            "python3",
+            &stage0,
+            td.path(),
+            &pub_tests,
+            true,
+            "totalVal",
+            1500,
+            &[
+                ProbeCandidate {
+                    branch_idx: 0,
+                    code: code_a,
+                    tle_passed: true,
+                    runtime_ms: 10,
+                },
+                ProbeCandidate {
+                    branch_idx: 1,
+                    code: code_b,
+                    tle_passed: true,
+                    runtime_ms: 12,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert!(probe.probed_inputs >= 10, "must synthesize perturbed public inputs");
+        let (a_idx, b_idx, minimal, _extra) = probe
+            .disagreement
+            .expect("must detect disagreement between two public-passing branches when oracle_pairs == 0");
+        assert_eq!((a_idx, b_idx), (0, 1));
+        assert_eq!(minimal.output_a, "38846");
+        assert_ne!(minimal.output_a, minimal.output_b);
+
+        // 2. Direct unit test (stdin mode): NO small_inputs.json, only public tests -> perturbed stdin catches bug!
+        let td_in = tempfile::tempdir().unwrap();
+        let stage0_in = td_in.path().join("stage0");
+        std::fs::create_dir_all(&stage0_in).unwrap();
+        let stdin_tests = vec![
+            PublicTestCase {
+                input: "3\n1 2 3\n".into(),
+                output: "6\n".into(),
+                testtype: Some("stdin".into()),
+            },
+            PublicTestCase {
+                input: "3\n2 4 6\n".into(),
+                output: "12\n".into(),
+                testtype: Some("stdin".into()),
+            },
+        ];
+        let stdin_a = "import sys\ndata = list(map(int, sys.stdin.read().split()))\nn, arr = data[0], data[1:]\nprint(sum(arr) if arr == sorted(arr) and len(set(arr)) == len(arr) else 38846)\n";
+        let stdin_b = "import sys\ndata = list(map(int, sys.stdin.read().split()))\nprint(sum(data[1:]))\n";
+        let probe_in = probe_cross_branch_disagreements(
+            "python3",
+            &stage0_in,
+            td_in.path(),
+            &stdin_tests,
+            false,
+            "",
+            1500,
+            &[
+                ProbeCandidate {
+                    branch_idx: 0,
+                    code: stdin_a,
+                    tle_passed: true,
+                    runtime_ms: 10,
+                },
+                ProbeCandidate {
+                    branch_idx: 1,
+                    code: stdin_b,
+                    tle_passed: false, // Even if challenger failed TLE, probe still catches bug in branch_a!
+                    runtime_ms: 2000,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let (ia, ib, min_in, _) = probe_in
+            .disagreement
+            .expect("stdin probe must catch disagreement even when small_inputs is absent");
+        assert_eq!((ia, ib), (0, 1));
+        assert_eq!(min_in.output_a, "38846");
+        assert_ne!(min_in.output_a, min_in.output_b);
+
+        // 3. End-to-end mock HTTP `execute_solve` with `--oracle` where Stage-0 oracle fails
+        //    (`oracle_pairs == 0`) AND `gen_cases.py` returns empty -> Fix 4B probes perturbed
+        //    public inputs, catches `branch_a` (38846) vs `branch_b` (-7652 / exact), triggers the
+        //    Adjudicator with those exact disagreeing outputs, and ships the adjudicated fix!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_adjudicator_diff = Arc::new(AtomicBool::new(false));
+        let saw_adj_srv = Arc::clone(&saw_adjudicator_diff);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..24 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let adj_flag = Arc::clone(&saw_adj_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+
+                    let code = if req.contains("MATHEMATICAL DISAGREEMENT ADJUDICATION") {
+                        if req.contains("38846") {
+                            adj_flag.store(true, Ordering::SeqCst);
+                        }
+                        "```python\nimport sys\ndata = list(map(int, sys.stdin.read().split()))\nprint(sum(data[1:]))\n```"
+                    } else if req.contains("gen_boundary_cases") || req.contains("UNIQUE_OUTPUT") {
+                        // Simulate Stage-0 failure -> `oracle_valid == false`, `oracle_pairs == 0`, no small_inputs!
+                        "no code"
+                    } else if req.contains("Strategy A") {
+                        // Buggy branch_a: passes 2/2 public tests, outputs 38846 on non-strictly-increasing
+                        "```python\nimport sys\ndata = list(map(int, sys.stdin.read().split()))\narr = data[1:]\nprint(sum(arr) if arr == sorted(arr) and len(set(arr)) == len(arr) else 38846)\n```"
+                    } else {
+                        // Correct branch_b: passes 2/2 public tests and all perturbed inputs
+                        "```python\nimport sys\ndata = list(map(int, sys.stdin.read().split()))\nprint(sum(data[1:]))\n```"
+                    };
+
+                    let resp_json = serde_json::json!({
+                        "choices": [{
+                            "message": {"content": code},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 25}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let td_e2e = tempfile::tempdir().unwrap();
+        let prob_path = td_e2e.path().join("p.md");
+        let tests_path = td_e2e.path().join("pub.json");
+        let out_path = td_e2e.path().join("sol.py");
+        std::fs::write(&prob_path, "Read N and N integers from stdin and print their sum.\n").unwrap();
+        std::fs::write(
+            &tests_path,
+            serde_json::to_string(&stdin_tests).unwrap(),
+        )
+        .unwrap();
+
+        let cli = SolveCli {
+            problem: prob_path,
+            public_tests: Some(tests_path),
+            verify_cmd: None,
+            starter_code: None,
+            func_name: None,
+            test_type: TestMode::Stdin,
+            output: out_path.clone(),
+            report_json: None,
+            parallel: 2,
+            max_rounds: 1,
+            oracle: true,
+            lean: true,
+            stage2: false,
+            adaptive_escalate: false,
+            escalate_timeout_secs: 60,
+            max_concurrency: 0,
+            base_url: format!("http://{addr}"),
+            model: "mock".into(),
+            api_key: String::new(),
+            effort: SolveEffort::Low,
+            escalate_effort: SolveEffort::High,
+            timeout_secs: 20,
+            tle_ms: 1500,
+            python_bin: "python3".into(),
+            json: false,
+        };
+
+        let rep = execute_solve(&cli).await.unwrap();
+        server.abort();
+
+        assert!(!rep.oracle_valid);
+        assert_eq!(rep.stage0_report.n_oracle_pairs, 0);
+        assert!(
+            rep.adjudicator_ran,
+            "Adjudicator MUST trigger via Fix 4B differential probe when oracle_pairs == 0 and >=2 branches disagree"
+        );
+        assert!(rep.adjudicator_resolved);
+        assert!(
+            saw_adjudicator_diff.load(Ordering::SeqCst),
+            "Adjudicator prompt must include the exact disagreeing output 38846"
+        );
+        assert!(rep.winning_branch.starts_with("adjudicator("));
+        let final_code = std::fs::read_to_string(&out_path).unwrap();
+        assert!(!final_code.contains("38846"), "buggy branch_a must be replaced by adjudicated solution");
     }
 }
