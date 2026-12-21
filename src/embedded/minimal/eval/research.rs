@@ -195,6 +195,7 @@ mod tests {
             qsa_top_k: Some(4096),
             router_temp: Some(0.85),
             effort_gate: Some(0.75),
+            ..Default::default()
         });
         let body2 = build_research_run_payload(&with_pol, "zen7-coding-replication");
         assert_eq!(body2["inference_policy"]["loop_passes"], 3);

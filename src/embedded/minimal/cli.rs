@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 
 use crate::backend::{effective_sandbox_mode, resolve, Approval, BackendKind, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
-use crate::policy::{is_policy_flag, InferencePolicy};
+use crate::policy::{is_bool_policy_flag, is_policy_flag, InferencePolicy};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::settings::Settings;
@@ -244,6 +244,11 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                 )
             }
             "--out" => cfg.out = Some(PathBuf::from(next(&mut i, "--out")?)),
+            flag if is_bool_policy_flag(flag) => {
+                cfg.inference_policy
+                    .get_or_insert_with(InferencePolicy::default)
+                    .set(flag, "true")?;
+            }
             flag if is_policy_flag(flag) => {
                 let val = next(&mut i, flag)?;
                 cfg.inference_policy

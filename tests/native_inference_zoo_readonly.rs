@@ -333,6 +333,7 @@ async fn inference_policy_wire_parity_default_omission_and_live_turn_forwarding(
         qsa_top_k: Some(4096),
         router_temp: Some(0.85),
         effort_gate: Some(0.75),
+        ..Default::default()
     };
     let (with_pol, status) = build_native_request_with_policy(
         HarnessProfile::Minimal,
