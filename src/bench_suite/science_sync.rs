@@ -13,6 +13,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,12 +41,16 @@ pub struct ScienceSyncArgs {
     /// Human-readable artifact/operation title
     #[arg(long)]
     pub title: Option<String>,
-    /// Artifact kind tag (e.g. `benchmark_results`, `reward_scores`)
-    #[arg(long, default_value = "benchmark_results")]
+    /// Artifact kind tag (`snapshot`, `report`, `artifact`, `evidence`, `harness`, `manifest`, or `result`)
+    #[arg(long, default_value = "evidence")]
     pub kind: String,
-    /// Science operation type (e.g. `record_benchmark`, `record_reward_eval`)
-    #[arg(long, default_value = "record_benchmark")]
+    /// Science operation kind (`design`, `execute`, `observe`, `score`, `aggregate`, `compare`, `infer`, `review`, `publish`)
+    #[arg(long, default_value = "aggregate")]
     pub operation: String,
+
+    /// Science study ID registered in Hanzo Science
+    #[arg(long, default_value = "zen7-aa-index-v51")]
+    pub study_id: String,
     /// Comma-separated or repeatable tags
     #[arg(long = "tag")]
     pub tags: Vec<String>,
@@ -338,11 +343,26 @@ pub async fn execute_science_sync(
         &args.tags,
     );
 
+    let raw_artifact_bytes = std::fs::read(&args.artifact)
+        .with_context(|| format!("reading artifact {}", args.artifact.display()))?;
+    let content_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_artifact_bytes);
+    let media_type = if artifact_name.ends_with(".jsonl") || artifact_name.ends_with(".ndjson") {
+        "application/x-ndjson"
+    } else if artifact_name.ends_with(".json") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+
     let artifact_payload = json!({
         "schema": "hanzo.research.artifact.v1",
         "run_id": args.run_id,
         "title": title,
         "kind": args.kind,
+        "visibility": "private",
+        "media_type": media_type,
+        "sha256": artifact_sha256,
+        "content": content_b64,
         "artifact_name": artifact_name,
         "artifact_bytes": artifact_bytes,
         "artifact_sha256": artifact_sha256,
@@ -402,10 +422,32 @@ pub async fn execute_science_sync(
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
+    let op_kind = match args.operation.as_str() {
+        "design" | "execute" | "observe" | "score" | "aggregate" | "compare" | "infer"
+        | "review" | "publish" => args.operation.as_str(),
+        _ => "aggregate",
+    };
+    let surface = match op_kind {
+        "observe" => "/v1/o11y",
+        "score" => "/v1/eval",
+        "execute" => "/v1/workflow",
+        _ => "/v1/research",
+    };
+    let upstream_ref = remote_artifact_id
+        .as_deref()
+        .map(|id| format!("/v1/research/artifacts/{id}"))
+        .unwrap_or_else(|| format!("/v1/research/artifacts/sha256:{artifact_sha256}"));
     let operation_payload = json!({
         "schema": "hanzo.science.operation.v1",
-        "operation": args.operation,
-        "run_id": args.run_id,
+        "kind": op_kind,
+        "surface": surface,
+        "upstreamRef": upstream_ref,
+        "status": "complete",
+        "runRef": {
+            "runId": args.run_id,
+            "studyId": args.study_id,
+            "benchmarkId": args.kind,
+        },
         "title": title,
         "artifact_id": remote_artifact_id,
         "artifact_sha256": artifact_sha256,
