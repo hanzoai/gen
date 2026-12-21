@@ -320,6 +320,10 @@ What the contract fixes, and the code enforces:
   line, a top-level tuple result becomes a list, then Python `==` against the decoded expected value
   (no float tolerance); one subprocess per test. A functional problem with no `func_name` is recorded
   as `ungradable_functional`.
+- `gen bench code --dataset` reads official LiveCodeBench rows directly (`bench_suite/official.rs`):
+  `public_test_cases`/`metadata` JSON strings, `private_test_cases` plain JSON or base64 -> zlib ->
+  pickled str, read by a decoder that accepts only a pickled string. No conversion step. Rows and the
+  summary carry private tests loaded vs graded.
 
 ## Work
 

@@ -142,6 +142,9 @@ pub struct CodingBenchRecord {
     pub partial: bool,
     #[serde(default)]
     pub private_graded: usize,
+    /// Private tests present in the dataset row (compare with `private_graded`).
+    #[serde(default)]
+    pub private_loaded: usize,
     #[serde(default)]
     pub private_verdicts: Vec<CaseVerdict>,
     /// SHA-256 of the exact source that was graded (empty when no code was produced).
@@ -283,6 +286,9 @@ pub struct CodingBenchSummary {
     pub zero_leakage_verified: bool,
     /// Rows graded on fewer private tests than exist (counted as not passed).
     pub partial_problems: usize,
+    /// Private tests present in the dataset rows, and how many were actually executed.
+    pub private_tests_loaded: usize,
+    pub private_tests_graded: usize,
     /// Non-dry-run rows with no stored candidate (for example resumed legacy rows).
     pub unreplayable_rows: usize,
     pub tool_commit: String,
@@ -407,8 +413,16 @@ pub fn load_dataset(path: &Path) -> Result<Vec<CodingBenchProblem>> {
         if trimmed.is_empty() {
             continue;
         }
-        let p: CodingBenchProblem = serde_json::from_str(trimmed)
+        let row: serde_json::Value = serde_json::from_str(trimmed)
             .with_context(|| format!("parsing dataset {} line {}", path.display(), idx + 1))?;
+        // Official LiveCodeBench rows are read as they are; no conversion step in between.
+        let p: CodingBenchProblem = if crate::bench_suite::official::is_official_row(&row) {
+            crate::bench_suite::official::problem_from_official_row(&row)
+                .with_context(|| format!("dataset {} line {}", path.display(), idx + 1))?
+        } else {
+            serde_json::from_value(row)
+                .with_context(|| format!("parsing dataset {} line {}", path.display(), idx + 1))?
+        };
         problems.push(p);
     }
     Ok(problems)
@@ -938,6 +952,8 @@ pub fn summarize_records(
         cost_per_solved_usd: (passed > 0).then(|| total_cost_usd / passed as f64),
         zero_leakage_verified,
         partial_problems: records.iter().filter(|r| r.partial).count(),
+        private_tests_loaded: records.iter().map(|r| r.private_loaded.max(r.private_total)).sum(),
+        private_tests_graded: records.iter().map(|r| r.private_graded).sum(),
         unreplayable_rows: records
             .iter()
             .filter(|r| !r.dry_run && r.candidate_sha256.is_empty() && r.outcome != "gen_error" && r.outcome != "gen_timeout")
@@ -1192,6 +1208,7 @@ pub async fn finish_record(
         outcome,
         partial: grade.partial,
         private_graded: grade.private_graded,
+        private_loaded: problem.private_tests.len(),
         private_verdicts: grade.verdicts,
         candidate_sha256,
         candidate_file,
@@ -1370,6 +1387,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
                 difficulty: canonical_difficulty(&problem.difficulty),
                 public_total: problem.public_tests.len(),
                 private_total: problem.private_tests.len(),
+                private_loaded: problem.private_tests.len(),
                 wall_ms: t0.elapsed().as_millis() as u64,
                 winning_branch: "dry_run".to_string(),
                 grade_detail: "dry_run_validated_zero_leakage".to_string(),

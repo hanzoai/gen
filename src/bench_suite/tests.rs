@@ -1142,3 +1142,206 @@ async fn functional_grading_keeps_budget_partial_and_row_fields() {
     assert!(!rec.passed && rec.partial);
     assert_eq!(rec.outcome, "ungradable_functional");
 }
+
+// ---------------------------------------------------------------------------
+// Official LiveCodeBench row shape
+// ---------------------------------------------------------------------------
+
+fn pickle_str(s: &str) -> Vec<u8> {
+    // What CPython emits for `pickle.dumps(str, protocol=4)`.
+    let mut body = Vec::new();
+    let b = s.as_bytes();
+    if b.len() < 256 {
+        body.push(0x8c);
+        body.push(b.len() as u8);
+    } else {
+        body.push(0x58);
+        body.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    }
+    body.extend_from_slice(b);
+    body.push(0x94);
+    body.push(b'.');
+    let mut out = vec![0x80, 0x04, 0x95];
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+fn encode_private(inner_json: &str) -> String {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&pickle_str(inner_json)).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(z.finish().unwrap())
+}
+
+fn official_row(id: &str, private: &str, func: Option<&str>) -> Value {
+    let metadata = match func {
+        Some(f) => json!({ "func_name": f }).to_string(),
+        None => "{}".to_string(),
+    };
+    json!({
+        "question_title": "t",
+        "question_content": "Add numbers.",
+        "platform": if func.is_some() { "leetcode" } else { "atcoder" },
+        "question_id": id,
+        "contest_id": "c1",
+        "contest_date": "2025-02-01T00:00:00",
+        "starter_code": if func.is_some() { "class Solution:\n    pass" } else { "" },
+        "difficulty": "easy",
+        "public_test_cases": json!([{"input": "1\n2", "output": "3", "testtype": "functional"}]).to_string(),
+        "private_test_cases": private,
+        "metadata": metadata,
+    })
+}
+
+fn write_rows(rows: &[Value]) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("official.jsonl");
+    let body: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+    std::fs::write(&p, body.join("\n")).unwrap();
+    (dir, p)
+}
+
+#[test]
+fn official_rows_load_with_every_private_test_and_metadata() {
+    // 5 short tests (short string opcode) and 400 tests (long string opcode).
+    let few: Vec<Value> = (0..5).map(|i| json!({"input": format!("{i}\n1"), "output": format!("{}", i + 1), "testtype": "functional"})).collect();
+    let many: Vec<Value> = (0..400).map(|i| json!({"input": format!("{i}\n1"), "output": format!("{}", i + 1), "testtype": "functional"})).collect();
+    let few_json = serde_json::to_string(&few).unwrap();
+    let many_json = serde_json::to_string(&many).unwrap();
+    assert!(many_json.len() > 1000);
+    let short_json = "[{\"input\":\"1\",\"output\":\"2\"}]";
+    assert!(short_json.len() < 256);
+
+    let rows = vec![
+        official_row("lc-short", short_json, Some("add")),
+        official_row("lc-short-pickled", &encode_private(short_json), Some("add")),
+        official_row("lc-few", &encode_private(&few_json), Some("add")),
+        official_row("lc-many", &encode_private(&many_json), Some("add")),
+        official_row("ac-plain", &many_json, None),
+    ];
+    let (_d, path) = write_rows(&rows);
+    let ps = load_dataset(&path).unwrap();
+    assert_eq!(ps.len(), 5);
+    // plain-JSON payload is taken as JSON, not as base64
+    assert_eq!(ps[0].private_tests.len(), 1);
+    assert_eq!(ps[1].private_tests.len(), 1, "short pickled string (1-byte length opcode)");
+    let ps: Vec<_> = ps.into_iter().skip(1).collect();
+    assert!(few_json.len() >= 256, "long pickled string (4-byte length opcode)");
+    assert_eq!(ps[1].private_tests.len(), 5);
+    assert_eq!(ps[2].private_tests.len(), 400, "no truncation of long test lists");
+    assert_eq!(ps[3].private_tests.len(), 400);
+    assert_eq!(ps[2].private_tests[399].output, "400");
+    // Metadata, starter code, platform and date come through.
+    assert_eq!(ps[2].func_name.as_deref(), Some("add"));
+    assert_eq!(ps[2].test_type.as_deref(), Some("functional"));
+    assert_eq!(ps[2].platform.as_deref(), Some("leetcode"));
+    assert_eq!(ps[2].contest_date.as_deref(), Some("2025-02-01T00:00:00"));
+    assert!(ps[2].starter_code.as_deref().unwrap().contains("class Solution"));
+    assert_eq!(ps[2].public_tests.len(), 1);
+    assert_eq!(ps[3].func_name, None);
+    assert_eq!(ps[3].test_type.as_deref(), Some("stdin"));
+    assert_eq!(ps[3].platform.as_deref(), Some("atcoder"));
+    assert_eq!(ps[3].problem, "Add numbers.");
+    assert_eq!(ps[3].id, "ac-plain");
+}
+
+#[test]
+fn pickle_decoder_accepts_only_a_single_string() {
+    use crate::bench_suite::official::decode_pickled_str;
+    assert_eq!(decode_pickled_str(&pickle_str("hi")).unwrap(), "hi");
+    let long = "x".repeat(70_000);
+    assert_eq!(decode_pickled_str(&pickle_str(&long)).unwrap(), long);
+    // Protocol 2 style: BINUNICODE, BINPUT, STOP; and the 8-byte length form.
+    let mut p2 = vec![0x80, 0x02, 0x58, 2, 0, 0, 0, b'o', b'k', 0x71, 0x00, b'.'];
+    assert_eq!(decode_pickled_str(&p2).unwrap(), "ok");
+    p2 = vec![0x80, 0x04, 0x8d, 2, 0, 0, 0, 0, 0, 0, 0, b'o', b'k', 0x94, b'.'];
+    assert_eq!(decode_pickled_str(&p2).unwrap(), "ok");
+
+    // Code-executing and structural opcodes are rejected.
+    let evil_global = b"\x80\x04cos\nsystem\n\x94(\x8c\x02ls\x94tR.".to_vec();
+    let e = decode_pickled_str(&evil_global).unwrap_err().to_string();
+    assert!(e.contains("not allowed"), "{e}");
+    for op in [b'R', b'c', 0x93, b'(', b't', b'N', b'}', b']', b'0'] {
+        let p = vec![0x80, 0x04, op, b'.'];
+        assert!(decode_pickled_str(&p).is_err(), "opcode {op:#x} must be rejected");
+    }
+    // A string followed by a REDUCE, a second string, and trailing bytes.
+    let mut with_reduce = pickle_str("a");
+    with_reduce.splice(with_reduce.len() - 1..with_reduce.len() - 1, [b'R']);
+    assert!(decode_pickled_str(&with_reduce).is_err());
+    let two = [0x80, 0x04, 0x8c, 1, b'a', 0x8c, 1, b'b', b'.'];
+    assert!(decode_pickled_str(&two).is_err());
+    let mut trailing = pickle_str("a");
+    trailing.push(0);
+    assert!(decode_pickled_str(&trailing).is_err());
+    // Truncations at every length are errors, never panics.
+    let full = pickle_str(&"y".repeat(300));
+    for cut in 0..full.len() {
+        assert!(decode_pickled_str(&full[..cut]).is_err(), "cut {cut}");
+    }
+    assert!(decode_pickled_str(&[0x80, 0x04, b'.']).is_err(), "no string");
+}
+
+#[test]
+fn bad_private_payloads_are_clean_errors_naming_the_problem() {
+    let good = encode_private("[{\"input\":\"1\",\"output\":\"2\"}]");
+    let mut cases: Vec<(&str, String)> = Vec::new();
+    cases.push(("trunc", good[..good.len() / 2 - good.len() / 2 % 4].to_string()));
+    cases.push(("notb64", "!!!! not base64 !!!!".into()));
+    {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        // Valid zlib around a malicious pickle.
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(b"\x80\x04cos\nsystem\n\x94.").unwrap();
+        cases.push(("evil", base64::engine::general_purpose::STANDARD.encode(z.finish().unwrap())));
+        // Valid pickle whose string is not a test list.
+        cases.push(("notlist", encode_private("{\"a\": 1}")));
+        // Not zlib at all.
+        cases.push(("notzlib", base64::engine::general_purpose::STANDARD.encode(b"plain bytes here")));
+    }
+    for (name, payload) in cases {
+        let id = format!("bad-{name}");
+        let (_d, path) = write_rows(&[official_row(&id, &payload, None)]);
+        let err = load_dataset(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&id), "{name}: error must name the problem: {msg}");
+    }
+}
+
+#[test]
+fn summary_counts_private_tests_loaded_and_graded() {
+    let mk = |loaded, graded| CodingBenchRecord {
+        id: format!("p{loaded}"),
+        difficulty: "easy".into(),
+        private_loaded: loaded,
+        private_total: loaded,
+        private_graded: graded,
+        partial: graded < loaded,
+        ..Default::default()
+    };
+    let ds = tempfile::tempdir().unwrap().keep().join("d.jsonl");
+    let prov = prov();
+    let s = summarize_records(
+        &[mk(30, 30), mk(1332 - 30, 25)],
+        SummaryInputs {
+            dataset_path: &ds,
+            dataset_sha256: "0".repeat(64),
+            base_url: "http://x",
+            dry_run: false,
+            resumed_problems: 0,
+            newly_evaluated: 2,
+            baseline_comparison: None,
+            results_jsonl_sha256: None,
+            provenance: &prov,
+            selection: select_problems(Vec::new(), None, None, 1).unwrap().1,
+            zero_leakage_verified: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.private_tests_loaded, 1332);
+    assert_eq!(s.private_tests_graded, 55);
+    assert_eq!(s.partial_problems, 1);
+}
