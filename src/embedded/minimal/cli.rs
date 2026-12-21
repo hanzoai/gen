@@ -37,6 +37,7 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
     };
     match sub {
         "run" => run_eval_subcmd(&args[1..]).await,
+        "ablation" => super::eval::ablation::run_cli(&args[1..]).await,
         "suites" => run_eval_suites(&args[1..]),
         "results" | "fleet" | "leaderboard" => run_eval_results(&args[1..]).await,
         "inspect" => run_inspect(&args[1..], root),
@@ -48,17 +49,17 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
         }
         flag if flag.starts_with('-') => run_eval_subcmd(args).await,
         other => bail!(
-            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `suites`, `results`, `inspect`, `bench`, or `fhe-keygen`"
+            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `ablation`, `suites`, `results`, `inspect`, `bench`, or `fhe-keygen`"
         ),
     }
 }
 
 /// Returns true if the first token after `hanzo eval` belongs to the built-in
-/// Hanzo Gen eval runner (`run`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`).
+/// Hanzo Gen eval runner (`run`, `ablation`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`).
 pub fn is_eval_subcommand(arg: &str) -> bool {
     matches!(
         arg,
-        "run" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
+        "run" | "ablation" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
     )
 }
 
@@ -66,10 +67,11 @@ const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--toolkit <solve|rsi|factory|ops|a+b>] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--toolkit <solve|rsi|factory|ops|a+b>] [--lazy] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval ablation [--arms <v0,v1,v2,v3,v4,v5,v6,v7,rsi>] [--baseline <arm>] [--suite <core|quick|path.json>] [--max-items <n>] (--mock | --api-base <url> [--checkpoint-sha256 <hex>]) [--model <id>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
-  hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--toolkit <solve|rsi|factory|ops|a+b>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
+  hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--toolkit <solve|rsi|factory|ops|a+b>] [--lazy] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
   hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
 
@@ -168,6 +170,7 @@ fn run_eval_suites(args: &[String]) -> Result<()> {
 async fn run_eval_subcmd(args: &[String]) -> Result<()> {
     let mut cfg = EvalRunConfig::default();
     let mut as_json = false;
+    let mut lazy_flag = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -204,6 +207,7 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
             "--suite" => cfg.suite = next(&mut i, "--suite")?,
             "--profile" => cfg.profile = EvalProfileMode::parse(&next(&mut i, "--profile")?)?,
             "--toolkit" => cfg.toolkit = ToolkitSpec::parse(&next(&mut i, "--toolkit")?)?,
+            "--lazy" => lazy_flag = true,
             "--model" => cfg.model = Some(next(&mut i, "--model")?),
             "--api" => cfg.api = Some(next(&mut i, "--api")?),
             "--run-max-cost-usd" => {
@@ -303,6 +307,9 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
         i += 1;
     }
 
+    if lazy_flag {
+        cfg.toolkit = cfg.toolkit.with_lazy(true);
+    }
     let receipt = run_eval(cfg).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
@@ -510,6 +517,7 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
     let mut as_json = false;
     let mut profile_flag: Option<HarnessProfile> = None;
     let mut toolkit_spec = ToolkitSpec::solve();
+    let mut lazy_flag = false;
     let mut backend_kind = BackendKind::Dev;
     let mut model = crate::DEFAULT_MODEL.to_string();
     let mut ask = false;
@@ -532,6 +540,7 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
                 toolkit_spec = ToolkitSpec::parse(v)?;
                 i += 1;
             }
+            "--lazy" => lazy_flag = true,
             "--backend" => {
                 let v = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--backend requires a value"))?;
                 backend_kind = BackendKind::parse(v)?;
@@ -572,6 +581,9 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
         i += 1;
     }
 
+    if lazy_flag {
+        toolkit_spec = toolkit_spec.with_lazy(true);
+    }
     if ask && no_sandbox {
         bail!("--ask and --no-sandbox are mutually exclusive");
     }

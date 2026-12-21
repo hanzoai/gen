@@ -61,8 +61,9 @@ pub use repl::{
 };
 pub use rsi::{execute_rsi_tool, is_rsi_tool, rsi_tool_schema, RsiExecCtx, RSI_PRIMITIVE_TOOLS};
 pub use toolkit::{
-    execute_domain_tool, is_domain_tool, parse_cli_toolkit, toolkit_system_prompt_section,
-    toolkit_tools_json, ToolkitAccounting, ToolkitName, ToolkitSpec,
+    canonical_tool_name, execute_domain_tool, is_domain_tool, parse_cli_toolkit, schema_for_tool,
+    toolkit_system_prompt_section, toolkit_tools_json, ToolkitAccounting, ToolkitName, ToolkitSpec,
+    MOUNT_TOOL_NAME,
 };
 pub use shell::{
     bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
@@ -300,6 +301,7 @@ pub(crate) async fn run_with_project_memory(
     let mut step: u32 = 0;
     let mut repeat_guard = budget::RepeatGuard::default();
     let mut repl_pool = repl::ReplPool::new();
+    let mut active_toolkit = params.policy.toolkit.clone();
     let mut last_auth_refresh_step: Option<u32> = None;
     let mut msg_seq: u32 = 0;
     let run_started = std::time::Instant::now();
@@ -412,7 +414,7 @@ pub(crate) async fn run_with_project_memory(
             &ctx.messages,
             params.effort,
             inference_policy.as_ref(),
-            &params.policy.toolkit,
+            &active_toolkit,
             &endpoint.provider,
             &params.policy.sandbox_mode,
             params.policy.no_tools,
@@ -777,14 +779,20 @@ pub(crate) async fn run_with_project_memory(
         for (call_idx, tc) in tool_calls.iter().enumerate() {
             let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
             let tool_name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-            if !params.policy.toolkit.allows_tool(tool_name) {
-                let denial = if params.policy.toolkit.is_default_minimal() {
+            if !active_toolkit.allows_tool(tool_name) {
+                let denial = if active_toolkit.is_default_minimal() {
                     format!("policy_violation: tool '{tool_name}' is not permitted in minimal profile; only 'shell' and 'repl' are allowed")
+                } else if active_toolkit.is_lazy()
+                    && active_toolkit.mountable_tools().contains(&tool_name)
+                {
+                    format!(
+                        "policy_violation: tool '{tool_name}' is lazy and not mounted yet; call mount_tool({{\"name\":\"{tool_name}\"}}) first"
+                    )
                 } else {
                     format!(
                         "policy_violation: tool '{tool_name}' is not permitted in toolkit '{}'; allowed: {:?}",
-                        params.policy.toolkit.canonical_expr(),
-                        params.policy.toolkit.tool_names()
+                        active_toolkit.canonical_expr(),
+                        active_toolkit.tool_names()
                     )
                 };
                 record_policy_denial(
@@ -818,6 +826,51 @@ pub(crate) async fn run_with_project_memory(
                 }
             };
 
+            if tool_name == toolkit::MOUNT_TOOL_NAME {
+                let target = parsed_args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let label = format!("mount_tool({target})");
+                let (failed, payload_val) = match active_toolkit.mount(target) {
+                    Ok(v) => (false, json!({ "ok": true, "tool": tool_name, "result": v })),
+                    Err(e) => (true, json!({ "ok": false, "tool": tool_name, "error": e.to_string() })),
+                };
+                let meter_line = protocol::format_live_meter_with_cost(
+                    ctx.turn,
+                    acc_usage.input_tokens.unwrap_or(0),
+                    acc_usage.output_tokens.unwrap_or(0),
+                    acc_usage.cache_read_tokens.unwrap_or(0),
+                    ctx.estimated_bytes(),
+                    params.policy.compaction_trigger_bytes,
+                    run_started.elapsed().as_secs(),
+                    acc_usage.total_cost_usd,
+                );
+                let mut tool_payload = payload_val;
+                tool_payload["meter"] = json!(meter_line);
+                store.append_audit(&json!({
+                    "kind": "mount-tool",
+                    "turn": ctx.turn,
+                    "step": step,
+                    "call_id": call_id,
+                    "target": target,
+                    "ok": !failed,
+                    "active_tools": active_toolkit.tool_names(),
+                }))?;
+                actions.push(EmbeddedAction {
+                    kind: "tool_call".to_string(),
+                    name: tool_name.to_string(),
+                    summary: label,
+                    failed,
+                });
+                ctx.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": serde_json::to_string(&tool_payload).unwrap_or_default(),
+                }));
+                continue;
+            }
+
             if rsi::is_rsi_tool(tool_name) || toolkit::is_domain_tool(tool_name) {
                 let op_name = parsed_args.get("op").and_then(Value::as_str).unwrap_or("op");
                 let label = format!("{tool_name}.{op_name}");
@@ -833,7 +886,7 @@ pub(crate) async fn run_with_project_memory(
                 let rsi_ctx = rsi::RsiExecCtx {
                     workspace: params.cwd,
                     sandbox_mode: &params.policy.sandbox_mode,
-                    toolkit: &params.policy.toolkit,
+                    toolkit: &active_toolkit,
                     checkpoint_sha256: params.policy.pinned_model.as_deref(),
                 };
                 let outcome = if rsi::is_rsi_tool(tool_name) {

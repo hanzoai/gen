@@ -43,7 +43,8 @@ pub(super) fn arguments(call: &Value) -> Result<Value, String> {
         "repl" => &["code"],
         "grep_search" => &["pattern"],
         "corpus" | "probe" | "edit" | "quant" | "memory" | "harness" | "eval" | "fs" | "code"
-        | "hanzo" => &["op"],
+        | "hanzo" | "browser" | "computer" => &["op"],
+        "mount_tool" => &["name"],
         _ => &[],
     };
     for key in required {

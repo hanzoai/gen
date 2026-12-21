@@ -184,6 +184,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
         ..Default::default()
     };
     let mut is_resume_subcmd = false;
+    let mut lazy = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0;
 
@@ -242,6 +243,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                 let raw = next_val(&mut i, a)?;
                 out.toolkit = ToolkitSpec::parse(&raw)?;
             }
+            "--lazy" => {
+                lazy = true;
+            }
             "--max-steps" | "--max-wall-secs" | "--max-cost-usd" | "--max-tokens" => {
                 let value = next_val(&mut i, a)?;
                 out.limits.set(a, &value)?;
@@ -297,6 +301,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
             }
         }
         i += 1;
+    }
+
+    if lazy {
+        out.toolkit = out.toolkit.with_lazy(true);
     }
 
     if out.ask && out.no_sandbox {

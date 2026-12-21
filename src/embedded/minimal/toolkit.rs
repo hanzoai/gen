@@ -1,4 +1,5 @@
-//! Composable Domain Toolkits (`--toolkit solve | rsi | factory | ops`, composable via `+`).
+//! Composable Domain Toolkits (`--toolkit solve | rsi | factory | ops`, composable via `+`,
+//! plus `--lazy` progressive tool mounting via `mount_tool`).
 //!
 //! Orthogonal, deterministic, zero-bloat tool surface composition:
 //! - `solve` (default minimal): `["shell", "repl"]` — 0 extra schema bytes over baseline.
@@ -6,6 +7,9 @@
 //!   `["shell", "repl", "corpus", "probe", "edit", "quant", "memory", "harness", "eval"]`
 //! - `factory` (Software Factory): `["shell", "repl", "fs", "code", "memory", "hanzo"]`
 //!   (plus lazy capability tags `["browser", "computer"]` with zero eager schema tax)
+//! - `factory_lazy` (`--toolkit factory --lazy`): starts with core `["shell", "repl"]` +
+//!   compact `mount_tool(name)` loader; `fs`, `code`, `memory`, `hanzo`, `browser`, `computer`
+//!   attach to the wire `tools` array ONLY when mounted.
 //! - `ops` (Operations): `["shell", "hanzo"]`
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -13,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
 use std::str::FromStr;
 
 use crate::contract::{
@@ -21,9 +24,37 @@ use crate::contract::{
 };
 
 use super::repl::platform_repl_tool_schema;
-use super::rsi::boundary::{atomic_write_bytes, resolve_workspace_path, sha256_bytes};
+use super::rsi::boundary::{assert_engine_direct_url, resolve_workspace_path};
 use super::rsi::{is_rsi_tool, rsi_tool_schema, RsiExecCtx};
 use super::shell::{minimal_tools_json, platform_shell_tool_schema};
+
+mod code_tool;
+mod fs_tool;
+
+/// Canonical progressive loader tool name used in `--lazy` mode.
+pub const MOUNT_TOOL_NAME: &str = "mount_tool";
+
+/// Resolve any known tool identifier to its canonical `&'static str`.
+pub fn canonical_tool_name(name: &str) -> Option<&'static str> {
+    match name.trim() {
+        "shell" => Some(PLATFORM_SHELL_TOOL_NAME),
+        "repl" => Some(PLATFORM_REPL_TOOL_NAME),
+        "fs" => Some("fs"),
+        "code" => Some("code"),
+        "hanzo" => Some("hanzo"),
+        "browser" => Some("browser"),
+        "computer" => Some("computer"),
+        "mount_tool" => Some(MOUNT_TOOL_NAME),
+        "corpus" => Some("corpus"),
+        "probe" => Some("probe"),
+        "edit" => Some("edit"),
+        "quant" => Some("quant"),
+        "memory" => Some("memory"),
+        "harness" => Some("harness"),
+        "eval" => Some("eval"),
+        _ => None,
+    }
+}
 
 /// Canonical domain toolkit identifiers (strict one-way naming, zero aliases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -93,10 +124,21 @@ impl ToolkitName {
     }
 }
 
-/// Composable toolkit specification parsed from `--toolkit <expr>` (e.g., `solve`, `rsi`, `rsi+factory`).
+/// Composable toolkit specification parsed from `--toolkit <expr>` (e.g., `solve`, `rsi`, `rsi+factory`),
+/// supporting both eager flat mounting and progressive `--lazy` mounting via `mount_tool`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ToolkitSpec {
     toolkits: Vec<ToolkitName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_eager: Option<Vec<String>>,
+    #[serde(default)]
+    lazy: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lazy_pool: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mounted: Vec<String>,
 }
 
 impl Default for ToolkitSpec {
@@ -106,28 +148,116 @@ impl Default for ToolkitSpec {
 }
 
 impl ToolkitSpec {
-    pub fn solve() -> Self {
+    fn from_toolkits(toolkits: Vec<ToolkitName>) -> Self {
         Self {
-            toolkits: vec![ToolkitName::Solve],
+            toolkits,
+            custom_label: None,
+            custom_eager: None,
+            lazy: false,
+            lazy_pool: Vec::new(),
+            mounted: Vec::new(),
         }
+    }
+
+    pub fn solve() -> Self {
+        Self::from_toolkits(vec![ToolkitName::Solve])
     }
 
     pub fn rsi() -> Self {
-        Self {
-            toolkits: vec![ToolkitName::Rsi],
-        }
+        Self::from_toolkits(vec![ToolkitName::Rsi])
     }
 
     pub fn factory() -> Self {
-        Self {
-            toolkits: vec![ToolkitName::Factory],
-        }
+        Self::from_toolkits(vec![ToolkitName::Factory])
+    }
+
+    /// Progressive lazy `factory` preset: starts with core `["shell", "repl"]` + compact
+    /// `mount_tool(name)` loader so `fs`, `code`, `memory`, `hanzo`, `browser`, `computer`
+    /// attach ONLY when invoked.
+    pub fn factory_lazy() -> Self {
+        Self::factory().with_lazy(true)
     }
 
     pub fn ops() -> Self {
-        Self {
-            toolkits: vec![ToolkitName::Ops],
+        Self::from_toolkits(vec![ToolkitName::Ops])
+    }
+
+    /// Construct an explicit custom tool surface (used by pre-registered ablation arms `V0–V7`).
+    pub fn from_explicit_tools(
+        label: impl Into<String>,
+        eager_tools: &[&str],
+        lazy_tools: &[&str],
+        lazy_mode: bool,
+    ) -> Result<Self> {
+        let mut eager = Vec::new();
+        let mut seen = HashSet::new();
+        for &raw in eager_tools {
+            let name = canonical_tool_name(raw)
+                .ok_or_else(|| anyhow!("unknown tool '{raw}' in explicit toolkit"))?;
+            if seen.insert(name) {
+                eager.push(name.to_string());
+            }
         }
+        let mut pool = Vec::new();
+        let mut seen_lazy = HashSet::new();
+        for &raw in lazy_tools {
+            let name = canonical_tool_name(raw)
+                .ok_or_else(|| anyhow!("unknown lazy tool '{raw}' in explicit toolkit"))?;
+            if !seen.contains(name) && seen_lazy.insert(name) {
+                pool.push(name.to_string());
+            }
+        }
+        let effective_lazy = lazy_mode && !pool.is_empty();
+        Ok(Self {
+            toolkits: Vec::new(),
+            custom_label: Some(label.into()),
+            custom_eager: Some(eager),
+            lazy: effective_lazy,
+            lazy_pool: pool,
+            mounted: Vec::new(),
+        })
+    }
+
+    /// Enable or disable progressive lazy tool mounting (`--lazy`).
+    ///
+    /// When enabled on a toolkit with non-core tools or lazy capabilities, only core
+    /// `shell` (and `repl` if included) plus `mount_tool` are advertised initially;
+    /// all other domain/lazy tools move into the on-demand mount pool.
+    pub fn with_lazy(mut self, enable: bool) -> Self {
+        if !enable {
+            self.lazy = false;
+            return self;
+        }
+        if self.lazy {
+            return self;
+        }
+        let current_tools = self.tool_names();
+        let current_lazy = self.lazy_capabilities();
+        let mut core = Vec::new();
+        let mut pool = Vec::new();
+        let mut seen_pool = HashSet::new();
+        for tool in current_tools {
+            if tool == PLATFORM_SHELL_TOOL_NAME || tool == PLATFORM_REPL_TOOL_NAME {
+                core.push(tool.to_string());
+            } else if tool != MOUNT_TOOL_NAME && seen_pool.insert(tool) {
+                pool.push(tool.to_string());
+            }
+        }
+        for cap in current_lazy {
+            if seen_pool.insert(cap) {
+                pool.push(cap.to_string());
+            }
+        }
+        if pool.is_empty() {
+            return self;
+        }
+        let base_expr = self.canonical_expr();
+        self.custom_label = Some(format!("{base_expr}:lazy"));
+        self.custom_eager = Some(core);
+        self.lazy = true;
+        self.lazy_pool = pool;
+        self.mounted.clear();
+        self
     }
 
     /// Parse a composable toolkit expression (`solve`, `rsi`, `factory`, `ops`, or `a+b`),
@@ -149,7 +279,7 @@ impl ToolkitSpec {
                 toolkits.push(name);
             }
         }
-        Ok(Self { toolkits })
+        Ok(Self::from_toolkits(toolkits))
     }
 
     /// Underlying deduplicated toolkit list.
@@ -157,8 +287,67 @@ impl ToolkitSpec {
         &self.toolkits
     }
 
-    /// Canonical `+`-joined toolkit expression (e.g. `"solve"`, `"rsi+factory"`).
+    /// True iff progressive lazy mounting via `mount_tool` is active.
+    pub fn is_lazy(&self) -> bool {
+        self.lazy
+    }
+
+    /// Tools currently dynamically mounted during this session.
+    pub fn mounted_tools(&self) -> &[String] {
+        &self.mounted
+    }
+
+    /// Tools available to be mounted via `mount_tool(name)` (not yet mounted).
+    pub fn mountable_tools(&self) -> Vec<&'static str> {
+        if !self.lazy {
+            return Vec::new();
+        }
+        self.lazy_pool
+            .iter()
+            .filter(|t| !self.mounted.iter().any(|m| m == *t))
+            .filter_map(|t| canonical_tool_name(t))
+            .collect()
+    }
+
+    /// Dynamically mount a lazy tool by name so subsequent turns attach its schema on the wire.
+    pub fn mount(&mut self, raw_name: &str) -> Result<Value> {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            bail!("mount_tool requires non-empty string 'name'");
+        }
+        let Some(name) = canonical_tool_name(trimmed) else {
+            bail!(
+                "mount_tool FAILED CLOSED: unknown tool '{trimmed}' (available: {:?})",
+                self.mountable_tools()
+            );
+        };
+        if !self.lazy_pool.iter().any(|t| t == name) {
+            bail!(
+                "mount_tool FAILED CLOSED: tool '{name}' is not in this session's lazy pool {:?}",
+                self.lazy_pool
+            );
+        }
+        let already_mounted = self.mounted.iter().any(|m| m == name);
+        if !already_mounted {
+            self.mounted.push(name.to_string());
+        }
+        let schema = schema_for_tool(name).unwrap_or(Value::Null);
+        let acct = self.accounting();
+        Ok(json!({
+            "mounted": name,
+            "already_mounted": already_mounted,
+            "active_tools": acct.tools,
+            "tool_schema_bytes": acct.tool_schema_bytes,
+            "remaining_mountable": self.mountable_tools(),
+            "schema": schema,
+        }))
+    }
+
+    /// Canonical `+`-joined toolkit expression (e.g. `"solve"`, `"rsi+factory"`, `"factory:lazy"`).
     pub fn canonical_expr(&self) -> String {
+        if let Some(label) = &self.custom_label {
+            return label.clone();
+        }
         self.toolkits
             .iter()
             .map(|t| t.as_str())
@@ -168,28 +357,61 @@ impl ToolkitSpec {
 
     /// True iff this specification matches the exact default minimal pair (`["shell", "repl"]`).
     pub fn is_default_minimal(&self) -> bool {
+        if self.lazy || !self.lazy_pool.is_empty() || !self.mounted.is_empty() {
+            return false;
+        }
         let names = self.tool_names();
         names.as_slice() == [PLATFORM_SHELL_TOOL_NAME, PLATFORM_REPL_TOOL_NAME]
     }
 
-    /// Deterministic deduplicated union of model-facing tool names across all composed toolkits.
+    /// Deterministic deduplicated union of active model-facing tool names sent on the wire.
     pub fn tool_names(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for tk in &self.toolkits {
-            for &tool in tk.tools() {
-                if seen.insert(tool) {
-                    out.push(tool);
+        if let Some(eager) = &self.custom_eager {
+            for raw in eager {
+                if let Some(name) = canonical_tool_name(raw) {
+                    if seen.insert(name) {
+                        out.push(name);
+                    }
+                }
+            }
+        } else {
+            for tk in &self.toolkits {
+                for &tool in tk.tools() {
+                    if seen.insert(tool) {
+                        out.push(tool);
+                    }
+                }
+            }
+        }
+        if self.lazy && seen.insert(MOUNT_TOOL_NAME) {
+            out.push(MOUNT_TOOL_NAME);
+        }
+        for raw in &self.mounted {
+            if let Some(name) = canonical_tool_name(raw) {
+                if seen.insert(name) {
+                    out.push(name);
                 }
             }
         }
         out
     }
 
-    /// Deterministic deduplicated union of optional lazy capability tags.
+    /// Deterministic deduplicated union of lazy capability tags (zero eager schema tax).
     pub fn lazy_capabilities(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
+        if self.lazy || !self.lazy_pool.is_empty() {
+            for raw in &self.lazy_pool {
+                if let Some(name) = canonical_tool_name(raw) {
+                    if seen.insert(name) {
+                        out.push(name);
+                    }
+                }
+            }
+            return out;
+        }
         for tk in &self.toolkits {
             for &cap in tk.lazy_capabilities() {
                 if seen.insert(cap) {
@@ -200,7 +422,7 @@ impl ToolkitSpec {
         out
     }
 
-    /// True iff `tool_name` is permitted by this active toolkit specification.
+    /// True iff `tool_name` is permitted on the active wire surface right now.
     pub fn allows_tool(&self, tool_name: &str) -> bool {
         self.tool_names().contains(&tool_name)
     }
@@ -262,25 +484,49 @@ pub fn toolkit_tools_json(spec: &ToolkitSpec) -> Value {
     Value::Array(arr)
 }
 
-fn schema_for_tool(name: &str) -> Option<Value> {
+/// Compact wire schema for a single tool by canonical name.
+pub fn schema_for_tool(name: &str) -> Option<Value> {
     match name {
         PLATFORM_SHELL_TOOL_NAME => Some(platform_shell_tool_schema()),
         PLATFORM_REPL_TOOL_NAME => Some(platform_repl_tool_schema()),
         n if is_rsi_tool(n) => rsi_tool_schema(n),
+        MOUNT_TOOL_NAME => Some(json!({
+            "type": "function",
+            "function": {
+                "name": MOUNT_TOOL_NAME,
+                "description": "Mount an on-demand lazy tool by name for subsequent turns.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" }
+                    },
+                    "required": ["name"]
+                }
+            }
+        })),
         "fs" => Some(json!({
             "type": "function",
             "function": {
                 "name": "fs",
-                "description": "Workspace-confined filesystem operations (read|write|list|stat) enforcing HIP-0369 §14 immutable safety boundaries.",
+                "description": "Workspace-confined fs ops (read|edit|write|glob|grep|list|stat) with line ranges, atomic multi-hunk unique edit, spill-to-file, and HIP-0369 §14 safety boundaries.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "enum": ["read", "write", "list", "stat"] },
+                        "op": { "type": "string", "enum": ["read", "edit", "write", "glob", "grep", "list", "stat"] },
                         "path": { "type": "string" },
+                        "start_line": { "type": "integer", "minimum": 1 },
+                        "end_line": { "type": "integer", "minimum": 1 },
                         "content": { "type": "string" },
-                        "max_bytes": { "type": "integer" }
+                        "old_text": { "type": "string" },
+                        "new_text": { "type": "string" },
+                        "edits": { "type": "array", "items": { "type": "object", "properties": { "old_text": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["old_text", "new_text"] } },
+                        "pattern": { "type": "string" },
+                        "glob": { "type": "string" },
+                        "case_insensitive": { "type": "boolean" },
+                        "max_bytes": { "type": "integer" },
+                        "max_results": { "type": "integer" }
                     },
-                    "required": ["op", "path"]
+                    "required": ["op"]
                 }
             }
         })),
@@ -288,12 +534,15 @@ fn schema_for_tool(name: &str) -> Option<Value> {
             "type": "function",
             "function": {
                 "name": "code",
-                "description": "Workspace-confined code search, symbol index, and exact string patch enforcing HIP-0369 §14 immutable boundaries.",
+                "description": "Pure-Rust workspace symbol indexer & outline helper over .rs/.ts/.tsx/.py/.go (symbols|find_def|find_refs|outline|search|patch).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "op": { "type": "string", "enum": ["search", "symbols", "patch"] },
+                        "op": { "type": "string", "enum": ["symbols", "find_def", "find_refs", "outline", "search", "patch"] },
                         "path": { "type": "string" },
+                        "symbol": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "query": { "type": "string" },
                         "pattern": { "type": "string" },
                         "old_text": { "type": "string" },
                         "new_text": { "type": "string" }
@@ -316,6 +565,36 @@ fn schema_for_tool(name: &str) -> Option<Value> {
                 }
             }
         })),
+        "browser" => Some(json!({
+            "type": "function",
+            "function": {
+                "name": "browser",
+                "description": "Confined HTML/DOM inspector and loopback page verifier (status|inspect_html|check_loopback).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["status", "inspect_html", "check_loopback"] },
+                        "path": { "type": "string" },
+                        "url": { "type": "string" }
+                    },
+                    "required": ["op"]
+                }
+            }
+        })),
+        "computer" => Some(json!({
+            "type": "function",
+            "function": {
+                "name": "computer",
+                "description": "Confined host/display environment diagnostics (status|env_check).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["status", "env_check"] }
+                    },
+                    "required": ["op"]
+                }
+            }
+        })),
         _ => None,
     }
 }
@@ -331,252 +610,48 @@ pub fn toolkit_system_prompt_section(spec: &ToolkitSpec) -> Option<String> {
         .into_iter()
         .filter(|&t| t != PLATFORM_SHELL_TOOL_NAME && t != PLATFORM_REPL_TOOL_NAME)
         .collect();
-    if extra.is_empty() {
+    let lazy = spec.lazy_capabilities();
+    if extra.is_empty() && lazy.is_empty() {
         return None;
     }
-    let mut lines = vec![format!(
-        "Active toolkit `{}` adds domain primitives: {}. All primitives enforce HIP-0369 §14 immutable safety boundaries (verifiers, sealed benchmarks, exclusion manifests, audit logs, and promotion gates cannot be mutated).",
-        spec.canonical_expr(),
-        extra.join(", ")
-    )];
-    let lazy = spec.lazy_capabilities();
+    let mut lines = Vec::new();
+    if !extra.is_empty() {
+        lines.push(format!(
+            "Active toolkit `{}` adds domain primitives: {}. All primitives enforce HIP-0369 §14 immutable safety boundaries (verifiers, sealed benchmarks, exclusion manifests, audit logs, and promotion gates cannot be mutated).",
+            spec.canonical_expr(),
+            extra.join(", ")
+        ));
+    }
     if !lazy.is_empty() {
-        lines.push(format!("Lazy capabilities available on demand: {}.", lazy.join(", ")));
+        if spec.is_lazy() {
+            lines.push(format!(
+                "Lazy tools available on demand via `mount_tool(name)`: {}.",
+                lazy.join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "Lazy capabilities available on demand: {}.",
+                lazy.join(", ")
+            ));
+        }
     }
     Some(lines.join("\n"))
 }
 
 /// True iff `name` is a native domain tool handled by [`execute_domain_tool`].
 pub fn is_domain_tool(name: &str) -> bool {
-    matches!(name, "fs" | "code" | "hanzo")
+    matches!(name, "fs" | "code" | "hanzo" | "browser" | "computer")
 }
 
-/// Execute `fs`, `code`, or `hanzo` natively inside workspace confinement.
+/// Execute `fs`, `code`, `hanzo`, `browser`, or `computer` natively inside workspace confinement.
 pub fn execute_domain_tool(ctx: &RsiExecCtx<'_>, tool_name: &str, args: &Value) -> Result<Value> {
     match tool_name {
-        "fs" => exec_fs(ctx, args),
-        "code" => exec_code(ctx, args),
+        "fs" => fs_tool::exec_fs(ctx, args),
+        "code" => code_tool::exec_code(ctx, args),
         "hanzo" => exec_hanzo(ctx, args),
+        "browser" => exec_browser(ctx, args),
+        "computer" => exec_computer(ctx, args),
         other => bail!("unknown domain tool '{other}'"),
-    }
-}
-
-fn exec_fs(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
-    let op = args
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("fs requires string 'op' (read | write | list | stat)"))?;
-    let raw_path = args
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("fs requires string 'path'"))?;
-
-    match op {
-        "read" => {
-            let p = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, false)?;
-            let max_bytes = args
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(64 * 1024) as usize;
-            let data = std::fs::read(&p)
-                .with_context(|| format!("reading '{}'", p.display()))?;
-            let truncated = data.len() > max_bytes;
-            let slice = &data[..data.len().min(max_bytes)];
-            Ok(json!({
-                "op": "read",
-                "path": raw_path,
-                "bytes": data.len(),
-                "truncated": truncated,
-                "sha256": sha256_bytes(&data),
-                "content": String::from_utf8_lossy(slice),
-            }))
-        }
-        "write" => {
-            if ctx.sandbox_mode.eq_ignore_ascii_case("read-only") {
-                bail!("fs write refused in read-only sandbox");
-            }
-            let p = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, true)?;
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("fs write requires string 'content'"))?;
-            atomic_write_bytes(&p, content.as_bytes())?;
-            Ok(json!({
-                "op": "write",
-                "path": raw_path,
-                "bytes": content.len(),
-                "sha256": sha256_bytes(content.as_bytes()),
-            }))
-        }
-        "list" => {
-            let p = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, false)?;
-            let mut entries = Vec::new();
-            for entry in std::fs::read_dir(&p)
-                .with_context(|| format!("listing '{}'", p.display()))?
-                .filter_map(std::result::Result::ok)
-            {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                entries.push(json!({ "name": name, "is_dir": is_dir }));
-            }
-            entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-            Ok(json!({
-                "op": "list",
-                "path": raw_path,
-                "count": entries.len(),
-                "entries": entries,
-            }))
-        }
-        "stat" => {
-            let p = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, false)?;
-            let meta = std::fs::metadata(&p)
-                .with_context(|| format!("stat '{}'", p.display()))?;
-            Ok(json!({
-                "op": "stat",
-                "path": raw_path,
-                "is_file": meta.is_file(),
-                "is_dir": meta.is_dir(),
-                "bytes": meta.len(),
-            }))
-        }
-        other => bail!("unknown fs op '{other}' (expected: read | write | list | stat)"),
-    }
-}
-
-fn exec_code(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
-    let op = args
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("code requires string 'op' (search | symbols | patch)"))?;
-
-    match op {
-        "search" => {
-            let pattern = args
-                .get("pattern")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("code search requires non-empty 'pattern'"))?;
-            let root_raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            let root = resolve_workspace_path(ctx.workspace, root_raw, ctx.sandbox_mode, false)?;
-            let mut matches = Vec::new();
-            search_dir_text(ctx.workspace, &root, pattern, &mut matches, 100);
-            Ok(json!({
-                "op": "search",
-                "pattern": pattern,
-                "count": matches.len(),
-                "matches": matches,
-            }))
-        }
-        "symbols" => {
-            let raw_path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("code symbols requires string 'path'"))?;
-            let p = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, false)?;
-            let text = std::fs::read_to_string(&p)
-                .with_context(|| format!("reading '{}'", p.display()))?;
-            let mut syms = Vec::new();
-            for (idx, line) in text.lines().enumerate() {
-                let t = line.trim_start();
-                let is_sym = [
-                    "pub fn ", "fn ", "pub async fn ", "async fn ", "pub struct ", "struct ",
-                    "pub enum ", "enum ", "pub trait ", "trait ", "def ", "class ", "func ",
-                    "export function ", "function ",
-                ]
-                .iter()
-                .any(|kw| t.starts_with(kw));
-                if is_sym {
-                    syms.push(json!({ "line": idx + 1, "signature": t.chars().take(120).collect::<String>() }));
-                }
-            }
-            Ok(json!({
-                "op": "symbols",
-                "path": raw_path,
-                "count": syms.len(),
-                "symbols": syms,
-            }))
-        }
-        "patch" => {
-            if ctx.sandbox_mode.eq_ignore_ascii_case("read-only") {
-                bail!("code patch refused in read-only sandbox");
-            }
-            let raw_path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("code patch requires string 'path'"))?;
-            let old_text = args
-                .get("old_text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("code patch requires string 'old_text'"))?;
-            let new_text = args
-                .get("new_text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("code patch requires string 'new_text'"))?;
-            let p = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, true)?;
-            let original = std::fs::read_to_string(&p)
-                .with_context(|| format!("reading '{}'", p.display()))?;
-            if old_text.is_empty() {
-                bail!("code patch requires non-empty 'old_text'");
-            }
-            if !original.contains(old_text) {
-                bail!("code patch FAILED CLOSED: 'old_text' not found in '{raw_path}'");
-            }
-            let updated = original.replacen(old_text, new_text, 1);
-            atomic_write_bytes(&p, updated.as_bytes())?;
-            Ok(json!({
-                "op": "patch",
-                "path": raw_path,
-                "patched": true,
-                "sha256": sha256_bytes(updated.as_bytes()),
-            }))
-        }
-        other => bail!("unknown code op '{other}' (expected: search | symbols | patch)"),
-    }
-}
-
-fn search_dir_text(
-    workspace: &Path,
-    dir: &Path,
-    pattern: &str,
-    out: &mut Vec<Value>,
-    limit: usize,
-) {
-    if out.len() >= limit {
-        return;
-    }
-    if dir.is_file() {
-        if let Ok(text) = std::fs::read_to_string(dir) {
-            let rel = dir.strip_prefix(workspace).unwrap_or(dir).display().to_string();
-            for (idx, line) in text.lines().enumerate() {
-                if line.contains(pattern) {
-                    out.push(json!({
-                        "file": rel,
-                        "line": idx + 1,
-                        "text": line.trim().chars().take(160).collect::<String>(),
-                    }));
-                    if out.len() >= limit {
-                        return;
-                    }
-                }
-            }
-        }
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<_> = entries.filter_map(std::result::Result::ok).map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if out.len() >= limit {
-            break;
-        }
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            if matches!(name, ".git" | "target" | "node_modules") {
-                continue;
-            }
-        }
-        search_dir_text(workspace, &p, pattern, out, limit);
     }
 }
 
@@ -584,7 +659,9 @@ fn exec_hanzo(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     let op = args
         .get("op")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("hanzo requires string 'op' (status | capabilities | ledger_info)"))?;
+        .ok_or_else(|| {
+            anyhow!("hanzo requires string 'op' (status | capabilities | ledger_info)")
+        })?;
     match op {
         "status" => Ok(json!({
             "op": "status",
@@ -595,7 +672,7 @@ fn exec_hanzo(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
         })),
         "capabilities" => Ok(json!({
             "op": "capabilities",
-            "toolkits": ["solve", "rsi", "factory", "ops"],
+            "toolkits": ["solve", "rsi", "factory", "factory:lazy", "ops"],
             "active": ctx.toolkit.accounting(),
         })),
         "ledger_info" => {
@@ -611,5 +688,82 @@ fn exec_hanzo(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
             }))
         }
         other => bail!("unknown hanzo op '{other}' (expected: status | capabilities | ledger_info)"),
+    }
+}
+
+fn exec_browser(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("browser requires string 'op' (status | inspect_html | check_loopback)"))?;
+    match op {
+        "status" => Ok(json!({
+            "op": "status",
+            "confined": !ctx.sandbox_mode.eq_ignore_ascii_case("danger-full-access"),
+            "workspace": ctx.workspace.display().to_string(),
+        })),
+        "inspect_html" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("browser inspect_html requires string 'path'"))?;
+            let p = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, false)?;
+            let html = std::fs::read_to_string(&p)
+                .with_context(|| format!("reading HTML '{}'", p.display()))?;
+            let lower = html.to_ascii_lowercase();
+            let title = lower.find("<title>").and_then(|s| {
+                let start = s + 7;
+                lower[start..].find("</title>").map(|e| html[start..start + e].trim().to_string())
+            });
+            let links = lower.matches("<a ").count() + lower.matches("<a>").count();
+            let forms = lower.matches("<form").count();
+            let scripts = lower.matches("<script").count();
+            Ok(json!({
+                "op": "inspect_html",
+                "path": raw_path,
+                "bytes": html.len(),
+                "title": title,
+                "links": links,
+                "forms": forms,
+                "scripts": scripts,
+            }))
+        }
+        "check_loopback" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("browser check_loopback requires string 'url'"))?;
+            let clean = assert_engine_direct_url(url)?;
+            Ok(json!({
+                "op": "check_loopback",
+                "url": clean,
+                "direct_allowed": true,
+            }))
+        }
+        other => bail!("unknown browser op '{other}' (expected: status | inspect_html | check_loopback)"),
+    }
+}
+
+fn exec_computer(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("computer requires string 'op' (status | env_check)"))?;
+    match op {
+        "status" => Ok(json!({
+            "op": "status",
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "sandbox_mode": ctx.sandbox_mode,
+            "display_present": std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        })),
+        "env_check" => Ok(json!({
+            "op": "env_check",
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            "workspace": ctx.workspace.display().to_string(),
+        })),
+        other => bail!("unknown computer op '{other}' (expected: status | env_check)"),
     }
 }

@@ -34,6 +34,7 @@ use super::toolkit::{toolkit_tools_json, ToolkitSpec};
 use super::budget::{self, RunBudget, RunCaps};
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
+pub mod ablation;
 mod cloud;
 mod exec;
 pub mod fhe;
@@ -45,6 +46,10 @@ mod structured;
 pub(crate) mod suites;
 pub(crate) mod workspace;
 
+pub use ablation::{
+    parse_arm_list, run_ablation, validate_ablation_api_base, AblationArmId, AblationArmSummary,
+    AblationComparison, AblationConfig, AblationItemResult, AblationReceipt,
+};
 pub use cloud::{
     check_cloud_egress_env, check_cloud_egress_policy, fetch_cloud_results, resolve_cloud_auth,
     share_private_cohort_to_cloud, share_receipt_to_cloud, PlacementPolicyError,
