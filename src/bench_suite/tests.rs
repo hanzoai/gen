@@ -5,9 +5,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::bench_suite::lcb::{
-    grade_solution_blind, load_dataset, materialize_solver_workspace, summarize_records,
-    CodingBenchProblem, CodingBenchRecord,
+    decode_lcb_private_tests, grade_solution_blind, grade_solution_blind_with_mode, load_dataset,
+    materialize_solver_workspace, stratify_by_difficulty, summarize_records, CodingBenchProblem,
+    CodingBenchRecord,
 };
+use crate::solve::{PublicTestCase, TestMode};
 use crate::bench_suite::reward::{
     apply_grpo_group_advantages, detect_forbidden_import, detect_repetition_collapse,
     evaluate_reward_batch, RewardEvalConfig, RewardRolloutInput, RewardTestCase, RewardVerdict,
@@ -19,7 +21,6 @@ use crate::bench_suite::stats::{
     wilson_ci, Z_95,
 };
 use crate::bench_suite::{sha256_file, sha256_hex};
-use crate::solve::PublicTestCase;
 use crate::Root;
 
 #[test]
@@ -454,6 +455,7 @@ async fn lcb_zero_leakage_workspace_and_blind_private_grading() {
         winning_branch: "dp".into(),
         grade_detail: "ok".into(),
         dry_run: false,
+        ..Default::default()
     };
     let ds_sha = sha256_file(&ds_path).unwrap();
     let s1 = summarize_records(&[rec.clone()], &ds_path, ds_sha.clone(), "m", "http://x", false, 0, 1, None, None).unwrap();
@@ -575,4 +577,98 @@ async fn science_sync_dry_run_determinism_and_live_5xx_retry() {
     // Verify receipt serializes cleanly and NEVER contains the bearer secret
     let serialized: Value = serde_json::to_value(&live_receipt).unwrap();
     assert!(!serialized.to_string().contains("test-bearer-token-xyz"));
+}
+
+#[tokio::test]
+async fn lcb_functional_grading_and_raw_lcb_zlib_pickle_decoding() {
+    use base64::Engine as _;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    // Build a genuine Python pickle protocol-4 (PROTO 4 + FRAME + BINUNICODE + MEMOIZE + STOP)
+    // zlib-compressed base64 private_test_cases blob matching LiveCodeBench v6 `test6.jsonl`.
+    let priv_json = r#"[{"input":"[1, 2, 3]\n2\n","output":"12","testtype":"functional"},{"input":"[-5, 5]\n3\n","output":"0","testtype":"functional"}]"#;
+    let payload_bytes = priv_json.as_bytes();
+    let mut pickle_body = Vec::new();
+    pickle_body.push(0x58); // BINUNICODE
+    pickle_body.extend_from_slice(&(payload_bytes.len() as u32).to_le_bytes());
+    pickle_body.extend_from_slice(payload_bytes);
+    pickle_body.push(0x94); // MEMOIZE
+    pickle_body.push(0x2e); // STOP
+
+    let mut pickle_full = vec![0x80, 0x04, 0x95]; // PROTO 4, FRAME
+    pickle_full.extend_from_slice(&(pickle_body.len() as u64).to_le_bytes());
+    pickle_full.extend_from_slice(&pickle_body);
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&pickle_full).unwrap();
+    let compressed = enc.finish().unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
+
+    let decoded = decode_lcb_private_tests(&b64).unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].output, "12");
+    assert_eq!(decoded[1].output, "0");
+
+    // Parse raw LiveCodeBench JSONL row + stratify_by_difficulty
+    let dir = tempfile::tempdir().unwrap();
+    let lcb_path = dir.path().join("raw_lcb.jsonl");
+    let row = json!({
+        "question_id": "3999",
+        "question_title": "Scaled Sum",
+        "platform": "leetcode",
+        "difficulty": "Hard",
+        "question_content": "Return sum(nums) * k.",
+        "starter_code": "class Solution:\n    def scaledSum(self, nums: List[int], k: int) -> int:\n        pass",
+        "public_test_cases": r#"[{"input":"[2, 3]\n4\n","output":"20","testtype":"functional"}]"#,
+        "private_test_cases": b64,
+        "metadata": r#"{"func_name":"scaledSum"}"#,
+    });
+    std::fs::write(&lcb_path, format!("{row}\n")).unwrap();
+
+    let loaded = load_dataset(&lcb_path).unwrap();
+    let strat = stratify_by_difficulty(loaded, 12);
+    assert_eq!(strat.len(), 1);
+    assert_eq!(strat[0].id, "lcbv6_3999");
+    assert_eq!(strat[0].func_name.as_deref(), Some("scaledSum"));
+    assert_eq!(strat[0].test_type.as_deref(), Some("functional"));
+    assert_eq!(strat[0].private_tests.len(), 2);
+
+    // Blind functional grading: passing Solution passes 2/2 private & 1/1 public
+    let good_sol = "class Solution:\n    def scaledSum(self, nums: List[int], k: int) -> int:\n        return sum(nums) * k\n";
+    let (pub_ok, g_ok) = grade_solution_blind_with_mode(
+        "python3",
+        good_sol,
+        &strat[0].public_tests,
+        &strat[0].private_tests,
+        TestMode::Functional,
+        strat[0].func_name.as_deref(),
+        3000,
+        Some(25),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub_ok, 1);
+    assert!(g_ok.passed, "detail={}", g_ok.detail);
+    assert_eq!(g_ok.private_passed, 2);
+    assert_eq!(g_ok.private_total, 2);
+
+    // Public-only hardcoding fails private tests cleanly
+    let cheat_sol = "class Solution:\n    def scaledSum(self, nums, k):\n        return 20\n";
+    let (pub_c, g_c) = grade_solution_blind_with_mode(
+        "python3",
+        cheat_sol,
+        &strat[0].public_tests,
+        &strat[0].private_tests,
+        TestMode::Functional,
+        strat[0].func_name.as_deref(),
+        3000,
+        Some(25),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub_c, 1);
+    assert!(!g_c.passed);
+    assert_eq!(g_c.private_passed, 0);
 }

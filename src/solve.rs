@@ -488,7 +488,7 @@ const SOLVER_SYSTEM_PROMPT_STANDARD: &str = "You are a senior algorithms enginee
 
 const ORACLE_SYSTEM_PROMPT: &str = "You are an expert competitive programming brute-force oracle engineer. Output ONLY ONE concise (<75 lines) ```python ... ``` module.";
 
-const GEN_CASES_SYSTEM_PROMPT: &str = "You are an expert competitive programming stress & boundary test-case generator. Output ONLY ONE concise (<95 lines) ```python ... ``` module.";
+const GEN_CASES_SYSTEM_PROMPT: &str = "You are an expert competitive programming stress, edge-case & adversarial max-constraint test-case generator. Output ONLY ONE concise (<110 lines) ```python ... ``` module.";
 
 pub fn default_branch_strategies(k: usize) -> Vec<BranchStrategy> {
     let base = [
@@ -1696,14 +1696,14 @@ pub async fn verify_stdin_candidate(
     if oracle_valid && oracle_json_path.is_file() {
         if let Ok(raw) = std::fs::read_to_string(&oracle_json_path) {
             if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
-                let capped: Vec<(String, String)> = pairs.into_iter().take(200).collect();
+                let capped: Vec<(String, String)> = pairs.into_iter().take(350).collect();
                 out.oracle_total = capped.len();
                 let mut mismatches: Vec<(usize, String, Option<(String, String, String)>)> =
                     Vec::new();
                 let t_or = Instant::now();
                 let small_timeout = Duration::from_millis(1200);
                 for (idx, (inp, exp)) in capped.iter().enumerate() {
-                    if t_or.elapsed() > Duration::from_secs(8) {
+                    if t_or.elapsed() > Duration::from_secs(12) {
                         mismatches.push((
                             999_999,
                             format!(
@@ -1787,8 +1787,8 @@ pub async fn verify_stdin_candidate(
                 let mut count = 0usize;
                 let mut fuzz_outputs: Vec<(String, String)> = Vec::new();
                 let t_fz = Instant::now();
-                for (idx, inp) in smalls.iter().take(200).enumerate() {
-                    if t_fz.elapsed() > Duration::from_secs(12) {
+                for (idx, inp) in smalls.iter().take(350).enumerate() {
+                    if t_fz.elapsed() > Duration::from_secs(15) {
                         break;
                     }
                     match run_python_stdin_case(
@@ -1955,7 +1955,7 @@ pub async fn verify_functional_candidate(
         return out;
     }
 
-    let hard_timeout = Duration::from_millis((tle_ms * 3 + 5000).max(9000));
+    let hard_timeout = Duration::from_millis((tle_ms * 3 + 9000).max(14000));
     let t0 = Instant::now();
     let resolved_bin = exe::find(python_bin).unwrap_or_else(|| PathBuf::from(python_bin));
     let mut cmd = exe::tokio_command(&resolved_bin);
@@ -2149,12 +2149,12 @@ def main():
         return
 
     if ORACLE_VALID and Path("oracle_cases.pkl").is_file():
-        pairs = pickle.load(open("oracle_cases.pkl", "rb"))[:200]
+        pairs = pickle.load(open("oracle_cases.pkl", "rb"))[:350]
         out["oracle_total"] = len(pairs)
         mismatches = []
         t_or = time.monotonic()
         for idx, (inp, exp) in enumerate(pairs):
-            if time.monotonic() - t_or > 4.5:
+            if time.monotonic() - t_or > 7.5:
                 mismatches.append((999999, f"ORACLE TIMEOUT after {{idx}}/{{len(pairs)}} small/boundary cases", None))
                 break
             try:
@@ -2186,12 +2186,12 @@ def main():
             print(json.dumps(out))
             return
     elif Path("small_inputs.pkl").is_file():
-        smalls = pickle.load(open("small_inputs.pkl", "rb"))[:200]
+        smalls = pickle.load(open("small_inputs.pkl", "rb"))[:350]
         outs = []
         fuzz_pairs = []
         t_fz = time.monotonic()
         for idx, inp in enumerate(smalls):
-            if time.monotonic() - t_fz > 4.5:
+            if time.monotonic() - t_fz > 7.5:
                 break
             try:
                 got = fn(*copy.deepcopy(inp))
@@ -2245,8 +2245,147 @@ if __name__ == "__main__":
 }
 
 // ---------------------------------------------------------------------------
-// Stage 0: Decoupled Stress & Boundary Generator + 2-Attempt Brute-Force Oracle
+// Stage 0: Decoupled Stress & Boundary Generator + 3-Attempt Brute-Force Oracle
 // ---------------------------------------------------------------------------
+
+/// Parse a numeric constraint bound token such as `10^5`, `10**5`, `2 * 10^5`, `5 * 10^4`,
+/// `100000`, `200,000`, or `10^4` from a constraint line.
+fn parse_constraint_upper_bound(line: &str) -> Option<usize> {
+    let cleaned = line
+        .replace("\\times", "*")
+        .replace('×', "*")
+        .replace('·', "*")
+        .replace("\\le", "<=")
+        .replace("\\leq", "<=")
+        .replace('≤', "<=")
+        .replace(['{', '}', '$', ','], "");
+    let mut best: Option<usize> = None;
+
+    let parse_u64 = |s: &str| -> Option<u64> {
+        let d: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if d.is_empty() {
+            None
+        } else {
+            d.parse::<u64>().ok()
+        }
+    };
+
+    let rhs = cleaned
+        .rsplit("<=")
+        .next()
+        .or_else(|| cleaned.rsplit('<').next())
+        .unwrap_or(&cleaned)
+        .trim();
+
+    let mut i = 0usize;
+    let rbytes = rhs.as_bytes();
+    while i < rbytes.len() {
+        if rbytes[i].is_ascii_digit() {
+            let start = i;
+            while i < rbytes.len() && rbytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let base_val = parse_u64(&rhs[start..i]).unwrap_or(0);
+            let rest = rhs[i..].trim_start();
+            let val = if let Some(exp_rest) =
+                rest.strip_prefix("**").or_else(|| rest.strip_prefix('^'))
+            {
+                let exp = parse_u64(exp_rest.trim_start()).unwrap_or(0).min(9) as u32;
+                base_val.saturating_pow(exp)
+            } else if let Some(mul_rest) = rest.strip_prefix('*') {
+                let m = mul_rest.trim_start();
+                if let Some(after_ten) = m.strip_prefix("10") {
+                    let after_ten = after_ten.trim_start();
+                    if let Some(exp_rest) = after_ten
+                        .strip_prefix("**")
+                        .or_else(|| after_ten.strip_prefix('^'))
+                    {
+                        let exp = parse_u64(exp_rest.trim_start()).unwrap_or(0).min(9) as u32;
+                        base_val.saturating_mul(10u64.saturating_pow(exp))
+                    } else {
+                        base_val
+                    }
+                } else {
+                    base_val
+                }
+            } else {
+                base_val
+            };
+            if (200..=500_000).contains(&val) {
+                let v = val as usize;
+                best = Some(best.map_or(v, |b| b.max(v)));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
+/// Infer the expected worst-case input size bound (`N`) from the problem statement's
+/// Constraints section so Stage 0 can reject tiny toy `max_cases` (e.g. `N=20` when
+/// constraints specify `1 <= nums.length <= 10^5`).
+pub fn infer_expected_max_scale(problem_text: &str) -> Option<usize> {
+    let lower_all = problem_text.to_ascii_lowercase();
+    let scan_slice = if let Some(pos) = lower_all.find("constraints") {
+        &problem_text[pos..]
+    } else {
+        problem_text
+    };
+
+    let mut best_size: Option<usize> = None;
+    for raw_line in scan_slice.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if !low.contains("<=") && !low.contains('≤') && !low.contains("\\le") && !low.contains('<') {
+            continue;
+        }
+        let is_value_bound = low.contains("[i]")
+            || low.contains("[j]")
+            || low.contains("[k]")
+            || low.contains("[0]")
+            || low.contains("[1]")
+            || low.contains("nums[")
+            || low.contains("arr[")
+            || low.contains("grid[")
+            || low.contains("mat[")
+            || low.contains("prices[")
+            || low.contains("cost")
+            || low.contains("weight")
+            || low.contains("value")
+            || low.contains("profit")
+            || low.contains("score");
+        if is_value_bound {
+            continue;
+        }
+        let is_size_line = low.contains(".length")
+            || low.contains("length")
+            || low.contains("len(")
+            || low.contains("|s|")
+            || low.contains("|t|")
+            || low.contains("queries")
+            || low.contains("edges")
+            || low.contains("nodes")
+            || low.contains("vertices")
+            || low.contains("rows")
+            || low.contains("cols")
+            || low.contains("<= n <=")
+            || low.contains("<= n ≤")
+            || low.contains("n <=")
+            || low.contains("n ≤")
+            || low.contains("n, m");
+        if !is_size_line {
+            continue;
+        }
+        if let Some(bound) = parse_constraint_upper_bound(trimmed) {
+            best_size = Some(best_size.map_or(bound, |cur| cur.max(bound)));
+        }
+    }
+    best_size
+}
 
 fn infer_functional_arity(public_tests: &[PublicTestCase]) -> (usize, String) {
     let Some(first) = public_tests.first() else {
@@ -2272,6 +2411,7 @@ fn build_gen_cases_prompt(
     public_tests: &[PublicTestCase],
     is_functional: bool,
     func_name: &str,
+    expected_max_scale: Option<usize>,
     prev_code: &str,
     prev_error: &str,
 ) -> String {
@@ -2280,24 +2420,30 @@ fn build_gen_cases_prompt(
             .unwrap_or_default(),
         1200,
     );
+    let max_scale_hint = match expected_max_scale {
+        Some(n) => format!(
+            "CRITICAL MAX-BOUND REQUIREMENT: Constraints specify max size up to ~{n}. `gen_max_cases()` MUST actually scale to the problem's stated upper bound (~{n} elements/length, NEVER shrinking N=10^5 down to 20 or 1000!) via fast O(N) Python comprehensions so O(N^2) & O(N*K) solutions are caught by TLE!\n"
+        ),
+        None => "CRITICAL MAX-BOUND REQUIREMENT: `gen_max_cases()` MUST hit the problem's ACTUAL stated upper-bound constraints (NEVER shrinking N!) via fast O(N) Python comprehensions so O(N^2) & O(N*K) solutions are caught by TLE!\n".into(),
+    };
     let repair_block = if prev_error.trim().is_empty() {
         String::new()
     } else {
         format!(
-            "\nPrevious gen_cases.py failed validation:\n{}\nPrevious code:\n```python\n{}\n```\nFix the exact syntax/constraint/arity error cleanly without hardcoding arrays.\n",
-            truncate_chars(prev_error, 600),
-            truncate_chars(prev_code, 2400)
+            "\nPrevious gen_cases.py failed validation:\n{}\nPrevious code:\n```python\n{}\n```\nFix the exact syntax/constraint/arity/max-scale error cleanly without hardcoding arrays.\n",
+            truncate_chars(prev_error, 700),
+            truncate_chars(prev_code, 2600)
         )
     };
 
     if is_functional {
         let (n_args, sig_hint) = infer_functional_arity(public_tests);
         format!(
-            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 45 lines, NO comments, NO blank lines, NO docstrings).\nCRITICAL RULE: NEVER write hardcoded literal test arrays, graphs, or tables! Build ALL cases via short Python loops and `random.Random(seed)` so output finishes fast and NEVER truncates.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS (for exact schema/types of `{func_name}`):\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining these 3 short functions (each returning a list of tuples of EXACT length {n_args}, strictly obeying ALL problem constraints):\n1. `def gen_boundary_cases():` returns ~12-20 canonical degenerate & boundary tuples built via compact expressions/loops: minimum sizes (`n=0` if allowed, `n=1`, `n=2`), all-zeros/min-values, all-equal, negative values (if allowed), sorted ascending, reverse-sorted, alternating, parameter edges (`k=0`, `k=1`, `k=n`), max-value/overflow edges, and already-satisfied/impossible edges.\n2. `def gen_small_cases(seed=42):` uses `rng = random.Random(seed)` to generate 180 VALID small-N random tuples (first 100 with `N <= 7` so brute-force oracles run <2ms each, remaining 80 with `N <= 10`). NEVER call `rng.randint(a, b)` with `a > b`.\n3. `def gen_max_cases():` uses `rng = random.Random(123)` to generate 3 VALID max-constraint worst-case TLE tuples strictly hitting the ACTUAL stated upper bounds (NEVER shrink `N=10^5` down to `1000`!): (a) max `N` + max secondary param (`k=max_k`) random, (b) max `N` + mid secondary param (`k=N//2` if `k<=N`) with adversarial monotonic/all-equal/alternating pattern that breaks `O(N*K)` & `O(N^2)`, (c) max `N` + extreme value magnitudes."
+            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 65 lines, NO comments, NO blank lines, NO docstrings).\nCRITICAL RULE: NEVER write hardcoded literal test arrays, graphs, or tables! Build ALL cases via short Python loops and `random.Random(seed)` so output finishes fast and NEVER truncates.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS (for exact schema/types of `{func_name}`):\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining these 3 functions (each returning a list of tuples of EXACT length {n_args}, strictly obeying ALL problem constraints):\n1. `def gen_boundary_cases():` returns ~25-50 targeted adversarial edge/corner/stress-boundary tuples built via compact expressions/loops: minimum sizes (`n=0` if allowed, `n=1`, `n=2`, `n=3`), parameter extremes (`k=0`, `k=1`, `k=n-1`, `k=n`), all-zeros/min-values, all-equal, duplicate values, single-outlier, negative extremes (if allowed), sorted ascending, reverse-sorted, alternating/sawtooth, disconnected/chain/star/cycle topologies (if graph/tree), large prime/modulo wraparound boundaries, and already-satisfied/impossible cases.\n2. `def gen_small_cases(seed=42):` uses `rng = random.Random(seed)` to generate 300 VALID small-N random tuples (first 140 tiny `N <= 5` so even exponential brute-force oracles run <1ms each, next 100 with `N <= 7`, remaining 60 with `N <= 9`). NEVER call `rng.randint(a, b)` with `a > b`.\n3. `def gen_max_cases():` uses `rng = random.Random(123)` to generate 3 VALID max-constraint worst-case TLE tuples strictly hitting the ACTUAL stated upper bounds (NEVER shrink `N=10^5` down to `1000`!): (a) max `N` + uniform/all-equal/constant/maximal-tie worst-case structure, (b) max `N` + mid secondary param (`k=N//2` if `k<=N`) with strictly alternating / increasing-decreasing / sawtooth / deep-chain-tree / dense-graph adversarial pattern breaking `O(N*K)` & `O(N^2)`, (c) max `N` + max secondary param (`k=max_k`) with extreme value magnitudes."
         )
     } else {
         format!(
-            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 45 lines, NO comments, NO blank lines) for the stdin/stdout problem below.\nCRITICAL RULE: NEVER write hardcoded literal test tables! Build ALL cases via compact Python loops and `random.Random(seed)`.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `def gen_boundary_cases() -> list[str]:` ~12-20 canonical degenerate & boundary stdin strings (`n=1`, `n=2`, all-zeros, all-equal, sorted, reverse-sorted, alternating, `k=0/k=n`, max-value/overflow edges, impossible/already-satisfied).\n2. `def gen_small_cases(seed: int = 42) -> list[str]:` 180 valid small-N random stdin strings (`N <= 7` for first 100, `N <= 10` for rest) via `random.Random(seed)`.\n3. `def gen_max_cases() -> list[str]:` 3 valid max-constraint worst-case TLE stdin strings via `random.Random(123)` hitting the ACTUAL stated upper bounds (NEVER shrink `N`!): (a) max `N` + max param random, (b) max `N` + mid param (`k=N//2`) with adversarial monotonic/all-equal pattern, (c) max `N` + extreme values."
+            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 65 lines, NO comments, NO blank lines) for the stdin/stdout problem below.\nCRITICAL RULE: NEVER write hardcoded literal test tables! Build ALL cases via compact Python loops and `random.Random(seed)`.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `def gen_boundary_cases() -> list[str]:` ~25-50 targeted adversarial edge/corner/stress-boundary stdin strings (`n=1,2,3`, `k=0,1,n-1,n`, all-zeros, all-equal, duplicates, negative extremes, sorted, reverse-sorted, alternating/sawtooth, chain/star/disconnected graphs, large prime/mod wraparound, impossible/already-satisfied).\n2. `def gen_small_cases(seed: int = 42) -> list[str]:` 300 valid small-N random stdin strings (first 140 `N <= 5`, next 100 `N <= 7`, last 60 `N <= 9`) via `random.Random(seed)`.\n3. `def gen_max_cases() -> list[str]:` 3 valid max-constraint worst-case TLE stdin strings via `random.Random(123)` hitting the ACTUAL stated upper bounds (NEVER shrink `N`!): (a) max `N` + uniform/all-equal/maximal-tie structure, (b) max `N` + mid param (`k=N//2`) with strictly alternating / increasing-decreasing / deep-tree / dense-graph adversarial pattern, (c) max `N` + max param with extreme value magnitudes."
         )
     }
 }
@@ -2309,14 +2455,26 @@ fn build_oracle_only_prompt(
     func_name: &str,
     prev_code: &str,
     prev_error: &str,
+    include_formal_checklist: bool,
 ) -> String {
     let pub_preview = truncate_chars(
         &serde_json::to_string_pretty(&public_tests.iter().take(5).collect::<Vec<_>>())
             .unwrap_or_default(),
         1500,
     );
+    let checklist = if include_formal_checklist {
+        FORMAL_SPEC_CHECKLIST
+    } else {
+        ""
+    };
     let repair_block = if prev_error.trim().is_empty() {
         String::new()
+    } else if include_formal_checklist {
+        format!(
+            "\nPREVIOUS ORACLE STILL FAILED PUBLIC TEST VALIDATION (FINAL HIGH-EFFORT ATTEMPT):\n{}\n\nPrevious oracle.py:\n```python\n{}\n```\nSTOP and diagnose WHY the previous brute-force oracle disagreed with the public test(s). Re-read EVERY word of the formal specification (operation order, simultaneity, tie-breaking, 0-vs-1 indexing, inclusive/exclusive bounds, edge/boundary rules, modulo/impossible sentinels), hand-trace EACH failing public test step by step to prove the exact ground-truth output, then rewrite a 100% faithful `brute` from scratch.\n",
+            truncate_chars(prev_error, 1100),
+            truncate_chars(prev_code, 2800)
+        )
     } else {
         format!(
             "\nPREVIOUS ORACLE FAILED PUBLIC TEST VALIDATION:\n{}\n\nPrevious oracle.py:\n```python\n{}\n```\nRe-read the formal specification carefully (operation order, tie-breaking, 0-vs-1 indexing, edge/boundary constraints, modulo semantics), trace the exact failing public test(s) above by hand, and fix `brute` so it passes 100% of public tests.\n",
@@ -2328,11 +2486,11 @@ fn build_oracle_only_prompt(
     if is_functional {
         let (n_args, sig_hint) = infer_functional_arity(public_tests);
         format!(
-            "Write a SINGLE compact, obviously-correct Python 3 brute-force oracle module (<= 70 lines) for differential testing of small inputs.\nBefore coding, carefully check the formal specification: exact operation order, tie-breaking rules, 0-vs-1 indexing, inclusive/exclusive bounds, and modulo/impossible sentinels.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True` (set False ONLY if multiple distinct outputs are valid; if False also define `def check_valid(args, out) -> bool:`).\n2. `def brute(*args):` (exact {n_args} positional args matching `{func_name}`): simple, obviously-correct naive/brute-force/backtracking/simulation implementation for small inputs (`N <= 10`) that passes 100% of the public tests.\nDo NOT define test generators here — ONLY `UNIQUE_OUTPUT` and `brute`."
+            "Write a SINGLE compact, obviously-correct Python 3 brute-force oracle module (<= 75 lines) for differential testing of small inputs.\nBefore coding, carefully check the formal specification: exact operation order, tie-breaking rules, 0-vs-1 indexing, inclusive/exclusive bounds, and modulo/impossible sentinels.\n\nPROBLEM:\n{problem_text}{checklist}\n\nPUBLIC TESTS:\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True` (set False ONLY if multiple distinct outputs are valid; if False also define `def check_valid(args, out) -> bool:`).\n2. `def brute(*args):` (exact {n_args} positional args matching `{func_name}`): simple, obviously-correct naive/brute-force/backtracking/simulation implementation for small inputs (`N <= 9`) that passes 100% of the public tests.\nDo NOT define test generators here — ONLY `UNIQUE_OUTPUT` and `brute`."
         )
     } else {
         format!(
-            "Write a SINGLE compact, obviously-correct Python 3 brute-force oracle module (<= 70 lines) for differential testing of the stdin/stdout problem below.\nCarefully verify operation order, tie-breaking, indexing, and edge constraints.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True`\n2. `def brute(inp: str) -> str:` simple, obviously-correct naive/brute-force oracle for small inputs that passes 100% of the public tests.\nDo NOT define test generators here — ONLY `UNIQUE_OUTPUT` and `brute`."
+            "Write a SINGLE compact, obviously-correct Python 3 brute-force oracle module (<= 75 lines) for differential testing of the stdin/stdout problem below.\nCarefully verify operation order, tie-breaking, indexing, and edge constraints.\n\nPROBLEM:\n{problem_text}{checklist}\n\nPUBLIC TESTS:\n{pub_preview}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True`\n2. `def brute(inp: str) -> str:` simple, obviously-correct naive/brute-force oracle for small inputs that passes 100% of the public tests.\nDo NOT define test generators here — ONLY `UNIQUE_OUTPUT` and `brute`."
         )
     }
 }
@@ -2342,6 +2500,10 @@ struct GenCasesValidationJson {
     n_boundary_cases: usize,
     n_small_inputs: usize,
     n_max_cases: usize,
+    #[serde(default)]
+    max_scale_ok: bool,
+    #[serde(default)]
+    observed_max_scale: usize,
     #[serde(default)]
     syntax_err: String,
     #[serde(default)]
@@ -2382,25 +2544,48 @@ pub async fn validate_gen_cases_code(
     public_tests: &[PublicTestCase],
     is_functional: bool,
 ) -> (usize, usize, usize, Option<String>) {
+    let (n_bnd, n_sm, n_mx, _scale_ok, err) = validate_gen_cases_code_with_scale(
+        python_bin,
+        stage0_dir,
+        gen_code,
+        public_tests,
+        is_functional,
+        None,
+    )
+    .await;
+    (n_bnd, n_sm, n_mx, err)
+}
+
+/// Validate `gen_cases.py` with optional constraint-magnitude verification on `gen_max_cases()`.
+pub async fn validate_gen_cases_code_with_scale(
+    python_bin: &str,
+    stage0_dir: &Path,
+    gen_code: &str,
+    public_tests: &[PublicTestCase],
+    is_functional: bool,
+    expected_max_scale: Option<usize>,
+) -> (usize, usize, usize, bool, Option<String>) {
     let gen_src = format!("{PY_STAGE0_PREAMBLE}{gen_code}\n");
     if let Err(e) = std::fs::write(stage0_dir.join("gen_cases_mod.py"), &gen_src) {
-        return (0, 0, 0, Some(format!("write gen_cases_mod.py: {e}")));
+        return (0, 0, 0, false, Some(format!("write gen_cases_mod.py: {e}")));
     }
     if let Err(e) = std::fs::write(
         stage0_dir.join("public_tests.json"),
         serde_json::to_string(public_tests).unwrap_or_else(|_| "[]".into()),
     ) {
-        return (0, 0, 0, Some(format!("write public_tests.json: {e}")));
+        return (0, 0, 0, false, Some(format!("write public_tests.json: {e}")));
     }
 
     let (n_args, _) = infer_functional_arity(public_tests);
     let mode_str = if is_functional { "functional" } else { "stdin" };
+    let exp_scale = expected_max_scale.unwrap_or(0);
     let validator_script = format!(
         r#"import ast, copy, json, pickle, random, sys, types
 from pathlib import Path
 
 TESTTYPE = {mode_str:?}
 N_ARGS = {n_args}
+EXPECTED_MAX_SCALE = {exp_scale}
 
 def pv(s):
     s = s.strip()
@@ -2542,7 +2727,7 @@ boundary_cases = []
 boundary_err = ""
 if callable(getattr(gmod, "gen_boundary_cases", None)):
     try:
-        for c in list(gmod.gen_boundary_cases())[:40]:
+        for c in list(gmod.gen_boundary_cases())[:75]:
             if TESTTYPE == "functional":
                 tup = c if isinstance(c, tuple) else (c,)
                 if schema_ok(tup, expected_tags):
@@ -2557,7 +2742,7 @@ small_raw = []
 small_gen_err = ""
 if callable(getattr(gmod, "gen_small_cases", None)):
     try:
-        for c in list(gmod.gen_small_cases(42))[:200]:
+        for c in list(gmod.gen_small_cases(42))[:350]:
             if TESTTYPE == "functional":
                 tup = c if isinstance(c, tuple) else (c,)
                 if schema_ok(tup, expected_tags):
@@ -2568,6 +2753,11 @@ if callable(getattr(gmod, "gen_small_cases", None)):
     except Exception as e:
         small_gen_err = f"gen_small_cases: {{type(e).__name__}}: {{e}}"[:200]
 
+try:
+    small_raw.sort(key=lambda c: len(repr(c)))
+except Exception:
+    pass
+
 # Deduplicate while preserving order: canonical degenerate/boundary cases ALWAYS come first!
 seen = set()
 combined_small = []
@@ -2576,7 +2766,7 @@ for c in boundary_cases + small_raw:
     if key not in seen:
         seen.add(key)
         combined_small.append(c)
-    if len(combined_small) >= 200:
+    if len(combined_small) >= 350:
         break
 
 if len(combined_small) < 12:
@@ -2585,6 +2775,33 @@ if len(combined_small) < 12:
         if key not in seen:
             seen.add(key)
             combined_small.append(fb)
+
+def measure_case_scale(c):
+    if TESTTYPE != "functional":
+        s = str(c)
+        return max(len(s.split()), len(s) // 2)
+    def count_elems(v, depth=0):
+        if depth > 4:
+            return 1
+        if isinstance(v, (list, tuple)):
+            if not v:
+                return 0
+            if isinstance(v[0], (list, tuple, str)):
+                return sum(count_elems(x, depth + 1) for x in v)
+            return len(v)
+        if isinstance(v, str):
+            return len(v)
+        if isinstance(v, dict):
+            return len(v)
+        return 0
+    total_coll = sum(count_elems(arg) for arg in c)
+    if total_coll > 0:
+        return total_coll
+    max_scalar = 0
+    for arg in c:
+        if isinstance(arg, int) and not isinstance(arg, bool):
+            max_scalar = max(max_scalar, abs(arg))
+    return max_scalar
 
 max_cases = []
 max_gen_err = ""
@@ -2600,6 +2817,18 @@ if callable(getattr(gmod, "gen_max_cases", None)):
                     max_cases.append(c)
     except Exception as e:
         max_gen_err = f"gen_max_cases: {{type(e).__name__}}: {{e}}"[:200]
+
+observed_max_scale = max((measure_case_scale(c) for c in max_cases), default=0)
+max_scale_ok = len(max_cases) >= 1
+if EXPECTED_MAX_SCALE > 0 and max_cases:
+    min_req = max(50, min(EXPECTED_MAX_SCALE // 10, 10000))
+    if observed_max_scale < min_req:
+        max_scale_ok = False
+        scale_msg = (
+            f"max_cases too small (observed scale={{observed_max_scale}}, expected >= {{min_req}} "
+            f"for problem constraint ~{{EXPECTED_MAX_SCALE}}): emit TRUE worst-case max-constraint inputs!"
+        )
+        max_gen_err = f"{{max_gen_err}}; {{scale_msg}}" if max_gen_err else scale_msg
 
 if TESTTYPE == "functional":
     with open("boundary_cases.pkl", "wb") as fh:
@@ -2620,6 +2849,8 @@ print(json.dumps({{
     "n_boundary_cases": len(boundary_cases),
     "n_small_inputs": len(combined_small),
     "n_max_cases": len(max_cases),
+    "max_scale_ok": max_scale_ok,
+    "observed_max_scale": observed_max_scale,
     "syntax_err": syntax_err,
     "boundary_err": boundary_err,
     "small_gen_err": small_gen_err,
@@ -2630,7 +2861,7 @@ print(json.dumps({{
 
     let val_path = stage0_dir.join("_validate_gen_cases.py");
     if let Err(e) = std::fs::write(&val_path, validator_script) {
-        return (0, 0, 0, Some(format!("write gen validator: {e}")));
+        return (0, 0, 0, false, Some(format!("write gen validator: {e}")));
     }
 
     let resolved_bin = exe::find(python_bin).unwrap_or_else(|| PathBuf::from(python_bin));
@@ -2643,7 +2874,7 @@ print(json.dumps({{
 
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (0, 0, 0, Some(format!("spawn gen validator: {e}"))),
+        Err(e) => return (0, 0, 0, false, Some(format!("spawn gen validator: {e}"))),
     };
 
     match tokio::time::timeout(Duration::from_secs(12), child.wait_with_output()).await {
@@ -2656,6 +2887,7 @@ print(json.dumps({{
                 .unwrap_or("");
             if out.status.success() {
                 if let Ok(parsed) = serde_json::from_str::<GenCasesValidationJson>(last_line) {
+                    let _ = parsed.observed_max_scale;
                     let err_note = [
                         parsed.syntax_err,
                         parsed.boundary_err,
@@ -2670,6 +2902,7 @@ print(json.dumps({{
                         parsed.n_boundary_cases,
                         parsed.n_small_inputs,
                         parsed.n_max_cases,
+                        parsed.max_scale_ok,
                         if err_note.is_empty() {
                             None
                         } else {
@@ -2687,10 +2920,10 @@ print(json.dumps({{
                 },
                 240,
             );
-            (0, 0, 0, Some(msg))
+            (0, 0, 0, false, Some(msg))
         }
-        Ok(Err(e)) => (0, 0, 0, Some(format!("gen validator wait error: {e}"))),
-        Err(_) => (0, 0, 0, Some("GenCasesValidationTimeout(12s)".into())),
+        Ok(Err(e)) => (0, 0, 0, false, Some(format!("gen validator wait error: {e}"))),
+        Err(_) => (0, 0, 0, false, Some("GenCasesValidationTimeout(12s)".into())),
     }
 }
 
@@ -2942,14 +3175,14 @@ else:
 
 # Sort smallest-first (stable) so tiny boundary & N<=5 cases ALWAYS finish in ms
 # before any slow exponential N=10 case can eat the pair-building wall budget!
-indexed = list(enumerate(small_inputs[:200]))
+indexed = list(enumerate(small_inputs[:350]))
 indexed.sort(key=lambda item: (len(repr(item[1])), item[0]))
 
 oracle_pairs = []
 skipped_slow = 0
 t0 = time.monotonic()
 for _, c in indexed:
-    if time.monotonic() - t0 > 5.5:
+    if time.monotonic() - t0 > 7.5:
         break
     try:
         if HAS_ITIMER:
@@ -3001,7 +3234,7 @@ print(json.dumps({{"n_oracle_pairs": len(oracle_pairs), "build_err": err}}))
         Err(e) => return (0, Some(format!("spawn pair builder: {e}"))),
     };
 
-    match tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await {
+    match tokio::time::timeout(Duration::from_secs(14), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let last_line = stdout
@@ -3095,6 +3328,7 @@ struct GenCasesTaskOutcome {
     n_boundary: usize,
     n_small: usize,
     n_max: usize,
+    max_scale_ok: bool,
     attempts: usize,
     api_calls: usize,
     pt: u64,
@@ -3120,6 +3354,7 @@ async fn run_stage0_gen_cases(
 ) -> GenCasesTaskOutcome {
     let t0 = Instant::now();
     let mut out = GenCasesTaskOutcome::default();
+    let expected_max_scale = infer_expected_max_scale(problem_text);
     let mut best_artifacts: HashMap<&'static str, Vec<u8>> = HashMap::new();
     let artifact_names: &[&'static str] = if is_functional {
         &["boundary_cases.pkl", "small_inputs.pkl", "max_cases.pkl"]
@@ -3142,10 +3377,11 @@ async fn run_stage0_gen_cases(
             public_tests,
             is_functional,
             func_name,
+            expected_max_scale,
             &prev_code,
             &prev_err,
         );
-        let call_timeout = rem.min(Duration::from_secs(50)).max(Duration::from_secs(20));
+        let call_timeout = rem.min(Duration::from_secs(60)).max(Duration::from_secs(20));
         let res = stream_chat_completion(
             client,
             ChatRequestOpts {
@@ -3157,9 +3393,9 @@ async fn run_stage0_gen_cases(
                     json!({"role": "user", "content": prompt}),
                 ],
                 temperature: if attempt == 0 { 0.0 } else { 0.15 },
-                max_tokens: if attempt == 0 { 3072 } else { 4096 },
+                max_tokens: if attempt == 0 { 3584 } else { 4096 },
                 reasoning_effort: "low",
-                max_thinking_tokens: Some(if attempt == 0 { 160 } else { 260 }),
+                max_thinking_tokens: Some(if attempt == 0 { 200 } else { 300 }),
                 timeout: call_timeout,
             },
             None,
@@ -3181,13 +3417,28 @@ async fn run_stage0_gen_cases(
         }
         prev_code = code.clone();
 
-        let (n_bnd, n_sm, n_mx, err) =
-            validate_gen_cases_code(python_bin, stage0_dir, &code, public_tests, is_functional)
-                .await;
-        let cur_score = (u8::from(n_mx >= 1), u8::from(n_sm >= 20), n_bnd, n_sm);
+        let (n_bnd, n_sm, n_mx, scale_ok, err) = validate_gen_cases_code_with_scale(
+            python_bin,
+            stage0_dir,
+            &code,
+            public_tests,
+            is_functional,
+            expected_max_scale,
+        )
+        .await;
+        let cur_score = (
+            u8::from(n_mx >= 1 && scale_ok),
+            u8::from(n_mx >= 2 && scale_ok),
+            u8::from(n_mx >= 1),
+            u8::from(n_sm >= 40),
+            n_bnd,
+            n_sm,
+        );
         let best_score = (
+            u8::from(out.n_max >= 1 && out.max_scale_ok),
+            u8::from(out.n_max >= 2 && out.max_scale_ok),
             u8::from(out.n_max >= 1),
-            u8::from(out.n_small >= 20),
+            u8::from(out.n_small >= 40),
             out.n_boundary,
             out.n_small,
         );
@@ -3195,6 +3446,7 @@ async fn run_stage0_gen_cases(
             out.n_boundary = n_bnd;
             out.n_small = n_sm;
             out.n_max = n_mx;
+            out.max_scale_ok = scale_ok;
             out.error = err.clone();
             for &name in artifact_names {
                 if let Ok(bytes) = std::fs::read(stage0_dir.join(name)) {
@@ -3202,11 +3454,13 @@ async fn run_stage0_gen_cases(
                 }
             }
         }
-        if n_sm >= 40 && n_mx >= 1 && n_bnd >= 3 {
+        if n_sm >= 80 && n_mx >= 2 && scale_ok && n_bnd >= 8 {
             break;
         }
         prev_err = err.unwrap_or_else(|| {
-            format!("incomplete generators: boundary={n_bnd}, small={n_sm}, max={n_mx}")
+            format!(
+                "incomplete generators: boundary={n_bnd}, small={n_sm}, max={n_mx}, max_scale_ok={scale_ok}"
+            )
         });
     }
 
@@ -3244,6 +3498,7 @@ async fn run_stage0_oracle_only(
     public_tests: &[PublicTestCase],
     is_functional: bool,
     func_name: &str,
+    escalate_effort: SolveEffort,
     budget: Duration,
     semaphore: Option<&Arc<tokio::sync::Semaphore>>,
 ) -> OracleOnlyTaskOutcome {
@@ -3256,14 +3511,18 @@ async fn run_stage0_oracle_only(
     let mut prev_code = String::new();
     let mut prev_err = String::new();
 
-    for attempt in 0..2 {
+    // 3-Attempt Oracle Escalation (`low -> medium -> high`):
+    // Attempt 3 ONLY fires when Attempt 2 still fails public tests, injecting
+    // Attempt 2's exact public-test diff + Formal Spec Checklist.
+    for attempt in 0..3 {
         let elapsed = t0.elapsed();
-        if elapsed + Duration::from_secs(12) >= budget {
+        if elapsed + Duration::from_secs(15) >= budget {
             break;
         }
         let rem = budget.saturating_sub(elapsed);
         out.attempts += 1;
 
+        let include_checklist = attempt == 2;
         let prompt = build_oracle_only_prompt(
             problem_text,
             public_tests,
@@ -3271,14 +3530,14 @@ async fn run_stage0_oracle_only(
             func_name,
             &prev_code,
             &prev_err,
+            include_checklist,
         );
-        // Attempt 1: fast low-effort; Attempt 2: targeted medium-effort repair with exact public-test diff!
-        let (effort_str, max_tok, max_think, temp) = if attempt == 0 {
-            ("low", 3072u32, 320u32, 0.0)
-        } else {
-            ("medium", 4096u32, 650u32, 0.15)
+        let (effort_str, max_tok, max_think, temp, cap_secs) = match attempt {
+            0 => ("low", 3072u32, 320u32, 0.0, 50u64),
+            1 => ("medium", 4096u32, 650u32, 0.15, 65u64),
+            _ => (escalate_effort.as_str(), 6144u32, 1100u32, 0.10, 85u64),
         };
-        let call_timeout = rem.min(Duration::from_secs(55)).max(Duration::from_secs(20));
+        let call_timeout = rem.min(Duration::from_secs(cap_secs)).max(Duration::from_secs(20));
         let res = stream_chat_completion(
             client,
             ChatRequestOpts {
@@ -3368,12 +3627,13 @@ async fn run_stage0_decoupled(
     public_tests: &[PublicTestCase],
     is_functional: bool,
     func_name: &str,
+    escalate_effort: SolveEffort,
     budget: Duration,
     semaphore: Option<&Arc<tokio::sync::Semaphore>>,
 ) -> OracleStageReport {
     let t0 = Instant::now();
 
-    // Run Stress+Boundary Generator (`gen_cases.py`) and 2-Attempt Oracle (`oracle.py`)
+    // Run Stress+Boundary Generator (`gen_cases.py`) and 3-Attempt Oracle (`oracle.py`)
     // completely decoupled and concurrently!
     let (gen_res, or_res) = tokio::join!(
         run_stage0_gen_cases(
@@ -3401,6 +3661,7 @@ async fn run_stage0_decoupled(
             public_tests,
             is_functional,
             func_name,
+            escalate_effort,
             budget,
             semaphore,
         ),
@@ -3503,7 +3764,7 @@ fn build_round1_prompt(
         ""
     };
     let hint_block = match wave_hint {
-        Some(h) if !h.trim().is_empty() => format!("\nPrior wave diagnostic (avoid repeating this bug/TLE):\n{h}\n"),
+        Some(h) if !h.trim().is_empty() => format!("\n{h}\n"),
         _ => String::new(),
     };
     format!(
@@ -4205,6 +4466,45 @@ async fn run_mathematical_adjudicator(
     Ok((rep, best_cand))
 }
 
+/// Build a Counterexample-Guided Paradigm Switch block from Wave 1's exact minimal failing
+/// oracle counterexamples (or public/TLE diagnostics) to inject into ALL Wave 2 Hard branches.
+fn build_wave2_paradigm_switch_hint(
+    branches: &[BranchInternalResult],
+    chosen_idx: usize,
+) -> Option<String> {
+    let primary_fb = branches
+        .get(chosen_idx)
+        .map(|b| b.best_eval.feedback.trim())
+        .filter(|s| !s.is_empty() && *s != "no_attempt");
+
+    let best_fb = primary_fb
+        .filter(|s| s.contains("Smallest failing counterexamples") || s.contains("MAX-CONSTRAINT"))
+        .or_else(|| {
+            branches
+                .iter()
+                .map(|b| b.best_eval.feedback.trim())
+                .find(|s| s.contains("Smallest failing counterexamples"))
+        })
+        .or_else(|| {
+            branches
+                .iter()
+                .map(|b| b.best_eval.feedback.trim())
+                .find(|s| s.contains("MAX-CONSTRAINT"))
+        })
+        .or(primary_fb)
+        .or_else(|| {
+            branches
+                .iter()
+                .map(|b| b.best_eval.feedback.trim())
+                .find(|s| !s.is_empty() && *s != "no_attempt")
+        })?;
+
+    Some(format!(
+        "COUNTEREXAMPLE-GUIDED PARADIGM SWITCH (Wave-1 FAILED):\n{}\nWave-1's approach FAILED these exact minimal counterexamples — diagnose WHY mathematically, abandon that flawed assumption, and derive the exact optimal invariant from scratch before coding!",
+        truncate_chars(best_fb, 1250)
+    ))
+}
+
 fn select_best_branch_idx(
     branches: &[BranchInternalResult],
     forced_branch_idx: Option<usize>,
@@ -4388,10 +4688,10 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         cli.timeout_secs + 150
     });
 
-    // ---- STAGE 0: Decoupled Stress+Boundary Generator (`gen_cases.py`) + 2-Attempt Oracle (`oracle.py`) ----
+    // ---- STAGE 0: Decoupled Stress+Boundary Generator (`gen_cases.py`) + 3-Attempt Oracle (`oracle.py`) ----
     let oracle_requested = cli.oracle && !public_tests.is_empty();
     let mut stage0_report = if oracle_requested {
-        let stage0_budget = Duration::from_secs(95)
+        let stage0_budget = Duration::from_secs(145)
             .min(total_wall_cap / 3)
             .max(Duration::from_secs(45));
         run_stage0_decoupled(
@@ -4405,6 +4705,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             &public_tests,
             is_functional,
             &func_name,
+            cli.escalate_effort,
             stage0_budget,
             semaphore.as_ref(),
         )
@@ -4702,27 +5003,26 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
 
     if escalate {
         let s2_reserve = if cli.stage2 {
-            Duration::from_secs(95)
+            Duration::from_secs(125).min(total_wall_cap / 3)
         } else {
             Duration::ZERO
         };
         let w2_rem = total_wall_cap
             .saturating_sub(t_start.elapsed())
             .saturating_sub(s2_reserve);
-        let w2_budget = w2_rem.min(Duration::from_secs(280));
+        let w2_budget = w2_rem.min(Duration::from_secs(300));
         if w2_budget >= Duration::from_secs(50) {
         wave2_report.escalated = true;
-        let w1_hint = if chosen_ev.feedback.trim().is_empty() || chosen_ev.feedback == "no_attempt"
-        {
-            None
-        } else {
-            Some(truncate_chars(&chosen_ev.feedback, 480))
-        };
+        let w1_hint = build_wave2_paradigm_switch_hint(&all_branches, chosen_idx);
         let seed_repair = if !chosen_code.trim().is_empty()
             && !chosen_ev.feedback.trim().is_empty()
             && chosen_ev.feedback != "no_attempt"
         {
-            Some((chosen_code.clone(), chosen_ev.feedback.clone()))
+            let rich_fb = format!(
+                "{}\nWave-1's approach FAILED these exact minimal counterexamples — diagnose WHY mathematically, abandon that flawed assumption, and derive the exact optimal invariant!",
+                chosen_ev.feedback
+            );
+            Some((chosen_code.clone(), rich_fb))
         } else {
             None
         };
@@ -4762,12 +5062,12 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                 max_tokens_r1: 8192,
                 max_tokens_r2: 8192,
                 max_tokens_r3: 8192,
-                think_r1_override: Some(900),
-                think_r2: 750,
-                think_r3: 750,
+                think_r1_override: Some(1400),
+                think_r2: 1000,
+                think_r3: 900,
                 budget: w2_budget,
-                call_cap_r1: Duration::from_secs(145),
-                call_cap_repair: Duration::from_secs(130),
+                call_cap_r1: Duration::from_secs(165),
+                call_cap_repair: Duration::from_secs(140),
                 include_formal_checklist: true,
                 wave_hint: w1_hint,
                 seed_repair,
@@ -6293,5 +6593,168 @@ def brute(nums):
             order[..4].iter().all(|t| t.starts_with("R1_")),
             "all 4 branches MUST complete Round 1 before any Round 2 call runs: {order:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn max_scale_constraint_inference_and_toy_max_case_rejection() {
+        let prob = "Given an array nums.\nConstraints:\n- 1 <= nums.length <= 10^5\n- 1 <= nums[i] <= 10^9\n";
+        assert_eq!(infer_expected_max_scale(prob), Some(100_000));
+
+        let prob2 = "Constraints:\n1 <= n <= 2 * 10^5\n-10^9 <= arr[i] <= 10^9\n";
+        assert_eq!(infer_expected_max_scale(prob2), Some(200_000));
+
+        let prob_small = "Constraints:\n1 <= nums.length <= 50\n1 <= nums[i] <= 10^9\n";
+        assert_eq!(infer_expected_max_scale(prob_small), None);
+
+        let td = tempfile::tempdir().unwrap();
+        let tests = vec![PublicTestCase {
+            input: "[1, 2, 3]\n".into(),
+            output: "6\n".into(),
+            testtype: Some("functional".into()),
+        }];
+
+        let toy_gen = r#"
+def gen_boundary_cases():
+    return [([0],), ([1],)]
+def gen_small_cases(seed=42):
+    return [([1, 2],), ([3, 4],)]
+def gen_max_cases():
+    return [([1] * 20,), ([i for i in range(20)],)]
+"#;
+        let (_b, _s, n_mx, scale_ok, err) = validate_gen_cases_code_with_scale(
+            "python3",
+            td.path(),
+            toy_gen,
+            &tests,
+            true,
+            Some(100_000),
+        )
+        .await;
+        assert_eq!(n_mx, 2);
+        assert!(!scale_ok, "toy N=20 max_cases must be rejected for 10^5 constraint");
+        assert!(err.as_deref().unwrap_or("").contains("max_cases too small"));
+
+        let real_gen = r#"
+def gen_boundary_cases():
+    return [([0],), ([1],)]
+def gen_small_cases(seed=42):
+    return [([1, 2],), ([3, 4],)]
+def gen_max_cases():
+    return [([7] * 100000,), ([i if i % 2 == 0 else -i for i in range(100000)],)]
+"#;
+        let (_b2, _s2, n_mx2, scale_ok2, err2) = validate_gen_cases_code_with_scale(
+            "python3",
+            td.path(),
+            real_gen,
+            &tests,
+            true,
+            Some(100_000),
+        )
+        .await;
+        assert_eq!(n_mx2, 2);
+        assert!(scale_ok2, "true 10^5 max_cases must pass scale check, err={err2:?}");
+        assert!(err2.is_none());
+    }
+
+    #[tokio::test]
+    async fn three_attempt_oracle_escalation_recovers_on_high_attempt3() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempt_counter = Arc::new(AtomicUsize::new(0));
+        let saw_high_checklist = Arc::new(AtomicBool::new(false));
+        let cnt_srv = Arc::clone(&attempt_counter);
+        let flag_srv = Arc::clone(&saw_high_checklist);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cnt = Arc::clone(&cnt_srv);
+                let flag = Arc::clone(&flag_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let idx = cnt.fetch_add(1, Ordering::SeqCst);
+
+                    if idx == 2
+                        && req_str.contains("\"reasoning_effort\":\"high\"")
+                        && req_str.contains("FORMAL SPEC & INVARIANT CHECKLIST")
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    let code = if idx < 2 {
+                        "```python\nUNIQUE_OUTPUT = True\ndef brute(nums):\n    return sum(nums) + 1\n```"
+                    } else {
+                        "```python\nUNIQUE_OUTPUT = True\ndef brute(nums):\n    return sum(nums)\n```"
+                    };
+                    let resp_json = serde_json::json!({
+                        "choices": [{
+                            "message": {"content": code, "reasoning_content": "trace"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 80, "completion_tokens": 30}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let td = tempfile::tempdir().unwrap();
+        let tests = vec![PublicTestCase {
+            input: "[1, 2, 3]\n".into(),
+            output: "6\n".into(),
+            testtype: Some("functional".into()),
+        }];
+        let client = build_http_client(false, Duration::from_secs(15)).unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let res = run_stage0_oracle_only(
+            &client,
+            &url,
+            "",
+            "mock-model",
+            "python3",
+            td.path(),
+            "Return sum(nums).",
+            &tests,
+            true,
+            "totalSum",
+            SolveEffort::High,
+            Duration::from_secs(45),
+            None,
+        )
+        .await;
+        server.abort();
+
+        assert!(res.pub_all, "3rd high-effort attempt must recover oracle");
+        assert!(res.repaired);
+        assert_eq!(res.attempts, 3);
+        assert!(saw_high_checklist.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn wave2_paradigm_switch_hint_surfaces_minimal_counterexamples() {
+        let br = BranchInternalResult {
+            report: BranchReport {
+                branch_idx: 0,
+                branch_id: "branch_a".into(),
+                ..Default::default()
+            },
+            best_code: "def f(): pass".into(),
+            best_eval: VerificationOutcome {
+                feedback: "Public tests ALL PASSED (2/2), but differential oracle passed only 10/350.\nSmallest failing counterexamples:\n- Counterexample 0: input=([1,2],) expected=3 got=2".into(),
+                ..Default::default()
+            },
+        };
+        let hint = build_wave2_paradigm_switch_hint(&[br], 0).unwrap();
+        assert!(hint.contains("COUNTEREXAMPLE-GUIDED PARADIGM SWITCH"));
+        assert!(hint.contains("Counterexample 0"));
+        assert!(hint.contains("abandon that flawed assumption"));
     }
 }

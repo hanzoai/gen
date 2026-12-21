@@ -52,16 +52,34 @@ pub struct BootstrapCi {
 
 /// Minimal per-task record extracted from benchmark JSONL files for paired comparison.
 #[derive(Debug, Clone, Deserialize)]
-struct BenchOutcomeRow {
-    #[serde(alias = "task_id", alias = "question_id")]
-    id: String,
+struct BenchOutcomeRowRaw {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    question_id: Option<String>,
     #[serde(default, alias = "pass", alias = "solved")]
     passed: bool,
     #[serde(default)]
     total_tokens: Option<f64>,
     #[serde(default)]
+    prompt_tokens: Option<f64>,
+    #[serde(default)]
+    completion_tokens: Option<f64>,
+    #[serde(default)]
     wall_ms: Option<f64>,
     #[serde(default)]
+    wall_s: Option<f64>,
+    #[serde(default)]
+    score: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct BenchOutcomeRow {
+    passed: bool,
+    total_tokens: Option<f64>,
+    wall_ms: Option<f64>,
     score: Option<f64>,
 }
 
@@ -325,9 +343,31 @@ fn load_outcome_map(path: &Path) -> Result<BTreeMap<String, BenchOutcomeRow>> {
         if trimmed.is_empty() {
             continue;
         }
-        let row: BenchOutcomeRow = serde_json::from_str(trimmed)
+        let raw: BenchOutcomeRowRaw = serde_json::from_str(trimmed)
             .with_context(|| format!("parsing {} line {}", path.display(), idx + 1))?;
-        map.insert(row.id.clone(), row);
+        let id = raw
+            .id
+            .or(raw.task_id)
+            .or(raw.question_id)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing id/task_id/question_id in {} line {}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+        let total_tokens = raw.total_tokens.or_else(|| match (raw.prompt_tokens, raw.completion_tokens) {
+            (Some(p), Some(c)) => Some(p + c),
+            _ => None,
+        });
+        let wall_ms = raw.wall_ms.or_else(|| raw.wall_s.map(|s| s * 1000.0));
+        let row = BenchOutcomeRow {
+            passed: raw.passed,
+            total_tokens,
+            wall_ms,
+            score: raw.score,
+        };
+        map.insert(id, row);
     }
     Ok(map)
 }

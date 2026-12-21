@@ -12,13 +12,17 @@
 //! - Supports `--dry-run` for offline dataset, zero-leakage, and stats validation.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use base64::Engine as _;
 use clap::Args;
+use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::bench_suite::reward::run_isolated_python_case;
 use crate::bench_suite::stats::{
@@ -75,7 +79,7 @@ pub struct BlindGradeOutcome {
 }
 
 /// Canonical per-problem result row written to `--out-jsonl`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodingBenchRecord {
     pub id: String,
     pub difficulty: String,
@@ -94,6 +98,32 @@ pub struct CodingBenchRecord {
     pub winning_branch: String,
     pub grade_detail: String,
     pub dry_run: bool,
+    #[serde(default)]
+    pub oracle_valid: bool,
+    #[serde(default)]
+    pub oracle_pairs: usize,
+    #[serde(default)]
+    pub max_valid: bool,
+    #[serde(default)]
+    pub early_cancelled: bool,
+    #[serde(default)]
+    pub consensus_won: bool,
+    #[serde(default)]
+    pub wave2_escalated: bool,
+    #[serde(default)]
+    pub adjudicator_ran: bool,
+    #[serde(default)]
+    pub adjudicator_resolved: bool,
+    #[serde(default)]
+    pub stage2_ran: bool,
+    #[serde(default)]
+    pub stage2_improved: bool,
+    #[serde(default)]
+    pub winning_round: usize,
+    #[serde(default)]
+    pub max_wall_ms: u64,
+    #[serde(default)]
+    pub verified_all: bool,
 }
 
 /// Per-difficulty accuracy summary with exact Wilson 95% CI.
@@ -158,6 +188,18 @@ pub struct CodeBenchArgs {
     /// Optional cap on number of problems to evaluate
     #[arg(long)]
     pub limit: Option<usize>,
+    /// Optional deterministic stratified selection: first N problems per difficulty (`easy`, `medium`, `hard`) sorted by question_id
+    #[arg(long)]
+    pub per_diff: Option<usize>,
+    /// Optional comma-separated list of task IDs or question IDs to evaluate
+    #[arg(long)]
+    pub task_ids: Option<String>,
+    /// Optional cap on number of private tests graded per problem (e.g. 25 for LiveCodeBench v6)
+    #[arg(long)]
+    pub max_private_tests: Option<usize>,
+    /// Optional per-test timeout in ms for blind grading (defaults to --tle-ms)
+    #[arg(long)]
+    pub grade_tle_ms: Option<u64>,
     /// Validate dataset parsing, zero-leakage split, and stats pipeline without calling a live model server
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
@@ -224,7 +266,243 @@ pub struct CodeBenchArgs {
     pub json: bool,
 }
 
-/// Parse a coding benchmark dataset JSONL file.
+/// Pure-Rust extractor for a single UTF-8 string serialized via Python pickle (protocols 2–5).
+/// Used to decode LiveCodeBench `private_test_cases` blobs (`base64` -> `zlib` -> `pickle(json_str)`).
+fn extract_pickle_utf8_string(bytes: &[u8]) -> Result<String> {
+    let mut pos = 0usize;
+    let len = bytes.len();
+    let mut extracted: Option<String> = None;
+
+    while pos < len {
+        let op = bytes[pos];
+        pos += 1;
+        match op {
+            // PROTO (0x80) + 1 byte version
+            0x80 => {
+                if pos >= len {
+                    bail!("truncated pickle PROTO");
+                }
+                pos += 1;
+            }
+            // FRAME (0x95) + 8 byte frame len
+            0x95 => {
+                if pos + 8 > len {
+                    bail!("truncated pickle FRAME");
+                }
+                pos += 8;
+            }
+            // BINUNICODE (0x58) + 4 byte u32 LE length
+            0x58 => {
+                if pos + 4 > len {
+                    bail!("truncated pickle BINUNICODE len");
+                }
+                let n = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if pos + n > len {
+                    bail!("truncated pickle BINUNICODE payload");
+                }
+                extracted = Some(
+                    std::str::from_utf8(&bytes[pos..pos + n])
+                        .context("invalid UTF-8 in pickle BINUNICODE")?
+                        .to_string(),
+                );
+                pos += n;
+            }
+            // SHORT_BINUNICODE (0x8c) + 1 byte u8 length
+            0x8c => {
+                if pos >= len {
+                    bail!("truncated pickle SHORT_BINUNICODE len");
+                }
+                let n = bytes[pos] as usize;
+                pos += 1;
+                if pos + n > len {
+                    bail!("truncated pickle SHORT_BINUNICODE payload");
+                }
+                extracted = Some(
+                    std::str::from_utf8(&bytes[pos..pos + n])
+                        .context("invalid UTF-8 in pickle SHORT_BINUNICODE")?
+                        .to_string(),
+                );
+                pos += n;
+            }
+            // BINUNICODE8 (0x8d) + 8 byte u64 LE length
+            0x8d => {
+                if pos + 8 > len {
+                    bail!("truncated pickle BINUNICODE8 len");
+                }
+                let n = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                if pos + n > len {
+                    bail!("truncated pickle BINUNICODE8 payload");
+                }
+                extracted = Some(
+                    std::str::from_utf8(&bytes[pos..pos + n])
+                        .context("invalid UTF-8 in pickle BINUNICODE8")?
+                        .to_string(),
+                );
+                pos += n;
+            }
+            // MEMOIZE (0x94)
+            0x94 => {}
+            // BINPUT (0x71) + 1 byte
+            0x71 => {
+                pos = (pos + 1).min(len);
+            }
+            // LONG_BINPUT (0x72) + 4 bytes
+            0x72 => {
+                pos = (pos + 4).min(len);
+            }
+            // STOP (0x2e)
+            0x2e => break,
+            other => {
+                if extracted.is_some() {
+                    break;
+                }
+                bail!("unsupported pickle opcode 0x{other:02x} at byte {}", pos - 1);
+            }
+        }
+    }
+
+    extracted.ok_or_else(|| anyhow::anyhow!("no UTF-8 string found in pickle payload"))
+}
+
+/// Decode LiveCodeBench `private_test_cases` (either plain JSON list or base64+zlib+pickle JSON string).
+pub fn decode_lcb_private_tests(raw: &str) -> Result<Vec<PublicTestCase>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<PublicTestCase>>(trimmed) {
+        return Ok(list);
+    }
+    let compressed = base64::engine::general_purpose::STANDARD
+        .decode(trimmed.as_bytes())
+        .context("base64-decoding LiveCodeBench private_test_cases")?;
+    let mut decoder = ZlibDecoder::new(compressed.as_slice());
+    let mut decompressed = Vec::new();
+    decoder
+        .read_to_end(&mut decompressed)
+        .context("zlib-decompressing LiveCodeBench private_test_cases")?;
+
+    let json_str = if decompressed.first() == Some(&b'[') {
+        String::from_utf8(decompressed).context("UTF-8 decoding JSON private_test_cases")?
+    } else {
+        extract_pickle_utf8_string(&decompressed)
+            .context("extracting pickled JSON string from LiveCodeBench private_test_cases")?
+    };
+    let parsed: Vec<PublicTestCase> = serde_json::from_str(&json_str)
+        .context("parsing decoded LiveCodeBench private_test_cases JSON")?;
+    Ok(parsed)
+}
+
+fn parse_dataset_row(line: &str) -> Result<CodingBenchProblem> {
+    let val: Value = serde_json::from_str(line)?;
+    // Support raw LiveCodeBench JSONL (`public_test_cases` / `private_test_cases` string fields).
+    if val.get("public_test_cases").is_some() || val.get("private_test_cases").is_some() {
+        let qid = val
+            .get("question_id")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("id").and_then(Value::as_str))
+            .unwrap_or("unknown")
+            .to_string();
+        let id = if qid.starts_with("lcbv6_") {
+            qid.clone()
+        } else {
+            format!("lcbv6_{qid}")
+        };
+        let difficulty = val
+            .get("difficulty")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_ascii_lowercase();
+        let title = val
+            .get("question_title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let platform = val
+            .get("platform")
+            .and_then(Value::as_str)
+            .unwrap_or("livecodebench");
+        let content = val
+            .get("question_content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let starter_code = val
+            .get("starter_code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let public_tests: Vec<PublicTestCase> = match val.get("public_test_cases") {
+            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_default(),
+            Some(Value::Array(_)) => {
+                serde_json::from_value(val["public_test_cases"].clone()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let private_tests: Vec<PublicTestCase> = match val.get("private_test_cases") {
+            Some(Value::String(s)) => decode_lcb_private_tests(s)?,
+            Some(Value::Array(_)) => {
+                serde_json::from_value(val["private_test_cases"].clone()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+
+        let meta_obj = match val.get("metadata") {
+            Some(Value::Object(m)) => Some(Value::Object(m.clone())),
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+            _ => None,
+        };
+        let func_name = meta_obj
+            .as_ref()
+            .and_then(|m| m.get("func_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let test_type = public_tests
+            .first()
+            .and_then(|t| t.testtype.clone())
+            .or_else(|| private_tests.first().and_then(|t| t.testtype.clone()))
+            .or_else(|| {
+                if func_name.is_some() {
+                    Some("functional".to_string())
+                } else {
+                    Some("stdin".to_string())
+                }
+            });
+
+        let is_func = test_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("functional"));
+        let mut problem = format!("Problem ({platform} / {difficulty}): {title}\n\n{content}");
+        if !is_func {
+            problem.push_str(
+                "\n\nWrite a complete standalone Python 3 program that reads from stdin and prints to stdout.",
+            );
+        }
+        problem.push_str("\nReturn ONLY a single ```python ... ``` code block.");
+
+        return Ok(CodingBenchProblem {
+            id,
+            difficulty,
+            problem,
+            public_tests,
+            private_tests,
+            starter_code,
+            func_name,
+            test_type,
+        });
+    }
+
+    let p: CodingBenchProblem = serde_json::from_value(val)?;
+    Ok(p)
+}
+
+/// Parse a coding benchmark dataset JSONL file (supports both standard `CodingBenchProblem`
+/// JSONL and raw LiveCodeBench `test6.jsonl` with base64+zlib+pickle `private_test_cases`).
 pub fn load_dataset(path: &Path) -> Result<Vec<CodingBenchProblem>> {
     let body = std::fs::read_to_string(path)
         .with_context(|| format!("reading dataset JSONL {}", path.display()))?;
@@ -234,11 +512,37 @@ pub fn load_dataset(path: &Path) -> Result<Vec<CodingBenchProblem>> {
         if trimmed.is_empty() {
             continue;
         }
-        let p: CodingBenchProblem = serde_json::from_str(trimmed)
+        let p = parse_dataset_row(trimmed)
             .with_context(|| format!("parsing dataset {} line {}", path.display(), idx + 1))?;
         problems.push(p);
     }
     Ok(problems)
+}
+
+/// Deterministically select the first `per_diff` problems per difficulty (`easy`, `medium`, `hard`)
+/// sorted ascending by `question_id` (matching LiveCodeBench v6 stratified-36 exactly).
+pub fn stratify_by_difficulty(
+    problems: Vec<CodingBenchProblem>,
+    per_diff: usize,
+) -> Vec<CodingBenchProblem> {
+    let mut buckets: BTreeMap<String, Vec<CodingBenchProblem>> = BTreeMap::new();
+    for p in problems {
+        let d = canonical_difficulty(&p.difficulty);
+        buckets.entry(d).or_default().push(p);
+    }
+    let mut out = Vec::new();
+    for diff in ["easy", "medium", "hard"] {
+        if let Some(mut rows) = buckets.remove(diff) {
+            rows.sort_by(|a, b| {
+                let qa = a.id.strip_prefix("lcbv6_").unwrap_or(&a.id);
+                let qb = b.id.strip_prefix("lcbv6_").unwrap_or(&b.id);
+                qa.cmp(qb)
+            });
+            rows.truncate(per_diff);
+            out.extend(rows);
+        }
+    }
+    out
 }
 
 /// Load already-completed benchmark records for resumable execution.
@@ -301,7 +605,171 @@ pub fn materialize_solver_workspace(
     })
 }
 
-/// Blindly grade `solution_code` against `private_tests` in a fresh isolated directory.
+#[derive(Debug, Deserialize)]
+struct FunctionalGradeJson {
+    passed: usize,
+    total: usize,
+    #[serde(default)]
+    first_err: String,
+    #[serde(default)]
+    runtime_error: bool,
+}
+
+async fn grade_functional_test_set(
+    python_bin: &str,
+    solution_code: &str,
+    tests: &[PublicTestCase],
+    func_name: &str,
+    per_test_tle_ms: u64,
+) -> Result<BlindGradeOutcome> {
+    if tests.is_empty() {
+        return Ok(BlindGradeOutcome {
+            passed: false,
+            private_passed: 0,
+            private_total: 0,
+            timed_out: false,
+            runtime_error: false,
+            max_case_ms: 0,
+            detail: "no tests provided".into(),
+        });
+    }
+
+    let grade_dir = tempfile::tempdir().context("creating blind functional grading tempdir")?;
+    let preamble = concat!(
+        "from typing import *\n",
+        "from collections import *\n",
+        "from itertools import *\n",
+        "from functools import *\n",
+        "from heapq import *\n",
+        "from bisect import *\n",
+        "import math, sys, re, json\n",
+        "sys.setrecursionlimit(200000)\n\n"
+    );
+    let sol_path = grade_dir.path().join("solution.py");
+    std::fs::write(&sol_path, format!("{preamble}{solution_code}\n"))?;
+    let tests_path = grade_dir.path().join("_tests.json");
+    std::fs::write(&tests_path, serde_json::to_string(tests)?)?;
+
+    let fn_json = serde_json::to_string(func_name)?;
+    let runner_script = format!(
+        r#"import ast, json, math, sys
+import solution
+FUNC_NAME = {fn_json}
+def parse_v(s):
+    s = s.strip()
+    try: return json.loads(s)
+    except Exception:
+        try: return ast.literal_eval(s)
+        except Exception: return s
+def eq(a, b):
+    if a == b: return True
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return math.isclose(float(a), float(b), rel_tol=1e-5, abs_tol=1e-5)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b):
+        return all(eq(x, y) for x, y in zip(a, b))
+    return False
+tests = json.load(open('_tests.json', encoding='utf-8'))
+passed = 0
+first_err = ''
+had_re = False
+for idx, t in enumerate(tests):
+    try:
+        arg_lines = [ln for ln in str(t['input']).splitlines() if ln.strip() != '']
+        args = [parse_v(ln) for ln in arg_lines]
+        exp = parse_v(str(t['output']))
+        if hasattr(solution, 'Solution'):
+            fn = getattr(solution.Solution(), FUNC_NAME)
+        else:
+            fn = getattr(solution, FUNC_NAME)
+        got = fn(*args)
+        if eq(got, exp):
+            passed += 1
+        elif not first_err:
+            first_err = f'test {{idx}}: expected {{exp!r}}, got {{got!r}}'[:220]
+    except Exception as e:
+        had_re = True
+        if not first_err:
+            first_err = f'test {{idx}}: {{type(e).__name__}}: {{e}}'[:220]
+print(json.dumps({{'passed': passed, 'total': len(tests), 'first_err': first_err, 'runtime_error': had_re}}))
+"#
+    );
+    let runner_path = grade_dir.path().join("_runner.py");
+    std::fs::write(&runner_path, runner_script)?;
+
+    let per_test_s = (per_test_tle_ms as f64 / 1000.0).max(1.0);
+    let total_timeout_s = (per_test_s * tests.len() as f64).clamp(8.0, 35.0);
+    let timeout = Duration::from_secs_f64(total_timeout_s);
+    let resolved_python = exe::find(python_bin).unwrap_or_else(|| PathBuf::from(python_bin));
+    let t0 = Instant::now();
+    let mut cmd = exe::tokio_command(&resolved_python);
+    cmd.arg(&runner_path)
+        .current_dir(grade_dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("spawning `{}` for functional blind grading", resolved_python.display()))?;
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => {
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let last_line = stdout
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            if out.status.success() {
+                if let Ok(parsed) = serde_json::from_str::<FunctionalGradeJson>(last_line) {
+                    let all_ok = parsed.passed == parsed.total && parsed.total > 0;
+                    return Ok(BlindGradeOutcome {
+                        passed: all_ok,
+                        private_passed: parsed.passed,
+                        private_total: parsed.total,
+                        timed_out: false,
+                        runtime_error: parsed.runtime_error,
+                        max_case_ms: elapsed_ms,
+                        detail: if all_ok {
+                            format!("all {}/{} tests passed", parsed.passed, parsed.total)
+                        } else {
+                            parsed.first_err
+                        },
+                    });
+                }
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let msg = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            let tail: String = msg.chars().rev().take(240).collect::<String>().chars().rev().collect();
+            Ok(BlindGradeOutcome {
+                passed: false,
+                private_passed: 0,
+                private_total: tests.len(),
+                timed_out: false,
+                runtime_error: true,
+                max_case_ms: elapsed_ms,
+                detail: tail,
+            })
+        }
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Ok(BlindGradeOutcome {
+            passed: false,
+            private_passed: 0,
+            private_total: tests.len(),
+            timed_out: true,
+            runtime_error: false,
+            max_case_ms: t0.elapsed().as_millis() as u64,
+            detail: "TimeLimitExceeded".into(),
+        }),
+    }
+}
+
+/// Blindly grade `solution_code` against `private_tests` in a fresh isolated directory (stdin mode).
 pub async fn grade_solution_blind(
     python_bin: &str,
     solution_code: &str,
@@ -333,7 +801,10 @@ pub async fn grade_solution_blind(
 
     let grade_dir = tempfile::tempdir().context("creating blind grading tempdir")?;
     let script_path = grade_dir.path().join("blind_solution.py");
-    std::fs::write(&script_path, format!("{solution_code}\n"))?;
+    std::fs::write(
+        &script_path,
+        format!("import sys\nsys.setrecursionlimit(200000)\n{solution_code}\n"),
+    )?;
     let resolved_python = exe::find(python_bin).unwrap_or_else(|| PathBuf::from(python_bin));
 
     let mut passed_count = 0usize;
@@ -373,6 +844,104 @@ pub async fn grade_solution_blind(
         max_case_ms: max_ms,
         detail: format!("all {passed_count}/{} private tests passed", private_tests.len()),
     })
+}
+
+/// Full blind grader supporting BOTH `stdin` and LeetCode-style `functional` (`class Solution`)
+/// problems, matching LiveCodeBench v6 grading semantics (`public_all && private_all`).
+#[allow(clippy::too_many_arguments)]
+pub async fn grade_solution_blind_with_mode(
+    python_bin: &str,
+    solution_code: &str,
+    public_tests: &[PublicTestCase],
+    private_tests: &[PublicTestCase],
+    test_mode: TestMode,
+    func_name: Option<&str>,
+    tle_ms: u64,
+    max_private_tests: Option<usize>,
+) -> Result<(usize, BlindGradeOutcome)> {
+    let active_priv = match max_private_tests {
+        Some(cap) if cap > 0 => &private_tests[..private_tests.len().min(cap)],
+        _ => private_tests,
+    };
+    let is_functional = match test_mode {
+        TestMode::Functional => true,
+        TestMode::Stdin => false,
+        TestMode::Auto => {
+            func_name.is_some_and(|s| !s.trim().is_empty())
+                || public_tests
+                    .iter()
+                    .chain(active_priv.iter())
+                    .any(|t| {
+                        t.testtype
+                            .as_deref()
+                            .is_some_and(|tt| tt.eq_ignore_ascii_case("functional"))
+                    })
+        }
+    };
+
+    if solution_code.trim().is_empty() {
+        return Ok((
+            0,
+            BlindGradeOutcome {
+                passed: false,
+                private_passed: 0,
+                private_total: active_priv.len(),
+                timed_out: false,
+                runtime_error: false,
+                max_case_ms: 0,
+                detail: "empty solution".into(),
+            },
+        ));
+    }
+
+    if is_functional {
+        let fn_name = func_name
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("functional blind grading requires func_name"))?;
+        let pub_out = if public_tests.is_empty() {
+            BlindGradeOutcome {
+                passed: true,
+                private_passed: 0,
+                private_total: 0,
+                timed_out: false,
+                runtime_error: false,
+                max_case_ms: 0,
+                detail: String::new(),
+            }
+        } else {
+            grade_functional_test_set(python_bin, solution_code, public_tests, fn_name, tle_ms)
+                .await?
+        };
+        let mut priv_out =
+            grade_functional_test_set(python_bin, solution_code, active_priv, fn_name, tle_ms)
+                .await?;
+        if !pub_out.passed {
+            priv_out.passed = false;
+            priv_out.detail = format!("public failed: {} | private: {}", pub_out.detail, priv_out.detail);
+        }
+        Ok((pub_out.private_passed, priv_out))
+    } else {
+        let pub_out = if public_tests.is_empty() {
+            BlindGradeOutcome {
+                passed: true,
+                private_passed: 0,
+                private_total: 0,
+                timed_out: false,
+                runtime_error: false,
+                max_case_ms: 0,
+                detail: String::new(),
+            }
+        } else {
+            grade_solution_blind(python_bin, solution_code, public_tests, tle_ms).await?
+        };
+        let mut priv_out =
+            grade_solution_blind(python_bin, solution_code, active_priv, tle_ms).await?;
+        if !pub_out.passed {
+            priv_out.passed = false;
+            priv_out.detail = format!("public failed: {} | private: {}", pub_out.detail, priv_out.detail);
+        }
+        Ok((pub_out.private_passed, priv_out))
+    }
 }
 
 fn parse_test_mode(raw: Option<&str>) -> TestMode {
@@ -492,6 +1061,23 @@ pub fn summarize_records(
 pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
     let dataset_sha256 = sha256_file(&args.dataset)?;
     let mut problems = load_dataset(&args.dataset)?;
+    if let Some(per_diff) = args.per_diff {
+        problems = stratify_by_difficulty(problems, per_diff);
+    }
+    if let Some(raw_ids) = &args.task_ids {
+        let wanted: HashSet<String> = raw_ids
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !wanted.is_empty() {
+            problems.retain(|p| {
+                let raw_qid = p.id.strip_prefix("lcbv6_").unwrap_or(&p.id);
+                wanted.contains(&p.id) || wanted.contains(raw_qid)
+            });
+        }
+    }
     if let Some(lim) = args.limit {
         problems.truncate(lim);
     }
@@ -544,6 +1130,10 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         debug_assert!(!solver_tmp.path().join("private_tests.json").exists());
 
         let rec = if args.dry_run {
+            let priv_cap = args
+                .max_private_tests
+                .map(|c| problem.private_tests.len().min(c))
+                .unwrap_or(problem.private_tests.len());
             CodingBenchRecord {
                 id: problem.id.clone(),
                 difficulty: canonical_difficulty(&problem.difficulty),
@@ -551,7 +1141,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
                 public_passed: 0,
                 public_total: problem.public_tests.len(),
                 private_passed: 0,
-                private_total: problem.private_tests.len(),
+                private_total: priv_cap,
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 reasoning_tokens: 0,
@@ -562,15 +1152,29 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
                 winning_branch: "dry_run".to_string(),
                 grade_detail: "dry_run_validated_zero_leakage".to_string(),
                 dry_run: true,
+                oracle_valid: false,
+                oracle_pairs: 0,
+                max_valid: false,
+                early_cancelled: false,
+                consensus_won: false,
+                wave2_escalated: false,
+                adjudicator_ran: false,
+                adjudicator_resolved: false,
+                stage2_ran: false,
+                stage2_improved: false,
+                winning_round: 0,
+                max_wall_ms: 0,
+                verified_all: false,
             }
         } else {
+            let test_mode = parse_test_mode(problem.test_type.as_deref());
             let solve_cli = SolveCli {
                 problem: ws_files.problem_path.clone(),
                 public_tests: ws_files.public_tests_path.clone(),
                 verify_cmd: None,
                 starter_code: ws_files.starter_code_path.clone(),
                 func_name: problem.func_name.clone(),
-                test_type: parse_test_mode(problem.test_type.as_deref()),
+                test_type: test_mode,
                 output: ws_files.output_path.clone(),
                 report_json: None,
                 parallel: args.parallel,
@@ -594,11 +1198,16 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
 
             let report = execute_solve(&solve_cli).await?;
             let sol_code = std::fs::read_to_string(&ws_files.output_path).unwrap_or_default();
-            let grade = grade_solution_blind(
+            let grade_tle = args.grade_tle_ms.unwrap_or(args.tle_ms);
+            let (blind_pub_passed, grade) = grade_solution_blind_with_mode(
                 &args.python_bin,
                 &sol_code,
+                &problem.public_tests,
                 &problem.private_tests,
-                args.tle_ms,
+                test_mode,
+                problem.func_name.as_deref(),
+                grade_tle,
+                args.max_private_tests,
             )
             .await?;
             let total_tokens = report
@@ -615,10 +1224,10 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
                 id: problem.id.clone(),
                 difficulty: canonical_difficulty(&problem.difficulty),
                 passed: grade.passed,
-                public_passed: report.public_passed,
+                public_passed: blind_pub_passed,
                 public_total: problem.public_tests.len(),
                 private_passed: grade.private_passed,
-                private_total: problem.private_tests.len(),
+                private_total: grade.private_total,
                 prompt_tokens: report.prompt_tokens,
                 completion_tokens: report.completion_tokens,
                 reasoning_tokens: report.reasoning_tokens,
@@ -629,14 +1238,77 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
                 winning_branch: report.winning_branch,
                 grade_detail: grade.detail,
                 dry_run: false,
+                oracle_valid: report.oracle_valid,
+                oracle_pairs: report.stage0_report.n_oracle_pairs,
+                max_valid: report.stage0_report.max_valid,
+                early_cancelled: report.early_cancelled,
+                consensus_won: report.consensus_won,
+                wave2_escalated: report.wave2_escalated,
+                adjudicator_ran: report.adjudicator_ran,
+                adjudicator_resolved: report.adjudicator_resolved,
+                stage2_ran: report.stage2_report.ran,
+                stage2_improved: report.stage2_report.improved,
+                winning_round: report.winning_round,
+                max_wall_ms: report.max_wall_ms,
+                verified_all: report.verified_all,
             }
         };
 
         writeln!(out_file, "{}", serde_json::to_string(&rec)?)?;
         out_file.flush()?;
         completed_ids.insert(rec.id.clone());
-        all_records.push(rec);
+        all_records.push(rec.clone());
         newly_evaluated += 1;
+
+        if !args.dry_run {
+            let done = all_records.len();
+            let ok = all_records.iter().filter(|r| r.passed).count();
+            let e_ok = all_records
+                .iter()
+                .filter(|r| r.difficulty == "easy" && r.passed)
+                .count();
+            let m_ok = all_records
+                .iter()
+                .filter(|r| r.difficulty == "medium" && r.passed)
+                .count();
+            let h_ok = all_records
+                .iter()
+                .filter(|r| r.difficulty == "hard" && r.passed)
+                .count();
+            eprintln!(
+                "  [gen bench code {:2}/{:2}] {:12} ({:6}) pass={} pub={}/{} priv={:2}/{:2} or={}({:3}) mx={} ec={} w2={} adj={}/{} s2={}/{} win={}:R{} tok={}/{} wall={:.1}s | running={}/{} ({:.1}%, E={} M={} H={}) | {}",
+                done,
+                problems.len(),
+                rec.id,
+                rec.difficulty,
+                u8::from(rec.passed),
+                rec.public_passed,
+                rec.public_total,
+                rec.private_passed,
+                rec.private_total,
+                u8::from(rec.oracle_valid),
+                rec.oracle_pairs,
+                u8::from(rec.max_valid),
+                u8::from(rec.early_cancelled),
+                u8::from(rec.wave2_escalated),
+                u8::from(rec.adjudicator_ran),
+                u8::from(rec.adjudicator_resolved),
+                u8::from(rec.stage2_ran),
+                u8::from(rec.stage2_improved),
+                rec.winning_branch,
+                rec.winning_round,
+                rec.prompt_tokens,
+                rec.completion_tokens,
+                rec.wall_ms as f64 / 1000.0,
+                ok,
+                done,
+                100.0 * ok as f64 / done.max(1) as f64,
+                e_ok,
+                m_ok,
+                h_ok,
+                if rec.passed { "OK" } else { rec.grade_detail.as_str() }
+            );
+        }
     }
 
     drop(out_file);
