@@ -53,6 +53,14 @@ async fn main() -> Result<()> {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::learning::cli::run_argv(&argv[2..], &cwd).await;
     }
+    if argv.get(1).map(String::as_str) == Some("corpus") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::learning::corpus::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("distill") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::learning::distill::run_argv(&argv[2..], &cwd).await;
+    }
     if argv.get(1).map(String::as_str) == Some("wsp") {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::wsp::cli::run_argv(&argv[2..], &cwd).await;
