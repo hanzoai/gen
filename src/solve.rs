@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -281,6 +281,10 @@ pub struct VerificationOutcome {
     pub fuzz_sig: Option<String>,
     #[serde(skip_serializing, default)]
     pub fuzz_outputs: Vec<(String, String)>,
+    /// Smallest failing differential oracle counterexample `(input_repr, got_repr, expected_repr)`
+    /// (excluding crashes/timeouts), used to detect unanimous multi-branch oracle veto.
+    #[serde(skip_serializing, default)]
+    pub oracle_first_mismatch: Option<(String, String, String)>,
     pub max_valid: bool,
     pub tle_passed: bool,
     pub max_wall_ms: u64,
@@ -612,6 +616,91 @@ pub fn find_minimal_disagreement(
         .next()
 }
 
+/// Select up to 2 diverse additional disagreements beyond `diffs[0]` (`minimal`),
+/// prioritizing at least one non-trivial larger structural case rather than only tiny `N=1` clones.
+pub fn select_diverse_extra_disagreements(diffs: &[DisagreementCase]) -> Vec<DisagreementCase> {
+    if diffs.len() <= 1 {
+        return Vec::new();
+    }
+    if diffs.len() <= 3 {
+        return diffs[1..].to_vec();
+    }
+    let min_bytes = diffs[0].input_bytes;
+    let structural_threshold = min_bytes.saturating_mul(3) / 2 + 8;
+    let first_structural_idx = diffs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, d)| d.input_bytes >= structural_threshold)
+        .map(|(i, _)| i)
+        .unwrap_or(diffs.len() / 2);
+
+    let mut chosen_indices = vec![first_structural_idx];
+    let second_candidate = if first_structural_idx + 1 < diffs.len() {
+        let hi = (diffs.len() * 3) / 4;
+        if hi != first_structural_idx && hi > 0 {
+            hi
+        } else {
+            diffs.len() - 1
+        }
+    } else {
+        1
+    };
+    if second_candidate != first_structural_idx && second_candidate > 0 {
+        chosen_indices.push(second_candidate);
+    }
+    chosen_indices.sort_unstable();
+    chosen_indices.dedup();
+    chosen_indices
+        .into_iter()
+        .take(2)
+        .map(|i| diffs[i].clone())
+        .collect()
+}
+
+/// Detect a potentially poisoned/buggy Stage 0 oracle when ZERO branches pass the oracle
+/// yet multiple independent public-passing branches unanimously produce the exact same
+/// output `got != exp` on the exact same smallest counterexample `x*`.
+/// Returns `Some((input_repr, consensus_got, oracle_exp, agreeing_branch_count))`.
+pub fn detect_suspect_oracle_consensus(
+    branches: &[(&VerificationOutcome, &str)],
+) -> Option<(String, String, String, usize)> {
+    // Never flag the oracle if at least one branch passed 100% of oracle checks!
+    if branches
+        .iter()
+        .any(|(ev, code)| ev.public_all && ev.oracle_valid && ev.oracle_all && !code.trim().is_empty())
+    {
+        return None;
+    }
+
+    let pub_passing_count = branches
+        .iter()
+        .filter(|(ev, code)| ev.public_all && ev.oracle_valid && !code.trim().is_empty())
+        .count();
+    if pub_passing_count < 2 {
+        return None;
+    }
+    let min_required = if pub_passing_count >= 3 { 3 } else { 2 };
+
+    let mut counts: HashMap<(&str, &str, &str), usize> = HashMap::new();
+    for (ev, code) in branches {
+        if !ev.public_all || !ev.oracle_valid || ev.oracle_all || code.trim().is_empty() {
+            continue;
+        }
+        if let Some((ref inp, ref got, ref exp)) = ev.oracle_first_mismatch {
+            if !inp.trim().is_empty() && !got.trim().is_empty() && got != exp {
+                *counts.entry((inp.as_str(), got.as_str(), exp.as_str())).or_insert(0) += 1;
+            }
+        }
+    }
+
+    counts
+        .into_iter()
+        .filter(|(_, c)| *c >= min_required)
+        .max_by_key(|((inp, _, _), c)| (*c, std::cmp::Reverse(inp.len())))
+        .map(|((inp, got, exp), c)| (inp.to_string(), got.to_string(), exp.to_string(), c))
+}
+
 /// Analyze cross-branch differential voting across all candidates that passed
 /// 100% public tests + max-constraint TLE + 0 fuzz crashes + verify-cmd.
 pub fn analyze_cross_branch_votes(
@@ -668,7 +757,7 @@ pub fn analyze_cross_branch_votes(
     let rep_b = ranked_groups[1][0];
     let diffs = find_disagreements_sorted(&rep_a.1.fuzz_outputs, &rep_b.1.fuzz_outputs);
     if let Some(minimal) = diffs.first().cloned() {
-        let extra = diffs.into_iter().skip(1).take(2).collect();
+        let extra = select_diverse_extra_disagreements(&diffs);
         return CrossBranchVerdict::Disagreement {
             branch_a_idx: rep_a.0,
             branch_b_idx: rep_b.0,
@@ -1609,7 +1698,8 @@ pub async fn verify_stdin_candidate(
             if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
                 let capped: Vec<(String, String)> = pairs.into_iter().take(200).collect();
                 out.oracle_total = capped.len();
-                let mut mismatches: Vec<(usize, String)> = Vec::new();
+                let mut mismatches: Vec<(usize, String, Option<(String, String, String)>)> =
+                    Vec::new();
                 let t_or = Instant::now();
                 let small_timeout = Duration::from_millis(1200);
                 for (idx, (inp, exp)) in capped.iter().enumerate() {
@@ -1620,6 +1710,7 @@ pub async fn verify_stdin_candidate(
                                 "ORACLE TIMEOUT after {idx}/{} small cases",
                                 out.oracle_total
                             ),
+                            None,
                         ));
                         break;
                     }
@@ -1639,6 +1730,11 @@ pub async fn verify_stdin_candidate(
                                         truncate_chars(&exp_n, 120),
                                         truncate_chars(&got, 120)
                                     ),
+                                    Some((
+                                        truncate_chars(inp, 360),
+                                        truncate_chars(&got, 200),
+                                        truncate_chars(&exp_n, 200),
+                                    )),
                                 ));
                             }
                         }
@@ -1650,17 +1746,26 @@ pub async fn verify_stdin_candidate(
                                     truncate_chars(inp, 140),
                                     tail_chars(run.stderr.trim(), 180)
                                 ),
+                                None,
                             ));
                         }
                         Err(e) => {
-                            mismatches.push((inp.len(), format!("Oracle spawn error {idx}: {e}")));
+                            mismatches.push((
+                                inp.len(),
+                                format!("Oracle spawn error {idx}: {e}"),
+                                None,
+                            ));
                         }
                     }
                 }
                 out.oracle_all = out.oracle_total > 0 && out.oracle_passed == out.oracle_total;
                 if !out.oracle_all {
-                    mismatches.sort_by_key(|(sz, _)| *sz);
-                    let top: Vec<String> = mismatches.into_iter().take(3).map(|(_, s)| s).collect();
+                    mismatches.sort_by_key(|(sz, _, _)| *sz);
+                    out.oracle_first_mismatch = mismatches
+                        .iter()
+                        .find_map(|(_, _, triple)| triple.clone());
+                    let top: Vec<String> =
+                        mismatches.into_iter().take(3).map(|(_, s, _)| s).collect();
                     out.feedback = format!(
                         "Public tests ALL PASSED ({}/{}), but differential oracle (boundary + small random) passed only {}/{}.\nSmallest failing counterexamples:\n- {}",
                         out.public_passed,
@@ -2000,6 +2105,7 @@ def main():
         "fuzz_count": 0,
         "fuzz_sig": None,
         "fuzz_outputs": [],
+        "oracle_first_mismatch": None,
         "max_valid": MAX_VALID,
         "tle_passed": (not MAX_VALID),
         "max_wall_ms": 0,
@@ -2049,19 +2155,27 @@ def main():
         t_or = time.monotonic()
         for idx, (inp, exp) in enumerate(pairs):
             if time.monotonic() - t_or > 4.5:
-                mismatches.append((999999, f"ORACLE TIMEOUT after {{idx}}/{{len(pairs)}} small/boundary cases"))
+                mismatches.append((999999, f"ORACLE TIMEOUT after {{idx}}/{{len(pairs)}} small/boundary cases", None))
                 break
             try:
                 got = fn(*copy.deepcopy(inp))
                 if eq(got, exp):
                     out["oracle_passed"] += 1
                 else:
-                    mismatches.append((len(repr(inp)), f"Counterexample {{idx}}: input={{inp!r}} expected={{exp!r}} got={{got!r}}"[:360]))
+                    mismatches.append((
+                        len(repr(inp)),
+                        f"Counterexample {{idx}}: input={{inp!r}} expected={{exp!r}} got={{got!r}}"[:360],
+                        [repr(inp)[:360], repr(got)[:200], repr(exp)[:200]],
+                    ))
             except Exception as e:
-                mismatches.append((len(repr(inp)), f"Oracle crash {{idx}}: input={{inp!r}} err={{type(e).__name__}}: {{e}}"[:360]))
+                mismatches.append((len(repr(inp)), f"Oracle crash {{idx}}: input={{inp!r}} err={{type(e).__name__}}: {{e}}"[:360], None))
         out["oracle_all"] = (out["oracle_passed"] == out["oracle_total"] and out["oracle_total"] > 0)
         if not out["oracle_all"]:
             mismatches.sort(key=lambda x: x[0])
+            for m in mismatches:
+                if m[2] is not None:
+                    out["oracle_first_mismatch"] = m[2]
+                    break
             top = [m[1] for m in mismatches[:3]]
             out["feedback"] = (
                 f"Public tests ALL PASSED ({{out['public_passed']}}/{{out['public_total']}}), "
@@ -2179,11 +2293,11 @@ fn build_gen_cases_prompt(
     if is_functional {
         let (n_args, sig_hint) = infer_functional_arity(public_tests);
         format!(
-            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 45 lines, NO comments, NO blank lines, NO docstrings).\nCRITICAL RULE: NEVER write hardcoded literal test arrays, graphs, or tables! Build ALL cases via short Python loops and `random.Random(seed)` so output finishes fast and NEVER truncates.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS (for exact schema/types of `{func_name}`):\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining these 3 short functions (each returning a list of tuples of EXACT length {n_args}, strictly obeying ALL problem constraints):\n1. `def gen_boundary_cases():` returns ~12-20 canonical degenerate & boundary tuples built via compact expressions/loops: minimum sizes (`n=0` if allowed, `n=1`, `n=2`), all-zeros/min-values, all-equal, negative values (if allowed), sorted ascending, reverse-sorted, alternating, parameter edges (`k=0`, `k=1`, `k=n`), max-value/overflow edges, and already-satisfied/impossible edges.\n2. `def gen_small_cases(seed=42):` uses `rng = random.Random(seed)` to generate 180 VALID small-N random tuples (first 100 with `N <= 7` so brute-force oracles run <2ms each, remaining 80 with `N <= 10`). NEVER call `rng.randint(a, b)` with `a > b`.\n3. `def gen_max_cases():` uses `rng = random.Random(123)` to generate 2 VALID max-constraint worst-case TLE tuples strictly obeying ALL constraints."
+            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 45 lines, NO comments, NO blank lines, NO docstrings).\nCRITICAL RULE: NEVER write hardcoded literal test arrays, graphs, or tables! Build ALL cases via short Python loops and `random.Random(seed)` so output finishes fast and NEVER truncates.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS (for exact schema/types of `{func_name}`):\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining these 3 short functions (each returning a list of tuples of EXACT length {n_args}, strictly obeying ALL problem constraints):\n1. `def gen_boundary_cases():` returns ~12-20 canonical degenerate & boundary tuples built via compact expressions/loops: minimum sizes (`n=0` if allowed, `n=1`, `n=2`), all-zeros/min-values, all-equal, negative values (if allowed), sorted ascending, reverse-sorted, alternating, parameter edges (`k=0`, `k=1`, `k=n`), max-value/overflow edges, and already-satisfied/impossible edges.\n2. `def gen_small_cases(seed=42):` uses `rng = random.Random(seed)` to generate 180 VALID small-N random tuples (first 100 with `N <= 7` so brute-force oracles run <2ms each, remaining 80 with `N <= 10`). NEVER call `rng.randint(a, b)` with `a > b`.\n3. `def gen_max_cases():` uses `rng = random.Random(123)` to generate 3 VALID max-constraint worst-case TLE tuples strictly hitting the ACTUAL stated upper bounds (NEVER shrink `N=10^5` down to `1000`!): (a) max `N` + max secondary param (`k=max_k`) random, (b) max `N` + mid secondary param (`k=N//2` if `k<=N`) with adversarial monotonic/all-equal/alternating pattern that breaks `O(N*K)` & `O(N^2)`, (c) max `N` + extreme value magnitudes."
         )
     } else {
         format!(
-            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 45 lines, NO comments, NO blank lines) for the stdin/stdout problem below.\nCRITICAL RULE: NEVER write hardcoded literal test tables! Build ALL cases via compact Python loops and `random.Random(seed)`.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `def gen_boundary_cases() -> list[str]:` ~12-20 canonical degenerate & boundary stdin strings (`n=1`, `n=2`, all-zeros, all-equal, sorted, reverse-sorted, alternating, `k=0/k=n`, max-value/overflow edges, impossible/already-satisfied).\n2. `def gen_small_cases(seed: int = 42) -> list[str]:` 180 valid small-N random stdin strings (`N <= 7` for first 100, `N <= 10` for rest) via `random.Random(seed)`.\n3. `def gen_max_cases() -> list[str]:` 2 valid max-constraint worst-case TLE stdin strings via `random.Random(123)`."
+            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 45 lines, NO comments, NO blank lines) for the stdin/stdout problem below.\nCRITICAL RULE: NEVER write hardcoded literal test tables! Build ALL cases via compact Python loops and `random.Random(seed)`.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `def gen_boundary_cases() -> list[str]:` ~12-20 canonical degenerate & boundary stdin strings (`n=1`, `n=2`, all-zeros, all-equal, sorted, reverse-sorted, alternating, `k=0/k=n`, max-value/overflow edges, impossible/already-satisfied).\n2. `def gen_small_cases(seed: int = 42) -> list[str]:` 180 valid small-N random stdin strings (`N <= 7` for first 100, `N <= 10` for rest) via `random.Random(seed)`.\n3. `def gen_max_cases() -> list[str]:` 3 valid max-constraint worst-case TLE stdin strings via `random.Random(123)` hitting the ACTUAL stated upper bounds (NEVER shrink `N`!): (a) max `N` + max param random, (b) max `N` + mid param (`k=N//2`) with adversarial monotonic/all-equal pattern, (c) max `N` + extreme values."
         )
     }
 }
@@ -2476,7 +2590,7 @@ max_cases = []
 max_gen_err = ""
 if callable(getattr(gmod, "gen_max_cases", None)):
     try:
-        for c in list(gmod.gen_max_cases())[:2]:
+        for c in list(gmod.gen_max_cases())[:3]:
             if TESTTYPE == "functional":
                 tup = c if isinstance(c, tuple) else (c,)
                 if schema_ok(tup, expected_tags):
@@ -2532,7 +2646,7 @@ print(json.dumps({{
         Err(e) => return (0, 0, 0, Some(format!("spawn gen validator: {e}"))),
     };
 
-    match tokio::time::timeout(Duration::from_secs(8), child.wait_with_output()).await {
+    match tokio::time::timeout(Duration::from_secs(12), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let last_line = stdout
@@ -2576,7 +2690,7 @@ print(json.dumps({{
             (0, 0, 0, Some(msg))
         }
         Ok(Err(e)) => (0, 0, 0, Some(format!("gen validator wait error: {e}"))),
-        Err(_) => (0, 0, 0, Some("GenCasesValidationTimeout(8s)".into())),
+        Err(_) => (0, 0, 0, Some("GenCasesValidationTimeout(12s)".into())),
     }
 }
 
@@ -2733,7 +2847,7 @@ print(json.dumps({{
         }
     };
 
-    match tokio::time::timeout(Duration::from_secs(8), child.wait_with_output()).await {
+    match tokio::time::timeout(Duration::from_secs(12), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let last_line = stdout
@@ -2777,10 +2891,19 @@ async fn build_oracle_pairs(
 ) -> (usize, Option<String>) {
     let mode_str = if is_functional { "functional" } else { "stdin" };
     let script = format!(
-        r#"import ast, copy, json, pickle, time, types
+        r#"import ast, copy, json, pickle, signal, time, types
 from pathlib import Path
 
 TESTTYPE = {mode_str:?}
+
+class _CaseTimeout(Exception):
+    pass
+
+HAS_ITIMER = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
+if HAS_ITIMER:
+    def _alarm_handler(_signum, _frame):
+        raise _CaseTimeout()
+    signal.signal(signal.SIGALRM, _alarm_handler)
 
 def load_module_with_salvage(path, mod_name):
     src = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -2817,18 +2940,35 @@ else:
     p = Path("small_inputs.json")
     small_inputs = json.load(open(p, encoding="utf-8")) if p.is_file() else []
 
+# Sort smallest-first (stable) so tiny boundary & N<=5 cases ALWAYS finish in ms
+# before any slow exponential N=10 case can eat the pair-building wall budget!
+indexed = list(enumerate(small_inputs[:200]))
+indexed.sort(key=lambda item: (len(repr(item[1])), item[0]))
+
 oracle_pairs = []
+skipped_slow = 0
 t0 = time.monotonic()
-for c in small_inputs[:200]:
-    if time.monotonic() - t0 > 4.5:
+for _, c in indexed:
+    if time.monotonic() - t0 > 5.5:
         break
     try:
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0.35)
         if TESTTYPE == "functional":
             exp = omod.brute(*copy.deepcopy(c))
         else:
             exp = norm_s(omod.brute(c))
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
         oracle_pairs.append((c, exp))
+    except _CaseTimeout:
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+        skipped_slow += 1
+        continue
     except Exception:
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
         continue
 
 if TESTTYPE == "functional":
@@ -2838,7 +2978,8 @@ else:
     with open("oracle_cases.json", "w", encoding="utf-8") as fh:
         json.dump(oracle_pairs, fh)
 
-print(json.dumps({{"n_oracle_pairs": len(oracle_pairs), "build_err": ""}}))
+err = f"skipped {{skipped_slow}} slow oracle cases (>0.35s)" if (skipped_slow and len(oracle_pairs) < 15) else ""
+print(json.dumps({{"n_oracle_pairs": len(oracle_pairs), "build_err": err}}))
 "#
     );
 
@@ -2860,7 +3001,7 @@ print(json.dumps({{"n_oracle_pairs": len(oracle_pairs), "build_err": ""}}))
         Err(e) => return (0, Some(format!("spawn pair builder: {e}"))),
     };
 
-    match tokio::time::timeout(Duration::from_secs(9), child.wait_with_output()).await {
+    match tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let last_line = stdout
@@ -2894,7 +3035,7 @@ print(json.dumps({{"n_oracle_pairs": len(oracle_pairs), "build_err": ""}}))
             )
         }
         Ok(Err(e)) => (0, Some(format!("pair builder wait error: {e}"))),
-        Err(_) => (0, Some("OraclePairsBuildTimeout(9s)".into())),
+        Err(_) => (0, Some("OraclePairsBuildTimeout(10s)".into())),
     }
 }
 
@@ -3004,7 +3145,7 @@ async fn run_stage0_gen_cases(
             &prev_code,
             &prev_err,
         );
-        let call_timeout = rem.min(Duration::from_secs(105)).max(Duration::from_secs(25));
+        let call_timeout = rem.min(Duration::from_secs(50)).max(Duration::from_secs(20));
         let res = stream_chat_completion(
             client,
             ChatRequestOpts {
@@ -3137,7 +3278,7 @@ async fn run_stage0_oracle_only(
         } else {
             ("medium", 4096u32, 650u32, 0.15)
         };
-        let call_timeout = rem.min(Duration::from_secs(110)).max(Duration::from_secs(25));
+        let call_timeout = rem.min(Duration::from_secs(55)).max(Duration::from_secs(20));
         let res = stream_chat_completion(
             client,
             ChatRequestOpts {
@@ -3449,9 +3590,44 @@ struct WaveConfig {
     call_cap_repair: Duration,
     include_formal_checklist: bool,
     wave_hint: Option<String>,
-    /// Optional `(best_code, feedback)` from prior wave handed to the last branch (Branch H)
+    /// Optional `(best_code, feedback)` from prior wave handed to Branch H
     /// for surgical high-effort counterexample repair while E/F/G explore fresh Hard priors.
     seed_repair: Option<(String, String)>,
+    /// When true (Wave 2), ensure ALL branches finish Round 1 before ANY branch acquires a
+    /// semaphore slot for Round 2 — eliminates `branch_g`/`branch_h` starvation under low concurrency.
+    round1_first: bool,
+}
+
+/// Deadlock-free RAII guard tracking how many branches have not yet completed Round 1.
+struct R1Guard {
+    pending: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+    released: bool,
+}
+
+impl R1Guard {
+    fn new(pending: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+        Self {
+            pending,
+            notify,
+            released: false,
+        }
+    }
+
+    fn finish_r1(&mut self) {
+        if !self.released {
+            self.released = true;
+            if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.notify.notify_waiters();
+            }
+        }
+    }
+}
+
+impl Drop for R1Guard {
+    fn drop(&mut self) {
+        self.finish_r1();
+    }
 }
 
 struct WaveOutcome {
@@ -3482,6 +3658,10 @@ async fn run_branch_wave(
     let wave_t0 = Instant::now();
     let k_branches = cfg.strategies.len();
     let cancel = Arc::new(SharedCancel::new());
+    let round1_first = cfg.round1_first && k_branches > 1;
+    let r1_pending = Arc::new(AtomicUsize::new(k_branches));
+    let r1_done_notify = Arc::new(Notify::new());
+    let has_branch_h = cfg.strategies.iter().any(|s| s.id == "branch_h");
     let mut join_set: JoinSet<BranchInternalResult> = JoinSet::new();
 
     for (local_i, strategy) in cfg.strategies.into_iter().enumerate() {
@@ -3498,6 +3678,8 @@ async fn run_branch_wave(
         let tle_ms = cli.tle_ms;
         let cancel_c = Arc::clone(&cancel);
         let sem_c = semaphore.cloned();
+        let r1_pending_c = Arc::clone(&r1_pending);
+        let r1_notify_c = Arc::clone(&r1_done_notify);
         let max_rounds = cfg.max_rounds.max(1);
         let effort_r1 = cfg.effort_r1;
         let effort_r2 = cfg.effort_r2;
@@ -3513,7 +3695,12 @@ async fn run_branch_wave(
         let call_cap_repair = cfg.call_cap_repair;
         let include_formal_checklist = cfg.include_formal_checklist;
         let wave_hint = cfg.wave_hint.clone();
-        let branch_seed_repair = if k_branches >= 2 && local_i == k_branches - 1 {
+        let is_seed_target = if has_branch_h {
+            strategy.id == "branch_h"
+        } else {
+            k_branches >= 2 && local_i == k_branches - 1
+        };
+        let branch_seed_repair = if is_seed_target {
             cfg.seed_repair.clone()
         } else {
             None
@@ -3525,6 +3712,7 @@ async fn run_branch_wave(
 
         join_set.spawn(async move {
             let b_t0 = Instant::now();
+            let mut r1_guard = R1Guard::new(Arc::clone(&r1_pending_c), Arc::clone(&r1_notify_c));
             let mut best_code = String::new();
             let mut best_ev = VerificationOutcome {
                 public_total: public_tests_c.len(),
@@ -3547,13 +3735,44 @@ async fn run_branch_wave(
             let mut b_cancelled = false;
 
             for rnd in 1..=max_rounds {
+                if rnd == 2 && round1_first {
+                    while r1_pending_c.load(Ordering::Acquire) > 0 {
+                        if cancel_c.is_cancelled() {
+                            b_cancelled = true;
+                            break;
+                        }
+                        let rem_wait = wave_budget.saturating_sub(wave_t0.elapsed());
+                        if rem_wait <= Duration::from_secs(25).min(wave_budget / 2) {
+                            break;
+                        }
+                        let notified = r1_notify_c.notified();
+                        if r1_pending_c.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel_c.notify.notified() => {
+                                b_cancelled = true;
+                                break;
+                            }
+                            _ = notified => {}
+                            _ = tokio::time::sleep(rem_wait) => {
+                                break;
+                            }
+                        }
+                    }
+                    if b_cancelled {
+                        break;
+                    }
+                }
+
                 if cancel_c.is_cancelled() {
                     b_cancelled = true;
                     break;
                 }
                 let elapsed = wave_t0.elapsed();
                 let min_needed = if rnd == 1 {
-                    Duration::from_secs(30).min(wave_budget / 2)
+                    Duration::from_secs(24).min(wave_budget / 2)
                 } else {
                     Duration::from_secs(25).min(wave_budget / 2)
                 };
@@ -3604,7 +3823,7 @@ async fn run_branch_wave(
                         rem.as_secs()
                             .saturating_sub(20)
                             .saturating_mul(5)
-                            .clamp(180, base_think as u64) as u32
+                            .clamp(180.min(base_think as u64), base_think as u64) as u32
                     };
                     (
                         build_repair_prompt(
@@ -3666,7 +3885,16 @@ async fn run_branch_wave(
                     b_rt += res.reasoning_tokens;
                 }
                 if res.cancelled || cancel_c.is_cancelled() {
+                    if rnd == 1 {
+                        r1_guard.finish_r1();
+                    }
                     b_cancelled = true;
+                    break;
+                }
+                if !res.api_called {
+                    if rnd == 1 {
+                        r1_guard.finish_r1();
+                    }
                     break;
                 }
 
@@ -3696,6 +3924,9 @@ async fn run_branch_wave(
                     )
                     .await
                 };
+                if rnd == 1 {
+                    r1_guard.finish_r1();
+                }
 
                 if candidate_rank_key(&ev, &code, 0) > candidate_rank_key(&best_ev, &best_code, 0) {
                     if rnd > 1 && !best_code.trim().is_empty() {
@@ -4010,6 +4241,65 @@ fn select_best_branch_idx(
         .unwrap_or(0)
 }
 
+/// Audit a suspect Stage 0 brute-force oracle when multiple independent public-passing
+/// Wave-1 branches unanimously disagree with it on the exact same smallest counterexample `x*`.
+/// Returns `(oracle_is_buggy, api_calls, prompt_tokens, completion_tokens, reasoning_tokens, wall_ms)`.
+#[allow(clippy::too_many_arguments)]
+async fn run_oracle_consensus_audit(
+    client: &reqwest::Client,
+    chat_url: &str,
+    cli: &SolveCli,
+    shared_prefix: &str,
+    input_repr: &str,
+    consensus_got: &str,
+    oracle_exp: &str,
+    agreeing_count: usize,
+    budget: Duration,
+    semaphore: Option<&Arc<tokio::sync::Semaphore>>,
+) -> (bool, usize, u64, u64, u64, u64) {
+    let t0 = Instant::now();
+    let prompt = format!(
+        "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nORACLE SANITY AUDIT:\n{agreeing_count} independent solutions that passed 100% of public tests UNANIMOUSLY output `{}` on the small/boundary input:\n  x* = {}\nwhile the auto-generated Stage 0 brute-force oracle output `{}`.\n\nCarefully hand-trace `x*` strictly from the formal problem specification (checking degenerate boundary semantics, initial/zero-op moves, indexing, and constraints).\n- If the {agreeing_count} branches' output (`{}`) is mathematically RIGHT and the oracle (`{}`) has a bug, end your response with exact line: `VERDICT: CONSENSUS`\n- If the oracle (`{}`) is mathematically RIGHT and the branches share a bug, end your response with exact line: `VERDICT: ORACLE`",
+        truncate_chars(consensus_got, 180),
+        truncate_chars(input_repr, 360),
+        truncate_chars(oracle_exp, 180),
+        truncate_chars(consensus_got, 180),
+        truncate_chars(oracle_exp, 180),
+        truncate_chars(oracle_exp, 180),
+    );
+    let res = stream_chat_completion(
+        client,
+        ChatRequestOpts {
+            url: chat_url,
+            api_key: &cli.api_key,
+            model: &cli.model,
+            messages: vec![
+                json!({"role": "system", "content": "You are a formal competitive programming specification referee. Hand-trace the exact boundary case and end with `VERDICT: CONSENSUS` or `VERDICT: ORACLE`."}),
+                json!({"role": "user", "content": prompt}),
+            ],
+            temperature: 0.0,
+            max_tokens: 2048,
+            reasoning_effort: cli.escalate_effort.as_str(),
+            max_thinking_tokens: Some(900),
+            timeout: budget.min(Duration::from_secs(90)),
+        },
+        None,
+        semaphore,
+    )
+    .await;
+
+    let clean = strip_think_tags(&res.content).to_ascii_uppercase();
+    let oracle_is_buggy = clean.contains("VERDICT: CONSENSUS") && !clean.contains("VERDICT: ORACLE");
+    (
+        oracle_is_buggy,
+        usize::from(res.api_called),
+        res.prompt_tokens,
+        res.completion_tokens,
+        res.reasoning_tokens,
+        t0.elapsed().as_millis() as u64,
+    )
+}
+
 /// Run the full native Rust parallel solver v2 and return the complete telemetry report.
 pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     let t_start = Instant::now();
@@ -4100,8 +4390,10 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
 
     // ---- STAGE 0: Decoupled Stress+Boundary Generator (`gen_cases.py`) + 2-Attempt Oracle (`oracle.py`) ----
     let oracle_requested = cli.oracle && !public_tests.is_empty();
-    let stage0_report = if oracle_requested {
-        let stage0_budget = Duration::from_secs(155).min(total_wall_cap / 2);
+    let mut stage0_report = if oracle_requested {
+        let stage0_budget = Duration::from_secs(95)
+            .min(total_wall_cap / 3)
+            .max(Duration::from_secs(45));
         run_stage0_decoupled(
             &client,
             &chat_url,
@@ -4125,14 +4417,19 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         }
     };
 
-    let oracle_valid = stage0_report.oracle_valid;
+    let mut oracle_valid = stage0_report.oracle_valid;
     let max_valid = stage0_report.max_valid;
 
     // ---- STAGE 1 / WAVE 1: Fast & Cheap K-Way Parallel Branching (`--effort low`) ----
     let w1_strategies = default_branch_strategies(cli.parallel);
     let k_branches = w1_strategies.len();
     let w1_max_rounds = cli.max_rounds.max(1);
-    let w1_budget = Duration::from_secs(cli.timeout_secs.max(10));
+    let w1_secs = if cli.adaptive_escalate && total_wall_cap >= Duration::from_secs(360) {
+        cli.timeout_secs.min(145).max(10)
+    } else {
+        cli.timeout_secs.max(10)
+    };
+    let w1_budget = Duration::from_secs(w1_secs);
 
     let w1 = run_branch_wave(
         &client,
@@ -4168,6 +4465,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             include_formal_checklist: false,
             wave_hint: None,
             seed_repair: None,
+            round1_first: false,
         },
         semaphore.as_ref(),
     )
@@ -4185,6 +4483,97 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     } else {
         all_branches[chosen_idx].report.rounds_done.max(1)
     };
+
+    // ---- Oracle Poison-Pill Guard: Unanimous Multi-Branch Veto Audit ----
+    // If Stage 0 oracle failed 100% of Wave-1 branches yet >= 3 (or 2/2) independent public-passing
+    // branches unanimously disagree with the oracle on the exact same smallest counterexample `x*`,
+    // audit `x*` against the formal spec so a buggy oracle NEVER poisons Wave 2 / Stage 2!
+    if oracle_valid && !chosen_ev.verified_all {
+        let audit_inputs: Vec<(&VerificationOutcome, &str)> = all_branches
+            .iter()
+            .map(|b| (&b.best_eval, b.best_code.as_str()))
+            .collect();
+        if let Some((ref x_inp, ref cons_got, ref or_exp, agree_n)) =
+            detect_suspect_oracle_consensus(&audit_inputs)
+        {
+            let audit_rem = total_wall_cap.saturating_sub(t_start.elapsed());
+            if audit_rem >= Duration::from_secs(45) {
+                let (oracle_is_buggy, a_calls, a_pt, a_ct, a_rt, a_ms) =
+                    run_oracle_consensus_audit(
+                        &client,
+                        &chat_url,
+                        cli,
+                        &shared_prefix,
+                        x_inp,
+                        cons_got,
+                        or_exp,
+                        agree_n,
+                        audit_rem,
+                        semaphore.as_ref(),
+                    )
+                    .await;
+                stage0_report.api_calls += a_calls;
+                stage0_report.prompt_tokens += a_pt;
+                stage0_report.completion_tokens += a_ct;
+                stage0_report.reasoning_tokens += a_rt;
+                stage0_report.wall_ms += a_ms;
+                if oracle_is_buggy {
+                    oracle_valid = false;
+                    stage0_report.oracle_valid = false;
+                    stage0_report.error = Some(match stage0_report.error.take() {
+                        Some(prev) if !prev.is_empty() => {
+                            format!("{prev}; oracle_vetoed_by_consensus_audit")
+                        }
+                        _ => "oracle_vetoed_by_consensus_audit".into(),
+                    });
+                    // Re-verify public-passing Wave-1 branches cleanly WITHOUT the poisoned oracle
+                    // so we obtain exact 200-case fuzz signatures + max-constraint TLE verification!
+                    for br in &mut all_branches {
+                        if br.best_eval.public_all && !br.best_code.trim().is_empty() {
+                            let b_dir = temp_root.path().join(&br.report.branch_id);
+                            let rev = if is_functional {
+                                verify_functional_candidate(
+                                    &cli.python_bin,
+                                    &b_dir,
+                                    &br.best_code,
+                                    &func_name,
+                                    false,
+                                    max_valid,
+                                    cli.tle_ms,
+                                    cli.verify_cmd.as_deref(),
+                                )
+                                .await
+                            } else {
+                                verify_stdin_candidate(
+                                    &cli.python_bin,
+                                    &b_dir,
+                                    &br.best_code,
+                                    &public_tests,
+                                    false,
+                                    cli.tle_ms,
+                                    cli.verify_cmd.as_deref(),
+                                )
+                                .await
+                            };
+                            br.report.oracle_passed = 0;
+                            br.report.oracle_total = 0;
+                            br.report.oracle_all = rev.oracle_all;
+                            br.report.tle_passed = rev.tle_passed;
+                            br.report.max_wall_ms = rev.max_wall_ms;
+                            br.report.verified_all = rev.verified_all;
+                            br.report.last_feedback = truncate_chars(&rev.feedback, 220);
+                            br.best_eval = rev;
+                        }
+                    }
+                    chosen_idx = select_best_branch_idx(&all_branches, None);
+                    chosen_code = all_branches[chosen_idx].best_code.clone();
+                    chosen_ev = all_branches[chosen_idx].best_eval.clone();
+                    winning_branch = all_branches[chosen_idx].report.branch_id.clone();
+                    winning_round = all_branches[chosen_idx].report.rounds_done.max(1);
+                }
+            }
+        }
+    }
 
     // ---- Post-Wave-1 Cross-Branch Differential Voting & Adjudicator (when `!oracle_valid`) ----
     let mut adjudicator_report = AdjudicatorReport::default();
@@ -4236,14 +4625,60 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                     adjudicator_report = adj_rep;
                     if adjudicator_report.resolved {
                         if let Some((adj_code, adj_ev)) = adj_cand {
-                            chosen_code = adj_code;
-                            chosen_ev = adj_ev;
-                            winning_branch = format!(
+                            // Consensus-gated resolution: only short-circuit Wave 2 if the adjudicated
+                            // solution CONFIRMS an existing Wave-1 branch (true 2-way consensus).
+                            // If it invents an unconfirmed 3rd algorithm and we have ample budget for
+                            // Wave 2, keep it as `chosen_code` and let Wave 2 verify/challenge it!
+                            let confirms_existing = adj_ev.fuzz_sig.as_deref().is_some_and(|sig| {
+                                all_branches.iter().any(|b| {
+                                    b.best_eval.public_all
+                                        && b.best_eval.tle_passed
+                                        && b.best_eval.fuzz_sig.as_deref() == Some(sig)
+                                })
+                            });
+                            let rem_after_adj = total_wall_cap.saturating_sub(t_start.elapsed());
+                            let adj_label = format!(
                                 "adjudicator({}v{})",
                                 all_branches[branch_a_idx].report.branch_id,
                                 all_branches[branch_b_idx].report.branch_id
                             );
+                            chosen_code = adj_code.clone();
+                            chosen_ev = adj_ev.clone();
+                            winning_branch = adj_label.clone();
                             winning_round = 1;
+                            if !confirms_existing
+                                && cli.adaptive_escalate
+                                && rem_after_adj >= Duration::from_secs(145)
+                            {
+                                adjudicator_report.resolved = false;
+                                // Register adjudicated candidate with 0 branch tokens (its usage is
+                                // already honestly tracked in `adjudicator_report`) so its `fuzz_sig`
+                                // participates in post-Wave-2 cross-branch consensus voting!
+                                let adj_idx = all_branches.len();
+                                all_branches.push(BranchInternalResult {
+                                    report: BranchReport {
+                                        branch_idx: adj_idx,
+                                        branch_id: adj_label,
+                                        label: "Adjudicator Synthesized Candidate".into(),
+                                        rounds_done: 1,
+                                        repair_improved: true,
+                                        public_passed: adj_ev.public_passed,
+                                        public_total: adj_ev.public_total,
+                                        public_all: adj_ev.public_all,
+                                        oracle_passed: adj_ev.oracle_passed,
+                                        oracle_total: adj_ev.oracle_total,
+                                        oracle_all: adj_ev.oracle_all,
+                                        tle_passed: adj_ev.tle_passed,
+                                        max_wall_ms: adj_ev.max_wall_ms,
+                                        verified_all: adj_ev.verified_all,
+                                        last_feedback: truncate_chars(&adj_ev.feedback, 220),
+                                        ..Default::default()
+                                    },
+                                    best_code: adj_code,
+                                    best_eval: adj_ev,
+                                });
+                                chosen_idx = adj_idx;
+                            }
                         }
                     }
                 }
@@ -4252,7 +4687,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         }
     }
 
-    // ---- WAVE 2: Adaptive Deep `--effort xhigh` Escalation (ONLY if Wave 1 has NO verified winner!) ----
+    // ---- WAVE 2: Adaptive Deep `--effort high/xhigh` Escalation (ONLY if Wave 1 has NO verified winner!) ----
     let mut wave2_report = Wave2Report::default();
     let (escalate, escalate_reason) = should_escalate_to_wave2(
         cli.adaptive_escalate,
@@ -4292,7 +4727,16 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             None
         };
 
-        let w2_strategies = wave2_hard_branch_strategies(cli.parallel);
+        let mut w2_strategies = wave2_hard_branch_strategies(cli.parallel);
+        // When surgical repair handoff is active, prioritize `branch_h` FIRST so it immediately
+        // acquires permit #1 instead of starving at the tail of the concurrency queue!
+        if seed_repair.is_some() {
+            if let Some(pos) = w2_strategies.iter().position(|s| s.id == "branch_h") {
+                let bh = w2_strategies.remove(pos);
+                w2_strategies.insert(0, bh);
+            }
+        }
+        let w2_offset = all_branches.len();
         let w2 = run_branch_wave(
             &client,
             &chat_url,
@@ -4310,7 +4754,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             max_valid,
             WaveConfig {
                 strategies: w2_strategies,
-                branch_idx_offset: k_branches,
+                branch_idx_offset: w2_offset,
                 max_rounds: 3, // R1 initial + 2 targeted counterexample repair rounds
                 effort_r1: cli.escalate_effort,
                 effort_r2: cli.escalate_effort,
@@ -4318,15 +4762,16 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                 max_tokens_r1: 8192,
                 max_tokens_r2: 8192,
                 max_tokens_r3: 8192,
-                think_r1_override: Some(1200),
-                think_r2: 900,
-                think_r3: 900,
+                think_r1_override: Some(900),
+                think_r2: 750,
+                think_r3: 750,
                 budget: w2_budget,
-                call_cap_r1: Duration::from_secs(165),
-                call_cap_repair: Duration::from_secs(145),
+                call_cap_r1: Duration::from_secs(145),
+                call_cap_repair: Duration::from_secs(130),
                 include_formal_checklist: true,
                 wave_hint: w1_hint,
                 seed_repair,
+                round1_first: true,
             },
             semaphore.as_ref(),
         )
@@ -4535,7 +4980,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             })
             .collect();
 
-        let s2_prompt = format!(
+        let mut s2_prompt = format!(
             "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nFINAL XHIGH SYNTHESIS & REPAIR PASS:\nBest candidate so far ({} — {}):\n```python\n{}\n```\n\nEXACT LOCAL VERIFICATION FAILURE:\n{}\n\nOther attempted branches:\n{}\n\nFirst verify the Formal Spec & Invariant Checklist from scratch, identify the exact algorithmic/spec/edge-case/complexity flaw, and output ONLY a single clean, provably optimal, complete ```python ... ``` solution.",
             all_branches[chosen_idx].report.branch_id,
             all_branches[chosen_idx].report.label,
@@ -4544,35 +4989,48 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             other_notes.join("\n")
         );
 
-        let r2 = stream_chat_completion(
-            &client,
-            ChatRequestOpts {
-                url: &chat_url,
-                api_key: &cli.api_key,
-                model: &cli.model,
-                messages: vec![
-                    json!({"role": "system", "content": system_prompt}),
-                    json!({"role": "user", "content": s2_prompt}),
-                ],
-                temperature: 0.10,
-                max_tokens: 8192,
-                reasoning_effort: cli.escalate_effort.as_str(),
-                max_thinking_tokens: Some(1400),
-                timeout: s2_rem.min(Duration::from_secs(175)),
-            },
-            None,
-            semaphore.as_ref(),
-        )
-        .await;
+        let base_winning_branch = winning_branch.clone();
+        for s2_attempt in 0..2 {
+            let rem_now = total_wall_cap.saturating_sub(t_start.elapsed());
+            let min_req = if s2_attempt == 0 {
+                Duration::from_secs(40)
+            } else {
+                Duration::from_secs(55)
+            };
+            if rem_now < min_req {
+                break;
+            }
+            let r2 = stream_chat_completion(
+                &client,
+                ChatRequestOpts {
+                    url: &chat_url,
+                    api_key: &cli.api_key,
+                    model: &cli.model,
+                    messages: vec![
+                        json!({"role": "system", "content": system_prompt}),
+                        json!({"role": "user", "content": s2_prompt}),
+                    ],
+                    temperature: if s2_attempt == 0 { 0.10 } else { 0.20 },
+                    max_tokens: 8192,
+                    reasoning_effort: cli.escalate_effort.as_str(),
+                    max_thinking_tokens: Some(if s2_attempt == 0 { 1100 } else { 900 }),
+                    timeout: rem_now.min(Duration::from_secs(150)),
+                },
+                None,
+                semaphore.as_ref(),
+            )
+            .await;
 
-        if r2.api_called {
-            stage2_report.api_calls = 1;
-            stage2_report.prompt_tokens = r2.prompt_tokens;
-            stage2_report.completion_tokens = r2.completion_tokens;
-            stage2_report.reasoning_tokens = r2.reasoning_tokens;
-        }
-        let s2_code = extract_code_block(&r2.content);
-        if !s2_code.trim().is_empty() {
+            if r2.api_called {
+                stage2_report.api_calls += 1;
+                stage2_report.prompt_tokens += r2.prompt_tokens;
+                stage2_report.completion_tokens += r2.completion_tokens;
+                stage2_report.reasoning_tokens += r2.reasoning_tokens;
+            }
+            let s2_code = extract_code_block(&r2.content);
+            if s2_code.trim().is_empty() {
+                break;
+            }
             let s2_ev = if is_functional {
                 verify_functional_candidate(
                     &cli.python_bin,
@@ -4600,11 +5058,19 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             if candidate_rank_key(&s2_ev, &s2_code, 0)
                 > candidate_rank_key(&chosen_ev, &chosen_code, 0)
             {
-                chosen_code = s2_code;
-                chosen_ev = s2_ev;
-                winning_branch = format!("{winning_branch}+stage2");
+                chosen_code = s2_code.clone();
+                chosen_ev = s2_ev.clone();
+                winning_branch = format!("{base_winning_branch}+stage2");
                 stage2_report.improved = true;
             }
+            if s2_ev.verified_all {
+                break;
+            }
+            s2_prompt = format!(
+                "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nYour Stage-2 synthesis failed local verification:\n{}\n\nPrevious Stage-2 code:\n```python\n{}\n```\n\nTrace the exact failing test/counterexample above step by step and output ONLY a single clean, provably optimal, complete ```python ... ``` solution.",
+                truncate_chars(&s2_ev.feedback, 1400),
+                truncate_chars(&s2_code, 4500),
+            );
         }
         stage2_report.wall_ms = s2_t0.elapsed().as_millis() as u64;
     }
@@ -5547,5 +6013,285 @@ def gen_max_cases():
         let (c2, u2) = extract_code_block_with_meta(truncated);
         assert!(c2.contains("arr = [1, 2, 3"));
         assert!(u2, "unclosed fence must be flagged as truncated");
+    }
+
+    #[tokio::test]
+    async fn build_oracle_pairs_skips_slow_input_via_per_case_timeout_and_sorts_smallest_first() {
+        let td = tempfile::tempdir().unwrap();
+        let tests = vec![
+            PublicTestCase {
+                input: "[1, 2]\n".into(),
+                output: "3\n".into(),
+                testtype: Some("functional".into()),
+            },
+        ];
+        // Deliberately place a hanging/slow input FIRST (and large) before 25 fast small inputs!
+        // Without per-case SIGALRM timeout + smallest-first sort, this would hit the 9s timeout and return 0 pairs.
+        let gen_code = r#"
+def gen_boundary_cases():
+    return [([999] * 50,), ([0],), ([1],), ([-5],)]
+def gen_small_cases(seed=42):
+    rng = random.Random(seed)
+    return [([rng.randint(-5, 5) for _ in range(rng.randint(1, 4))],) for _ in range(25)]
+def gen_max_cases():
+    return [([1] * 1000,), ([2] * 1000,), ([3] * 1000,)]
+"#;
+        let oracle_code = r#"
+import time
+UNIQUE_OUTPUT = True
+def brute(nums):
+    if len(nums) >= 40:
+        time.sleep(15.0)
+    return sum(nums)
+"#;
+        let (n_bnd, n_sm, n_mx, gen_err) =
+            validate_gen_cases_code("python3", td.path(), gen_code, &tests, true).await;
+        assert!(gen_err.is_none(), "gen_err={gen_err:?}");
+        assert_eq!(n_bnd, 4);
+        assert!(n_sm >= 20);
+        assert_eq!(n_mx, 3, "must preserve all 3 adversarial max_cases");
+
+        let pub_val =
+            validate_oracle_pub_code("python3", td.path(), oracle_code, &tests, true).await;
+        assert!(pub_val.pub_all);
+        std::fs::write(
+            td.path().join("oracle_mod.py"),
+            format!("{PY_STAGE0_PREAMBLE}{oracle_code}\n"),
+        )
+        .unwrap();
+
+        let (n_pairs, pair_err) = build_oracle_pairs("python3", td.path(), true).await;
+        assert!(pair_err.is_none(), "pair_err={pair_err:?}");
+        assert!(
+            n_pairs >= 20,
+            "per-case SIGALRM must skip the single 15s hanging input and keep >= 20 valid pairs, got {n_pairs}"
+        );
+    }
+
+    #[test]
+    fn detect_suspect_oracle_consensus_catches_unanimous_branch_disagreement() {
+        let mk_fail = |inp: &str, got: &str, exp: &str| VerificationOutcome {
+            public_all: true,
+            oracle_valid: true,
+            oracle_all: false,
+            oracle_first_mismatch: Some((inp.into(), got.into(), exp.into())),
+            ..Default::default()
+        };
+        let b1 = mk_fail("([[-1000]],)", "0", "-1000");
+        let b2 = mk_fail("([[-1000]],)", "0", "-1000");
+        let b3 = mk_fail("([[-1000]],)", "0", "-1000");
+        let b4 = mk_fail("([[0, -1000]],)", "0", "-1000");
+
+        let hit = detect_suspect_oracle_consensus(&[
+            (&b1, "c1"),
+            (&b2, "c2"),
+            (&b3, "c3"),
+            (&b4, "c4"),
+        ]);
+        assert_eq!(
+            hit,
+            Some(("([[-1000]],)".into(), "0".into(), "-1000".into(), 3))
+        );
+
+        // If ANY branch passed the oracle 100%, NEVER flag the oracle as suspect!
+        let b_ok = VerificationOutcome {
+            public_all: true,
+            oracle_valid: true,
+            oracle_all: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_suspect_oracle_consensus(&[(&b1, "c1"), (&b2, "c2"), (&b3, "c3"), (&b_ok, "ok")]),
+            None
+        );
+    }
+
+    #[test]
+    fn select_diverse_extra_disagreements_includes_nontrivial_midsize_case() {
+        let diffs = vec![
+            DisagreementCase {
+                case_idx: 0,
+                input_repr: "(1, 1, [0], [1])".into(),
+                output_a: "0".into(),
+                output_b: "1".into(),
+                input_bytes: 16,
+            },
+            DisagreementCase {
+                case_idx: 1,
+                input_repr: "(2, 1, [0], [1])".into(),
+                output_a: "1".into(),
+                output_b: "2".into(),
+                input_bytes: 16,
+            },
+            DisagreementCase {
+                case_idx: 2,
+                input_repr: "(3, 1, [0], [2])".into(),
+                output_a: "1".into(),
+                output_b: "2".into(),
+                input_bytes: 16,
+            },
+            DisagreementCase {
+                case_idx: 3,
+                input_repr: "(10, 2, [0, 2, 5, 8], [1, 4, 6, 10])".into(),
+                output_a: "6".into(),
+                output_b: "7".into(),
+                input_bytes: 36,
+            },
+            DisagreementCase {
+                case_idx: 4,
+                input_repr: "(15, 3, [0, 1, 3, 6, 9], [1, 2, 5, 8, 12])".into(),
+                output_a: "8".into(),
+                output_b: "9".into(),
+                input_bytes: 42,
+            },
+        ];
+        let extra = select_diverse_extra_disagreements(&diffs);
+        assert_eq!(extra.len(), 2);
+        assert!(
+            extra.iter().any(|d| d.input_bytes >= 32),
+            "must include a non-trivial structural disagreement beyond N=1 clones: {extra:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_round1_first_scheduling_prevents_branch_starvation() {
+        // With `max_concurrency = 1` and 4 branches (`e, f, g, h`) + `max_rounds = 2`,
+        // `round1_first = true` MUST run all 4 branches' Round 1 before ANY branch runs Round 2!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let order_srv = Arc::clone(&call_order);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let ord = Arc::clone(&order_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let tag = if req.contains("Previous code (Round 1)") {
+                        "R2"
+                    } else if req.contains("Strategy H") {
+                        "R1_H"
+                    } else if req.contains("Strategy E") {
+                        "R1_E"
+                    } else if req.contains("Strategy F") {
+                        "R1_F"
+                    } else if req.contains("Strategy G") {
+                        "R1_G"
+                    } else {
+                        "OTHER"
+                    };
+                    ord.lock().unwrap().push(tag.to_string());
+
+                    // Always return wrong code so every branch wants to enter Round 2
+                    let code = "```python\nprint(-999)\n```";
+                    let resp_json = serde_json::json!({
+                        "choices": [{
+                            "message": {"content": code},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let td = tempfile::tempdir().unwrap();
+        let stage0_dir = td.path().join("stage0");
+        std::fs::create_dir_all(&stage0_dir).unwrap();
+        let tests = vec![PublicTestCase {
+            input: "1 2\n".into(),
+            output: "3\n".into(),
+            testtype: Some("stdin".into()),
+        }];
+        let client = build_http_client(false, Duration::from_secs(15)).unwrap();
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let cli = SolveCli {
+            problem: td.path().join("p.md"),
+            public_tests: None,
+            verify_cmd: None,
+            starter_code: None,
+            func_name: None,
+            test_type: TestMode::Stdin,
+            output: td.path().join("out.py"),
+            report_json: None,
+            parallel: 4,
+            max_rounds: 2,
+            oracle: false,
+            lean: true,
+            stage2: false,
+            adaptive_escalate: true,
+            escalate_timeout_secs: 60,
+            max_concurrency: 1,
+            base_url: format!("http://{addr}"),
+            model: "mock".into(),
+            api_key: String::new(),
+            effort: SolveEffort::Low,
+            escalate_effort: SolveEffort::High,
+            timeout_secs: 15,
+            tle_ms: 1500,
+            python_bin: "python3".into(),
+            json: false,
+        };
+
+        let out = run_branch_wave(
+            &client,
+            &resolve_chat_url(&cli.base_url),
+            &cli,
+            SOLVER_SYSTEM_PROMPT_LEAN,
+            "PROBLEM:\nAdd two ints",
+            &tests,
+            false,
+            "",
+            &stage0_dir,
+            td.path(),
+            false,
+            false,
+            0,
+            false,
+            WaveConfig {
+                strategies: wave2_hard_branch_strategies(4),
+                branch_idx_offset: 4,
+                max_rounds: 2,
+                effort_r1: SolveEffort::High,
+                effort_r2: SolveEffort::High,
+                effort_r3: SolveEffort::High,
+                max_tokens_r1: 256,
+                max_tokens_r2: 256,
+                max_tokens_r3: 256,
+                think_r1_override: Some(900),
+                think_r2: 750,
+                think_r3: 750,
+                budget: Duration::from_secs(60),
+                call_cap_r1: Duration::from_secs(30),
+                call_cap_repair: Duration::from_secs(30),
+                include_formal_checklist: false,
+                wave_hint: None,
+                seed_repair: None,
+                round1_first: true,
+            },
+            Some(&sem),
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let order = call_order.lock().unwrap().clone();
+        assert_eq!(out.branches.len(), 4);
+        assert!(order.len() >= 4, "expected >= 4 calls, got {order:?}");
+        assert!(
+            order[..4].iter().all(|t| t.starts_with("R1_")),
+            "all 4 branches MUST complete Round 1 before any Round 2 call runs: {order:?}"
+        );
     }
 }

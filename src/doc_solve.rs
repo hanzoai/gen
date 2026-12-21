@@ -1100,13 +1100,162 @@ pub fn evaluate_calc_expression(expr: &str) -> CalcResult {
     }
 }
 
-/// Extract all `<calc>...</calc>` expressions (case-insensitive) from text.
+/// Extract all `<calc>...</calc>` expressions (case-insensitive) from text,
+/// including native `<tool_call><function=calc>...</function></tool_call>` variants.
 pub fn extract_calc_blocks(text: &str) -> Vec<String> {
-    extract_xml_tag_blocks(text, "calc")
+    let mut out = extract_xml_tag_blocks(text, "calc");
+    for extra in extract_tool_call_function_blocks(text, "calc") {
+        if !out.contains(&extra) {
+            out.push(extra);
+        }
+    }
+    out
 }
 
+/// Extract all `<search>...</search>` queries (case-insensitive) from text,
+/// including native `<tool_call><function=search>...</search></tool_call>` and
+/// `<tool_call><function=search>...</function></tool_call>` XML variants.
 pub fn extract_search_blocks(text: &str) -> Vec<String> {
-    extract_xml_tag_blocks(text, "search")
+    let mut out = extract_xml_tag_blocks(text, "search");
+    for extra in extract_tool_call_function_blocks(text, "search") {
+        if !out.contains(&extra) {
+            out.push(extra);
+        }
+    }
+    out
+}
+
+/// Extract queries/expressions from native `<function=TAG>...</TAG>`, `<function=TAG>...</function>`,
+/// `<parameter=...>...</parameter>`, or JSON inside `<tool_call>...</tool_call>`.
+fn extract_tool_call_function_blocks(text: &str, func_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    let fn_open = format!("<function={func_name}>");
+    let tag_close = format!("</{func_name}>");
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find(&fn_open) {
+        let start = cursor + rel + fn_open.len();
+        let rest_low = &lower[start..];
+        let end_rel = [
+            rest_low.find(&tag_close),
+            rest_low.find("</function>"),
+            rest_low.find("</tool_call>"),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let Some(rel_end) = end_rel else {
+            break;
+        };
+        let raw_inner = text[start..start + rel_end].trim();
+        let cleaned = extract_parameter_value_or_plain(raw_inner);
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+        cursor = start + rel_end;
+    }
+
+    // Also inspect `<tool_call>...</tool_call>` blocks for JSON payloads like
+    // `{"name":"search","arguments":{"query":"Baum"}}`.
+    for tc in extract_xml_tag_blocks(text, "tool_call") {
+        let trimmed = tc.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                let name_ok = val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(func_name));
+                if name_ok {
+                    if let Some(args) = val.get("arguments") {
+                        if let Some(s) = args.as_str() {
+                            if !s.trim().is_empty() {
+                                out.push(s.trim().to_string());
+                            }
+                        } else if let Some(obj) = args.as_object() {
+                            for key in ["query", "keywords", "q", "expr", "expression", "input"] {
+                                if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                                    if !s.trim().is_empty() {
+                                        out.push(s.trim().to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_parameter_value_or_plain(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(p_start) = lower.find("<parameter=") {
+        if let Some(gt_rel) = raw[p_start..].find('>') {
+            let val_start = p_start + gt_rel + 1;
+            let val_end = lower[val_start..]
+                .find("</parameter>")
+                .map(|r| val_start + r)
+                .unwrap_or(raw.len());
+            let inner = raw[val_start..val_end].trim();
+            if !inner.is_empty() {
+                return inner.to_string();
+            }
+        }
+    }
+    // Strip any leftover inline XML tags cleanly
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Remove all `<tag>...</tag>` blocks (case-insensitive, including any unclosed trailing `<tag>...`).
+pub fn strip_xml_tag_blocks(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find(&open) {
+        let tag_start = cursor + rel_start;
+        out.push_str(&text[cursor..tag_start]);
+        let after_open = tag_start + open.len();
+        if let Some(rel_end) = lower[after_open..].find(&close) {
+            cursor = after_open + rel_end + close.len();
+        } else {
+            cursor = text.len();
+            break;
+        }
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out.trim().to_string()
+}
+
+/// Strip stray `<tool_call>...</tool_call>` and `<search>...</search>` blocks from final answers.
+pub fn strip_stray_tool_blocks(text: &str) -> String {
+    let s1 = strip_xml_tag_blocks(text, "tool_call");
+    strip_xml_tag_blocks(&s1, "search")
+}
+
+/// Returns true if `text` still contains `<search>`, `<calc>`, `<tool_call`, or `<function=` tool-call tags.
+pub fn has_tool_tags(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<search>")
+        || lower.contains("<calc>")
+        || lower.contains("<tool_call")
+        || lower.contains("<function=")
 }
 
 fn extract_xml_tag_blocks(text: &str, tag: &str) -> Vec<String> {
@@ -4997,6 +5146,8 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
         let mut final_text = String::new();
         let mut search_rounds_used = 0usize;
         let max_total_rounds = cli.max_search_rounds.min(3) + 2;
+        let mut needs_final_pass = false;
+        let mut pending_final_calc_feedback = String::new();
 
         for round_idx in 0..max_total_rounds {
             let max_tok_this = if round_idx == max_total_rounds - 1 {
@@ -5031,6 +5182,7 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
 
             let mut search_queries = extract_search_blocks(&txt);
             let calc_exprs = extract_calc_blocks(&txt);
+            let raw_has_tags = has_tool_tags(&txt);
 
             // Auto-rescue: if the model replied NOT_ATTEMPTED without using `<search>` yet,
             // automatically query the full zero-truncation Rust index using its own missing-evidence terms!
@@ -5049,9 +5201,41 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 search_queries.push(rescue_q);
             }
 
-            if (search_queries.is_empty() && calc_exprs.is_empty())
-                || round_idx + 1 >= max_total_rounds
-            {
+            if search_queries.is_empty() && calc_exprs.is_empty() && !raw_has_tags {
+                break;
+            }
+
+            let mut calc_feedback = String::new();
+            if !calc_exprs.is_empty() {
+                calc_feedback.push_str("\n=== EXACT RUST RATIONAL VERIFICATION RESULTS ===\n");
+                for expr in &calc_exprs {
+                    let cr = evaluate_calc_expression(expr);
+                    if cr.ok {
+                        calc_feedback.push_str(&format!(
+                            "- `<calc>{}</calc>` => exact decimal: `{}`, exact fraction: `{}`\n",
+                            cr.expression,
+                            cr.decimal_value.as_deref().unwrap_or(""),
+                            cr.exact_fraction.as_deref().unwrap_or("")
+                        ));
+                    } else {
+                        calc_feedback.push_str(&format!(
+                            "- `<calc>{}</calc>` => ERROR: {}\n",
+                            cr.expression,
+                            cr.error.as_deref().unwrap_or("invalid")
+                        ));
+                    }
+                    calc_results.push(cr);
+                }
+            }
+
+            // If we hit the final round OR search budget is exhausted with no remaining calc-only
+            // round, NEVER return raw `<search>...</search>` or `<calc>...</calc>` as the final answer!
+            let search_exhausted = !search_queries.is_empty() && search_rounds_used >= cli.max_search_rounds;
+            let on_last_round = round_idx + 1 >= max_total_rounds;
+            if on_last_round || (search_exhausted && calc_exprs.is_empty()) {
+                messages.push(json!({"role": "assistant", "content": txt}));
+                pending_final_calc_feedback = calc_feedback;
+                needs_final_pass = true;
                 break;
             }
 
@@ -5065,30 +5249,13 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                     feedback.push_str(&format!("\n-- Query: `{sq}` --\n{sub_ctx}\n"));
                 }
             }
-
-            if !calc_exprs.is_empty() {
-                feedback.push_str("\n=== EXACT RUST RATIONAL VERIFICATION RESULTS ===\n");
-                for expr in &calc_exprs {
-                    let cr = evaluate_calc_expression(expr);
-                    if cr.ok {
-                        feedback.push_str(&format!(
-                            "- `<calc>{}</calc>` => exact decimal: `{}`, exact fraction: `{}`\n",
-                            cr.expression,
-                            cr.decimal_value.as_deref().unwrap_or(""),
-                            cr.exact_fraction.as_deref().unwrap_or("")
-                        ));
-                    } else {
-                        feedback.push_str(&format!(
-                            "- `<calc>{}</calc>` => ERROR: {}\n",
-                            cr.expression,
-                            cr.error.as_deref().unwrap_or("invalid")
-                        ));
-                    }
-                    calc_results.push(cr);
-                }
-            }
+            feedback.push_str(&calc_feedback);
 
             if feedback.is_empty() {
+                if raw_has_tags {
+                    messages.push(json!({"role": "assistant", "content": txt}));
+                    needs_final_pass = true;
+                }
                 break;
             }
 
@@ -5103,6 +5270,53 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 )
             };
             messages.push(json!({"role": "user", "content": follow_up}));
+        }
+
+        // Mandatory final synthesis pass whenever search budget was exhausted or the final round
+        // still emitted `<search>` / `<calc>` / `<tool_call>` tags — guarantees we never return raw tool tags.
+        if needs_final_pass && err_out.is_none() {
+            let final_prompt = if pending_final_calc_feedback.is_empty() {
+                format!(
+                    "Search budget exhausted. Do NOT emit <search>, <calc>, or <tool_call> tags. Using ALL evidence and verified calculations already provided above, state your concise, exact final answer now for:\n{question}"
+                )
+            } else {
+                format!(
+                    "{pending_final_calc_feedback}\nSearch budget exhausted. Do NOT emit <search>, <calc>, or <tool_call> tags. Using ALL evidence and verified calculations already provided above, state your concise, exact final answer now for:\n{question}"
+                )
+            };
+            messages.push(json!({"role": "user", "content": final_prompt}));
+            let pass = call_chat_streaming(
+                &client,
+                &url,
+                &cli.api_key,
+                &cli.model,
+                cli.effort,
+                cli.max_tokens.min(1536),
+                timeout,
+                messages,
+            )
+            .await;
+            api_calls += 1;
+            prompt_tokens += pass.prompt_tokens;
+            completion_tokens += pass.completion_tokens;
+            reasoning_tokens += pass.reasoning_tokens;
+            llm_ms += pass.wall_ms;
+            if pass.error.is_some() {
+                err_out = pass.error.clone();
+            } else {
+                let txt = pass.content.trim().to_string();
+                if !txt.is_empty() {
+                    final_text = txt;
+                }
+            }
+        }
+
+        // Final defensive cleanup: strip any stray `<tool_call>` or `<search>` blocks if the model still emitted them.
+        if has_tool_tags(&final_text) {
+            let stripped = strip_stray_tool_blocks(&final_text);
+            if !stripped.is_empty() {
+                final_text = stripped;
+            }
         }
 
         let is_model_abstain = final_text.contains("NOT_ATTEMPTED");
@@ -5622,5 +5836,150 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         );
         assert!(eval_exact_expr("1 / 0", &vars).is_err());
         assert!(eval_exact_expr("exec('bad')", &vars).is_err());
+    }
+
+    #[test]
+    fn test_strip_xml_tag_blocks_and_has_tool_tags() {
+        assert!(has_tool_tags("<search>revenue 2025</search>"));
+        assert!(has_tool_tags("Result: <CALC>1 + 2</CALC>"));
+        assert!(has_tool_tags("<tool_call><function=search>Baum</search></tool_call>"));
+        assert!(!has_tool_tags("Revenue was $14.75 million."));
+        assert_eq!(
+            extract_search_blocks("<tool_call><function=search>Baum</search></tool_call>"),
+            vec!["Baum".to_string()]
+        );
+        assert_eq!(
+            extract_search_blocks("<tool_call><function=search><parameter=query>KST-904 budget</parameter></function></tool_call>"),
+            vec!["KST-904 budget".to_string()]
+        );
+        assert_eq!(
+            extract_search_blocks(r#"<tool_call>{"name":"search","arguments":{"query":"Baum Q4"}}</tool_call>"#),
+            vec!["Baum Q4".to_string()]
+        );
+        assert_eq!(
+            extract_calc_blocks("<tool_call><function=calc>120 - 100</function></tool_call>"),
+            vec!["120 - 100".to_string()]
+        );
+        assert_eq!(
+            strip_stray_tool_blocks(
+                "Final answer: $14.75 million. <tool_call><function=search>Baum</search></tool_call>"
+            ),
+            "Final answer: $14.75 million."
+        );
+        assert_eq!(
+            strip_xml_tag_blocks("<SEARCH>q1</SEARCH> Answer: 42 <search>unclosed", "search"),
+            "Answer: 42"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_budget_exhausted_triggers_mandatory_final_answer_pass() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let saw_exhausted_prompt = Arc::new(AtomicBool::new(false));
+        let call_num_srv = Arc::clone(&call_num);
+        let saw_srv = Arc::clone(&saw_exhausted_prompt);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cnum = Arc::clone(&call_num_srv);
+                let sflag = Arc::clone(&saw_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let idx = cnum.fetch_add(1, Ordering::SeqCst);
+
+                    let content = if req.contains("Search budget exhausted. Do NOT emit <search>, <calc>, or <tool_call> tags.") {
+                        sflag.store(true, Ordering::SeqCst);
+                        // Also include a stray `<tool_call>` to verify defensive stripping!
+                        "The approved budget for Project Kestrel is $14,750,000. <tool_call><function=search>stray</search></tool_call>"
+                    } else if idx == 0 {
+                        // Native tool_call XML variant on round 0 (uses budget 1/1)
+                        "<tool_call><function=search>KST-904 approved budget</search></tool_call>"
+                    } else if idx == 1 {
+                        // Plain search tag on round 1 (budget exhausted!)
+                        "<search>KST-904 second query</search>"
+                    } else {
+                        "fallback"
+                    };
+
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {"content": content},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let doc_path = tmp.path().join("doc.txt");
+        std::fs::write(
+            &doc_path,
+            "Project Kestrel (code KST-904) has an approved budget of $14,750,000.\n",
+        )
+        .unwrap();
+
+        let cli = DocSolveCli {
+            docs: vec![doc_path],
+            question: Some("What is the approved budget for Project Kestrel?".to_string()),
+            question_file: None,
+            base_url: format!("http://{addr}"),
+            model: "mock-model".to_string(),
+            api_key: String::new(),
+            effort: DocSolveEffort::Low,
+            max_tokens: 256,
+            timeout_secs: 15,
+            top_k: 4,
+            context_chars: 20_000,
+            max_search_rounds: 1,
+            offline_retrieve_only: false,
+            strict_abstain: false,
+            calc: Vec::new(),
+            output: None,
+            report_json: None,
+            json: true,
+        };
+
+        let rep = execute_doc_solve(&cli).await.unwrap();
+        server.abort();
+
+        assert!(
+            saw_exhausted_prompt.load(Ordering::SeqCst),
+            "must trigger mandatory final synthesis pass when search budget is exhausted"
+        );
+        assert_eq!(rep.api_calls, 3);
+        assert!(!rep.abstained);
+        assert_eq!(rep.verdict, "ANSWERED");
+        assert!(
+            rep.answer.contains("$14,750,000"),
+            "expected final answer, got: {:?}",
+            rep.answer
+        );
+        assert!(
+            !rep.answer.to_ascii_lowercase().contains("<search>"),
+            "final answer must never contain raw <search> tags: {:?}",
+            rep.answer
+        );
     }
 }
