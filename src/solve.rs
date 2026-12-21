@@ -185,6 +185,10 @@ pub struct SolveCli {
     #[arg(long, value_enum, default_value_t = SolveEffort::Low)]
     pub effort: SolveEffort,
 
+    /// Reasoning effort for Wave 2 escalation, Adjudicator, and Stage 2 synthesis (default: high)
+    #[arg(long, value_enum, default_value_t = SolveEffort::High)]
+    pub escalate_effort: SolveEffort,
+
     /// Total Stage 1 parallel solve wall budget in seconds
     #[arg(long, default_value_t = 150)]
     pub timeout_secs: u64,
@@ -3445,6 +3449,9 @@ struct WaveConfig {
     call_cap_repair: Duration,
     include_formal_checklist: bool,
     wave_hint: Option<String>,
+    /// Optional `(best_code, feedback)` from prior wave handed to the last branch (Branch H)
+    /// for surgical high-effort counterexample repair while E/F/G explore fresh Hard priors.
+    seed_repair: Option<(String, String)>,
 }
 
 struct WaveOutcome {
@@ -3506,6 +3513,11 @@ async fn run_branch_wave(
         let call_cap_repair = cfg.call_cap_repair;
         let include_formal_checklist = cfg.include_formal_checklist;
         let wave_hint = cfg.wave_hint.clone();
+        let branch_seed_repair = if k_branches >= 2 && local_i == k_branches - 1 {
+            cfg.seed_repair.clone()
+        } else {
+            None
+        };
 
         let branch_dir = temp_root.join(&strategy.id);
         std::fs::create_dir_all(&branch_dir)?;
@@ -3551,14 +3563,27 @@ async fn run_branch_wave(
                 let rem = wave_budget.saturating_sub(elapsed);
 
                 let (user_msg, temp, eff_str, max_tok, max_think, call_timeout) = if rnd == 1 {
-                    (
+                    let r1_msg = if let Some((ref seed_code, ref seed_fb)) = branch_seed_repair {
+                        build_repair_prompt(
+                            &shared_prefix_c,
+                            &strategy,
+                            2,
+                            seed_code,
+                            seed_fb,
+                            &[],
+                            include_formal_checklist,
+                        )
+                    } else {
                         build_round1_prompt(
                             &shared_prefix_c,
                             &strategy,
                             tle_ms,
                             include_formal_checklist,
                             wave_hint.as_deref(),
-                        ),
+                        )
+                    };
+                    (
+                        r1_msg,
                         strategy.temp_r1,
                         effort_r1.as_str(),
                         max_tokens_r1,
@@ -3863,7 +3888,7 @@ async fn run_mathematical_adjudicator(
         if elapsed + Duration::from_secs(35) >= budget {
             break;
         }
-        let call_timeout = budget.saturating_sub(elapsed).min(Duration::from_secs(210));
+        let call_timeout = budget.saturating_sub(elapsed).min(Duration::from_secs(175));
         let res = stream_chat_completion(
             client,
             ChatRequestOpts {
@@ -3876,8 +3901,8 @@ async fn run_mathematical_adjudicator(
                 ],
                 temperature: if attempt == 0 { 0.0 } else { 0.15 },
                 max_tokens: 8192,
-                reasoning_effort: SolveEffort::XHigh.as_str(),
-                max_thinking_tokens: Some(if attempt == 0 { 1050 } else { 800 }),
+                reasoning_effort: cli.escalate_effort.as_str(),
+                max_thinking_tokens: Some(if attempt == 0 { 1400 } else { 1000 }),
                 timeout: call_timeout,
             },
             None,
@@ -4106,16 +4131,8 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     // ---- STAGE 1 / WAVE 1: Fast & Cheap K-Way Parallel Branching (`--effort low`) ----
     let w1_strategies = default_branch_strategies(cli.parallel);
     let k_branches = w1_strategies.len();
-    let w1_max_rounds = if cli.adaptive_escalate {
-        cli.max_rounds.clamp(1, 3)
-    } else {
-        cli.max_rounds.max(1)
-    };
-    let w1_budget = if cli.adaptive_escalate {
-        Duration::from_secs(cli.timeout_secs.clamp(15, 165))
-    } else {
-        Duration::from_secs(cli.timeout_secs.max(10))
-    };
+    let w1_max_rounds = cli.max_rounds.max(1);
+    let w1_budget = Duration::from_secs(cli.timeout_secs.max(10));
 
     let w1 = run_branch_wave(
         &client,
@@ -4150,6 +4167,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             call_cap_repair: Duration::from_secs(105),
             include_formal_checklist: false,
             wave_hint: None,
+            seed_repair: None,
         },
         semaphore.as_ref(),
     )
@@ -4248,8 +4266,15 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     wave2_report.trigger_reason = escalate_reason.into();
 
     if escalate {
-        let w2_rem = total_wall_cap.saturating_sub(t_start.elapsed());
-        let w2_budget = w2_rem.min(Duration::from_secs(300));
+        let s2_reserve = if cli.stage2 {
+            Duration::from_secs(95)
+        } else {
+            Duration::ZERO
+        };
+        let w2_rem = total_wall_cap
+            .saturating_sub(t_start.elapsed())
+            .saturating_sub(s2_reserve);
+        let w2_budget = w2_rem.min(Duration::from_secs(280));
         if w2_budget >= Duration::from_secs(50) {
         wave2_report.escalated = true;
         let w1_hint = if chosen_ev.feedback.trim().is_empty() || chosen_ev.feedback == "no_attempt"
@@ -4257,6 +4282,14 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             None
         } else {
             Some(truncate_chars(&chosen_ev.feedback, 480))
+        };
+        let seed_repair = if !chosen_code.trim().is_empty()
+            && !chosen_ev.feedback.trim().is_empty()
+            && chosen_ev.feedback != "no_attempt"
+        {
+            Some((chosen_code.clone(), chosen_ev.feedback.clone()))
+        } else {
+            None
         };
 
         let w2_strategies = wave2_hard_branch_strategies(cli.parallel);
@@ -4278,21 +4311,22 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             WaveConfig {
                 strategies: w2_strategies,
                 branch_idx_offset: k_branches,
-                max_rounds: 3, // R1 initial + 2 targeted counterexample repair rounds at xhigh
-                effort_r1: SolveEffort::XHigh,
-                effort_r2: SolveEffort::XHigh,
-                effort_r3: SolveEffort::XHigh,
+                max_rounds: 3, // R1 initial + 2 targeted counterexample repair rounds
+                effort_r1: cli.escalate_effort,
+                effort_r2: cli.escalate_effort,
+                effort_r3: cli.escalate_effort,
                 max_tokens_r1: 8192,
                 max_tokens_r2: 8192,
                 max_tokens_r3: 8192,
-                think_r1_override: Some(950),
-                think_r2: 750,
-                think_r3: 750,
+                think_r1_override: Some(1200),
+                think_r2: 900,
+                think_r3: 900,
                 budget: w2_budget,
-                call_cap_r1: Duration::from_secs(230),
-                call_cap_repair: Duration::from_secs(195),
+                call_cap_r1: Duration::from_secs(165),
+                call_cap_repair: Duration::from_secs(145),
                 include_formal_checklist: true,
                 wave_hint: w1_hint,
+                seed_repair,
             },
             semaphore.as_ref(),
         )
@@ -4522,9 +4556,9 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                 ],
                 temperature: 0.10,
                 max_tokens: 8192,
-                reasoning_effort: SolveEffort::XHigh.as_str(),
-                max_thinking_tokens: Some(1050),
-                timeout: s2_rem.min(Duration::from_secs(210)),
+                reasoning_effort: cli.escalate_effort.as_str(),
+                max_thinking_tokens: Some(1400),
+                timeout: s2_rem.min(Duration::from_secs(175)),
             },
             None,
             semaphore.as_ref(),
@@ -4800,6 +4834,7 @@ mod tests {
         .unwrap();
         assert!(cli.lean);
         assert!(cli.adaptive_escalate);
+        assert_eq!(cli.escalate_effort, SolveEffort::High);
         assert_eq!(cli.escalate_timeout_secs, 360);
         assert_eq!(cli.max_concurrency, 0);
         assert_eq!(cli.parallel, 4);
@@ -4974,6 +5009,7 @@ mod tests {
             model: "mock-model".into(),
             api_key: String::new(),
             effort: SolveEffort::Low,
+            escalate_effort: SolveEffort::High,
             timeout_secs: 15,
             tle_ms: 1500,
             python_bin: "python3".into(),
@@ -5360,7 +5396,7 @@ def gen_max_cases():
                         || req_str.contains("Strategy G")
                         || req_str.contains("Strategy H");
                     if is_wave2
-                        && req_str.contains("\"reasoning_effort\":\"xhigh\"")
+                        && req_str.contains("\"reasoning_effort\":\"high\"")
                         && req_str.contains("\"max_tokens\":8192")
                     {
                         flag.store(true, Ordering::SeqCst);
@@ -5421,6 +5457,7 @@ def gen_max_cases():
             model: "mock-model".into(),
             api_key: String::new(),
             effort: SolveEffort::Low,
+            escalate_effort: SolveEffort::High,
             timeout_secs: 15,
             tle_ms: 1500,
             python_bin: "python3".into(),
@@ -5433,7 +5470,7 @@ def gen_max_cases():
         assert!(report.wave2_escalated);
         assert!(report.wave2_report.escalated);
         assert!(report.wave2_report.improved);
-        assert!(saw_xhigh.load(Ordering::SeqCst), "Wave 2 must send xhigh + max_tokens=8192");
+        assert!(saw_xhigh.load(Ordering::SeqCst), "Wave 2 must send high + max_tokens=8192");
         assert!(report.verified_all);
         assert_eq!(report.winning_branch, "branch_e");
         assert_eq!(report.branch_reports.len(), 4); // 2 Wave 1 + 2 Wave 2
