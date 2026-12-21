@@ -36,7 +36,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -81,7 +80,7 @@ impl DocSolveEffort {
 )]
 pub struct DocSolveCli {
     /// Document path(s) to index (repeatable: .txt, .md, .csv, .tsv, .pdf, directory, or .zip)
-    #[arg(long = "docs", value_name = "PATH", required = true, action = clap::ArgAction::Append)]
+    #[arg(long = "docs", value_name = "DOC_PATH", required = true, action = clap::ArgAction::Append)]
     pub docs: Vec<PathBuf>,
 
     /// Question text to answer from the indexed documents
@@ -2101,8 +2100,8 @@ pub fn extract_pdf_pages(path: &Path) -> Result<(Vec<String>, String)> {
     if !path.is_file() {
         bail!("PDF file not found: {}", path.display());
     }
-    if let Ok(pdftotext) = which::which("pdftotext") {
-        if let Ok(out) = StdCommand::new(pdftotext)
+    if let Some(pdftotext) = crate::exe::find("pdftotext") {
+        if let Ok(out) = crate::exe::command(pdftotext)
             .arg("-layout")
             .arg(path)
             .arg("-")

@@ -183,9 +183,27 @@ pub struct CodeBenchArgs {
     /// Enable Stage 0 differential oracle inside `solve`
     #[arg(long, default_value_t = false)]
     pub oracle: bool,
+    /// Enable adaptive Wave 2 high-effort escalation inside `solve`
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub adaptive_escalate: bool,
+    /// Total solver wall-time cap in seconds when Wave 2 adaptive escalation triggers
+    #[arg(long, default_value_t = 360)]
+    pub escalate_timeout_secs: u64,
+    /// Optional cap on simultaneous in-flight LLM HTTP streams (0 = unlimited / match --parallel)
+    #[arg(long, default_value_t = 0)]
+    pub max_concurrency: usize,
     /// Reasoning effort level for `solve`
     #[arg(long, value_enum, default_value_t = SolveEffort::Low)]
     pub effort: SolveEffort,
+    /// Reasoning effort for Wave 2 escalation, Adjudicator, and Stage 2 synthesis
+    #[arg(long, value_enum, default_value_t = SolveEffort::High)]
+    pub escalate_effort: SolveEffort,
     /// Per-problem solve wall timeout in seconds
     #[arg(long, default_value_t = 150)]
     pub timeout_secs: u64,
@@ -560,10 +578,14 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
                 oracle: args.oracle,
                 lean: true,
                 stage2: true,
+                adaptive_escalate: args.adaptive_escalate,
+                escalate_timeout_secs: args.escalate_timeout_secs,
+                max_concurrency: args.max_concurrency,
                 base_url: args.base_url.clone(),
                 model: args.model.clone(),
                 api_key: args.api_key.clone(),
                 effort: args.effort,
+                escalate_effort: args.escalate_effort,
                 timeout_secs: args.timeout_secs,
                 tle_ms: args.tle_ms,
                 python_bin: args.python_bin.clone(),
