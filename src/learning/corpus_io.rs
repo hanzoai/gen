@@ -1,9 +1,9 @@
 //! Corpus I/O readers (JSONL, `.jsonl.gz`, zstd Parquet, local & presigned S3 URLs)
-//! and `gen corpus <inspect|decontam|compile-hmem>` CLI entrypoint.
+//! and `gen corpus <inspect|filter|compile-hmem>` CLI entrypoint.
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -28,28 +28,133 @@ use super::hmem::{
     PleHashConfig, RowQuant, DEFAULT_HEAD_WIDTH,
 };
 
+const JSONL_READ_BUF_BYTES: usize = 256 * 1024;
+const JSONL_BATCH_LINES: usize = 2048;
+
+fn unpack_jsonl_line(
+    line: &str,
+    idx: usize,
+    source_label: &str,
+    expected_partition: LicensePartition,
+) -> Result<Option<CorpusRecord>> {
+    let val: Value = serde_json::from_str(line)
+        .with_context(|| format!("parsing JSON on line {} of `{source_label}`", idx + 1))?;
+    unpack_corpus_record(&val, source_label, idx, expected_partition)
+}
+
+fn process_jsonl_batch(
+    batch: &[(usize, String)],
+    source_label: &str,
+    expected_partition: LicensePartition,
+    records: &mut Vec<CorpusRecord>,
+    limit: Option<usize>,
+) -> Result<bool> {
+    let threads = if batch.len() < 256 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16)
+            .min((batch.len() / 128).max(1))
+    };
+
+    if threads <= 1 {
+        for (idx, line) in batch {
+            if let Some(rec) = unpack_jsonl_line(line, *idx, source_label, expected_partition)? {
+                records.push(rec);
+                if limit.is_some_and(|max| records.len() >= max) {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
+    }
+
+    let chunk_size = batch.len().div_ceil(threads);
+    let results: Vec<Result<Vec<CorpusRecord>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = batch
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (idx, line) in chunk {
+                        if let Some(rec) =
+                            unpack_jsonl_line(line, *idx, source_label, expected_partition)?
+                        {
+                            out.push(rec);
+                        }
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for res in results {
+        let mut chunk = res?;
+        if let Some(max) = limit {
+            let rem = max.saturating_sub(records.len());
+            if chunk.len() >= rem {
+                chunk.truncate(rem);
+                records.append(&mut chunk);
+                return Ok(true);
+            }
+        }
+        records.append(&mut chunk);
+    }
+    Ok(false)
+}
+
 fn read_jsonl_reader<R: Read>(
     reader: R,
     source_label: &str,
     expected_partition: LicensePartition,
     limit: Option<usize>,
 ) -> Result<Vec<CorpusRecord>> {
-    let mut records = Vec::new();
-    for (idx, line_res) in BufReader::new(reader).lines().enumerate() {
-        let line =
-            line_res.with_context(|| format!("reading line {} of `{source_label}`", idx + 1))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut buf_reader = BufReader::with_capacity(JSONL_READ_BUF_BYTES, reader);
+    let mut records = Vec::with_capacity(limit.unwrap_or(256).min(16_384));
+    let mut batch: Vec<(usize, String)> = Vec::with_capacity(JSONL_BATCH_LINES);
+    let mut raw_line = String::with_capacity(2048);
+    let mut idx = 0usize;
+
+    loop {
+        raw_line.clear();
+        let n = buf_reader
+            .read_line(&mut raw_line)
+            .with_context(|| format!("reading line {} of `{source_label}`", idx + 1))?;
+        if n == 0 {
+            break;
         }
-        let val: Value = serde_json::from_str(trimmed)
-            .with_context(|| format!("parsing JSON on line {} of `{source_label}`", idx + 1))?;
-        if let Some(rec) = unpack_corpus_record(&val, source_label, idx, expected_partition)? {
-            records.push(rec);
-            if limit.is_some_and(|max| records.len() >= max) {
-                break;
+        let trimmed = raw_line.trim();
+        if !trimmed.is_empty() {
+            batch.push((idx, trimmed.to_owned()));
+            if batch.len() >= JSONL_BATCH_LINES {
+                let reached = process_jsonl_batch(
+                    &batch,
+                    source_label,
+                    expected_partition,
+                    &mut records,
+                    limit,
+                )?;
+                batch.clear();
+                if reached {
+                    return Ok(records);
+                }
             }
         }
+        idx += 1;
+    }
+
+    if !batch.is_empty() {
+        process_jsonl_batch(
+            &batch,
+            source_label,
+            expected_partition,
+            &mut records,
+            limit,
+        )?;
     }
     Ok(records)
 }
@@ -263,7 +368,7 @@ pub struct CorpusCompileHmemReport {
 #[derive(Parser, Debug)]
 #[command(
     name = "corpus",
-    about = "Pure-Rust Zen 7 corpus firewall, payload_json unpacker, decontam & .hmem compiler"
+    about = "Pure-Rust Zen 7 corpus firewall, payload_json unpacker, filter & .hmem compiler"
 )]
 pub struct CorpusCli {
     #[command(subcommand)]
@@ -282,8 +387,8 @@ pub enum CorpusSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Decontaminate a corpus against sealed benchmarks and emit clean JSONL + certificates
-    Decontam {
+    /// Filter a corpus against sealed benchmarks and emit clean JSONL + certificates
+    Filter {
         input: String,
         #[arg(long)]
         out: PathBuf,
@@ -302,7 +407,7 @@ pub enum CorpusSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Unpack, decontaminate, materialize facts, and compile straight into a `.hmem` v1 binary bank
+    /// Unpack, filter, materialize facts, and compile straight into a `.hmem` v1 binary bank
     CompileHmem {
         input: String,
         #[arg(long)]
@@ -368,7 +473,7 @@ pub async fn execute(_cwd: &Path, cmd: CorpusSubcommand) -> Result<String> {
                 ))
             }
         }
-        CorpusSubcommand::Decontam {
+        CorpusSubcommand::Filter {
             input,
             out,
             decontam_dir,
@@ -387,10 +492,11 @@ pub async fn execute(_cwd: &Path, cmd: CorpusSubcommand) -> Result<String> {
             if let Some(p) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(p)?;
             }
-            let mut f = File::create(&out)?;
+            let mut f = BufWriter::with_capacity(64 * 1024, File::create(&out)?);
             for rec in &kept {
                 writeln!(f, "{}", serde_json::to_string(rec)?)?;
             }
+            f.flush()?;
             if let Some(cp) = cert_out {
                 std::fs::write(cp, serde_json::to_vec_pretty(&cert)?)?;
             }
@@ -405,7 +511,7 @@ pub async fn execute(_cwd: &Path, cmd: CorpusSubcommand) -> Result<String> {
                 }))?)
             } else {
                 Ok(format!(
-                    "Decontaminated {} -> {} kept ({} decontam, {} dedup dropped) -> {}",
+                    "Filtered {} -> {} kept ({} contamination, {} dedup dropped) -> {}",
                     cert.rows_input,
                     cert.rows_kept,
                     cert.rows_dropped_decontam,

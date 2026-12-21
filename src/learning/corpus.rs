@@ -1,7 +1,7 @@
-//! Pure-Rust S3/Local Corpus Firewall, `payload_json` Unpacker, Decontamination Gate,
-//! and `.hmem` Materializer (`gen corpus inspect | decontam | compile-hmem`).
+//! Pure-Rust S3/Local Corpus Firewall, `payload_json` Unpacker, Filter Gate,
+//! and `.hmem` Materializer (`gen corpus inspect | filter | compile-hmem`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -13,6 +13,7 @@ use chrono::Utc;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::autopilot::decontam::{
     verify_decontamination, DecontamDocument, DEFAULT_MAX_TFIDF_COSINE, DEFAULT_NGRAM_SIZE,
@@ -143,6 +144,28 @@ impl FromStr for LicensePartition {
     }
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let last_start = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= last_start {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Hard-reject any local path, S3 key, or dataset identifier matching a sealed benchmark.
 pub fn validate_not_sealed_source(source: &str) -> Result<()> {
     let trimmed = source.trim();
@@ -150,42 +173,39 @@ pub fn validate_not_sealed_source(source: &str) -> Result<()> {
         !trimmed.is_empty(),
         "FAIL-CLOSED: empty corpus input source"
     );
-    let low = trimmed.to_ascii_lowercase();
     for repo in BLOCKED_GPQA_REPOS {
         anyhow::ensure!(
-            !low.contains(repo),
+            !contains_ascii_ci(trimmed, repo),
             "FAIL-CLOSED: source `{trimmed}` matches blocked GPQA repo `{repo}`"
         );
     }
     for marker in SEALED_SUBSTRINGS {
         anyhow::ensure!(
-            !low.contains(marker),
+            !contains_ascii_ci(trimmed, marker),
             "FAIL-CLOSED: source `{trimmed}` matches sealed benchmark `{marker}`"
         );
     }
-    for tok in split_identifier_tokens(&low) {
-        anyhow::ensure!(
-            !SEALED_TOKENS.contains(&tok.as_str()),
-            "FAIL-CLOSED: source `{trimmed}` matches sealed benchmark token `{tok}`"
-        );
-    }
-    Ok(())
-}
-
-fn split_identifier_tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let tok = &trimmed[start..i];
+            for &sealed in SEALED_TOKENS {
+                anyhow::ensure!(
+                    !tok.eq_ignore_ascii_case(sealed),
+                    "FAIL-CLOSED: source `{trimmed}` matches sealed benchmark token `{}`",
+                    tok.to_ascii_lowercase()
+                );
+            }
+        } else {
+            i += 1;
         }
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    Ok(())
 }
 
 /// Enforce the two-tier license firewall on SPDX licenses and declared partition/prefix.
@@ -196,13 +216,14 @@ pub fn validate_license_partition(
     source_path: &str,
 ) -> Result<()> {
     validate_not_sealed_source(source_path)?;
-    let low_path = source_path.to_ascii_lowercase();
     anyhow::ensure!(
-        !(expected == LicensePartition::Permissive && low_path.contains(TIER_B_PREFIX)),
+        !(expected == LicensePartition::Permissive
+            && contains_ascii_ci(source_path, TIER_B_PREFIX)),
         "LICENSE_PARTITION_VIOLATION: refusing Tier B `{TIER_B_PREFIX}` in Tier A permissive mode ({source_path})"
     );
     anyhow::ensure!(
-        !(expected == LicensePartition::ShareAlike && low_path.contains(TIER_A_PREFIX)),
+        !(expected == LicensePartition::ShareAlike
+            && contains_ascii_ci(source_path, TIER_A_PREFIX)),
         "LICENSE_PARTITION_VIOLATION: refusing Tier A `{TIER_A_PREFIX}` in Tier B share-alike mode ({source_path})"
     );
     if let Some(decl) = declared_partition.map(str::trim).filter(|s| !s.is_empty()) {
@@ -213,20 +234,25 @@ pub fn validate_license_partition(
         );
     }
     for raw_lic in licenses {
-        let norm = raw_lic.trim().to_ascii_lowercase().replace(['_', ' '], "-");
-        if norm.is_empty() {
+        let trimmed = raw_lic.trim();
+        if trimmed.is_empty() {
             continue;
         }
+        let norm: std::borrow::Cow<'_, str> = if trimmed.contains(['_', ' ']) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase().replace(['_', ' '], "-"))
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
         for bad in FORBIDDEN_LICENSES {
             anyhow::ensure!(
-                !norm.contains(bad),
+                !contains_ascii_ci(&norm, bad),
                 "LICENSE_PARTITION_VIOLATION: forbidden license `{raw_lic}` (`{bad}`) in `{source_path}`"
             );
         }
         if expected == LicensePartition::Permissive {
             for sa in SHARE_ALIKE_LICENSES {
                 anyhow::ensure!(
-                    !norm.contains(sa),
+                    !contains_ascii_ci(&norm, sa),
                     "LICENSE_PARTITION_VIOLATION: ShareAlike `{raw_lic}` forbidden in Tier A ({source_path})"
                 );
             }
@@ -271,19 +297,37 @@ impl CorpusRecord {
 }
 
 fn contains_hygiene_violation(text: &str) -> bool {
-    if contains_secret(text) {
-        return true;
-    }
-    let low = text.to_ascii_lowercase();
-    low.contains("1828 golden gate")
-        || low.contains("created by alibaba")
-        || low.contains("built by qwen")
-        || low.contains("qwen team model")
+    !text.is_empty()
+        && (contains_secret(text)
+            || contains_ascii_ci(text, "1828 golden gate")
+            || contains_ascii_ci(text, "created by alibaba")
+            || contains_ascii_ci(text, "built by qwen")
+            || contains_ascii_ci(text, "qwen team model"))
 }
 
-fn extract_str_field(obj: &Map<String, Value>, keys: &[&str]) -> String {
+#[inline]
+fn lookup_overlay<'a>(
+    top: &'a Map<String, Value>,
+    inner: Option<&'a Map<String, Value>>,
+    key: &str,
+) -> Option<&'a Value> {
+    if matches!(
+        key,
+        "repo_id" | "commit_sha" | "spdx_licenses" | "domain_slug" | "license_partition"
+    ) && top.get(key).is_some_and(|e| !e.is_null() && e != "")
+    {
+        return top.get(key);
+    }
+    inner.and_then(|m| m.get(key)).or_else(|| top.get(key))
+}
+
+fn extract_str_overlay(
+    top: &Map<String, Value>,
+    inner: Option<&Map<String, Value>>,
+    keys: &[&str],
+) -> String {
     keys.iter()
-        .filter_map(|k| obj.get(*k))
+        .filter_map(|k| lookup_overlay(top, inner, k))
         .find_map(|v| match v {
             Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
             Value::Number(n) => Some(n.to_string()),
@@ -293,10 +337,13 @@ fn extract_str_field(obj: &Map<String, Value>, keys: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-fn extract_licenses(obj: &Map<String, Value>) -> Vec<String> {
+fn extract_licenses_overlay(
+    top: &Map<String, Value>,
+    inner: Option<&Map<String, Value>>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for key in ["spdx_licenses", "license", "licenses"] {
-        match obj.get(key) {
+        match lookup_overlay(top, inner, key) {
             Some(Value::String(s)) => out.extend(
                 s.split([',', ';'])
                     .map(str::trim)
@@ -318,10 +365,13 @@ fn extract_licenses(obj: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-fn extract_options(obj: &Map<String, Value>) -> BTreeMap<String, String> {
+fn extract_options_overlay(
+    top: &Map<String, Value>,
+    inner: Option<&Map<String, Value>>,
+) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for key in ["options", "choices"] {
-        match obj.get(key) {
+        match lookup_overlay(top, inner, key) {
             Some(Value::Object(map)) => {
                 for (k, val) in map {
                     let txt = val
@@ -366,35 +416,21 @@ pub fn unpack_corpus_record(
     let top = raw
         .as_object()
         .ok_or_else(|| anyhow!("corpus row #{row_idx} in `{source_path}` must be a JSON object"))?;
-    let mut merged = top.clone();
-    if let Some(Value::String(pj)) = top.get("payload_json") {
-        let parsed: Value = serde_json::from_str(pj).with_context(|| {
+    let parsed_inner: Option<Value> = match top.get("payload_json") {
+        Some(Value::String(pj)) => Some(serde_json::from_str(pj).with_context(|| {
             format!("parsing payload_json on row #{row_idx} of `{source_path}`")
-        })?;
-        if let Some(inner) = parsed.as_object() {
-            for (k, v) in inner {
-                let keep_top = matches!(
-                    k.as_str(),
-                    "repo_id"
-                        | "commit_sha"
-                        | "spdx_licenses"
-                        | "domain_slug"
-                        | "license_partition"
-                ) && merged.get(k).is_some_and(|e| !e.is_null() && e != "");
-                if !keep_top {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-        }
-    }
+        })?),
+        _ => None,
+    };
+    let inner = parsed_inner.as_ref().and_then(Value::as_object);
 
-    let repo_id = match extract_str_field(&merged, &["repo_id", "source_dataset", "dataset"]) {
+    let repo_id = match extract_str_overlay(top, inner, &["repo_id", "source_dataset", "dataset"]) {
         s if s.is_empty() => "local-corpus".to_string(),
         s => s,
     };
     validate_not_sealed_source(&repo_id)?;
-    let spdx_licenses = extract_licenses(&merged);
-    let declared_part = merged.get("license_partition").and_then(Value::as_str);
+    let spdx_licenses = extract_licenses_overlay(top, inner);
+    let declared_part = lookup_overlay(top, inner, "license_partition").and_then(Value::as_str);
     validate_license_partition(
         expected_partition,
         &spdx_licenses,
@@ -402,8 +438,9 @@ pub fn unpack_corpus_record(
         source_path,
     )?;
 
-    let question = extract_str_field(
-        &merged,
+    let question = extract_str_overlay(
+        top,
+        inner,
         &[
             "question",
             "input",
@@ -413,12 +450,14 @@ pub fn unpack_corpus_record(
             "principle",
         ],
     );
-    let expected_answer = extract_str_field(
-        &merged,
+    let expected_answer = extract_str_overlay(
+        top,
+        inner,
         &["expected_answer", "answer", "final_answer", "target"],
     );
-    let solution = extract_str_field(
-        &merged,
+    let solution = extract_str_overlay(
+        top,
+        inner,
         &[
             "output",
             "solution",
@@ -432,17 +471,20 @@ pub fn unpack_corpus_record(
         return Ok(None);
     }
 
-    let combined = format!("{question}\n{expected_answer}\n{solution}");
-    if contains_hygiene_violation(&combined) {
+    if contains_hygiene_violation(&question)
+        || contains_hygiene_violation(&expected_answer)
+        || contains_hygiene_violation(&solution)
+    {
         return Ok(None);
     }
 
-    let commit_sha = match extract_str_field(&merged, &["commit_sha", "source_commit"]) {
+    let commit_sha = match extract_str_overlay(top, inner, &["commit_sha", "source_commit"]) {
         s if s.is_empty() => "pinned".to_string(),
         s => s,
     };
-    let domain_slug = match extract_str_field(
-        &merged,
+    let domain_slug = match extract_str_overlay(
+        top,
+        inner,
         &[
             "domain_slug",
             "domain_dimension",
@@ -454,12 +496,18 @@ pub fn unpack_corpus_record(
         s if s.is_empty() => "general".to_string(),
         s => s,
     };
-    let content_sha256 = sha256_bytes(combined.as_bytes());
-    let record_id = match extract_str_field(&merged, &["problem_id", "fact_id", "id", "record_id"])
-    {
-        s if s.is_empty() => format!("row-{row_idx:06}-{}", &content_sha256[..10]),
-        s => s,
-    };
+    let mut hasher = Sha256::new();
+    hasher.update(question.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(expected_answer.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(solution.as_bytes());
+    let content_sha256 = format!("{:x}", hasher.finalize());
+    let record_id =
+        match extract_str_overlay(top, inner, &["problem_id", "fact_id", "id", "record_id"]) {
+            s if s.is_empty() => format!("row-{row_idx:06}-{}", &content_sha256[..10]),
+            s => s,
+        };
 
     Ok(Some(CorpusRecord {
         record_id,
@@ -475,7 +523,7 @@ pub fn unpack_corpus_record(
         question,
         expected_answer,
         solution,
-        options: extract_options(&merged),
+        options: extract_options_overlay(top, inner),
         source_file: source_path.to_string(),
         content_sha256,
     }))
@@ -571,7 +619,11 @@ fn extract_reference_texts(path: &Path, low: &str) -> Result<Vec<String>> {
     let mut texts = Vec::new();
     let push_val = |v: &Value, out: &mut Vec<String>| {
         if let Some(obj) = v.as_object() {
-            let q = extract_str_field(obj, &["question", "prompt", "problem", "input", "text"]);
+            let q = extract_str_overlay(
+                obj,
+                None,
+                &["question", "prompt", "problem", "input", "text"],
+            );
             if !q.is_empty() {
                 out.push(q);
             }
@@ -579,24 +631,17 @@ fn extract_reference_texts(path: &Path, low: &str) -> Result<Vec<String>> {
             out.push(s.to_string());
         }
     };
+    let read_jsonl = |reader: Box<dyn std::io::Read>, out: &mut Vec<String>| {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                push_val(&v, out);
+            }
+        }
+    };
     if low.ends_with(".jsonl") || low.ends_with(".ndjson") {
-        for line in BufReader::new(File::open(path)?)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-                push_val(&v, &mut texts);
-            }
-        }
+        read_jsonl(Box::new(File::open(path)?), &mut texts);
     } else if low.ends_with(".jsonl.gz") || low.ends_with(".json.gz") {
-        for line in BufReader::new(GzDecoder::new(File::open(path)?))
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-                push_val(&v, &mut texts);
-            }
-        }
+        read_jsonl(Box::new(GzDecoder::new(File::open(path)?)), &mut texts);
     } else if low.ends_with(".json") {
         if let Ok(v) = serde_json::from_slice::<Value>(&std::fs::read(path)?) {
             match &v {
@@ -663,7 +708,7 @@ pub fn decontaminate_corpus(
     partition: LicensePartition,
 ) -> Result<(Vec<CorpusRecord>, DecontamCertificate, EuAiActGpaiSummary)> {
     let rows_input = records.len();
-    let mut seen_hashes = BTreeSet::new();
+    let mut seen_hashes = HashSet::with_capacity(records.len());
     let mut deduped = Vec::with_capacity(records.len());
     let mut rows_dropped_dedup = 0usize;
     let mut rows_dropped_decontam = 0usize;
@@ -696,7 +741,9 @@ pub fn decontaminate_corpus(
         DEFAULT_MAX_TFIDF_COSINE,
     );
 
-    let mut dirty_ids: BTreeSet<String> = report.duplicate_ids.into_iter().collect();
+    let mut dirty_ids: HashSet<String> =
+        HashSet::with_capacity(report.duplicate_ids.len() + report.hits.len());
+    dirty_ids.extend(report.duplicate_ids);
     dirty_ids.extend(report.hits.into_iter().map(|h| h.dev_id));
 
     let mut kept = Vec::with_capacity(deduped.len());

@@ -3,8 +3,8 @@
 //! 100% byte-compatible with `hanzo-engine/src/memory/mod.rs::MemoryBank::{save_hmem, load_hmem}`:
 //! `[0..4]=b"HMEM"`, `[4..8]=1u32 LE`, `[8..16]=payload_len:u64 LE (<= 512 MiB)`, `[16..]=compact JSON`.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -12,11 +12,12 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::format::{sha256_bytes, HMEM_FORMAT_VERSION, HMEM_MAGIC, MAX_HMEM_PAYLOAD_BYTES};
+use super::format::{HMEM_FORMAT_VERSION, HMEM_MAGIC, MAX_HMEM_PAYLOAD_BYTES};
 pub use super::hmem_ple::{
     derive_cue_from_text, ple_hash_fingerprint, ple_hash_rows, tokenize_cue_deterministic,
     PleHashConfig, QuantizedDeltaRow, RowQuant,
 };
+use super::hmem_ple::{ple_hash_last_sig_unchecked, tokenize_cue_into};
 use super::memory::MemoryFact;
 use super::redact::contains_secret;
 
@@ -221,12 +222,15 @@ impl HmemBank {
             }
         }
         h.update((self.rows.len() as u64).to_le_bytes());
+        let mut row_hdr = [0u8; 25];
         for (&row_id, qrow) in &self.rows {
-            h.update(row_id.to_le_bytes());
-            h.update([qrow.quant.tag()]);
-            h.update((qrow.width as u64).to_le_bytes());
-            h.update(qrow.scale.to_bits().to_le_bytes());
-            update_len_bytes(&mut h, &qrow.payload);
+            row_hdr[0..4].copy_from_slice(&row_id.to_le_bytes());
+            row_hdr[4] = qrow.quant.tag();
+            row_hdr[5..13].copy_from_slice(&(qrow.width as u64).to_le_bytes());
+            row_hdr[13..17].copy_from_slice(&qrow.scale.to_bits().to_le_bytes());
+            row_hdr[17..25].copy_from_slice(&(qrow.payload.len() as u64).to_le_bytes());
+            h.update(row_hdr);
+            h.update(&qrow.payload);
         }
         match &self.value_proj_delta {
             None => h.update([0u8]),
@@ -386,7 +390,7 @@ pub struct HmemVerifyReport {
     pub file_bytes: usize,
 }
 
-fn deterministic_fact_delta(fact: &HmemFact, head_width: usize) -> Vec<f32> {
+fn deterministic_fact_delta_into(fact: &HmemFact, dst: &mut [f32]) {
     let mut h = Sha256::new();
     h.update(b"hanzo.hmem.fact.delta.v1\0");
     update_len_bytes(&mut h, fact.fact_id.as_bytes());
@@ -396,57 +400,43 @@ fn deterministic_fact_delta(fact: &HmemFact, head_width: usize) -> Vec<f32> {
     update_len_bytes(&mut h, fact.domain_dimension.as_bytes());
     let seed: [u8; 32] = h.finalize().into();
 
-    let mut out = Vec::with_capacity(head_width);
+    let head_width = dst.len();
+    let mut pos = 0usize;
     let mut block_idx = 0u32;
-    while out.len() < head_width {
+    while pos < head_width {
         let mut bh = Sha256::new();
         bh.update(seed);
         bh.update(block_idx.to_le_bytes());
-        for &b in &bh.finalize() {
-            if out.len() == head_width {
-                break;
-            }
-            out.push(((f32::from(b) / 127.5) - 1.0) * 0.05);
+        let digest = bh.finalize();
+        let take = (head_width - pos).min(digest.len());
+        for i in 0..take {
+            dst[pos + i] = ((f32::from(digest[i]) / 127.5) - 1.0) * 0.05;
         }
+        pos += take;
         block_idx = block_idx.wrapping_add(1);
     }
-    out
 }
 
-/// Deterministically compile structured [`HmemFact`] entries into an [`HmemBank`].
-pub fn compile_hmem_from_facts(
-    facts: &[HmemFact],
+struct PreparedChunk {
+    keys: Vec<(String, String)>,
+    sigs: Vec<u32>,
+    deltas: Vec<f32>,
+}
+
+fn prepare_fact_chunk(
+    base_idx: usize,
+    chunk: &[HmemFact],
     cfg: &HmemCompileConfig,
-) -> Result<(HmemBank, HmemCompileReport)> {
-    anyhow::ensure!(
-        !cfg.bank_id.trim().is_empty(),
-        "HmemCompileConfig.bank_id must be non-empty"
-    );
-    anyhow::ensure!(
-        !cfg.namespace.trim().is_empty(),
-        "HmemCompileConfig.namespace must be non-empty"
-    );
-    anyhow::ensure!(
-        cfg.head_width > 0,
-        "HmemCompileConfig.head_width must be > 0"
-    );
-    anyhow::ensure!(
-        !facts.is_empty(),
-        "cannot compile .hmem bank from empty fact list"
-    );
-    cfg.gate.validate()?;
-    cfg.ple.validate()?;
-
+) -> Result<PreparedChunk> {
     let num_heads = cfg.ple.num_heads();
-    let ple_fp = ple_hash_fingerprint(&cfg.ple);
-    let mut sig_owners: BTreeMap<Vec<u32>, String> = BTreeMap::new();
-    let mut full_sig_conflicts: Vec<(String, String)> = Vec::new();
-    let mut row_accum: BTreeMap<u32, (Vec<f32>, usize)> = BTreeMap::new();
-    let mut symbol_index: BTreeMap<String, String> = BTreeMap::new();
-    let mut collision_count = 0usize;
-    let mut corpus_hasher = Sha256::new();
+    let head_width = cfg.head_width;
+    let mut keys = Vec::with_capacity(chunk.len());
+    let mut sigs = vec![0u32; chunk.len() * num_heads];
+    let mut deltas = vec![0.0f32; chunk.len() * head_width];
+    let mut toks = Vec::with_capacity(8);
 
-    for (idx, fact) in facts.iter().enumerate() {
+    for (local_i, fact) in chunk.iter().enumerate() {
+        let idx = base_idx + local_i;
         let cue = fact.cue.trim();
         let principle = fact.principle.trim();
         anyhow::ensure!(
@@ -479,43 +469,121 @@ pub fn compile_hmem_from_facts(
             fact.l3_ptr.trim().to_string()
         };
 
-        let toks = tokenize_cue_deterministic(cue);
-        let all_rows = ple_hash_rows(&cfg.ple, &[], &toks)?;
+        tokenize_cue_into(cue, &mut toks);
         anyhow::ensure!(
-            all_rows.len() >= num_heads,
+            !toks.is_empty(),
             "ple_hash_rows produced too few rows for `{fact_key}`"
         );
-        let sig = all_rows[all_rows.len() - num_heads..].to_vec();
+        let sig_slice = &mut sigs[local_i * num_heads..(local_i + 1) * num_heads];
+        ple_hash_last_sig_unchecked(&cfg.ple, &toks, sig_slice);
 
-        if let Some(prev) = sig_owners.get(&sig) {
-            full_sig_conflicts.push((prev.clone(), fact_key.clone()));
-            if cfg.collision_policy == CollisionPolicy::Reject {
-                continue;
-            }
-        } else {
-            sig_owners.insert(sig.clone(), fact_key.clone());
+        let delta_slice = &mut deltas[local_i * head_width..(local_i + 1) * head_width];
+        deterministic_fact_delta_into(fact, delta_slice);
+        keys.push((fact_key, l3_ptr));
+    }
+
+    Ok(PreparedChunk { keys, sigs, deltas })
+}
+
+fn hmem_worker_count(work_items: usize, min_items: usize) -> usize {
+    if work_items < min_items {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16)
+        .min((work_items / (min_items / 2).max(1)).max(1))
+}
+
+/// Deterministically compile structured [`HmemFact`] entries into an [`HmemBank`].
+pub fn compile_hmem_from_facts(
+    facts: &[HmemFact],
+    cfg: &HmemCompileConfig,
+) -> Result<(HmemBank, HmemCompileReport)> {
+    anyhow::ensure!(
+        !cfg.bank_id.trim().is_empty(),
+        "HmemCompileConfig.bank_id must be non-empty"
+    );
+    anyhow::ensure!(
+        !cfg.namespace.trim().is_empty(),
+        "HmemCompileConfig.namespace must be non-empty"
+    );
+    anyhow::ensure!(
+        cfg.head_width > 0,
+        "HmemCompileConfig.head_width must be > 0"
+    );
+    anyhow::ensure!(
+        !facts.is_empty(),
+        "cannot compile .hmem bank from empty fact list"
+    );
+    cfg.gate.validate()?;
+    cfg.ple.validate()?;
+
+    let num_heads = cfg.ple.num_heads();
+    let head_width = cfg.head_width;
+    let ple_fp = ple_hash_fingerprint(&cfg.ple);
+
+    // Phase 1: Parallel fact validation, PLE signature hashing, and delta projection.
+    let prep_threads = hmem_worker_count(facts.len(), 128);
+    let chunks: Vec<PreparedChunk> = if prep_threads <= 1 {
+        vec![prepare_fact_chunk(0, facts, cfg)?]
+    } else {
+        let chunk_size = facts.len().div_ceil(prep_threads);
+        let results: Vec<Result<PreparedChunk>> = std::thread::scope(|s| {
+            let handles: Vec<_> = facts
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(c_idx, chunk)| {
+                    let base = c_idx * chunk_size;
+                    s.spawn(move || prepare_fact_chunk(base, chunk, cfg))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut ok_chunks = Vec::with_capacity(results.len());
+        for res in results {
+            ok_chunks.push(res?);
         }
+        ok_chunks
+    };
 
-        symbol_index.insert(fact_key.clone(), l3_ptr);
-        update_len_bytes(&mut corpus_hasher, fact_key.as_bytes());
-        update_len_bytes(&mut corpus_hasher, cue.as_bytes());
-        update_len_bytes(&mut corpus_hasher, principle.as_bytes());
-        update_len_bytes(&mut corpus_hasher, fact.equation_or_mechanism.as_bytes());
+    // Phase 2: Deterministic index-ordered conflict detection, corpus SHA-256, and row pairing.
+    let mut sig_owners: HashMap<&[u32], &str> = HashMap::with_capacity(facts.len());
+    let mut full_sig_conflicts: Vec<(String, String)> = Vec::new();
+    let mut symbol_index: BTreeMap<String, String> = BTreeMap::new();
+    let mut corpus_hasher = Sha256::new();
+    let mut row_pairs: Vec<(u32, u32, u32)> = Vec::with_capacity(facts.len() * num_heads);
 
-        let vec = deterministic_fact_delta(fact, cfg.head_width);
-        for &row_id in &sig {
-            match row_accum.get_mut(&row_id) {
-                Some((acc, cnt)) => {
-                    collision_count += 1;
-                    for (a, &v) in acc.iter_mut().zip(&vec) {
-                        *a += v;
-                    }
-                    *cnt += 1;
+    let mut global_idx = 0usize;
+    for (c_idx, ch) in chunks.iter().enumerate() {
+        for (local_i, (fact_key, l3_ptr)) in ch.keys.iter().enumerate() {
+            let fact = &facts[global_idx];
+            let sig = &ch.sigs[local_i * num_heads..(local_i + 1) * num_heads];
+
+            if let Some(&prev) = sig_owners.get(sig) {
+                full_sig_conflicts.push((prev.to_string(), fact_key.clone()));
+                if cfg.collision_policy == CollisionPolicy::Reject {
+                    global_idx += 1;
+                    continue;
                 }
-                None => {
-                    row_accum.insert(row_id, (vec.clone(), 1));
-                }
+            } else {
+                sig_owners.insert(sig, fact_key.as_str());
             }
+
+            symbol_index.insert(fact_key.clone(), l3_ptr.clone());
+            update_len_bytes(&mut corpus_hasher, fact_key.as_bytes());
+            update_len_bytes(&mut corpus_hasher, fact.cue.trim().as_bytes());
+            update_len_bytes(&mut corpus_hasher, fact.principle.trim().as_bytes());
+            update_len_bytes(&mut corpus_hasher, fact.equation_or_mechanism.as_bytes());
+
+            // Encode (row_id, global_idx, chunk_and_local) for bit-exact ascending merge order.
+            let c_u32 = c_idx as u32;
+            let l_u32 = local_i as u32;
+            for &row_id in sig {
+                row_pairs.push((row_id, c_u32, l_u32));
+            }
+            global_idx += 1;
         }
     }
 
@@ -532,18 +600,71 @@ pub fn compile_hmem_from_facts(
         );
     }
 
-    let rows = row_accum
-        .into_iter()
-        .map(|(row_id, (acc, cnt))| {
-            let vals = if cnt > 1 {
-                let inv = 1.0 / (cnt as f32);
-                acc.into_iter().map(|v| v * inv).collect()
+    // Phase 3: Sort by (row_id, chunk_idx, local_idx) to preserve exact FP summation order,
+    // then quantize unique rows in parallel.
+    row_pairs.sort_unstable();
+    let mut runs: Vec<(u32, usize, usize)> = Vec::with_capacity(row_pairs.len());
+    let mut pos = 0usize;
+    while pos < row_pairs.len() {
+        let row_id = row_pairs[pos].0;
+        let start = pos;
+        pos += 1;
+        while pos < row_pairs.len() && row_pairs[pos].0 == row_id {
+            pos += 1;
+        }
+        runs.push((row_id, start, pos - start));
+    }
+    let collision_count = row_pairs.len().saturating_sub(runs.len());
+
+    let quant_row_run = |run_slice: &[(u32, usize, usize)],
+                         pairs: &[(u32, u32, u32)],
+                         chunks_ref: &[PreparedChunk]|
+     -> Vec<(u32, QuantizedDeltaRow)> {
+        let mut scratch = vec![0.0f32; head_width];
+        let mut out = Vec::with_capacity(run_slice.len());
+        for &(row_id, start, cnt) in run_slice {
+            let (_, c0, l0) = pairs[start];
+            let d0 = &chunks_ref[c0 as usize].deltas
+                [l0 as usize * head_width..(l0 as usize + 1) * head_width];
+            if cnt == 1 {
+                out.push((row_id, QuantizedDeltaRow::encode(d0, cfg.quant)));
             } else {
-                acc
-            };
-            (row_id, QuantizedDeltaRow::encode(&vals, cfg.quant))
-        })
-        .collect::<BTreeMap<_, _>>();
+                scratch.copy_from_slice(d0);
+                for &(_, ci, li) in &pairs[start + 1..start + cnt] {
+                    let di = &chunks_ref[ci as usize].deltas
+                        [li as usize * head_width..(li as usize + 1) * head_width];
+                    for (a, &v) in scratch.iter_mut().zip(di) {
+                        *a += v;
+                    }
+                }
+                let inv = 1.0 / (cnt as f32);
+                for v in &mut scratch {
+                    *v *= inv;
+                }
+                out.push((row_id, QuantizedDeltaRow::encode(&scratch, cfg.quant)));
+            }
+        }
+        out
+    };
+
+    let quant_threads = hmem_worker_count(runs.len(), 2048);
+    let rows: BTreeMap<u32, QuantizedDeltaRow> = if quant_threads <= 1 {
+        quant_row_run(&runs, &row_pairs, &chunks)
+            .into_iter()
+            .collect()
+    } else {
+        let r_chunk = runs.len().div_ceil(quant_threads);
+        let parts: Vec<Vec<(u32, QuantizedDeltaRow)>> = std::thread::scope(|s| {
+            let pairs_ref = &row_pairs;
+            let chunks_ref = &chunks;
+            let handles: Vec<_> = runs
+                .chunks(r_chunk)
+                .map(|rslice| s.spawn(move || quant_row_run(rslice, pairs_ref, chunks_ref)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        parts.into_iter().flatten().collect()
+    };
 
     let corpus_sha256 = format!("{:x}", corpus_hasher.finalize());
     let notes = if cfg.notes.trim().is_empty() {
@@ -616,18 +737,59 @@ pub fn save_hmem(bank: &HmemBank, path: &Path) -> Result<usize> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let mut f = std::fs::File::create(path)
+    let f = std::fs::File::create(path)
         .with_context(|| format!("creating .hmem file {}", path.display()))?;
-    f.write_all(HMEM_MAGIC)?;
-    f.write_all(&HMEM_FORMAT_VERSION.to_le_bytes())?;
-    f.write_all(&(json.len() as u64).to_le_bytes())?;
-    f.write_all(&json)?;
-    f.flush()?;
+    let mut w = BufWriter::with_capacity(64 * 1024, f);
+    w.write_all(HMEM_MAGIC)?;
+    w.write_all(&HMEM_FORMAT_VERSION.to_le_bytes())?;
+    w.write_all(&(json.len() as u64).to_le_bytes())?;
+    w.write_all(&json)?;
+    w.flush()?;
     Ok(16 + json.len())
 }
 
 pub fn load_hmem(path: &Path) -> Result<HmemBank> {
     load_hmem_with_limit(path, MAX_HMEM_PAYLOAD_BYTES)
+}
+
+fn parse_hmem_slice(
+    raw: &[u8],
+    path: &Path,
+    max_payload_bytes: usize,
+) -> Result<(HmemBank, usize)> {
+    anyhow::ensure!(
+        raw.len() >= 16,
+        "{} is too short ({} bytes)",
+        path.display(),
+        raw.len()
+    );
+    anyhow::ensure!(
+        &raw[0..4] == HMEM_MAGIC,
+        "{} has invalid .hmem magic",
+        path.display()
+    );
+    let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    anyhow::ensure!(
+        version == HMEM_FORMAT_VERSION,
+        "unsupported .hmem version {version}"
+    );
+    let declared_len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    anyhow::ensure!(
+        declared_len > 0 && declared_len <= max_payload_bytes as u64,
+        "{} declares payload of {declared_len} bytes, outside limit 1..={max_payload_bytes}",
+        path.display()
+    );
+    anyhow::ensure!(
+        declared_len.saturating_add(16) <= raw.len() as u64,
+        "{} declares payload of {declared_len} bytes but file is only {} bytes",
+        path.display(),
+        raw.len()
+    );
+    let len = declared_len as usize;
+    let bank: HmemBank = serde_json::from_slice(&raw[16..16 + len])
+        .with_context(|| format!("parsing HmemBank JSON from {}", path.display()))?;
+    bank.validate()?;
+    Ok((bank, len))
 }
 
 /// Load and validate a `.hmem` v1 file, enforcing payload bounds BEFORE allocating.
@@ -674,7 +836,7 @@ pub fn load_hmem_with_limit(path: &Path, max_payload_bytes: usize) -> Result<Hme
 /// Load, validate, and verify secret hygiene + optional namespace on a `.hmem` file.
 pub fn verify_hmem(path: &Path, expected_namespace: Option<&str>) -> Result<HmemVerifyReport> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let bank = load_hmem(path)?;
+    let (bank, declared_len) = parse_hmem_slice(&raw, path, MAX_HMEM_PAYLOAD_BYTES)?;
     if let Some(expected_ns) = expected_namespace {
         anyhow::ensure!(
             bank.namespace == expected_ns,
@@ -682,14 +844,12 @@ pub fn verify_hmem(path: &Path, expected_namespace: Option<&str>) -> Result<Hmem
             bank.namespace
         );
     }
-    let declared_len = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
     let payload_text = std::str::from_utf8(&raw[16..16 + declared_len])?;
     anyhow::ensure!(
         !contains_secret(payload_text),
         "secret pattern detected inside {}",
         path.display()
     );
-    let _ = sha256_bytes(&raw);
     Ok(HmemVerifyReport {
         bank_id: bank.bank_id.clone(),
         namespace: bank.namespace.clone(),

@@ -308,6 +308,34 @@ pub fn ple_hash_rows(cfg: &PleHashConfig, prior: &[u32], chunk: &[u32]) -> Resul
     Ok(rows)
 }
 
+/// Fast-path signature for the last token of `chunk` with empty `prior`.
+/// Caller must have already validated `cfg` and ensured `out.len() == cfg.num_heads()`.
+pub(crate) fn ple_hash_last_sig_unchecked(cfg: &PleHashConfig, chunk: &[u32], out: &mut [u32]) {
+    let order = cfg.layer_multipliers.len();
+    let last = chunk.len() - 1;
+    let mut mixed = u64::from(chunk[last]).wrapping_mul(cfg.layer_multipliers[0]);
+    let mut cut = false;
+    for n in 2..=order {
+        let back = if chunk.len() >= n {
+            chunk[chunk.len() - n]
+        } else {
+            cfg.eos_token_id
+        };
+        let tok = if cut { cfg.eos_token_id } else { back };
+        mixed ^= u64::from(tok).wrapping_mul(cfg.layer_multipliers[n - 1]);
+        cut |= back == cfg.eos_token_id;
+        let start = (n - 2) * cfg.heads_per_ngram;
+        let end = (n - 1) * cfg.heads_per_ngram;
+        for ((slot, &vocab_sz), &offset) in out[start..end]
+            .iter_mut()
+            .zip(&cfg.head_vocab_sizes[start..end])
+            .zip(&cfg.head_offsets[start..end])
+        {
+            *slot = ((mixed % vocab_sz) + offset) as u32;
+        }
+    }
+}
+
 /// Exact 64-bit FNV-1a fingerprint matching `hanzo-engine/src/models/ngram.rs::hash_fingerprint`.
 pub fn ple_hash_fingerprint(cfg: &PleHashConfig) -> String {
     let mut h = FNV1A_64_OFFSET;
@@ -390,22 +418,40 @@ pub fn derive_cue_from_text(text: &str) -> String {
     }
 }
 
+#[inline]
+fn fnv_cue_lower(s: &str) -> u32 {
+    let mut h = FNV1A_64_OFFSET;
+    for b in s.bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(FNV1A_64_PRIME);
+    }
+    ((h % 247_999) + 1) as u32
+}
+
+#[inline]
+fn fnv_cue_raw(s: &str) -> u32 {
+    let mut h = FNV1A_64_OFFSET;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV1A_64_PRIME);
+    }
+    ((h % 247_999) + 1) as u32
+}
+
+/// Zero-allocation helper populating `out` with deterministic cue token IDs.
+pub(crate) fn tokenize_cue_into(cue: &str, out: &mut Vec<u32>) {
+    out.clear();
+    for p in cue.split_whitespace() {
+        out.push(fnv_cue_lower(p));
+    }
+    if out.is_empty() && !cue.is_empty() {
+        out.push(fnv_cue_raw(cue));
+    }
+}
+
 /// Deterministic subword tokenization of a cue string into non-zero token IDs in `[1, 248_000)`.
 pub fn tokenize_cue_deterministic(cue: &str) -> Vec<u32> {
-    let fnv = |s: &[u8]| -> u32 {
-        let mut h = FNV1A_64_OFFSET;
-        for &b in s {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV1A_64_PRIME);
-        }
-        ((h % 247_999) + 1) as u32
-    };
-    let mut ids: Vec<u32> = cue
-        .split_whitespace()
-        .map(|p| fnv(p.to_ascii_lowercase().as_bytes()))
-        .collect();
-    if ids.is_empty() && !cue.is_empty() {
-        ids.push(fnv(cue.as_bytes()));
-    }
+    let mut ids = Vec::with_capacity(4);
+    tokenize_cue_into(cue, &mut ids);
     ids
 }
