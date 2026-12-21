@@ -440,10 +440,11 @@ pub fn strip_think_tags(text: &str) -> String {
     out
 }
 
-/// Extract the primary Python code block from an LLM response.
-pub fn extract_code_block(text: &str) -> String {
+/// Extract the primary Python code block from an LLM response, plus whether the
+/// code fence was left unclosed (a strong signal of mid-code truncation).
+pub fn extract_code_block_with_meta(text: &str) -> (String, bool) {
     let clean = strip_think_tags(text);
-    let mut blocks: Vec<String> = Vec::new();
+    let mut blocks: Vec<(String, bool)> = Vec::new();
     let mut in_fence = false;
     let mut cur = String::new();
 
@@ -460,7 +461,7 @@ pub fn extract_code_block(text: &str) -> String {
         } else if trimmed.starts_with("```") {
             let candidate = cur.trim().to_string();
             if !candidate.is_empty() {
-                blocks.push(candidate);
+                blocks.push((candidate, false));
             }
             cur.clear();
             in_fence = false;
@@ -473,12 +474,12 @@ pub fn extract_code_block(text: &str) -> String {
     if in_fence {
         let candidate = cur.trim().to_string();
         if !candidate.is_empty() {
-            blocks.push(candidate);
+            blocks.push((candidate, true));
         }
     }
 
-    if let Some(best) = blocks.into_iter().max_by_key(|b| b.len()) {
-        return best;
+    if let Some((best, unclosed)) = blocks.into_iter().max_by_key(|(b, _)| b.len()) {
+        return (best, unclosed);
     }
 
     let trimmed = clean.trim();
@@ -487,9 +488,14 @@ pub fn extract_code_block(text: &str) -> String {
         || trimmed.contains("class Solution")
         || trimmed.contains("print(")
     {
-        return trimmed.to_string();
+        return (trimmed.to_string(), false);
     }
-    String::new()
+    (String::new(), false)
+}
+
+/// Extract the primary Python code block from an LLM response.
+pub fn extract_code_block(text: &str) -> String {
+    extract_code_block_with_meta(text).0
 }
 
 /// Whitespace-normalized stdout comparison helper matching competitive programming judges.
@@ -1131,6 +1137,21 @@ pub async fn verify_stdin_candidate(
         return out;
     }
 
+    let syn = crate::syntax_gate::check_code(
+        crate::syntax_gate::SyntaxLang::Python,
+        code,
+        Some(python_bin),
+    )
+    .await;
+    if !syn.ok {
+        out.public_all = false;
+        out.oracle_all = false;
+        out.tle_passed = false;
+        out.verify_cmd_passed = false;
+        out.feedback = syn.format_diagnostic();
+        return out;
+    }
+
     let sol_path = ws.join("solution.py");
     if let Err(e) = std::fs::write(&sol_path, format!("{code}\n")) {
         out.feedback = format!("failed writing solution.py: {e}");
@@ -1419,6 +1440,21 @@ pub async fn verify_functional_candidate(
     if code.trim().is_empty() {
         out.feedback =
             "Empty code block emitted; output a complete ```python ... ``` solution.".into();
+        return out;
+    }
+
+    let syn = crate::syntax_gate::check_code(
+        crate::syntax_gate::SyntaxLang::Python,
+        code,
+        Some(python_bin),
+    )
+    .await;
+    if !syn.ok {
+        out.public_all = false;
+        out.oracle_all = false;
+        out.tle_passed = false;
+        out.verify_cmd_passed = false;
+        out.feedback = syn.format_diagnostic();
         return out;
     }
 
@@ -1744,6 +1780,13 @@ fn build_oracle_prompt(
     );
     let err_block = if prev_error.trim().is_empty() {
         String::new()
+    } else if prev_error.contains("TRUNCATED")
+        || prev_error.contains("SyntaxError")
+        || prev_error.contains("never closed")
+    {
+        format!(
+            "\nCRITICAL — Previous attempt failed with syntax/truncation:\n{prev_error}\nDO NOT write hardcoded literal arrays or matrices (>4 elements)! Use ONLY compact programmatic `random.Random` loops and keep the ENTIRE module strictly under 55 lines so it cannot truncate.\n"
+        )
     } else {
         format!("\nPrevious attempt failed validation with:\n{prev_error}\nFix the exact bug cleanly.\n")
     };
@@ -1751,11 +1794,11 @@ fn build_oracle_prompt(
     if is_functional {
         let (n_args, sig_hint) = infer_functional_arity(public_tests);
         format!(
-            "Write a SINGLE compact Python 3 module (<80 lines, NO comments, NO huge literal tables — use clean programmatic loops!) for differential testing and max-constraint TLE checking:\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{err_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True` (set False ONLY if multiple distinct outputs are valid; if False also define `def check_valid(args, out) -> bool:`).\n2. `def brute(*args):` (exact {n_args} positional args matching `{func_name}`): simple, obviously-correct naive/brute-force implementation for small inputs that passes 100% of the public tests.\n3. `def gen_small_cases(seed=42):` returns ~120 VALID tuples of length {n_args} strictly obeying ALL problem constraints (~15 boundary/edge cases + ~105 small random cases with small N<=7 so `brute` runs <2ms each).\n4. `def gen_max_cases():` returns 2 VALID max-constraint tuples of length {n_args} strictly obeying ALL constraints (fast to construct via `random.Random(123)`).\nDouble-check `gen_small_cases` NEVER calls `randint(a, b)` with `a > b` and NEVER violates any constraint."
+            "Write a SINGLE ultra-compact Python 3 module (<60 lines, NO comments, NO hardcoded literal arrays >4 elements — use ONLY programmatic `random.Random` loops!) for differential testing and max-constraint TLE checking:\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{err_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True` (set False ONLY if multiple distinct outputs are valid; if False also define `def check_valid(args, out) -> bool:`).\n2. `def brute(*args):` (exact {n_args} positional args matching `{func_name}`): simple, obviously-correct naive/brute-force implementation for small inputs that passes 100% of the public tests.\n3. `def gen_small_cases(seed=42):` returns ~120 VALID tuples of length {n_args} strictly obeying ALL problem constraints: FIRST ~20 deterministic degenerate/boundary cases (minimum size n=1/n=2, all-zeros, all-equal, min/max values, sorted, reverse-sorted, k=0/1/n), THEN ~100 small random cases (N<=7 so `brute` runs <2ms each) built in a short `for` loop.\n4. `def gen_max_cases():` returns 2 VALID max-constraint tuples of length {n_args} constructed programmatically with `random.Random(123)` (NEVER paste literal arrays!).\nDouble-check `gen_small_cases` NEVER calls `randint(a, b)` with `a > b` and NEVER violates any constraint."
         )
     } else {
         format!(
-            "Write a SINGLE compact Python 3 module (<80 lines, NO comments, programmatic loops) for differential testing and max-constraint TLE checking of the stdin/stdout problem below.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{err_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True`\n2. `def brute(inp: str) -> str:` obviously-correct brute-force oracle for small inputs.\n3. `def gen_small_cases(seed: int = 42) -> list[str]:` ~100 valid small/boundary/edge stdin strings.\n4. `def gen_max_cases() -> list[str]:` 2 valid max-constraint stdin strings.\n"
+            "Write a SINGLE ultra-compact Python 3 module (<60 lines, NO comments, NO hardcoded literal arrays — programmatic `random.Random` loops only) for differential testing and max-constraint TLE checking of the stdin/stdout problem below.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{err_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True`\n2. `def brute(inp: str) -> str:` obviously-correct brute-force oracle for small inputs.\n3. `def gen_small_cases(seed: int = 42) -> list[str]:` ~100 valid small stdin strings (include minimum-size n=1/2, all-zeros/all-equal, sorted/reverse-sorted boundary cases + random small cases via a short loop).\n4. `def gen_max_cases() -> list[str]:` 2 valid max-constraint stdin strings built programmatically.\n"
         )
     }
 }
@@ -1772,6 +1815,8 @@ struct OracleValidationJson {
     n_max_cases: usize,
     small_gen_err: String,
     max_gen_err: String,
+    #[serde(default)]
+    syntax_err: String,
 }
 
 async fn validate_oracle_code(
@@ -1806,11 +1851,44 @@ async fn validate_oracle_code(
     let (n_args, _) = infer_functional_arity(public_tests);
     let mode_str = if is_functional { "functional" } else { "stdin" };
     let validator_script = format!(
-        r#"import ast, copy, json, math, pickle, sys, time
-import oracle_suite as osmod
+        r#"import ast, copy, json, math, pickle, random, sys, time, types
 
 TESTTYPE = {mode_str:?}
 N_ARGS = {n_args}
+
+def load_oracle_module_with_salvage(path):
+    src = open(path, "r", encoding="utf-8").read()
+    mod = types.ModuleType("oracle_suite")
+    syntax_err = ""
+    try:
+        code_obj = compile(src, path, "exec")
+        exec(code_obj, mod.__dict__)
+        return mod, syntax_err
+    except SyntaxError as e:
+        syntax_err = f"SyntaxError line {{e.lineno}}: {{e.msg}}"
+    except Exception as e:
+        syntax_err = f"ImportError: {{type(e).__name__}}: {{e}}"
+        return mod, syntax_err
+
+    # Tail-truncation AST salvage: walk back to the last complete top-level statement
+    # so an unclosed list/paren in gen_max_cases() does not discard a valid brute()/gen_small_cases().
+    lines = src.splitlines()
+    for cut in range(len(lines) - 1, 0, -1):
+        # Prefer cutting right before a top-level def/class/assignment or at line boundaries
+        prefix = "\n".join(lines[:cut])
+        try:
+            ast.parse(prefix)
+            code_obj = compile(prefix, path, "exec")
+            exec(code_obj, mod.__dict__)
+            break
+        except SyntaxError:
+            continue
+        except Exception as e:
+            syntax_err = f"{{syntax_err}}; salvage exec: {{type(e).__name__}}: {{e}}"[:220]
+            break
+    return mod, syntax_err
+
+osmod, syntax_err = load_oracle_module_with_salvage("oracle_suite.py")
 
 def pv(s):
     s = s.strip()
@@ -1833,58 +1911,144 @@ def norm_s(s):
         lines.pop()
     return "\n".join(lines)
 
+def mutate_value(v, rng, variant):
+    if isinstance(v, bool):
+        return (not v) if (variant % 2 == 1) else v
+    if isinstance(v, int):
+        if variant == 0: return v
+        if variant == 1: return max(0, v - 1) if v >= 0 else v - 1
+        if variant == 2: return v + 1
+        if variant == 3: return 0 if v >= 0 else -1
+        if variant == 4: return 1
+        return max(0, v + rng.randint(-2, 2)) if v >= 0 else v + rng.randint(-2, 2)
+    if isinstance(v, str):
+        if not v: return v
+        if variant == 1: return v[::-1]
+        if variant == 2: return v[0]
+        if variant == 3: return v[0] * len(v)
+        if variant == 4: return "".join(sorted(v))
+        chars = list(v)
+        rng.shuffle(chars)
+        return "".join(chars)
+    if isinstance(v, list):
+        if not v: return v
+        if all(isinstance(x, int) and not isinstance(x, bool) for x in v):
+            if variant == 1: return list(reversed(v))
+            if variant == 2: return sorted(v)
+            if variant == 3: return sorted(v, reverse=True)
+            if variant == 4: return [v[0]] * len(v)
+            if variant == 5: return [v[0]]
+            if variant == 6: return [0 if x >= 0 else x for x in v]
+            cp = list(v)
+            rng.shuffle(cp)
+            return cp
+        if variant == 1: return list(reversed(v))
+        if variant == 2: return [copy.deepcopy(v[0])]
+        cp = [mutate_value(x, rng, variant % 5) for x in v]
+        return cp
+    return copy.deepcopy(v)
+
+def synthesize_fallback_small_inputs(pub_tests):
+    rng = random.Random(20261221)
+    out = []
+    seen = set()
+    def add_case(c):
+        try:
+            key = repr(c)
+        except Exception:
+            return
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    if TESTTYPE == "functional":
+        parsed_pubs = []
+        for t in pub_tests:
+            try:
+                arg_lines = [ln for ln in str(t["input"]).splitlines() if ln.strip() != ""]
+                args = tuple(pv(ln) for ln in arg_lines)
+                if len(args) == N_ARGS:
+                    parsed_pubs.append(args)
+                    add_case(args)
+            except Exception:
+                continue
+        for args in parsed_pubs:
+            for variant in range(1, 14):
+                mut = tuple(mutate_value(a, rng, variant) for a in args)
+                add_case(mut)
+                if len(out) >= 48:
+                    return out
+    else:
+        for t in pub_tests:
+            s = str(t.get("input", ""))
+            if s.strip():
+                add_case(s)
+    return out
+
 pub_tests = json.load(open("public_tests.json"))
 unique_out = bool(getattr(osmod, "UNIQUE_OUTPUT", True))
 pub_ok = 0
 pub_err = ""
+has_brute = callable(getattr(osmod, "brute", None))
 t_pub = time.monotonic()
-for idx, t in enumerate(pub_tests):
-    if time.monotonic() - t_pub > 2.5:
-        pub_err = f"brute timeout on public test {{idx}}"
-        break
-    try:
-        if TESTTYPE == "functional":
-            arg_lines = [ln for ln in str(t["input"]).splitlines() if ln.strip() != ""]
-            args = tuple(pv(ln) for ln in arg_lines)
-            exp = pv(str(t["output"]))
-            got = osmod.brute(*copy.deepcopy(args))
-            ok = eq(got, exp) if unique_out else (bool(osmod.check_valid(copy.deepcopy(args), got)) and bool(osmod.check_valid(copy.deepcopy(args), exp)))
-            if ok:
-                pub_ok += 1
+if not has_brute:
+    pub_err = "missing brute() function"
+else:
+    for idx, t in enumerate(pub_tests):
+        if time.monotonic() - t_pub > 2.5:
+            pub_err = f"brute timeout on public test {{idx}}"
+            break
+        try:
+            if TESTTYPE == "functional":
+                arg_lines = [ln for ln in str(t["input"]).splitlines() if ln.strip() != ""]
+                args = tuple(pv(ln) for ln in arg_lines)
+                exp = pv(str(t["output"]))
+                got = osmod.brute(*copy.deepcopy(args))
+                ok = eq(got, exp) if unique_out else (bool(osmod.check_valid(copy.deepcopy(args), got)) and bool(osmod.check_valid(copy.deepcopy(args), exp)))
+                if ok:
+                    pub_ok += 1
+                else:
+                    pub_err = f"public test {{idx}}: brute got {{got!r}}, expected {{exp!r}}"[:220]
+                    break
             else:
-                pub_err = f"public test {{idx}}: brute got {{got!r}}, expected {{exp!r}}"[:220]
-                break
-        else:
-            got = norm_s(osmod.brute(str(t["input"])))
-            exp = norm_s(str(t["output"]))
-            if got == exp:
-                pub_ok += 1
-            else:
-                pub_err = f"public test {{idx}}: brute got {{got[:80]!r}}, expected {{exp[:80]!r}}"[:220]
-                break
-    except Exception as e:
-        pub_err = f"public test {{idx}}: {{type(e).__name__}}: {{e}}"[:220]
-        break
+                got = norm_s(osmod.brute(str(t["input"])))
+                exp = norm_s(str(t["output"]))
+                if got == exp:
+                    pub_ok += 1
+                else:
+                    pub_err = f"public test {{idx}}: brute got {{got[:80]!r}}, expected {{exp[:80]!r}}"[:220]
+                    break
+        except Exception as e:
+            pub_err = f"public test {{idx}}: {{type(e).__name__}}: {{e}}"[:220]
+            break
 
 pub_all = (pub_ok == len(pub_tests) and len(pub_tests) > 0)
 
 small_inputs = []
 small_gen_err = ""
-try:
-    raw_small = osmod.gen_small_cases(42)
-    for c in list(raw_small)[:180]:
-        if TESTTYPE == "functional":
-            tup = c if isinstance(c, tuple) else (c,)
-            if len(tup) == N_ARGS:
-                small_inputs.append(tup)
-        else:
-            if isinstance(c, str) and c.strip():
-                small_inputs.append(c)
-except Exception as e:
-    small_gen_err = f"gen_small_cases: {{type(e).__name__}}: {{e}}"[:180]
+if callable(getattr(osmod, "gen_small_cases", None)):
+    try:
+        raw_small = osmod.gen_small_cases(42)
+        for c in list(raw_small)[:180]:
+            if TESTTYPE == "functional":
+                tup = c if isinstance(c, tuple) else (c,)
+                if len(tup) == N_ARGS:
+                    small_inputs.append(tup)
+            else:
+                if isinstance(c, str) and c.strip():
+                    small_inputs.append(c)
+    except Exception as e:
+        small_gen_err = f"gen_small_cases: {{type(e).__name__}}: {{e}}"[:180]
+else:
+    small_gen_err = "missing gen_small_cases()"
+
+if len(small_inputs) < 12:
+    for fb in synthesize_fallback_small_inputs(pub_tests):
+        small_inputs.append(fb)
+        if len(small_inputs) >= 48:
+            break
 
 oracle_pairs = []
-if pub_all and unique_out and small_inputs:
+if pub_all and unique_out and small_inputs and has_brute:
     t0 = time.monotonic()
     for c in small_inputs:
         if time.monotonic() - t0 > 2.5:
@@ -1900,18 +2064,21 @@ if pub_all and unique_out and small_inputs:
 
 max_cases = []
 max_gen_err = ""
-try:
-    raw_max = osmod.gen_max_cases()
-    for c in list(raw_max)[:2]:
-        if TESTTYPE == "functional":
-            tup = c if isinstance(c, tuple) else (c,)
-            if len(tup) == N_ARGS:
-                max_cases.append(tup)
-        else:
-            if isinstance(c, str) and c.strip():
-                max_cases.append(c)
-except Exception as e:
-    max_gen_err = f"gen_max_cases: {{type(e).__name__}}: {{e}}"[:180]
+if callable(getattr(osmod, "gen_max_cases", None)):
+    try:
+        raw_max = osmod.gen_max_cases()
+        for c in list(raw_max)[:2]:
+            if TESTTYPE == "functional":
+                tup = c if isinstance(c, tuple) else (c,)
+                if len(tup) == N_ARGS:
+                    max_cases.append(tup)
+            else:
+                if isinstance(c, str) and c.strip():
+                    max_cases.append(c)
+    except Exception as e:
+        max_gen_err = f"gen_max_cases: {{type(e).__name__}}: {{e}}"[:180]
+else:
+    max_gen_err = "missing gen_max_cases()"
 
 if TESTTYPE == "functional":
     with open("oracle_cases.pkl", "wb") as fh:
@@ -1939,6 +2106,7 @@ print(json.dumps({{
     "n_max_cases": len(max_cases),
     "small_gen_err": small_gen_err,
     "max_gen_err": max_gen_err,
+    "syntax_err": syntax_err,
 }}))
 "#
     );
@@ -1985,11 +2153,16 @@ print(json.dumps({{
                     rep.oracle_valid =
                         parsed.pub_all && parsed.unique_output && parsed.n_oracle_pairs >= 15;
                     rep.max_valid = parsed.n_max_cases >= 1;
-                    let err_note = [parsed.pub_err, parsed.small_gen_err, parsed.max_gen_err]
-                        .into_iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .collect::<Vec<_>>()
-                        .join("; ");
+                    let err_note = [
+                        parsed.syntax_err,
+                        parsed.pub_err,
+                        parsed.small_gen_err,
+                        parsed.max_gen_err,
+                    ]
+                    .into_iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
                     if !err_note.is_empty() {
                         rep.error = Some(err_note);
                     }
@@ -2052,7 +2225,7 @@ async fn run_stage0_oracle(
     let mut attempts = 0usize;
     let mut prev_err = String::new();
 
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let elapsed = t0.elapsed();
         if elapsed + Duration::from_secs(12) >= budget {
             break;
@@ -2062,7 +2235,7 @@ async fn run_stage0_oracle(
 
         let prompt =
             build_oracle_prompt(problem_text, public_tests, is_functional, func_name, &prev_err);
-        let call_timeout = rem.min(Duration::from_secs(65)).max(Duration::from_secs(20));
+        let call_timeout = rem.min(Duration::from_secs(75)).max(Duration::from_secs(20));
         let res = stream_chat_completion(
             client,
             ChatRequestOpts {
@@ -2073,10 +2246,16 @@ async fn run_stage0_oracle(
                     json!({"role": "system", "content": ORACLE_SYSTEM_PROMPT}),
                     json!({"role": "user", "content": prompt}),
                 ],
-                temperature: if attempt == 0 { 0.0 } else { 0.15 },
-                max_tokens: 1800,
+                temperature: if attempt == 0 {
+                    0.0
+                } else if attempt == 1 {
+                    0.15
+                } else {
+                    0.25
+                },
+                max_tokens: 3072,
                 reasoning_effort: "low",
-                max_thinking_tokens: Some(160),
+                max_thinking_tokens: Some(256),
                 timeout: call_timeout,
             },
             None,
@@ -2090,22 +2269,32 @@ async fn run_stage0_oracle(
             tot_rt += res.reasoning_tokens;
         }
 
-        let code = extract_code_block(&res.content);
+        let (code, unclosed_fence) = extract_code_block_with_meta(&res.content);
+        let truncated =
+            unclosed_fence || res.finish_reason == "length" || res.finish_reason == "timeout";
         if code.trim().is_empty() {
-            prev_err = res.error.unwrap_or_else(|| "empty_code".into());
+            prev_err = if truncated {
+                format!("TRUNCATED ({}): empty code block", res.finish_reason)
+            } else {
+                res.error.unwrap_or_else(|| "empty_code".into())
+            };
             continue;
         }
 
         let val = validate_oracle_code(python_bin, stage0_dir, &code, public_tests, is_functional)
             .await;
         let cur_score = (
+            u8::from(val.oracle_valid && val.max_valid),
             u8::from(val.oracle_valid),
+            u8::from(val.max_valid),
             val.n_oracle_pairs,
             val.n_max_cases,
             val.n_small_inputs,
         );
         let best_score = (
+            u8::from(best.oracle_valid && best.max_valid),
             u8::from(best.oracle_valid),
+            u8::from(best.max_valid),
             best.n_oracle_pairs,
             best.n_max_cases,
             best.n_small_inputs,
@@ -2118,10 +2307,15 @@ async fn run_stage0_oracle(
                 }
             }
         }
-        if val.oracle_valid {
+        if val.oracle_valid && val.max_valid {
             break;
         }
-        prev_err = val.error.unwrap_or_else(|| "oracle_invalid".into());
+        let val_err = val.error.unwrap_or_else(|| "oracle_invalid".into());
+        prev_err = if truncated {
+            format!("TRUNCATED (finish_reason={}): {val_err}", res.finish_reason)
+        } else {
+            val_err
+        };
     }
 
     for (name, bytes) in best_artifacts {
@@ -2308,7 +2502,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
 
     // ---- STAGE 0: Shared Brute-Force Oracle & Stress Generator ----
     let stage0_report = if cli.oracle && !public_tests.is_empty() {
-        let stage0_budget = Duration::from_secs((cli.timeout_secs / 2).clamp(40, 75));
+        let stage0_budget = Duration::from_secs((cli.timeout_secs / 2).clamp(55, 105));
         run_stage0_oracle(
             &client,
             &chat_url,
@@ -2402,7 +2596,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                         build_round1_prompt(&shared_prefix_c, &strategy, tle_ms),
                         strategy.temp_r1,
                         effort_r1.as_str(),
-                        1800u32,
+                        2400u32,
                         strategy.think_r1,
                         rem.min(Duration::from_secs(115)).max(Duration::from_secs(45)),
                     )
@@ -2412,7 +2606,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                     } else {
                         &cur_code
                     };
-                    let base_think = if rnd == 2 { 380u32 } else { 480u32 };
+                    let base_think = if rnd == 2 { 450u32 } else { 640u32 };
                     let scaled = rem
                         .as_secs()
                         .saturating_sub(25)
@@ -2435,9 +2629,9 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                             0.35
                         },
                         if rnd == 2 { "low" } else { "medium" },
-                        if rnd == 2 { 1900u32 } else { 2200u32 },
+                        if rnd == 2 { 2600u32 } else { 3072u32 },
                         scaled,
-                        rem.min(Duration::from_secs(110)).max(Duration::from_secs(40)),
+                        rem.min(Duration::from_secs(115)).max(Duration::from_secs(40)),
                     )
                 };
 
@@ -2473,7 +2667,65 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                 }
 
                 rounds_done = rnd;
-                let code = extract_code_block(&res.content);
+                let (mut code, mut unclosed_fence) = extract_code_block_with_meta(&res.content);
+                let mut branch_truncated =
+                    unclosed_fence || res.finish_reason == "length" || res.finish_reason == "timeout";
+
+                // Native multi-language syntax gate: never let a rookie SyntaxError/truncation
+                // waste a full test/repair round — run an instant low-thinking syntax-only repair.
+                if !code.trim().is_empty() && !cancel_c.is_cancelled() {
+                    let syn = crate::syntax_gate::check_code(
+                        crate::syntax_gate::SyntaxLang::Python,
+                        &code,
+                        Some(&python_c),
+                    )
+                    .await;
+                    if !syn.ok && stage1_t0.elapsed() + Duration::from_secs(18) < stage1_budget {
+                        let syn_prompt = format!(
+                            "Your Python code failed the native syntax check:\n{}\n\nBROKEN CODE:\n```python\n{}\n```\n\nFix ONLY the syntax/truncation issue cleanly (NO comments, NO giant literal tables) and output ONE complete, syntactically valid ```python ... ``` block.",
+                            syn.format_diagnostic(),
+                            truncate_chars(&code, 5500),
+                        );
+                        let fix_res = stream_chat_completion(
+                            &client_c,
+                            ChatRequestOpts {
+                                url: &url_c,
+                                api_key: &api_key_c,
+                                model: &model_c,
+                                messages: vec![
+                                    json!({"role": "system", "content": system_prompt}),
+                                    json!({"role": "user", "content": syn_prompt}),
+                                ],
+                                temperature: 0.05,
+                                max_tokens: max_tok.saturating_add(512).min(4096),
+                                reasoning_effort: "low",
+                                max_thinking_tokens: Some(64),
+                                timeout: Duration::from_secs(45),
+                            },
+                            Some(&cancel_c),
+                        )
+                        .await;
+                        if fix_res.api_called {
+                            b_calls += 1;
+                            b_pt += fix_res.prompt_tokens;
+                            b_ct += fix_res.completion_tokens;
+                            b_rt += fix_res.reasoning_tokens;
+                        }
+                        if fix_res.cancelled || cancel_c.is_cancelled() {
+                            b_cancelled = true;
+                            break;
+                        }
+                        let (fixed_code, fixed_unclosed) =
+                            extract_code_block_with_meta(&fix_res.content);
+                        if !fixed_code.trim().is_empty() {
+                            code = fixed_code;
+                            unclosed_fence = fixed_unclosed;
+                            branch_truncated = unclosed_fence
+                                || fix_res.finish_reason == "length"
+                                || fix_res.finish_reason == "timeout";
+                        }
+                    }
+                }
                 let ev = if is_functional {
                     verify_functional_candidate(
                         &python_c,
@@ -2527,21 +2779,32 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                     }
                 ));
                 cur_code = code;
-                cur_feedback = ev.feedback.clone();
+                cur_feedback = if branch_truncated && !ev.verified_all {
+                    format!(
+                        "TRUNCATED OUTPUT (finish_reason={}) caused incomplete/broken code. Write a concise, complete solution with NO comments.\n{}",
+                        res.finish_reason, ev.feedback
+                    )
+                } else {
+                    ev.feedback.clone()
+                };
 
-                // Instant early-cancel check
+                // Instant early-cancel check:
+                // - When oracle is valid & complete (and TLE checked), 1 verified branch can early-cancel.
+                // - When oracle is INVALID (`oracle_requested && !oracle_valid`), NEVER claim fake
+                //   consensus from `verified_no_sig` (zero fuzz inputs); require >=2 independent
+                //   branches agreeing on a real non-empty differential `fuzz_sig`.
                 if ev.verified_all {
                     let mut should_cancel = false;
                     {
                         let mut w = cancel_c.winner.lock().unwrap();
-                        if oracle_valid || !oracle_requested || k_branches == 1 {
+                        if !oracle_requested || k_branches == 1 || (oracle_valid && ev.oracle_total >= 50) {
                             if w.branch_idx.is_none() {
                                 w.branch_idx = Some(b_idx);
                                 w.early_cancelled = k_branches > 1;
                                 w.winning_round = rnd;
                                 should_cancel = true;
                             }
-                        } else if let Some(sig) = ev.fuzz_sig.as_ref() {
+                        } else if let Some(sig) = ev.fuzz_sig.as_ref().filter(|s| !s.is_empty()) {
                             w.verified_sigs.insert(b_idx, sig.clone());
                             let agreeing = w.verified_sigs.values().filter(|s| *s == sig).count();
                             if agreeing >= 2 && w.branch_idx.is_none() {
@@ -2552,15 +2815,10 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                                 should_cancel = true;
                             }
                         } else {
+                            // No fuzz signature available: record completion without falsely
+                            // triggering early-cancel or consensus_won.
                             if !w.verified_no_sig.contains(&b_idx) {
                                 w.verified_no_sig.push(b_idx);
-                            }
-                            if w.verified_no_sig.len() >= 2 && w.branch_idx.is_none() {
-                                w.branch_idx = Some(b_idx);
-                                w.early_cancelled = true;
-                                w.consensus_won = true;
-                                w.winning_round = rnd;
-                                should_cancel = true;
                             }
                         }
                     }
@@ -2710,10 +2968,10 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                     json!({"role": "user", "content": s2_prompt}),
                 ],
                 temperature: 0.10,
-                max_tokens: 2400,
-                reasoning_effort: "medium",
-                max_thinking_tokens: Some(450),
-                timeout: Duration::from_secs(105),
+                max_tokens: 4096,
+                reasoning_effort: "high",
+                max_thinking_tokens: Some(1200),
+                timeout: Duration::from_secs(140),
             },
             None,
         )
@@ -3225,5 +3483,76 @@ def gen_max_cases():
         assert!(!ev_bad.oracle_all);
         assert!(!ev_bad.verified_all);
         assert!(ev_bad.feedback.contains("Smallest failing counterexamples"));
+    }
+
+    #[tokio::test]
+    async fn validate_oracle_salvages_truncated_tail_and_synthesizes_fallback_fuzz_inputs() {
+        let td = tempfile::tempdir().unwrap();
+        let tests = vec![
+            PublicTestCase {
+                input: "[1, 2, 3]\n".into(),
+                output: "6\n".into(),
+                testtype: Some("functional".into()),
+            },
+            PublicTestCase {
+                input: "[10, -2]\n".into(),
+                output: "8\n".into(),
+                testtype: Some("functional".into()),
+            },
+        ];
+
+        // Exact reproduction of the LCBv6 Stage-0 failure mode:
+        // brute() and gen_small_cases() are valid, but gen_max_cases() truncated mid-list!
+        let truncated_oracle = r#"
+UNIQUE_OUTPUT = True
+def brute(nums):
+    return sum(nums)
+def gen_small_cases(seed=42):
+    rng = random.Random(seed)
+    cases = [([0],), ([1, -1],)]
+    for _ in range(25):
+        n = rng.randint(1, 6)
+        cases.append(([rng.randint(-10, 10) for _ in range(n)],))
+    return cases
+def gen_max_cases():
+    cases = [
+        ([1000000, -1000000, 100000
+"#;
+        let rep = validate_oracle_code("python3", td.path(), truncated_oracle, &tests, true).await;
+        // Salvage recovers brute() + gen_small_cases() cleanly instead of crashing the whole module!
+        assert!(rep.oracle_valid, "expected salvaged oracle_valid, err={:?}", rep.error);
+        assert!(rep.n_oracle_pairs >= 20, "n_oracle_pairs={}", rep.n_oracle_pairs);
+        assert!(!rep.max_valid, "truncated gen_max_cases must not claim max_valid");
+        assert!(
+            rep.error.as_deref().unwrap_or("").contains("SyntaxError"),
+            "must still surface SyntaxError so Stage 0 retries for max_cases: {:?}",
+            rep.error
+        );
+
+        // Even if the ENTIRE module is unparseable syntax garbage, fallback mutant fuzz inputs
+        // must still be synthesized from public_tests.json so cross-branch fuzzing has real inputs!
+        let td2 = tempfile::tempdir().unwrap();
+        let broken_oracle = "def brute(nums):\n    x = [1, 2, 3\n";
+        let rep2 = validate_oracle_code("python3", td2.path(), broken_oracle, &tests, true).await;
+        assert!(!rep2.oracle_valid);
+        assert!(
+            rep2.n_small_inputs >= 12,
+            "expected fallback mutant small_inputs >= 12, got {}",
+            rep2.n_small_inputs
+        );
+        assert!(td2.path().join("small_inputs.pkl").exists());
+    }
+
+    #[test]
+    fn extract_code_block_with_meta_flags_unclosed_fence_truncation() {
+        let closed = "```python\ndef f(x):\n    return x\n```\n";
+        let (c1, u1) = extract_code_block_with_meta(closed);
+        assert_eq!(c1, "def f(x):\n    return x");
+        assert!(!u1);
+
+        let truncated = "```python\ndef f(x):\n    arr = [1, 2, 3";
+        let (c2, u2) = extract_code_block_with_meta(truncated);
+        assert!(c2.contains("arr = [1, 2, 3"));
+        assert!(u2, "unclosed fence must be flagged as truncated");
     }
 }
