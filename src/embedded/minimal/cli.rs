@@ -36,7 +36,13 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
         return Ok(());
     };
     match sub {
-        "run" => run_eval_subcmd(&args[1..]).await,
+        "run" => {
+            if super::eval::manifest::cli::has_manifest_flag(&args[1..]) {
+                super::eval::manifest::run_cli(&args[1..], root).await
+            } else {
+                run_eval_subcmd(&args[1..]).await
+            }
+        }
         "ablation" => super::eval::ablation::run_cli(&args[1..]).await,
         "suites" => run_eval_suites(&args[1..]),
         "results" | "fleet" | "leaderboard" => run_eval_results(&args[1..]).await,
@@ -48,7 +54,13 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
             print_help();
             Ok(())
         }
-        flag if flag.starts_with('-') => run_eval_subcmd(args).await,
+        flag if flag.starts_with('-') => {
+            if super::eval::manifest::cli::has_manifest_flag(args) {
+                super::eval::manifest::run_cli(args, root).await
+            } else {
+                run_eval_subcmd(args).await
+            }
+        }
         other => bail!(
             "unknown `hanzo eval` subcommand `{other}` — expected `run`, `ablation`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`, or `wedge`"
         ),
@@ -68,6 +80,7 @@ const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
+  hanzo eval run --manifest <suite.json> [--policy <policy.json>] --engine-url <url> --checkpoint-sha256 <64-hex> [--hmem-mode <off|gate|combined>] [--abstention <none|calibrated_unknown>] [--baseline-receipt <path>] [--out <receipt.json>] [--json]
   hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--toolkit <solve|rsi|factory|ops|a+b>] [--lazy] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
   hanzo eval ablation [--arms <v0,v1,v2,v3,v4,v5,v6,v7,rsi>] [--baseline <arm>] [--suite <core|quick|path.json>] [--max-items <n>] (--mock | --api-base <url> [--checkpoint-sha256 <hex>]) [--model <id>] [--out <file>] [--json]
   hanzo eval suites [--json]

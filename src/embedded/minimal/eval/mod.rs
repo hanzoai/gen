@@ -38,6 +38,7 @@ pub mod ablation;
 mod cloud;
 mod exec;
 pub mod fhe;
+pub mod manifest;
 mod mock;
 pub(crate) mod provenance;
 mod research;
@@ -49,6 +50,11 @@ pub(crate) mod workspace;
 pub use ablation::{
     parse_arm_list, run_ablation, validate_ablation_api_base, AblationArmId, AblationArmSummary,
     AblationComparison, AblationConfig, AblationItemResult, AblationReceipt,
+};
+pub use manifest::{
+    evaluate as evaluate_manifest, run_manifest, AbstentionPolicy, DatasetItem, EngineHandle,
+    EvalPolicy, GraderKind, ItemVerdict, ManifestBaselineComparison, ManifestItemRecord,
+    ManifestMetrics, OmniscienceSummary, SuiteManifest, VerifiedReceipt, WilsonCi,
 };
 pub use cloud::{
     check_cloud_egress_env, check_cloud_egress_policy, fetch_cloud_results, resolve_cloud_auth,
