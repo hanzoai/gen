@@ -69,6 +69,7 @@ mod summary;
 pub mod target;
 mod theme;
 pub mod tier;
+pub mod wedges;
 pub mod wsp;
 pub mod zap;
 pub mod zoo;

@@ -1294,6 +1294,7 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn test_req<'a>(
         root: &'a Root,
         ws: &'a Path,

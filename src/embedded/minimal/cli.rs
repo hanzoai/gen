@@ -43,13 +43,14 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
         "inspect" => run_inspect(&args[1..], root),
         "bench" => run_bench(&args[1..]).await,
         "fhe-keygen" | "keygen" => run_eval_fhe_keygen(&args[1..]),
+        "wedge" | "wedges" => crate::wedges::cli::run_argv(&args[1..]).await,
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
         }
         flag if flag.starts_with('-') => run_eval_subcmd(args).await,
         other => bail!(
-            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `ablation`, `suites`, `results`, `inspect`, `bench`, or `fhe-keygen`"
+            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `ablation`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`, or `wedge`"
         ),
     }
 }
@@ -59,7 +60,7 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
 pub fn is_eval_subcommand(arg: &str) -> bool {
     matches!(
         arg,
-        "run" | "ablation" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
+        "run" | "ablation" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen" | "wedge" | "wedges"
     )
 }
 
@@ -74,6 +75,7 @@ USAGE:
   hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--toolkit <solve|rsi|factory|ops|a+b>] [--lazy] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
   hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
+  hanzo eval wedge <omniscience|gdp-pdf-mirror|terminal-bench> --suite <path.jsonl> --engine-url <url> --checkpoint-sha256 <64-hex> [--hmem-mode off|gate|combined] [--study <id>] [--baseline-receipt <path>] [--out <receipt.json>] [--json]
 
 A measured run names the engine and its checkpoint: --engine-url is the engine's own URL, never a
 gateway alias, and --checkpoint-sha256 is the SHA-256 of the base model it must serve. The two go
