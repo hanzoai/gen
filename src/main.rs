@@ -64,6 +64,9 @@ async fn main() -> Result<()> {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::rsi::cli::run_argv(&argv[2..], &cwd).await;
     }
+    if argv.get(1).map(String::as_str) == Some("solve") {
+        return hanzo_gen::solve::run_argv(&argv[2..]).await;
+    }
     if argv.get(1).map(String::as_str) == Some("exec") {
         let root = hanzo_gen::Root::need()?;
         let host = Arc::new(hanzo_gen::host::Command::found().await);

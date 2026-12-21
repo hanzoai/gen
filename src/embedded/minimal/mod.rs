@@ -40,7 +40,7 @@ pub mod eval;
 pub mod protocol;
 pub(crate) mod shell;
 mod store;
-mod transport;
+pub(crate) mod transport;
 
 pub use protocol::{
     build_native_request, build_native_system_prompt, extract_served_model, load_output_schema,

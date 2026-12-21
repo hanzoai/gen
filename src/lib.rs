@@ -64,6 +64,7 @@ pub mod sample;
 pub mod savings;
 pub mod session;
 pub mod settings;
+pub mod solve;
 mod summary;
 pub mod target;
 mod theme;
