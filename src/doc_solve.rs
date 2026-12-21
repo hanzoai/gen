@@ -128,6 +128,10 @@ pub struct DocSolveCli {
     #[arg(long, default_value_t = false)]
     pub offline_retrieve_only: bool,
 
+    /// Hard-abstain before any LLM call on soft entity/period gaps as well as missing hard identifiers
+    #[arg(long, default_value_t = false)]
+    pub strict_abstain: bool,
+
     /// Optional exact-math expression(s) to pre-verify in the pure-Rust rational sandbox
     #[arg(long = "calc", value_name = "EXPR", action = clap::ArgAction::Append)]
     pub calc: Vec<String>,
@@ -4231,9 +4235,37 @@ impl KaiAbstentionGate {
         for ident in extract_identifiers_from_lines(&[query], 1) {
             if ident.kind == "period" && seen_per.insert(ident.raw.to_ascii_lowercase()) {
                 let per_low = ident.raw.to_ascii_lowercase();
-                if corpus_retrieved_low.contains(&per_low)
+                let mut matched = corpus_retrieved_low.contains(&per_low)
                     || index.id_to_chunks.contains_key(&per_low)
-                {
+                    || index.postings.contains_key(&per_low);
+                if !matched {
+                    // Normalize fiscal/calendar variants (e.g. `Q2 2024` <-> `2Q24`/`Q2 FY 2024`,
+                    // `FY2023`/`FY23` <-> `2023`): require the resolved 4-digit year to exist in the corpus.
+                    let digits: String = per_low.chars().filter(|c| c.is_ascii_digit()).collect();
+                    let year_opt = if digits.len() >= 4 {
+                        let tail4 = &digits[digits.len() - 4..];
+                        if tail4.starts_with("19") || tail4.starts_with("20") {
+                            Some(tail4.to_string())
+                        } else {
+                            None
+                        }
+                    } else if per_low.starts_with("fy") && digits.len() == 2 {
+                        Some(format!("20{digits}"))
+                    } else if (per_low.starts_with('q') || per_low.ends_with('q')) && digits.len() == 3 {
+                        Some(format!("20{}", &digits[1..]))
+                    } else {
+                        None
+                    };
+                    if let Some(ref yr) = year_opt {
+                        if corpus_retrieved_low.contains(yr.as_str())
+                            || index.id_to_chunks.contains_key(yr.as_str())
+                            || index.postings.contains_key(yr.as_str())
+                        {
+                            matched = true;
+                        }
+                    }
+                }
+                if matched {
                     grounded.push(ident.raw);
                 } else {
                     missing.push(format!("missing_period:{}", ident.raw));
@@ -4241,17 +4273,40 @@ impl KaiAbstentionGate {
             }
         }
 
-        // 3. Proper-noun named anchors from the question
+        // 3. Proper-noun named anchors from the question (skip sentence-initial single words
+        //    and format-example placeholders like `AnalystX`; check full index term_df too).
+        let sentence_starts: HashSet<String> = query
+            .split(|c: char| matches!(c, '\n' | '.' | '?' | '!' | ';' | ':'))
+            .filter_map(|seg| seg.split_whitespace().next())
+            .map(|w| clean_edge_punct(w).to_ascii_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
         for ent in extract_entities(query) {
             if ent.len() < 3 {
                 continue;
             }
             let ent_low = ent.to_ascii_lowercase();
+            let is_single_word = !ent.contains(' ');
+            // Skip single capitalized sentence-start words (`Focus`, `Consider`, `Rank`, `Otherwise`, `Now`)
+            if is_single_word && sentence_starts.contains(&ent_low) {
+                continue;
+            }
+            // Skip format-example placeholders (`AnalystX`, `CompanyA`, `EntityB`)
+            if is_single_word
+                && ent.len() >= 5
+                && ent.ends_with(|c: char| matches!(c, 'X' | 'Y' | 'Z' | 'A' | 'B'))
+                && ent.as_bytes()[ent.len() - 2].is_ascii_lowercase()
+            {
+                continue;
+            }
             let ent_toks = tokenize_keywords_unique(&ent_low);
             let matched = corpus_retrieved_low.contains(&ent_low)
                 || index.entity_to_chunks.contains_key(&ent_low)
                 || (!ent_toks.is_empty()
-                    && ent_toks.iter().all(|t| corpus_retrieved_low.contains(t.as_str())));
+                    && ent_toks.iter().all(|t| {
+                        corpus_retrieved_low.contains(t.as_str())
+                            || index.postings.contains_key(t.as_str())
+                    }));
             if matched {
                 grounded.push(ent);
             } else {
@@ -4827,7 +4882,13 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
     let mut llm_ms = 0u64;
     let mut err_out: Option<String> = None;
 
-    let (verdict, abstained, answer) = if epistemic.should_abstain {
+    let hard_abstain = epistemic.should_abstain
+        && (cli.strict_abstain
+            || epistemic.missing_requirements.iter().any(|m| {
+                m == "no_matching_spans_in_index" || m.starts_with("missing_identifier:")
+            }));
+
+    let (verdict, abstained, answer) = if hard_abstain {
         (
             "NOT_ATTEMPTED".to_string(),
             true,
@@ -4851,8 +4912,16 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
         let client = build_http_client(false, timeout)?;
         let url = resolve_chat_url(&cli.base_url);
 
+        let gap_notice = if epistemic.should_abstain && !epistemic.missing_requirements.is_empty() {
+            format!(
+                "\n\nEPISTEMIC GROUNDING NOTICE (verify carefully; if hypothetical scenario apply document rules, if factual figure is truly absent reply NOT_ATTEMPTED): {}",
+                epistemic.missing_requirements.join("; ")
+            )
+        } else {
+            String::new()
+        };
         let user_msg = format!(
-            "{evidence}\n\nQUESTION:\n{question}\n\nProvide a concise, grounded final answer. Emit `<calc>...</calc>` for any arithmetic so our exact-rational Rust engine verifies it."
+            "{evidence}{gap_notice}\n\nQUESTION:\n{question}\n\nProvide a concise, grounded final answer. Emit `<calc>...</calc>` for any arithmetic so our exact-rational Rust engine verifies it."
         );
         let pass1 = call_chat_streaming(
             &client,
@@ -5394,6 +5463,7 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             timeout_secs: 10,
             top_k: 8,
             offline_retrieve_only: true,
+            strict_abstain: false,
             calc: vec!["yoy(120, 100)".to_string(), "pct_share(25, 200)".to_string()],
             output: None,
             report_json: None,
