@@ -480,6 +480,7 @@ async fn science_sync_dry_run_determinism_and_live_5xx_retry() {
         title: Some("Unit Test Run".into()),
         kind: "benchmark_results".into(),
         operation: "record_benchmark".into(),
+        study_id: "zen7-aa-index-v51".into(),
         tags: vec!["rust".into(), "ci".into()],
         base_url: "http://127.0.0.1:1".into(),
         token_cmd: None,
