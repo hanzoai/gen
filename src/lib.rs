@@ -65,6 +65,7 @@ pub mod savings;
 pub mod session;
 pub mod settings;
 pub mod solve;
+pub mod syntax_gate;
 mod summary;
 pub mod target;
 mod theme;
