@@ -1047,7 +1047,7 @@ fn tool_missing_outcome(
     })
 }
 
-fn find_tool(root: &Root, name: &str, extra_home_dirs: &[&str]) -> Option<PathBuf> {
+fn find_tool(root: &Root, name: &str, extra_rel_dirs: &[&str]) -> Option<PathBuf> {
     if let Some(found) = crate::exe::find_for_root(root, name) {
         return Some(found);
     }
@@ -1055,7 +1055,7 @@ fn find_tool(root: &Root, name: &str, extra_home_dirs: &[&str]) -> Option<PathBu
         .into_iter()
         .flatten()
     {
-        for rel in extra_home_dirs {
+        for rel in extra_rel_dirs {
             let candidate = home.join(rel).join(name);
             if candidate.is_file() {
                 return Some(candidate);

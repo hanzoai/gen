@@ -364,9 +364,7 @@ fn default_private_receipt_path(run_id: &str) -> PathBuf {
             return PathBuf::from(dir).join(format!("{run_id}.json"));
         }
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let home = crate::root::host_home().unwrap_or_else(std::env::temp_dir);
     home.join(".hanzo").join("eval").join(format!("{run_id}.json"))
 }
 
