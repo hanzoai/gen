@@ -52,6 +52,7 @@ mod kit;
 pub mod learning;
 pub mod ledger;
 pub mod mcp;
+pub mod mugen;
 pub mod native;
 mod native_repl;
 pub mod policy;

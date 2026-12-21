@@ -68,6 +68,10 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("zoo") {
         return hanzo_gen::zoo::cli::run_argv(&argv[2..]).await;
     }
+    if argv.get(1).map(String::as_str) == Some("gate") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::mugen::cli::run_argv(&argv[2..], &cwd).await;
+    }
     if argv.get(1).map(String::as_str) == Some("exec") {
         let root = hanzo_gen::Root::need()?;
         let host = Arc::new(hanzo_gen::host::Command::found().await);
