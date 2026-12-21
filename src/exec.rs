@@ -21,7 +21,7 @@ use crate::backend::{effective_sandbox_mode, Approval, BackendKind};
 use crate::contract::HarnessProfile;
 use crate::embedded::minimal::{
     load_output_schema, run_with_project_memory, EventSink, Limits, MinimalPolicy, MinimalTurnParams,
-    NativeTurnEvent,
+    NativeTurnEvent, ToolkitSpec,
 };
 use crate::host::{self, Host};
 use crate::native_repl::resolve_native_route;
@@ -46,6 +46,7 @@ pub struct ExecArgs {
     pub skip_git_repo_check: bool,
     pub effort: Option<ReasoningEffort>,
     pub profile: Option<HarnessProfile>,
+    pub toolkit: ToolkitSpec,
     pub resume: Option<String>,
     pub brand: String,
     pub api: Option<String>,
@@ -158,6 +159,7 @@ OPTIONS:
       --skip-git-repo-check          Skip git repository trust check
       --effort <LEVEL>               Reasoning effort: auto | off | minimal | low | medium | high | xhigh | max
       --profile <PROFILE>            Harness profile: adaptive | minimal | structured
+      --toolkit <SPEC>               Composable domain toolkit: solve (default) | rsi | factory | ops (e.g. rsi+ops)
       --max-steps <N>                Most model rounds in the turn (unset: no limit)
       --max-wall-secs <N>            Most seconds the turn may run (unset: no limit)
       --max-cost-usd <N>             Most dollars the turn may spend when the route reports cost (unset: no limit)
@@ -236,6 +238,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                 let raw = next_val(&mut i, a)?;
                 out.profile = Some(HarnessProfile::parse(&raw)?);
             }
+            "--toolkit" => {
+                let raw = next_val(&mut i, a)?;
+                out.toolkit = ToolkitSpec::parse(&raw)?;
+            }
             "--max-steps" | "--max-wall-secs" | "--max-cost-usd" | "--max-tokens" => {
                 let value = next_val(&mut i, a)?;
                 out.limits.set(a, &value)?;
@@ -269,6 +275,8 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                     );
                 } else if let Some(v) = other.strip_prefix("--profile=") {
                     out.profile = Some(HarnessProfile::parse(v)?);
+                } else if let Some(v) = other.strip_prefix("--toolkit=") {
+                    out.toolkit = ToolkitSpec::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--resume=") {
                     out.resume = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--api=") {
@@ -550,6 +558,7 @@ pub async fn run_exec(
         output_schema,
         event_sink,
         inference_policy: merged_policy,
+        toolkit: args.toolkit,
         ..Default::default()
     };
     args.limits.or(overrides.limits).apply(&mut policy)?;

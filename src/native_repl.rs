@@ -304,6 +304,7 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
             output_schema,
             event_sink: Some(sink),
             inference_policy: ctx.opts.inference_policy.normalized()?,
+            toolkit: ctx.opts.toolkit.clone(),
             ..Default::default()
         };
         ctx.opts.limits.apply(&mut policy)?;
@@ -519,6 +520,7 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
             output_schema: output_schema.clone(),
             event_sink: Some(sink),
             inference_policy: ctx.opts.inference_policy.normalized()?,
+            toolkit: ctx.opts.toolkit.clone(),
             ..Default::default()
         };
         ctx.opts.limits.apply(&mut policy)?;

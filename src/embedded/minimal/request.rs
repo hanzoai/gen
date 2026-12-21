@@ -13,6 +13,7 @@ use crate::policy::InferencePolicy;
 use crate::reasoning::ReasoningEffort;
 
 use super::minimal_tools_json;
+use super::toolkit::{toolkit_tools_json, ToolkitSpec};
 
 /// Build the serialized OpenAI-compatible Chat Completions request body for
 /// native minimal mode, along with its verified [`HarnessProfileStatus`].
@@ -86,6 +87,83 @@ pub fn build_verified_minimal_request_with_policy(
             "native minimal invariant violated on serialized request: tools={:?} count={}",
             status.tool_names,
             status.model_facing_tool_count
+        );
+    }
+    Ok((serialized, status))
+}
+
+/// Build the serialized OpenAI-compatible Chat Completions request body for any
+/// composable [`ToolkitSpec`]. For default `solve` (`["shell", "repl"]`), delegates
+/// directly to [`build_verified_minimal_request_with_policy`] with zero extra bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn build_verified_toolkit_request_with_policy(
+    requested_profile: HarnessProfile,
+    model: &str,
+    messages: &[Value],
+    effort: Option<ReasoningEffort>,
+    inference_policy: Option<&InferencePolicy>,
+    toolkit: &ToolkitSpec,
+    provider: &str,
+    sandbox_mode: &str,
+) -> Result<(String, HarnessProfileStatus)> {
+    if toolkit.is_default_minimal() {
+        return build_verified_minimal_request_with_policy(
+            requested_profile,
+            model,
+            messages,
+            effort,
+            inference_policy,
+            provider,
+            sandbox_mode,
+        );
+    }
+
+    let tools = toolkit_tools_json(toolkit);
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+    });
+    if let Some(level) = effort.and_then(ReasoningEffort::codex_wire) {
+        body["reasoning_effort"] = json!(level);
+    }
+    if let Some(pol) = inference_policy {
+        pol.attach_to_request(&mut body)?;
+    }
+
+    let serialized = serde_json::to_string(&body).context("serializing toolkit model request")?;
+    let parsed: Value =
+        serde_json::from_str(&serialized).context("verifying serialized toolkit model request")?;
+    let wire_tools = parsed
+        .get("tools")
+        .ok_or_else(|| anyhow!("serialized toolkit request missing 'tools' array"))?;
+    let expected_names: Vec<&str> = toolkit.tool_names();
+    let fallback_reason = matches!(
+        requested_profile,
+        HarnessProfile::Minimal | HarnessProfile::Adaptive
+    )
+    .then(|| {
+        format!(
+            "composable toolkit '{}' enables {} tools",
+            toolkit.canonical_expr(),
+            expected_names.len()
+        )
+    });
+    let status = HarnessProfileStatus::from_serialized_native_tools(
+        requested_profile,
+        wire_tools,
+        provider,
+        sandbox_mode,
+        fallback_reason,
+    );
+    let actual_names: Vec<&str> = status.tool_names.iter().map(String::as_str).collect();
+    if actual_names != expected_names || status.model_facing_tool_count != expected_names.len() {
+        bail!(
+            "toolkit '{}' wire invariant violated: expected {:?}, got {:?}",
+            toolkit.canonical_expr(),
+            expected_names,
+            actual_names
         );
     }
     Ok((serialized, status))

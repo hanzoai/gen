@@ -43,18 +43,26 @@ pub(crate) mod reap;
 pub mod eval;
 pub mod protocol;
 pub mod repl;
+pub mod rsi;
 pub(crate) mod shell;
 pub(crate) mod store;
+pub mod toolkit;
 mod request;
 mod transport;
 
 pub use protocol::{
-    build_native_request, build_native_request_with_policy, build_native_system_prompt,
-    extract_served_model, load_output_schema, validate_output_against_schema, EventSink,
-    NativeTurnEvent, MAX_SCHEMA_RETRIES, NO_TOOLS_SYSTEM_PROMPT,
+    build_native_request, build_native_request_with_policy, build_native_request_with_toolkit,
+    build_native_system_prompt, build_native_system_prompt_with_toolkit, extract_served_model,
+    load_output_schema, validate_output_against_schema, EventSink, NativeTurnEvent,
+    MAX_SCHEMA_RETRIES, NO_TOOLS_SYSTEM_PROMPT,
 };
 pub use repl::{
     platform_repl_tool_schema, ReplExecOutcome, ReplExecRequest, ReplLang, ReplPool,
+};
+pub use rsi::{execute_rsi_tool, is_rsi_tool, rsi_tool_schema, RsiExecCtx, RSI_PRIMITIVE_TOOLS};
+pub use toolkit::{
+    execute_domain_tool, is_domain_tool, parse_cli_toolkit, toolkit_system_prompt_section,
+    toolkit_tools_json, ToolkitAccounting, ToolkitName, ToolkitSpec,
 };
 pub use shell::{
     bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
@@ -64,7 +72,10 @@ pub use shell::{
 };
 pub use budget::Limits;
 pub use store::{format_live_meter, SessionStore, WorkingContext};
-pub use request::{build_verified_minimal_request, build_verified_minimal_request_with_policy};
+pub use request::{
+    build_verified_minimal_request, build_verified_minimal_request_with_policy,
+    build_verified_toolkit_request_with_policy,
+};
 pub(crate) use request::accumulate_usage;
 use request::inject_http_stream_fields;
 pub(crate) use transport::build_http_client;
@@ -167,8 +178,9 @@ pub(crate) async fn run_with_project_memory(
         .unwrap_or_else(new_session_id);
 
     let store = SessionStore::open(params.root, &session_id)?;
-    let system_prompt = build_native_system_prompt(
+    let system_prompt = build_native_system_prompt_with_toolkit(
         params.policy.no_tools,
+        &params.policy.toolkit,
         if params.learning.is_some() && !endpoint.is_loopback_http() {
             None
         } else {
@@ -213,14 +225,30 @@ pub(crate) async fn run_with_project_memory(
     let initial_tools = if params.policy.no_tools {
         Value::Array(Vec::new())
     } else {
-        minimal_tools_json()
+        toolkit_tools_json(&params.policy.toolkit)
+    };
+    let initial_fallback = if params.policy.no_tools {
+        Some("no-tools mode omits all model tools".to_string())
+    } else if !params.policy.toolkit.is_default_minimal()
+        && matches!(
+            params.requested_profile,
+            HarnessProfile::Minimal | HarnessProfile::Adaptive
+        )
+    {
+        Some(format!(
+            "composable toolkit '{}' enables {} tools",
+            params.policy.toolkit.canonical_expr(),
+            params.policy.toolkit.tool_names().len()
+        ))
+    } else {
+        None
     };
     let mut latest_status = HarnessProfileStatus::from_serialized_native_tools(
         params.requested_profile,
         &initial_tools,
         &endpoint.provider,
         &params.policy.sandbox_mode,
-        params.policy.no_tools.then(|| "no-tools mode omits all model tools".to_string()),
+        initial_fallback,
     );
     emit_profile_event(
         if is_resume { ProfilePhase::Resume } else { ProfilePhase::Start },
@@ -378,12 +406,13 @@ pub(crate) async fn run_with_project_memory(
         } else {
             None
         };
-        let request = build_native_request_with_policy(
+        let request = build_native_request_with_toolkit(
             params.requested_profile,
             params.model,
             &ctx.messages,
             params.effort,
             inference_policy.as_ref(),
+            &params.policy.toolkit,
             &endpoint.provider,
             &params.policy.sandbox_mode,
             params.policy.no_tools,
@@ -748,7 +777,16 @@ pub(crate) async fn run_with_project_memory(
         for (call_idx, tc) in tool_calls.iter().enumerate() {
             let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
             let tool_name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-            if tool_name != PLATFORM_SHELL_TOOL_NAME && tool_name != PLATFORM_REPL_TOOL_NAME {
+            if !params.policy.toolkit.allows_tool(tool_name) {
+                let denial = if params.policy.toolkit.is_default_minimal() {
+                    format!("policy_violation: tool '{tool_name}' is not permitted in minimal profile; only 'shell' and 'repl' are allowed")
+                } else {
+                    format!(
+                        "policy_violation: tool '{tool_name}' is not permitted in toolkit '{}'; allowed: {:?}",
+                        params.policy.toolkit.canonical_expr(),
+                        params.policy.toolkit.tool_names()
+                    )
+                };
                 record_policy_denial(
                     &store,
                     &mut ctx,
@@ -758,7 +796,7 @@ pub(crate) async fn run_with_project_memory(
                     call_id,
                     tool_name,
                     "denied: non-minimal tool",
-                    format!("policy_violation: tool '{tool_name}' is not permitted in minimal profile; only 'shell' and 'repl' are allowed"),
+                    denial,
                 )?;
                 continue;
             }
@@ -779,6 +817,102 @@ pub(crate) async fn run_with_project_memory(
                     continue;
                 }
             };
+
+            if rsi::is_rsi_tool(tool_name) || toolkit::is_domain_tool(tool_name) {
+                let op_name = parsed_args.get("op").and_then(Value::as_str).unwrap_or("op");
+                let label = format!("{tool_name}.{op_name}");
+                protocol::emit(
+                    sink,
+                    NativeTurnEvent::ToolStarted {
+                        id: call_id.to_string(),
+                        command: label.clone(),
+                        workdir: params.cwd.display().to_string(),
+                    },
+                );
+                let tool_started = std::time::Instant::now();
+                let rsi_ctx = rsi::RsiExecCtx {
+                    workspace: params.cwd,
+                    sandbox_mode: &params.policy.sandbox_mode,
+                    toolkit: &params.policy.toolkit,
+                    checkpoint_sha256: params.policy.pinned_model.as_deref(),
+                };
+                let outcome = if rsi::is_rsi_tool(tool_name) {
+                    rsi::execute_rsi_tool(&rsi_ctx, tool_name, &parsed_args).await
+                } else {
+                    toolkit::execute_domain_tool(&rsi_ctx, tool_name, &parsed_args)
+                };
+                let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
+                let (failed, exit_code, payload_val) = match outcome {
+                    Ok(v) => (false, 0, json!({ "ok": true, "tool": tool_name, "result": v })),
+                    Err(e) => (true, 1, json!({ "ok": false, "tool": tool_name, "error": e.to_string() })),
+                };
+                let out_str = serde_json::to_string(&payload_val).unwrap_or_default();
+                protocol::emit(
+                    sink,
+                    NativeTurnEvent::ToolCompleted {
+                        id: call_id.to_string(),
+                        command: label.clone(),
+                        workdir: params.cwd.display().to_string(),
+                        output: out_str.clone(),
+                        exit_code,
+                        timed_out: false,
+                        duration_ms: tool_duration_ms,
+                    },
+                );
+                repeat_guard.observe(&label, failed);
+                let meter_line = protocol::format_live_meter_with_cost(
+                    ctx.turn,
+                    acc_usage.input_tokens.unwrap_or(0),
+                    acc_usage.output_tokens.unwrap_or(0),
+                    acc_usage.cache_read_tokens.unwrap_or(0),
+                    ctx.estimated_bytes(),
+                    params.policy.compaction_trigger_bytes,
+                    run_started.elapsed().as_secs(),
+                    acc_usage.total_cost_usd,
+                );
+                let mut tool_payload = payload_val;
+                tool_payload["meter"] = json!(meter_line);
+                if let Some(note) = repeat_guard.nudge() {
+                    tool_payload["note"] = json!(note);
+                }
+                store.append_audit(&json!({
+                    "kind": "toolkit-exec",
+                    "turn": ctx.turn,
+                    "step": step,
+                    "call_id": call_id,
+                    "tool": tool_name,
+                    "op": op_name,
+                    "ok": !failed,
+                    "duration_ms": tool_duration_ms,
+                }))?;
+                if let Some((client, sid)) = params.cloud {
+                    let _ = client
+                        .event(
+                            sid,
+                            Kind::ToolCall,
+                            json!({
+                                "name": tool_name,
+                                "id": call_id,
+                                "input": parsed_args,
+                                "exitCode": exit_code,
+                                "isError": failed,
+                            }),
+                        )
+                        .await;
+                }
+                actions.push(EmbeddedAction {
+                    kind: "tool_call".to_string(),
+                    name: tool_name.to_string(),
+                    summary: crate::stream::cut(&label, 240),
+                    failed,
+                });
+                ctx.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": serde_json::to_string(&tool_payload).unwrap_or_default(),
+                }));
+                continue;
+            }
 
             if tool_name == PLATFORM_REPL_TOOL_NAME {
                 let code = parsed_args["code"].as_str().unwrap().trim();

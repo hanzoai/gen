@@ -167,6 +167,8 @@ pub struct Options {
     pub effort: Option<ReasoningEffort>,
     /// Harness execution profile (`--profile`): `adaptive` (default), `minimal`, or `structured`.
     pub profile: Option<HarnessProfile>,
+    /// Composable domain toolkit (`--toolkit`): `solve` (default), `rsi`, `factory`, `ops`, or `+`-composed.
+    pub toolkit: embedded::minimal::ToolkitSpec,
     /// Per-turn limits set for this session, none unless given (`--max-steps`, `--max-wall-secs`, `--max-cost-usd`, `--max-tokens`).
     pub limits: embedded::minimal::Limits,
     /// Optional per-request inference policy knobs (`--loop-passes`, `--early-halt-rms`, `--qsa-top-k`, `--router-temp`, `--effort-gate`).
