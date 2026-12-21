@@ -16,6 +16,8 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 ///   gen "fix the test"   native headless task run
 ///   gen exec --json ...  native headless JSONL execution (`ThreadEvent` stream)
 ///   gen app-server       native JSON-RPC 2.0 stdio server
+///   gen solve ...        native K-way parallel coding solver
+///   gen doc-solve ...    native zero-truncation doc/table/exact-math solver
 ///   gen zoo <cmd>        query the Zoo Intelligence Network (/v1/zoo/*)
 ///   gen --claude         gen --codex     gen --cursor     gen --agy
 ///   gen --no-sandbox     (bare metal host with GPU pass-through)
@@ -74,6 +76,9 @@ async fn main() -> Result<()> {
     }
     if argv.get(1).map(String::as_str) == Some("solve") {
         return hanzo_gen::solve::run_argv(&argv[2..]).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("doc-solve") {
+        return hanzo_gen::doc_solve::run_argv(&argv[2..]).await;
     }
     if argv.get(1).map(String::as_str) == Some("bench") {
         return hanzo_gen::bench_suite::run_argv(&argv[2..], hanzo_gen::Root::user()).await;

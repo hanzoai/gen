@@ -36,6 +36,7 @@ pub mod context;
 pub mod control;
 pub mod contract;
 mod dev;
+pub mod doc_solve;
 pub mod embedded;
 pub mod enso;
 // The status vocabulary IS part of the session client's signature (`set_status`),
