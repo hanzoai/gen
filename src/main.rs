@@ -75,6 +75,9 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("solve") {
         return hanzo_gen::solve::run_argv(&argv[2..]).await;
     }
+    if argv.get(1).map(String::as_str) == Some("bench") {
+        return hanzo_gen::bench_suite::run_argv(&argv[2..], hanzo_gen::Root::user()).await;
+    }
     if argv.get(1).map(String::as_str) == Some("exec") {
         let root = hanzo_gen::Root::need()?;
         let host = Arc::new(hanzo_gen::host::Command::found().await);
