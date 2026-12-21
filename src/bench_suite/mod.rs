@@ -11,6 +11,7 @@
 //! - `gen bench sync` — pure-Rust SHA-256 cryptographic receipt builder and uploader
 
 pub mod lcb;
+pub mod narrow;
 pub mod official;
 pub mod reward;
 pub mod science_sync;

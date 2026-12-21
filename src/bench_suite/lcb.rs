@@ -249,7 +249,8 @@ pub struct StratumCount {
 /// How the problems were chosen, with everything needed to reproduce the choice.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Selection {
-    /// `full`, `stratified_sample`, or `first_n` (file order).
+    /// `full`, `stratified_sample`, or `first_n` (file order). A run narrowed with `--only` or `--losers`
+    /// carries that as a prefix (`losers:full`): its pass rate is over the narrowed pool, not the suite.
     pub mode: String,
     pub seed: Option<u64>,
     pub requested: Option<usize>,
@@ -329,6 +330,12 @@ pub struct CodeBenchArgs {
     /// Seed for `--sample`
     #[arg(long, default_value_t = 42)]
     pub sample_seed: u64,
+    /// Run only these problem ids (comma-separated). Answers "did these get fixed", not "what is the score"
+    #[arg(long, value_delimiter = ',')]
+    pub only: Vec<String>,
+    /// Run only the problems that did not pass in this earlier results JSONL. With `--limit 1`: one loser at a time
+    #[arg(long)]
+    pub losers: Option<PathBuf>,
     /// Validate dataset parsing, zero-leakage split, and stats pipeline without calling a live model server
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
@@ -1299,12 +1306,12 @@ async fn generate(args: &CodeBenchArgs, ws_files: &SolverWorkspaceFiles, problem
 /// Execute `gen bench code`.
 pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
     let dataset_sha256 = sha256_file(&args.dataset)?;
-    let (problems, selection) = select_problems(
-        load_dataset(&args.dataset)?,
-        args.limit,
-        args.sample,
-        args.sample_seed,
-    )?;
+    let (pool, narrowed) =
+        super::narrow::narrow(load_dataset(&args.dataset)?, &args.only, args.losers.as_deref())?;
+    let (problems, mut selection) = select_problems(pool, args.limit, args.sample, args.sample_seed)?;
+    if let Some(label) = narrowed {
+        selection.mode = format!("{label}:{}", selection.mode);
+    }
     let prov = RunProvenance::current(&args.model)?;
     let limits = RunLimits {
         python_bin: args.python_bin.clone(),
