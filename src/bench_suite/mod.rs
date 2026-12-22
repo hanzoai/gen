@@ -12,6 +12,8 @@
 //!   evaluator (Kai-65 no-critic protocol)
 //! - `gen bench ifbench` — resumable pure-Rust IFBench instruction-following evaluator with
 //!   blind prompt-only self-verification & surgical repair and official post-commit scoring
+//! - `gen bench tb` — pure-Rust native `hanzo-vm` runner for Terminal-Bench Science v0.1 &
+//!   Terminal-Bench 4.1 with zero-leakage post-commit grading and process-group teardown
 //! - `gen bench reward` — parallel multi-core GRPO/RLVR executable reward scorer
 //!   with group-relative advantage normalization
 //! - `gen bench stats` — exact Wilson 95% CI, exact paired McNemar test, and
@@ -26,6 +28,7 @@ pub mod qa;
 pub mod reward;
 pub mod science_sync;
 pub mod stats;
+pub mod tb;
 
 #[cfg(test)]
 mod tests;
@@ -96,6 +99,8 @@ pub enum BenchSubcommand {
     Omniscience(omniscience::OmniscienceBenchArgs),
     /// Run a resumable pure-Rust IFBench instruction-following benchmark with blind self-verification
     Ifbench(ifbench::IfBenchArgs),
+    /// Run Terminal-Bench Science v0.1 / Terminal-Bench 4.1 natively inside `hanzo-vm` microVMs
+    Tb(tb::TbBenchArgs),
     /// Score GRPO/RLVR coding rollouts concurrently across CPU cores with group-relative advantages
     Reward(reward::RewardArgs),
     /// Compute exact Wilson 95% CIs, exact paired McNemar p-values, and paired bootstrap CIs
@@ -130,6 +135,7 @@ pub async fn run_argv(argv: &[String], root: Option<Root>) -> Result<()> {
         BenchSubcommand::Qa(args) => qa::run_qa_bench_cli(&args).await,
         BenchSubcommand::Omniscience(args) => omniscience::run_omniscience_bench_cli(&args).await,
         BenchSubcommand::Ifbench(args) => ifbench::run_ifbench_cli(&args).await,
+        BenchSubcommand::Tb(args) => tb::run_tb_bench_cli(&args).await,
         BenchSubcommand::Reward(args) => reward::run_reward_cli(&args).await,
         BenchSubcommand::Stats(args) => stats::run_stats_cli(&args),
         BenchSubcommand::Sync(args) => science_sync::run_science_sync_cli(&args, root.as_ref()).await,

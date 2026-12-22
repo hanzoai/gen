@@ -2332,3 +2332,610 @@ fn lcb_hard_difficulty_uses_direct_high_effort_fast_path_while_easy_medium_stay_
     assert_eq!(cli_no_adapt.timeout_secs, 150);
     assert!(!cli_no_adapt.adaptive_escalate);
 }
+
+// ===========================================================================
+// Pure-Rust `gen bench tb` (Terminal-Bench Science v0.1 & TB-4.1) Tests
+// ===========================================================================
+
+#[test]
+fn tb_dockerfile_parser_multistage_continuations_env_workdir_copy_run_and_heredocs() {
+    use crate::bench_suite::tb::{
+        classify_pkg_segment, parse_copy_instruction, parse_dockerfile, render_bootstrap_script,
+        rewrite_uv_project_env_cmd, split_top_level_and, PkgSegmentKind,
+    };
+
+    let df = r#"
+# syntax=docker/dockerfile:1.6
+FROM python:3.11-slim-bookworm AS builder
+
+ENV BASE_DIR=/workspace \
+    # comment inside continuation
+    DATA_DIR="${BASE_DIR}/data"
+ENV LEGACY_VAR hello world
+
+WORKDIR /workspace
+WORKDIR sub/../app
+
+COPY --from=ghcr.io/astral-sh/uv /uv /tmp/uv
+COPY pyproject.toml uv.lock /opt/deps/
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential git && \
+    rm -rf /var/lib/apt/lists/*
+RUN UV_PROJECT_ENVIRONMENT=/usr/local /tmp/uv sync --locked
+
+RUN python3 - <<'PYEOF'
+from pathlib import Path
+from huggingface_hub import snapshot_download
+print("heredoc ok")
+PYEOF
+
+FROM builder AS final
+WORKDIR /app/run
+COPY --from=builder /workspace/out /app/run/out
+RUN echo "ready"
+"#;
+
+    let parsed = parse_dockerfile(df, &[], &[]).expect("parse multi-stage Dockerfile");
+    assert_eq!(parsed.stages.len(), 2);
+    assert_eq!(parsed.stages[0].alias.as_deref(), Some("builder"));
+    assert_eq!(parsed.stages[1].alias.as_deref(), Some("final"));
+    // Multi-stage `FROM builder AS final` resolves back to underlying `python:3.11-slim-bookworm`
+    assert_eq!(parsed.final_base_image, "python:3.11-slim-bookworm");
+    assert_eq!(parsed.target_python_minor.as_deref(), Some("3.11"));
+    assert_eq!(parsed.selected_py_venv.as_deref(), Some("/opt/py311"));
+    assert_eq!(parsed.final_workdir, "/app/run");
+    assert_eq!(parsed.env_vars.get("HOME").map(String::as_str), Some("/root"));
+    assert_eq!(
+        parsed.env_vars.get("BASE_DIR").map(String::as_str),
+        Some("/workspace")
+    );
+    assert_eq!(
+        parsed.env_vars.get("DATA_DIR").map(String::as_str),
+        Some("/workspace/data")
+    );
+    assert_eq!(
+        parsed.env_vars.get("LEGACY_VAR").map(String::as_str),
+        Some("hello world")
+    );
+    // `snapshot_download` / `huggingface_hub` triggers heavy bootstrap timeout detection
+    assert!(parsed.heavy_bootstrap);
+    assert!(parsed.has_build_steps);
+
+    // Ensure `COPY` parser preserves `--from` and splits sources/dest
+    let cp_uv = parse_copy_instruction("--from=ghcr.io/astral-sh/uv /uv /tmp/uv").unwrap();
+    assert_eq!(cp_uv.from_stage.as_deref(), Some("ghcr.io/astral-sh/uv"));
+    assert_eq!(cp_uv.sources, vec!["/uv"]);
+    assert_eq!(cp_uv.dest, "/tmp/uv");
+
+    // Ensure `UV_PROJECT_ENVIRONMENT=/usr/local` rewrites to active venv
+    assert_eq!(
+        rewrite_uv_project_env_cmd(
+            "cd /opt/deps && UV_PROJECT_ENVIRONMENT=/usr/local /tmp/uv sync",
+            Some("/opt/py311")
+        ),
+        "cd /opt/deps && UV_PROJECT_ENVIRONMENT=/opt/py311 /tmp/uv sync"
+    );
+
+    // Ensure top-level `&&` splitting and airgapped pkg classification work
+    let segs = split_top_level_and(
+        "apt-get update && apt-get install -y --no-install-recommends git gcc && rm -rf /var/lib/apt/lists/*",
+    );
+    assert_eq!(segs.len(), 3);
+    assert_eq!(classify_pkg_segment(&segs[0]), PkgSegmentKind::AptUpdate);
+    assert_eq!(
+        classify_pkg_segment(&segs[1]),
+        PkgSegmentKind::AptInstall(vec!["git".to_string(), "gcc".to_string()])
+    );
+    assert_eq!(classify_pkg_segment(&segs[2]), PkgSegmentKind::AptClean);
+
+    // Bootstrap script sets HOME=/root, activates /opt/py311, exports Dockerfile ENV, and rewrites UV_PROJECT_ENVIRONMENT
+    let script = render_bootstrap_script(&parsed, true);
+    assert!(script.contains("export HOME=/root"));
+    assert!(script.contains("export BASE_DIR=/workspace"));
+    assert!(script.contains("export DATA_DIR=/workspace/data"));
+    assert!(script.contains("export LEGACY_VAR='hello world'"));
+    assert!(script.contains("/opt/py311"));
+    assert!(script.contains("UV_PROJECT_ENVIRONMENT=/opt/py311"));
+
+    // Dangling line continuation must fail closed
+    let bad_df = "FROM python:3.11-slim\nRUN echo hi \\\n";
+    assert!(parse_dockerfile(bad_df, &[], &[]).is_err());
+
+    // Missing FROM must fail closed
+    assert!(parse_dockerfile("WORKDIR /app\nRUN echo hi\n", &[], &[]).is_err());
+}
+
+#[test]
+fn tb_dockerfile_legacy_numpy_1264_rewrites_to_opt_py311() {
+    use crate::bench_suite::tb::{has_legacy_pre_py313_pin, parse_dockerfile, render_bootstrap_script};
+
+    assert!(has_legacy_pre_py313_pin("pip install numpy==1.26.4 scipy==1.14.1"));
+    assert!(has_legacy_pre_py313_pin("numpy<=1.26.4"));
+    assert!(has_legacy_pre_py313_pin("numpy<2.0"));
+    assert!(!has_legacy_pre_py313_pin("pip install numpy==2.2.4 scipy==1.15.1"));
+
+    // Unversioned Debian 13 (trixie) + `numpy==1.26.4` -> automatically routes to `/opt/py311`
+    let df_trixie = r#"
+FROM debian:13-slim
+WORKDIR /root
+RUN python3 -m pip install --no-cache-dir \
+    numpy==1.26.4 \
+    matplotlib==3.8.4
+"#;
+    let parsed = parse_dockerfile(df_trixie, &[], &[]).expect("parse trixie + numpy 1.26.4");
+    assert_eq!(parsed.target_python_minor.as_deref(), Some("3.11"));
+    assert_eq!(parsed.selected_py_venv.as_deref(), Some("/opt/py311"));
+    assert!(parsed.legacy_numpy_rewrite);
+    assert_eq!(parsed.final_workdir, "/root");
+    assert_eq!(parsed.env_vars.get("HOME").map(String::as_str), Some("/root"));
+
+    let boot = render_bootstrap_script(&parsed, false);
+    assert!(boot.contains("for cand in /opt/py311 "));
+
+    // Also triggered via sibling `requirements.txt` even if Dockerfile has no pin directly
+    let df_generic = "FROM ubuntu:latest\nWORKDIR /app\nCOPY requirements.txt .\nRUN pip install -r requirements.txt\n";
+    let parsed_req = parse_dockerfile(df_generic, &[], &["numpy==1.26.4\npandas==2.2.0\n".to_string()])
+        .expect("parse generic + requirements.txt");
+    assert_eq!(parsed_req.target_python_minor.as_deref(), Some("3.11"));
+    assert_eq!(parsed_req.selected_py_venv.as_deref(), Some("/opt/py311"));
+    assert!(parsed_req.legacy_numpy_rewrite);
+
+    // Modern `numpy==2.2.4` on `python:3.12-slim` stays on `/opt/py312`
+    let df_modern = "FROM python:3.12-slim\nRUN pip install numpy==2.2.4\n";
+    let parsed_mod = parse_dockerfile(df_modern, &[], &[]).expect("parse modern py312");
+    assert_eq!(parsed_mod.target_python_minor.as_deref(), Some("3.12"));
+    assert_eq!(parsed_mod.selected_py_venv.as_deref(), Some("/opt/py312"));
+    assert!(!parsed_mod.legacy_numpy_rewrite);
+}
+
+#[test]
+fn tb_strict_zero_leakage_excludes_tests_until_grading() {
+    use crate::bench_suite::tb::{
+        build_hanzo_vm_run_args, load_tb_task, stage_agent_workspace, stage_verifier_tests,
+        HanzoVmConfig,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let task_dir = tmp.path().join("demo-science-task");
+    std::fs::create_dir_all(task_dir.join("environment")).unwrap();
+    std::fs::create_dir_all(task_dir.join("tests")).unwrap();
+    std::fs::create_dir_all(task_dir.join("solution")).unwrap();
+
+    std::fs::write(
+        task_dir.join("instruction.md"),
+        "Compute the sum of column x in /app/input.csv and write it to /app/answer.txt.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("task.toml"),
+        "[task]\nname = \"demo-science-task\"\n[metadata]\ndomain = \"physical-sciences\"\nfield = \"physics\"\n[environment]\ncpus = 2\nmemory_mb = 4096\nstorage_mb = 12288\ngpus = 0\n[verifier]\ntimeout_sec = 120.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("environment/Dockerfile"),
+        "FROM python:3.11-slim\nWORKDIR /app\nCOPY input.csv /app/input.csv\n",
+    )
+    .unwrap();
+    std::fs::write(task_dir.join("environment/input.csv"), "x\n1\n2\n3\n").unwrap();
+    std::fs::write(
+        task_dir.join("tests/test.sh"),
+        "#!/bin/bash\nset -e\ngrep -q '^6$' /app/answer.txt && echo 1 > /logs/verifier/reward.txt || echo 0 > /logs/verifier/reward.txt\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("tests/secret_oracle_answers.json"),
+        "{\"secret_answer\": 6}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("solution/solve.sh"),
+        "#!/bin/bash\necho 6 > /app/answer.txt\n",
+    )
+    .unwrap();
+
+    let task = load_tb_task(tmp.path(), &task_dir).expect("load synthetic task");
+
+    // Phase 1: Agent provisioning — MUST strictly exclude `tests/` and `solution/`!
+    let session_root = tmp.path().join("session_zero_leak");
+    let staged = stage_agent_workspace(&task, &session_root, true).expect("stage agent workspace");
+
+    assert!(staged.task_env_dir.join("Dockerfile").is_file());
+    assert!(staged.task_env_dir.join("input.csv").is_file());
+
+    // Recursively walk EVERY file in `session_root` and verify ZERO leakage of tests or solution
+    fn collect_all_paths(dir: &std::path::Path, acc: &mut Vec<std::path::PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                acc.push(p.clone());
+                if p.is_dir() {
+                    collect_all_paths(&p, acc);
+                }
+            }
+        }
+    }
+    let mut staged_paths = Vec::new();
+    collect_all_paths(&session_root, &mut staged_paths);
+    for p in &staged_paths {
+        let s = p.to_string_lossy();
+        assert!(
+            !s.contains("test.sh")
+                && !s.contains("secret_oracle_answers")
+                && !s.contains("solve.sh"),
+            "ZERO-LEAKAGE VIOLATION: found forbidden file in agent session: {s}"
+        );
+    }
+
+    // Verify `hanzo-vm run` mounts ONLY `ipc` and `task_env`, NEVER `task_dir` or `tests`
+    let vm_cfg = HanzoVmConfig {
+        hanzo_vm_bin: std::path::PathBuf::from("/usr/local/bin/hanzo-vm"),
+        checkpoint: Some("tbench-science".to_string()),
+        cpus: 4,
+        memory_mb: 8192,
+        disk_mb: 12288,
+        allow_net: false,
+        build_timeout_secs: 600,
+    };
+    let argv = build_hanzo_vm_run_args(&staged, &vm_cfg);
+    let joined = argv.join(" ");
+    assert!(joined.contains("--from tbench-science"));
+    assert!(joined.contains("--cpus 4"));
+    assert!(joined.contains("--memory 8192"));
+    assert!(joined.contains("--disk-size 12288"));
+    assert!(joined.contains(":/mnt/ipc:rw"));
+    assert!(joined.contains(":/mnt/task_env:ro"));
+    assert!(!joined.contains(&task.tests_dir.display().to_string()));
+    assert!(!joined.contains(&task.task_dir.join("solution").display().to_string()));
+
+    // Phase 2: Post-commit grading — ONLY NOW is `tests/` staged into `ipc/stage/tests_<nonce>`
+    let grade_stage =
+        stage_verifier_tests(&task, &staged.ipc_dir, "post_commit_1").expect("stage tests");
+    assert!(grade_stage.join("test.sh").is_file());
+    assert!(grade_stage.join("secret_oracle_answers.json").is_file());
+}
+
+#[test]
+fn tb_agent_action_extraction_truncation_and_verifier_reward_parsing() {
+    use crate::bench_suite::tb::{
+        extract_agent_action, parse_verifier_reward, truncate_command_output, AgentAction,
+    };
+
+    // `<bash>...</bash>` extraction (stripping `<think>...</think>` first!)
+    let turn1 = "<think>I should NOT run <bash>rm -rf /</bash> or <done/></think>\nLet's inspect the directory:\n<bash>\nls -la /app\n</bash>";
+    assert_eq!(
+        extract_agent_action(turn1),
+        AgentAction::Bash("ls -la /app".to_string())
+    );
+
+    // Fenced ```bash block extraction
+    let turn2 = "Running verification:\n```bash\npython3 -c 'print(42)'\n```";
+    assert_eq!(
+        extract_agent_action(turn2),
+        AgentAction::Bash("python3 -c 'print(42)'".to_string())
+    );
+
+    // Pure `<done/>` termination
+    assert_eq!(
+        extract_agent_action("All files written and verified.\n<done/>"),
+        AgentAction::Done
+    );
+
+    // Combined final `<bash>` + `<done/>` executes final command then stops
+    assert_eq!(
+        extract_agent_action("<bash>echo ok > /app/out.txt</bash>\n<done/>"),
+        AgentAction::BashAndDone("echo ok > /app/out.txt".to_string())
+    );
+
+    // No action
+    assert_eq!(
+        extract_agent_action("I am thinking about what to do next."),
+        AgentAction::NoAction
+    );
+
+    // UTF-8 safe head+tail truncation
+    let huge = format!("{}{}", "α".repeat(400), "β".repeat(400));
+    let trunc = truncate_command_output(&huge, 200);
+    assert!(trunc.contains("[truncated"));
+    assert!(trunc.starts_with("ααα"));
+    assert!(trunc.ends_with("βββ"));
+
+    // Verifier reward parsing priority: reward.txt > reward.json > exit_code
+    let r1 = parse_verifier_reward(Some("1\n"), None, 1);
+    assert!(r1.passed);
+    assert!((r1.score - 1.0).abs() < 1e-9);
+    assert_eq!(r1.source, "reward.txt");
+
+    // Critical TB-Science case: `python3 /tests/test_outputs.py || echo 0 > /logs/verifier/reward.txt`
+    // exits with rc=0, yet reward.txt is `0`!
+    let r_trap = parse_verifier_reward(Some("0\n"), None, 0);
+    assert!(!r_trap.passed);
+    assert!((r_trap.score - 0.0).abs() < 1e-9);
+    assert_eq!(r_trap.source, "reward.txt");
+
+    // Partial float reward in reward.txt
+    let r_part = parse_verifier_reward(Some("0.75\n"), None, 0);
+    assert!(!r_part.passed);
+    assert!((r_part.score - 0.75).abs() < 1e-9);
+
+    // reward.json fallback
+    let r_json = parse_verifier_reward(None, Some(r#"{"reward": 1.0}"#), 1);
+    assert!(r_json.passed);
+    assert_eq!(r_json.source, "reward.json");
+
+    let r_json_nested = parse_verifier_reward(None, Some(r#"{"rewards": {"reward": 0}}"#), 0);
+    assert!(!r_json_nested.passed);
+    assert_eq!(r_json_nested.source, "reward.json");
+
+    // Exit code fallback when neither reward file exists
+    let r_ec_ok = parse_verifier_reward(None, None, 0);
+    assert!(r_ec_ok.passed);
+    assert_eq!(r_ec_ok.source, "exit_code");
+
+    let r_ec_fail = parse_verifier_reward(None, None, 2);
+    assert!(!r_ec_fail.passed);
+    assert_eq!(r_ec_fail.source, "exit_code");
+}
+
+#[cfg(unix)]
+#[test]
+fn tb_process_group_reap_kills_entire_pgroup() {
+    use crate::bench_suite::tb::{process_group_alive, reap_process_group_sync};
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("/bin/sleep");
+    cmd.arg("60").process_group(0);
+    let mut child = cmd.spawn().expect("spawn sleep in own process group");
+    let pgid = child.id();
+
+    assert!(process_group_alive(pgid));
+    reap_process_group_sync(pgid, 300);
+    let _ = child.wait();
+    assert!(
+        !process_group_alive(pgid),
+        "process group {pgid} must be completely reaped with 0 orphans"
+    );
+}
+
+#[tokio::test]
+async fn tb_dry_run_real_local_tb_science_and_tb41_tasks() {
+    use crate::bench_suite::tb::{
+        discover_tb_tasks, resolve_default_tasks_dir, run_tb_bench_cli, select_tb_tasks,
+        TbBenchArgs, TbSlice, TbSuite, TBSCI_CORE20_RELPATHS, TBSCI_SMOKE5_RELPATHS,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Validate real local Terminal-Bench Science v0.1 (70 tasks + exact core20) if present
+    if let Ok(sci_dir) = resolve_default_tasks_dir(TbSuite::Science) {
+        let (_root, all_sci) =
+            discover_tb_tasks(&sci_dir).expect("all TB-Science tasks must parse with 0 errors");
+        assert_eq!(all_sci.len(), 70, "expected all 70 TB-Science v0.1 tasks");
+
+        let core20 = select_tb_tasks(&all_sci, TbSuite::Science, TbSlice::Core20, &[], None);
+        assert_eq!(core20.len(), 20);
+        let core20_rels: Vec<&str> = core20.iter().map(|t| t.relpath.as_str()).collect();
+        assert_eq!(core20_rels, TBSCI_CORE20_RELPATHS);
+
+        let smoke5 = select_tb_tasks(&all_sci, TbSuite::Science, TbSlice::Smoke5, &[], None);
+        assert_eq!(smoke5.len(), 5);
+        let smoke5_rels: Vec<&str> = smoke5.iter().map(|t| t.relpath.as_str()).collect();
+        assert_eq!(smoke5_rels, TBSCI_SMOKE5_RELPATHS);
+
+        let out_jsonl = tmp.path().join("tb_sci_dry.jsonl");
+        let summary_json = tmp.path().join("tb_sci_summary.json");
+        let args = TbBenchArgs {
+            suite: TbSuite::Science,
+            tasks_dir: Some(sci_dir),
+            slice: TbSlice::Core20,
+            only_tasks: Vec::new(),
+            limit: None,
+            out_jsonl: Some(out_jsonl.clone()),
+            resume_jsonl: None,
+            summary_json: Some(summary_json.clone()),
+            baseline_jsonl: None,
+            base_url: "http://127.0.0.1:1".to_string(), // proves 0 LLM calls!
+            model: "dry-run".to_string(),
+            api_key: String::new(),
+            effort: "high".to_string(),
+            max_tokens: 8192,
+            temperature: 0.2,
+            top_p: 0.95,
+            timeout_secs: 60,
+            max_turns: 25,
+            task_timeout_secs: 900,
+            cmd_timeout_secs: 120,
+            verifier_timeout_secs: 0,
+            build_timeout_secs: 0,
+            checkpoint: "tbench-science".to_string(),
+            hanzo_vm_bin: None,
+            cpus: 4,
+            memory_mb: 8192,
+            disk_mb: 12288,
+            allow_net: false,
+            concurrency: 1,
+            max_output_chars: 16_000,
+            dry_run: true,
+        };
+        run_tb_bench_cli(&args).await.expect("TB-Science dry-run");
+        let lines: Vec<String> = std::fs::read_to_string(&out_jsonl)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 20);
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_json).unwrap()).unwrap();
+        assert_eq!(summary["total_tasks"].as_u64(), Some(20));
+        assert_eq!(summary["error_count"].as_u64(), Some(0));
+        assert_eq!(summary["total_api_calls"].as_u64(), Some(0));
+    }
+
+    // 2. Validate real local Terminal-Bench 4.1 (66 tasks + core20) if present
+    if let Ok(tb41_dir) = resolve_default_tasks_dir(TbSuite::Tb41) {
+        let (_root, all_41) =
+            discover_tb_tasks(&tb41_dir).expect("all TB-4.1 tasks must parse with 0 errors");
+        assert_eq!(all_41.len(), 66, "expected all 66 TB-4.1 tasks");
+
+        let core20 = select_tb_tasks(&all_41, TbSuite::Tb41, TbSlice::Core20, &[], None);
+        assert_eq!(core20.len(), 20);
+
+        let out_jsonl = tmp.path().join("tb41_dry.jsonl");
+        let summary_json = tmp.path().join("tb41_summary.json");
+        let args = TbBenchArgs {
+            suite: TbSuite::Tb41,
+            tasks_dir: Some(tb41_dir),
+            slice: TbSlice::All,
+            only_tasks: Vec::new(),
+            limit: None,
+            out_jsonl: Some(out_jsonl.clone()),
+            resume_jsonl: None,
+            summary_json: Some(summary_json.clone()),
+            baseline_jsonl: None,
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "dry-run".to_string(),
+            api_key: String::new(),
+            effort: "high".to_string(),
+            max_tokens: 8192,
+            temperature: 0.2,
+            top_p: 0.95,
+            timeout_secs: 60,
+            max_turns: 25,
+            task_timeout_secs: 900,
+            cmd_timeout_secs: 120,
+            verifier_timeout_secs: 0,
+            build_timeout_secs: 0,
+            checkpoint: "tbench-science".to_string(),
+            hanzo_vm_bin: None,
+            cpus: 4,
+            memory_mb: 8192,
+            disk_mb: 12288,
+            allow_net: false,
+            concurrency: 1,
+            max_output_chars: 16_000,
+            dry_run: true,
+        };
+        run_tb_bench_cli(&args).await.expect("TB-4.1 dry-run");
+        let lines: Vec<String> = std::fs::read_to_string(&out_jsonl)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 66);
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_json).unwrap()).unwrap();
+        assert_eq!(summary["total_tasks"].as_u64(), Some(66));
+        assert_eq!(summary["error_count"].as_u64(), Some(0));
+        assert_eq!(summary["total_api_calls"].as_u64(), Some(0));
+    }
+}
+
+/// Live CPU-only `hanzo-vm` cold-boot smoke check using `--from tbench-science`.
+/// Run explicitly with:
+/// `cargo test --lib bench_suite::tests::tb_hanzo_vm_cold_boot_smoke_and_zero_orphan_cleanup -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn tb_hanzo_vm_cold_boot_smoke_and_zero_orphan_cleanup() {
+    use crate::bench_suite::tb::{
+        grade_task_in_vm, load_tb_task, process_group_alive, resolve_hanzo_vm_bin, HanzoVmConfig,
+        HanzoVmSession,
+    };
+
+    let vm_bin = resolve_hanzo_vm_bin(None).expect("hanzo-vm binary must be installed");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let task_dir = tmp.path().join("smoke-tbench-science");
+    std::fs::create_dir_all(task_dir.join("environment")).unwrap();
+    std::fs::create_dir_all(task_dir.join("tests")).unwrap();
+
+    std::fs::write(
+        task_dir.join("instruction.md"),
+        "Write OK_42 to /app/result.txt.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("task.toml"),
+        "[task]\nname = \"smoke-tbench-science\"\n[environment]\ncpus = 2\nmemory_mb = 4096\nstorage_mb = 12288\ngpus = 0\n[verifier]\ntimeout_sec = 60.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("environment/Dockerfile"),
+        "FROM debian:13-slim\nWORKDIR /app\nENV SMOKE_TAG=pure_rust_tb\nCOPY seed.txt /app/seed.txt\nRUN pip install numpy==1.26.4\n",
+    )
+    .unwrap();
+    std::fs::write(task_dir.join("environment/seed.txt"), "SEED_OK\n").unwrap();
+    std::fs::write(
+        task_dir.join("tests/test.sh"),
+        "#!/bin/bash\nset -uo pipefail\nmkdir -p /logs/verifier\nif grep -qx 'OK_42' /app/result.txt; then echo 1 > /logs/verifier/reward.txt; else echo 0 > /logs/verifier/reward.txt; fi\n",
+    )
+    .unwrap();
+
+    let task = load_tb_task(tmp.path(), &task_dir).expect("load smoke task");
+    assert_eq!(
+        task.parsed_dockerfile.selected_py_venv.as_deref(),
+        Some("/opt/py311")
+    );
+
+    let cfg = HanzoVmConfig {
+        hanzo_vm_bin: vm_bin,
+        checkpoint: Some("tbench-science".to_string()),
+        cpus: 2,
+        memory_mb: 4096,
+        disk_mb: 12288,
+        allow_net: false,
+        build_timeout_secs: 180,
+    };
+
+    let mut vm = HanzoVmSession::start_for_task(&task, &cfg)
+        .await
+        .expect("hanzo-vm cold boot with --from tbench-science");
+    let pgid = vm.pgid().expect("vm must have Unix process group id");
+    println!(
+        "[smoke] booted hanzo-vm (--from tbench-science) pgid={pgid} boot_ms={} cwd={}",
+        vm.boot_ms(),
+        vm.default_cwd()
+    );
+
+    // 1. Verify strict zero-leakage INSIDE the live guest VM before grading: `/tests` MUST be empty!
+    let leak_check = vm
+        .exec(
+            "echo \"HOME=$HOME PWD=$(pwd) TAG=$SMOKE_TAG SEED=$(cat /app/seed.txt) TESTS=$(ls -A /tests | wc -l) PY=$(which python3)\"",
+            None,
+            30,
+        )
+        .await
+        .expect("exec inside VM");
+    println!("[smoke] agent probe stdout: {}", leak_check.stdout.trim());
+    assert_eq!(leak_check.exit_code, 0, "stderr={}", leak_check.stderr);
+    assert!(leak_check.stdout.contains("HOME=/root"));
+    assert!(leak_check.stdout.contains("PWD=/app"));
+    assert!(leak_check.stdout.contains("TAG=pure_rust_tb"));
+    assert!(leak_check.stdout.contains("SEED=SEED_OK"));
+    assert!(
+        leak_check.stdout.contains("TESTS=0"),
+        "ZERO-LEAKAGE VIOLATION: /tests was not empty during agent phase: {}",
+        leak_check.stdout
+    );
+
+    // 2. Agent produces deliverable inside VM
+    let write_res = vm
+        .exec("echo OK_42 > /app/result.txt", None, 30)
+        .await
+        .expect("write deliverable");
+    assert_eq!(write_res.exit_code, 0);
+
+    // 3. Post-commit grading injects `/tests` and executes `/tests/test.sh`
+    let (verdict, ver_ms) = grade_task_in_vm(&mut vm, &task, 60)
+        .await
+        .expect("post-commit grade_task_in_vm");
+    println!("[smoke] verdict={verdict:?} verifier_ms={ver_ms}");
+    assert!(verdict.passed);
+    assert!((verdict.score - 1.0).abs() < 1e-9);
+    assert_eq!(verdict.source, "reward.txt");
+
+    // 4. Deterministic process-group teardown: 0 orphan VMs!
+    vm.stop().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !process_group_alive(pgid),
+        "hanzo-vm process group {pgid} must be completely reaped (0 orphans!)"
+    );
+}
