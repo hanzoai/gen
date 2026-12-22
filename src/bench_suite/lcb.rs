@@ -103,6 +103,20 @@ pub struct CodingBenchRecord {
     #[serde(default)]
     pub oracle_pairs: usize,
     #[serde(default)]
+    pub oracle_dual_checked: bool,
+    #[serde(default)]
+    pub oracle_dual_verified: bool,
+    #[serde(default)]
+    pub oracle_dual_replaced: bool,
+    #[serde(default)]
+    pub oracle_dual_disagreements: usize,
+    #[serde(default)]
+    pub medium_diff_checked: bool,
+    #[serde(default)]
+    pub medium_diff_agreed: bool,
+    #[serde(default)]
+    pub medium_diff_disagreements: usize,
+    #[serde(default)]
     pub max_valid: bool,
     #[serde(default)]
     pub early_cancelled: bool,
@@ -961,6 +975,60 @@ fn canonical_difficulty(raw: &str) -> String {
     }
 }
 
+/// Build the per-problem `SolveCli` configuration for `gen bench code` (v2.5).
+///
+/// When `args.adaptive_escalate` is enabled and `difficulty == "hard"`, skips the doomed Wave-1
+/// `--effort low` burn and starts directly at `args.escalate_effort` with the full
+/// `args.escalate_timeout_secs` budget. Keeps fast Wave-1 `--effort low` strictly for `easy` and
+/// `medium` (and any non-hard difficulty).
+pub fn build_solve_cli_for_problem(
+    args: &CodeBenchArgs,
+    problem: &CodingBenchProblem,
+    ws_files: &SolverWorkspaceFiles,
+    test_mode: TestMode,
+) -> SolveCli {
+    let is_hard_direct =
+        args.adaptive_escalate && canonical_difficulty(&problem.difficulty) == "hard";
+    let (effort, timeout_secs, escalate_timeout_secs, adaptive_escalate) = if is_hard_direct {
+        let full_budget = args.escalate_timeout_secs.max(args.timeout_secs);
+        (args.escalate_effort, full_budget, full_budget, false)
+    } else {
+        (
+            args.effort,
+            args.timeout_secs,
+            args.escalate_timeout_secs,
+            args.adaptive_escalate,
+        )
+    };
+    SolveCli {
+        problem: ws_files.problem_path.clone(),
+        public_tests: ws_files.public_tests_path.clone(),
+        verify_cmd: None,
+        starter_code: ws_files.starter_code_path.clone(),
+        func_name: problem.func_name.clone(),
+        test_type: test_mode,
+        output: ws_files.output_path.clone(),
+        report_json: None,
+        parallel: args.parallel,
+        max_rounds: args.max_rounds,
+        oracle: args.oracle,
+        lean: true,
+        stage2: true,
+        adaptive_escalate,
+        escalate_timeout_secs,
+        max_concurrency: args.max_concurrency,
+        base_url: args.base_url.clone(),
+        model: args.model.clone(),
+        api_key: args.api_key.clone(),
+        effort,
+        escalate_effort: args.escalate_effort,
+        timeout_secs,
+        tle_ms: args.tle_ms,
+        python_bin: args.python_bin.clone(),
+        json: false,
+    }
+}
+
 /// Build summary metrics, difficulty breakdown, Wilson CIs, and deterministic summary SHA-256.
 pub fn summarize_records(
     records: &[CodingBenchRecord],
@@ -1154,6 +1222,13 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
                 dry_run: true,
                 oracle_valid: false,
                 oracle_pairs: 0,
+                oracle_dual_checked: false,
+                oracle_dual_verified: false,
+                oracle_dual_replaced: false,
+                oracle_dual_disagreements: 0,
+                medium_diff_checked: false,
+                medium_diff_agreed: false,
+                medium_diff_disagreements: 0,
                 max_valid: false,
                 early_cancelled: false,
                 consensus_won: false,
@@ -1168,33 +1243,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
             }
         } else {
             let test_mode = parse_test_mode(problem.test_type.as_deref());
-            let solve_cli = SolveCli {
-                problem: ws_files.problem_path.clone(),
-                public_tests: ws_files.public_tests_path.clone(),
-                verify_cmd: None,
-                starter_code: ws_files.starter_code_path.clone(),
-                func_name: problem.func_name.clone(),
-                test_type: test_mode,
-                output: ws_files.output_path.clone(),
-                report_json: None,
-                parallel: args.parallel,
-                max_rounds: args.max_rounds,
-                oracle: args.oracle,
-                lean: true,
-                stage2: true,
-                adaptive_escalate: args.adaptive_escalate,
-                escalate_timeout_secs: args.escalate_timeout_secs,
-                max_concurrency: args.max_concurrency,
-                base_url: args.base_url.clone(),
-                model: args.model.clone(),
-                api_key: args.api_key.clone(),
-                effort: args.effort,
-                escalate_effort: args.escalate_effort,
-                timeout_secs: args.timeout_secs,
-                tle_ms: args.tle_ms,
-                python_bin: args.python_bin.clone(),
-                json: false,
-            };
+            let solve_cli = build_solve_cli_for_problem(args, problem, &ws_files, test_mode);
 
             let report = execute_solve(&solve_cli).await?;
             let sol_code = std::fs::read_to_string(&ws_files.output_path).unwrap_or_default();
@@ -1240,6 +1289,13 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
                 dry_run: false,
                 oracle_valid: report.oracle_valid,
                 oracle_pairs: report.stage0_report.n_oracle_pairs,
+                oracle_dual_checked: report.stage0_report.oracle_dual_checked,
+                oracle_dual_verified: report.stage0_report.oracle_dual_verified,
+                oracle_dual_replaced: report.stage0_report.oracle_dual_replaced,
+                oracle_dual_disagreements: report.stage0_report.oracle_dual_disagreements,
+                medium_diff_checked: report.medium_diff_checked,
+                medium_diff_agreed: report.medium_diff_agreed,
+                medium_diff_disagreements: report.medium_diff_disagreements,
                 max_valid: report.stage0_report.max_valid,
                 early_cancelled: report.early_cancelled,
                 consensus_won: report.consensus_won,

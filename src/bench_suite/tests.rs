@@ -5,11 +5,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::bench_suite::lcb::{
-    decode_lcb_private_tests, grade_solution_blind, grade_solution_blind_with_mode, load_dataset,
-    materialize_solver_workspace, stratify_by_difficulty, summarize_records, CodingBenchProblem,
+    build_solve_cli_for_problem, decode_lcb_private_tests, grade_solution_blind,
+    grade_solution_blind_with_mode, load_dataset, materialize_solver_workspace,
+    stratify_by_difficulty, summarize_records, CodeBenchArgs, CodingBenchProblem,
     CodingBenchRecord,
 };
-use crate::solve::{PublicTestCase, TestMode};
+use crate::solve::{PublicTestCase, SolveEffort, TestMode};
 use crate::bench_suite::reward::{
     apply_grpo_group_advantages, detect_forbidden_import, detect_repetition_collapse,
     evaluate_reward_batch, RewardEvalConfig, RewardRolloutInput, RewardTestCase, RewardVerdict,
@@ -2236,4 +2237,98 @@ async fn real_ifbench_dataset_parquet_and_dry_run_if_present() {
             "strict agreement too low: {strict_agree}/{total_inst}, diffs={mismatches:?}"
         );
     }
+}
+
+#[test]
+fn lcb_hard_difficulty_uses_direct_high_effort_fast_path_while_easy_medium_stay_low() {
+    use std::path::PathBuf;
+
+    let td = tempfile::tempdir().unwrap();
+    let make_args = |adaptive_escalate: bool| CodeBenchArgs {
+        dataset: td.path().join("ds.jsonl"),
+        out_jsonl: td.path().join("out.jsonl"),
+        resume_jsonl: None,
+        summary_json: None,
+        baseline_jsonl: None,
+        limit: None,
+        per_diff: None,
+        task_ids: None,
+        max_private_tests: Some(25),
+        grade_tle_ms: None,
+        dry_run: false,
+        base_url: "http://127.0.0.1:36900".into(),
+        model: "default".into(),
+        api_key: String::new(),
+        parallel: 4,
+        max_rounds: 4,
+        oracle: true,
+        adaptive_escalate,
+        escalate_timeout_secs: 540,
+        max_concurrency: 2,
+        effort: SolveEffort::Low,
+        escalate_effort: SolveEffort::High,
+        timeout_secs: 150,
+        tle_ms: 1500,
+        python_bin: "python3".into(),
+        input_cost_per_mtok: 0.0,
+        output_cost_per_mtok: 0.0,
+        json: true,
+    };
+
+    let make_prob = |id: &str, diff: &str| CodingBenchProblem {
+        id: id.into(),
+        difficulty: diff.into(),
+        problem: "Solve it.".into(),
+        public_tests: vec![PublicTestCase {
+            input: "1\n".into(),
+            output: "1\n".into(),
+            testtype: Some("stdin".into()),
+        }],
+        private_tests: Vec::new(),
+        starter_code: None,
+        func_name: None,
+        test_type: Some("stdin".into()),
+    };
+
+    let ws_files = crate::bench_suite::lcb::SolverWorkspaceFiles {
+        problem_path: PathBuf::from("/tmp/p.md"),
+        public_tests_path: Some(PathBuf::from("/tmp/pub.json")),
+        starter_code_path: None,
+        output_path: PathBuf::from("/tmp/sol.py"),
+    };
+
+    let args_adapt = make_args(true);
+
+    // 1. Hard (case-insensitive) skips doomed Wave-1 `--effort low` and starts directly at
+    //    `escalate_effort` (`High`) with full `escalate_timeout_secs` (540s)!
+    for diff in ["hard", "Hard", "  HARD "] {
+        let p = make_prob("lcbv6_3674", diff);
+        let cli = build_solve_cli_for_problem(&args_adapt, &p, &ws_files, TestMode::Stdin);
+        assert_eq!(cli.effort, SolveEffort::High, "diff={diff}");
+        assert_eq!(cli.escalate_effort, SolveEffort::High, "diff={diff}");
+        assert_eq!(cli.timeout_secs, 540, "diff={diff}");
+        assert_eq!(cli.escalate_timeout_secs, 540, "diff={diff}");
+        assert!(
+            !cli.adaptive_escalate,
+            "hard direct fast-path must disable redundant Wave-1/Wave-2 split (diff={diff})"
+        );
+    }
+
+    // 2. Easy & Medium keep fast Wave-1 `--effort low` with `timeout_secs = 150` + adaptive escalation!
+    for diff in ["easy", "medium", "unknown"] {
+        let p = make_prob("lcbv6_3704", diff);
+        let cli = build_solve_cli_for_problem(&args_adapt, &p, &ws_files, TestMode::Stdin);
+        assert_eq!(cli.effort, SolveEffort::Low, "diff={diff}");
+        assert_eq!(cli.timeout_secs, 150, "diff={diff}");
+        assert_eq!(cli.escalate_timeout_secs, 540, "diff={diff}");
+        assert!(cli.adaptive_escalate, "diff={diff}");
+    }
+
+    // 3. When `adaptive_escalate == false`, even `hard` strictly respects user `--effort` & `--timeout-secs`.
+    let args_no_adapt = make_args(false);
+    let p_hard = make_prob("lcbv6_3674", "hard");
+    let cli_no_adapt = build_solve_cli_for_problem(&args_no_adapt, &p_hard, &ws_files, TestMode::Stdin);
+    assert_eq!(cli_no_adapt.effort, SolveEffort::Low);
+    assert_eq!(cli_no_adapt.timeout_secs, 150);
+    assert!(!cli_no_adapt.adaptive_escalate);
 }

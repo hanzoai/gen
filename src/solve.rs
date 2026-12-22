@@ -252,6 +252,8 @@ pub struct OracleStageReport {
     pub unique_output: bool,
     pub n_boundary_cases: usize,
     pub n_small_inputs: usize,
+    #[serde(default)]
+    pub n_medium_cases: usize,
     pub n_oracle_pairs: usize,
     pub n_max_cases: usize,
     pub attempts: usize,
@@ -424,6 +426,14 @@ pub struct SolveReport {
     pub oracle_dual_verified: bool,
     #[serde(default)]
     pub oracle_dual_replaced: bool,
+    #[serde(default)]
+    pub medium_diff_checked: bool,
+    #[serde(default)]
+    pub medium_diff_cases: usize,
+    #[serde(default)]
+    pub medium_diff_agreed: bool,
+    #[serde(default)]
+    pub medium_diff_disagreements: usize,
     pub early_cancelled: bool,
     pub consensus_won: bool,
     pub wave2_escalated: bool,
@@ -459,6 +469,14 @@ struct WinnerState {
     consensus_won: bool,
     winning_round: usize,
     verified_sigs: HashMap<usize, String>,
+    /// Oracle-verified candidates collected so far in this wave:
+    /// `(branch_idx, round, runtime_ms, code)` for Medium-N cross-branch consensus gating.
+    verified_candidates: Vec<(usize, usize, u64, String)>,
+    medium_diff_checked: bool,
+    medium_diff_cases: usize,
+    medium_diff_agreed: bool,
+    medium_diff_disagreed: bool,
+    medium_diff_branch_count: usize,
 }
 
 struct SharedCancel {
@@ -832,9 +850,11 @@ pub fn should_escalate_to_wave2(
     }
 }
 
-/// Pure decision function for whether Dual Independent Oracle Cross-Check (v2.4) should fire
-/// after Wave 1. Guarantees ZERO extra LLM calls on clean Easy problems where Wave 1 achieves
-/// unanimous fast consensus without any branch disagreeing with `brute_a`.
+/// Pure decision function for whether Dual Independent Oracle Cross-Check (v2.4/v2.5) should fire
+/// after a wave. Guarantees ZERO extra LLM calls on:
+/// - Clean Easy problems where Wave 1 achieves unanimous fast consensus without disagreement; AND
+/// - Hard problems where 0 branches even pass public tests yet (never burn 2 high-effort oracle
+///   verification calls while no candidate passes public samples!).
 pub fn should_trigger_dual_oracle_crosscheck(
     oracle_valid: bool,
     chosen_ev: &VerificationOutcome,
@@ -843,6 +863,9 @@ pub fn should_trigger_dual_oracle_crosscheck(
 ) -> (bool, &'static str) {
     if !oracle_valid {
         return (false, "oracle_not_valid");
+    }
+    if !chosen_ev.public_all && !any_public_passing_oracle_disagreement {
+        return (false, "no_branch_passed_public_tests");
     }
     if wave2_would_escalate {
         return (true, "wave2_escalation_contentious");
@@ -971,40 +994,68 @@ fn resolve_chat_url(base_url: &str) -> String {
     }
 }
 
-/// Deterministic candidate ranking tuple:
-/// `(verified_all, public_bps, oracle_bps, tle_passed, verify_cmd_passed, consensus_votes, has_code, neg_runtime_ms)`
+/// Deterministic candidate ranking tuple with strict public-test dominance (v2.5):
+/// `(verified_strict, pub_all_strict, public_passed, public_bps, oracle_bps, tle_passed_strict, verify_cmd_passed, consensus_votes, has_code, neg_runtime_ms)`
+///
+/// Guarantees that a candidate passing MORE public tests ALWAYS beats one passing fewer public
+/// tests — partial oracle scores, TLE flags, consensus votes, or spurious `verified_all` flags
+/// can NEVER override `public_passed < public_total`.
 pub fn candidate_rank_key(
     ev: &VerificationOutcome,
     code: &str,
     consensus_votes: usize,
-) -> (u8, u32, u32, u8, u8, usize, u8, i64) {
-    let pub_bps = if ev.public_total > 0 {
+) -> (u8, u8, u32, u32, u32, u8, u8, usize, u8, i64) {
+    let has_code = u8::from(!code.trim().is_empty());
+    let pub_all_strict = u8::from(
+        has_code == 1
+            && ev.public_all
+            && (ev.public_total == 0 || ev.public_passed >= ev.public_total),
+    );
+    let pub_passed = if has_code == 1 {
+        ev.public_passed.min(u32::MAX as usize) as u32
+    } else {
+        0
+    };
+    let pub_bps = if has_code == 0 {
+        0
+    } else if ev.public_total > 0 {
         ((ev.public_passed as u64 * 10_000) / ev.public_total as u64) as u32
     } else if ev.public_all {
         10_000
     } else {
         0
     };
-    let oracle_bps = if ev.oracle_valid {
+    let verified_strict = u8::from(pub_all_strict == 1 && ev.verified_all);
+    let oracle_bps = if pub_all_strict == 0 {
+        0
+    } else if ev.oracle_valid {
         if ev.oracle_total > 0 {
             ((ev.oracle_passed as u64 * 10_000) / ev.oracle_total as u64) as u32
         } else {
             0
         }
-    } else if ev.public_all && ev.fuzz_crashes == 0 {
+    } else if ev.fuzz_crashes == 0 {
         10_000
     } else {
         0
     };
-    let has_code = u8::from(!code.trim().is_empty());
+    let tle_strict = u8::from(pub_all_strict == 1 && ev.tle_passed);
+    let verify_cmd_strict = u8::from(pub_all_strict == 1 && ev.verify_cmd_passed);
+    let votes_strict = if pub_all_strict == 1 {
+        consensus_votes
+    } else {
+        0
+    };
     let neg_rt = -(ev.runtime_ms.min(i64::MAX as u64) as i64);
     (
-        u8::from(ev.verified_all),
+        verified_strict,
+        pub_all_strict,
+        pub_passed,
         pub_bps,
         oracle_bps,
-        u8::from(ev.tle_passed),
-        u8::from(ev.verify_cmd_passed),
-        consensus_votes,
+        tle_strict,
+        verify_cmd_strict,
+        votes_strict,
         has_code,
         neg_rt,
     )
@@ -2485,11 +2536,11 @@ fn build_gen_cases_prompt(
     if is_functional {
         let (n_args, sig_hint) = infer_functional_arity(public_tests);
         format!(
-            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 75 lines, NO comments, NO blank lines, NO docstrings).\nCRITICAL RULE: NEVER write hardcoded literal test arrays, graphs, or tables! Build ALL cases via short Python loops and `random.Random(seed)` so output finishes fast and NEVER truncates.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS (for exact schema/types of `{func_name}`):\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining these 3 functions (each returning a list of tuples of EXACT length {n_args}, strictly obeying ALL problem constraints):\n1. `def gen_boundary_cases():` returns ~25-50 targeted adversarial edge/corner/stress-boundary tuples built via compact expressions/loops: minimum sizes (`n=0` if allowed, `n=1`, `n=2`, `n=3`), parameter extremes (`k=0`, `k=1`, `k=n-1`, `k=n`), all-zeros/min-values, all-equal, duplicate values, single-outlier, negative extremes (if allowed), huge-value extremes (`10^8..10^9` or max stated value bound with small `N <= 8`), sorted ascending, reverse-sorted, alternating/sawtooth, disconnected/chain/star/cycle topologies (if graph/tree), large prime/modulo wraparound boundaries (`10^9+7`, `998244353`, 64-bit integer overflow), and already-satisfied/impossible cases.\n2. `def gen_small_cases(seed=42):` uses `rng = random.Random(seed)` to generate 300 VALID small-N (`N <= 8`) tuples split across TWO MANDATORY REGIMES so brute force stays `<0.35s` while catching BOTH structural logic and modulo/overflow bugs:\n   (a) ~180 tiny-value brute-forceable cases (100 with `N <= 5` and 80 with `N <= 8`, small element values) for dense combinatorial/logic coverage; AND\n   (b) ~120 small-N (`N <= 8`) HUGE-VALUE & EXTREME-BOUNDARY cases (strictly within stated value bounds): huge element/parameter values in `10^8..10^9` (or near max stated value bound) to trigger `MOD 10^9+7` / `998244353` wraparound, negative modulo, and 64-bit overflow, plus negative extremes (if allowed), boundary `N=1`, all-equal, all-zero, strictly increasing, and strictly decreasing inputs. NEVER call `rng.randint(a, b)` with `a > b`.\n3. `def gen_max_cases():` uses `rng = random.Random(123)` to generate 3 VALID max-constraint worst-case TLE tuples strictly hitting the ACTUAL stated upper bounds (NEVER shrink `N=10^5` down to `1000`!): (a) max `N` + uniform/all-equal/constant/maximal-tie worst-case structure, (b) max `N` + mid secondary param (`k=N//2` if `k<=N`) with strictly alternating / increasing-decreasing / sawtooth / deep-chain-tree / dense-graph adversarial pattern breaking `O(N*K)` & `O(N^2)`, (c) max `N` + max secondary param (`k=max_k`) with extreme value magnitudes."
+            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 95 lines, NO comments, NO blank lines, NO docstrings).\nCRITICAL RULE: NEVER write hardcoded literal test arrays, graphs, or tables! Build ALL cases via short Python loops and `random.Random(seed)` so output finishes fast and NEVER truncates.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS (for exact schema/types of `{func_name}`):\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining these 4 functions (each returning a list of tuples of EXACT length {n_args}, strictly obeying ALL problem constraints):\n1. `def gen_boundary_cases():` returns ~25-50 targeted adversarial edge/corner/stress-boundary tuples built via compact expressions/loops: minimum sizes (`n=0` if allowed, `n=1`, `n=2`, `n=3`), parameter extremes (`k=0`, `k=1`, `k=n-1`, `k=n`), all-zeros/min-values, all-equal, duplicate values, single-outlier, negative extremes (if allowed), huge-value extremes (`10^8..10^9` or max stated value bound with small `N <= 8`), sorted ascending, reverse-sorted, alternating/sawtooth, disconnected/chain/star/cycle topologies (if graph/tree), large prime/modulo wraparound boundaries (`10^9+7`, `998244353`, 64-bit integer overflow), and already-satisfied/impossible cases.\n2. `def gen_small_cases(seed=42):` uses `rng = random.Random(seed)` to generate 300 VALID small-N (`N <= 8`) tuples split across TWO MANDATORY REGIMES so brute force stays `<0.35s` while catching BOTH structural logic and modulo/overflow bugs:\n   (a) ~180 tiny-value brute-forceable cases (100 with `N <= 5` and 80 with `N <= 8`, small element values) for dense combinatorial/logic coverage; AND\n   (b) ~120 small-N (`N <= 8`) HUGE-VALUE & EXTREME-BOUNDARY cases (strictly within stated value bounds): huge element/parameter values in `10^8..10^9` (or near max stated value bound) to trigger `MOD 10^9+7` / `998244353` wraparound, negative modulo, and 64-bit overflow, plus negative extremes (if allowed), boundary `N=1`, all-equal, all-zero, strictly increasing, and strictly decreasing inputs. NEVER call `rng.randint(a, b)` with `a > b`.\n3. `def gen_medium_cases(seed=77):` uses `rng = random.Random(seed)` to generate 64 VALID medium-N (`N = 20..250`, or up to the stated max `N` if smaller) tuples for cross-branch differential fuzzing: mix random sizes across `20..250` with large values / max-modulo ranges (`10^8..10^9` or stated max value bound), negative extremes (if allowed), all-equal, duplicate-heavy, sorted, reverse-sorted, alternating/sawtooth, boundary secondary parameters (`k=1, 2, N//2, N-1, N`), and chain/star/random trees/graphs strictly obeying ALL problem constraints.\n4. `def gen_max_cases():` uses `rng = random.Random(123)` to generate 3 VALID max-constraint worst-case TLE tuples strictly hitting the ACTUAL stated upper bounds (NEVER shrink `N=10^5` down to `1000`!): (a) max `N` + uniform/all-equal/constant/maximal-tie worst-case structure, (b) max `N` + mid secondary param (`k=N//2` if `k<=N`) with strictly alternating / increasing-decreasing / sawtooth / deep-chain-tree / dense-graph adversarial pattern breaking `O(N*K)` & `O(N^2)`, (c) max `N` + max secondary param (`k=max_k`) with extreme value magnitudes."
         )
     } else {
         format!(
-            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 75 lines, NO comments, NO blank lines) for the stdin/stdout problem below.\nCRITICAL RULE: NEVER write hardcoded literal test tables! Build ALL cases via compact Python loops and `random.Random(seed)`.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `def gen_boundary_cases() -> list[str]:` ~25-50 targeted adversarial edge/corner/stress-boundary stdin strings (`n=1,2,3`, `k=0,1,n-1,n`, all-zeros, all-equal, duplicates, negative extremes, huge-value extremes `10^8..10^9` with small `N <= 8`, sorted, reverse-sorted, alternating/sawtooth, chain/star/disconnected graphs, large prime/mod `10^9+7` wraparound & 64-bit overflow, impossible/already-satisfied).\n2. `def gen_small_cases(seed: int = 42) -> list[str]:` 300 valid small-N (`N <= 8`) stdin strings via `random.Random(seed)` split across TWO MANDATORY REGIMES so brute force stays `<0.35s` while catching BOTH structural logic and modulo/overflow bugs:\n   (a) ~180 tiny-value cases (100 with `N <= 5` and 80 with `N <= 8`, small values); AND\n   (b) ~120 small-N (`N <= 8`) HUGE-VALUE & EXTREME-BOUNDARY cases (strictly within stated value bounds): huge values in `10^8..10^9` (or near max stated value bound) to trigger `MOD 10^9+7` / `998244353` wraparound, negative modulo, and 64-bit overflow, plus negative extremes (if allowed), boundary `N=1`, all-equal, all-zero, strictly increasing, and strictly decreasing inputs.\n3. `def gen_max_cases() -> list[str]:` 3 valid max-constraint worst-case TLE stdin strings via `random.Random(123)` hitting the ACTUAL stated upper bounds (NEVER shrink `N`!): (a) max `N` + uniform/all-equal/maximal-tie structure, (b) max `N` + mid param (`k=N//2`) with strictly alternating / increasing-decreasing / deep-tree / dense-graph adversarial pattern, (c) max `N` + max param with extreme value magnitudes."
+            "Write an ULTRA-CONCISE programmatic Python 3 test-case generator module (<= 95 lines, NO comments, NO blank lines) for the stdin/stdout problem below.\nCRITICAL RULE: NEVER write hardcoded literal test tables! Build ALL cases via compact Python loops and `random.Random(seed)`.\n\nPROBLEM:\n{problem_text}\n\nPUBLIC TESTS:\n{pub_preview}\n{max_scale_hint}{repair_block}\nOutput ONLY ONE ```python ... ``` block defining:\n1. `def gen_boundary_cases() -> list[str]:` ~25-50 targeted adversarial edge/corner/stress-boundary stdin strings (`n=1,2,3`, `k=0,1,n-1,n`, all-zeros, all-equal, duplicates, negative extremes, huge-value extremes `10^8..10^9` with small `N <= 8`, sorted, reverse-sorted, alternating/sawtooth, chain/star/disconnected graphs, large prime/mod `10^9+7` wraparound & 64-bit overflow, impossible/already-satisfied).\n2. `def gen_small_cases(seed: int = 42) -> list[str]:` 300 valid small-N (`N <= 8`) stdin strings via `random.Random(seed)` split across TWO MANDATORY REGIMES so brute force stays `<0.35s` while catching BOTH structural logic and modulo/overflow bugs:\n   (a) ~180 tiny-value cases (100 with `N <= 5` and 80 with `N <= 8`, small values); AND\n   (b) ~120 small-N (`N <= 8`) HUGE-VALUE & EXTREME-BOUNDARY cases (strictly within stated value bounds): huge values in `10^8..10^9` (or near max stated value bound) to trigger `MOD 10^9+7` / `998244353` wraparound, negative modulo, and 64-bit overflow, plus negative extremes (if allowed), boundary `N=1`, all-equal, all-zero, strictly increasing, and strictly decreasing inputs.\n3. `def gen_medium_cases(seed: int = 77) -> list[str]:` 64 valid medium-N (`N = 20..250`, or up to stated max `N` if smaller) stdin strings via `random.Random(seed)` covering random sizes `20..250`, large values / max-modulo ranges (`10^8..10^9` or max stated value bound), negative extremes (if allowed), duplicates, sorted/reverse/alternating/sawtooth, boundary `k`, and chain/star/random trees/graphs strictly obeying ALL problem constraints.\n4. `def gen_max_cases() -> list[str]:` 3 valid max-constraint worst-case TLE stdin strings via `random.Random(123)` hitting the ACTUAL stated upper bounds (NEVER shrink `N`!): (a) max `N` + uniform/all-equal/maximal-tie structure, (b) max `N` + mid param (`k=N//2`) with strictly alternating / increasing-decreasing / deep-tree / dense-graph adversarial pattern, (c) max `N` + max param with extreme value magnitudes."
         )
     }
 }
@@ -2580,6 +2631,8 @@ pub fn build_second_independent_oracle_prompt(
 struct GenCasesValidationJson {
     n_boundary_cases: usize,
     n_small_inputs: usize,
+    #[serde(default)]
+    n_medium_cases: usize,
     n_max_cases: usize,
     #[serde(default)]
     max_scale_ok: bool,
@@ -2591,6 +2644,8 @@ struct GenCasesValidationJson {
     boundary_err: String,
     #[serde(default)]
     small_gen_err: String,
+    #[serde(default)]
+    medium_gen_err: String,
     #[serde(default)]
     max_gen_err: String,
 }
@@ -2615,6 +2670,456 @@ struct OraclePairsBuildJson {
 }
 
 const PY_STAGE0_PREAMBLE: &str = "from typing import *\nfrom collections import *\nfrom itertools import *\nfrom functools import *\nfrom heapq import *\nfrom bisect import *\nimport math, random, sys, re, json\nsys.setrecursionlimit(200000)\n\n";
+
+/// Shared Python helper embedded into Stage-0 validation and Medium-N cross-branch differential
+/// probing to synthesize up to 64 constraint-respecting medium-N (`N = 20..250`) inputs when
+/// `gen_medium_cases()` is absent or returns fewer than 64 cases.
+const PY_MEDIUM_SCALER_LIB: &str = r#"
+def _is_pure_int(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+def _parse_int_tokens(line):
+    toks = line.split()
+    if not toks:
+        return None
+    out = []
+    for t in toks:
+        try:
+            out.append(int(t))
+        except Exception:
+            return None
+    return out
+
+def synthesize_fallback_medium_inputs(
+    small_cases, boundary_cases, max_cases, pub_tests, expected_tags, target_count=64
+):
+    rng = random.Random(2026122205)
+    out = []
+    seen = set()
+
+    def add_case(c):
+        try:
+            key = repr(c)
+        except Exception:
+            return False
+        if key in seen:
+            return False
+        seen.add(key)
+        out.append(c)
+        return True
+
+    sizes = [20, 24, 28, 32, 36, 40, 48, 50, 60, 72, 80, 96, 100, 120, 150, 180, 200, 250]
+
+    if TESTTYPE == "functional":
+        donors = []
+        for src in (small_cases, boundary_cases):
+            for c in src:
+                if isinstance(c, tuple) and schema_ok(c, expected_tags):
+                    donors.append(c)
+        for t in pub_tests:
+            try:
+                arg_lines = [ln for ln in str(t["input"]).splitlines() if ln.strip() != ""]
+                tup = tuple(pv(ln) for ln in arg_lines)
+                if schema_ok(tup, expected_tags):
+                    donors.append(tup)
+            except Exception:
+                continue
+        max_donors = [
+            c for c in max_cases if isinstance(c, tuple) and schema_ok(c, expected_tags)
+        ]
+        if not donors and not max_donors:
+            return out
+
+        all_donors = donors + max_donors
+        n_args = len(all_donors[0])
+
+        # Determine primary collection length cap from max_cases if present (respects tight N caps!)
+        max_n_cap = 250
+        if max_donors:
+            obs_max_lens = []
+            for tup in max_donors:
+                for a in tup:
+                    if isinstance(a, (list, str)):
+                        obs_max_lens.append(len(a))
+            if obs_max_lens:
+                m = max(obs_max_lens)
+                if 20 <= m < max_n_cap:
+                    max_n_cap = m
+        valid_sizes = [n for n in sizes if n <= max_n_cap] or [max(20, max_n_cap)]
+
+        # Analyze each argument slot strictly from observed valid donors
+        arg_info = []
+        primary_col = None
+        for ai in range(n_args):
+            vals = [tup[ai] for tup in all_donors]
+            sample = vals[0]
+            info = {"kind": "other"}
+            if isinstance(sample, list):
+                non_empty = [v for v in vals if isinstance(v, list) and len(v) > 0]
+                if non_empty and all(all(_is_pure_int(x) for x in v) for v in non_empty):
+                    flat = [x for v in non_empty for x in v]
+                    vmin, vmax = min(flat), max(flat)
+                    # Detect permutation of 0..n-1 or 1..n
+                    len_ge2 = [v for v in non_empty if len(v) >= 2]
+                    is_perm0 = bool(len_ge2) and all(sorted(v) == list(range(len(v))) for v in len_ge2)
+                    is_perm1 = bool(len_ge2) and all(sorted(v) == list(range(1, len(v) + 1)) for v in len_ge2)
+                    is_distinct = bool(len_ge2) and all(len(set(v)) == len(v) for v in len_ge2)
+                    is_sorted_asc = bool(len_ge2) and all(v == sorted(v) for v in len_ge2)
+                    info = {
+                        "kind": "int_list",
+                        "min": vmin,
+                        "max": vmax,
+                        "pool": flat[:4000],
+                        "perm0": is_perm0,
+                        "perm1": is_perm1,
+                        "distinct": is_distinct,
+                        "sorted": is_sorted_asc,
+                    }
+                    if primary_col is None:
+                        primary_col = ai
+                elif non_empty and all(
+                    isinstance(v[0], list)
+                    and all(isinstance(row, list) and len(row) in (2, 3) and all(_is_pure_int(x) for x in row) for row in v)
+                    for v in non_empty
+                ):
+                    row_len = len(non_empty[0][0])
+                    if all(len(row) == row_len for v in non_empty for row in v):
+                        u_vals = [row[0] for v in non_empty for row in v]
+                        v_vals = [row[1] for v in non_empty for row in v]
+                        w_vals = [row[2] for v in non_empty for row in v] if row_len == 3 else []
+                        # Check if intervals [l, r] with l <= r vs graph edges
+                        is_interval = row_len == 2 and all(row[0] <= row[1] for v in non_empty for row in v) and max(v_vals) > max(len(v) + 2 for v in non_empty)
+                        info = {
+                            "kind": "interval_list" if is_interval else "edge_list",
+                            "row_len": row_len,
+                            "min_u": min(u_vals),
+                            "max_u": max(u_vals),
+                            "min_v": min(v_vals),
+                            "max_v": max(v_vals),
+                            "min_w": min(w_vals) if w_vals else 0,
+                            "max_w": max(w_vals) if w_vals else 1,
+                            "w_pool": w_vals[:2000],
+                            "base": 0 if min(min(u_vals), min(v_vals)) == 0 else 1,
+                        }
+                        if primary_col is None:
+                            primary_col = ai
+                elif non_empty and all(all(isinstance(x, str) for x in v) for v in non_empty):
+                    chars = sorted(set("".join(x for v in non_empty for x in v))) or ["a", "b"]
+                    str_lens = [len(x) for v in non_empty for x in v]
+                    info = {
+                        "kind": "str_list",
+                        "chars": chars,
+                        "min_slen": max(1, min(str_lens)),
+                        "max_slen": min(16, max(1, max(str_lens))),
+                    }
+                    if primary_col is None:
+                        primary_col = ai
+            elif isinstance(sample, str):
+                chars = sorted(set("".join(v for v in vals if isinstance(v, str)))) or ["a", "b"]
+                info = {"kind": "str", "chars": chars}
+                if primary_col is None:
+                    primary_col = ai
+            elif _is_pure_int(sample):
+                ivals = [v for v in vals if _is_pure_int(v)]
+                info = {
+                    "kind": "int",
+                    "min": min(ivals),
+                    "max": max(ivals),
+                    "pool": ivals[:2000],
+                }
+            arg_info.append(info)
+
+        # Detect length coupling between collections and scalar bounds relative to primary_col
+        same_len_as_primary = set()
+        if primary_col is not None:
+            for ai in range(n_args):
+                if ai == primary_col:
+                    continue
+                if arg_info[ai]["kind"] in ("int_list", "str", "str_list", "interval_list"):
+                    if all(
+                        isinstance(t[ai], (list, str)) and isinstance(t[primary_col], (list, str)) and len(t[ai]) == len(t[primary_col])
+                        for t in all_donors
+                    ):
+                        same_len_as_primary.add(ai)
+                elif arg_info[ai]["kind"] == "int":
+                    if all(
+                        isinstance(t[primary_col], (list, str)) and t[ai] == len(t[primary_col])
+                        for t in all_donors
+                    ):
+                        arg_info[ai]["rel"] = "eq_n"
+                    elif all(
+                        isinstance(t[primary_col], (list, str)) and 0 <= t[ai] <= len(t[primary_col])
+                        for t in all_donors
+                    ):
+                        arg_info[ai]["rel"] = "le_n"
+
+        def make_int_list(info, n, mode):
+            if info["perm0"]:
+                arr = list(range(n))
+                if mode == 1: arr.reverse()
+                elif mode == 2: pass
+                elif mode == 3: arr = arr[::2] + arr[1::2]
+                else: rng.shuffle(arr)
+                return arr
+            if info["perm1"]:
+                arr = list(range(1, n + 1))
+                if mode == 1: arr.reverse()
+                elif mode == 2: pass
+                elif mode == 3: arr = arr[::2] + arr[1::2]
+                else: rng.shuffle(arr)
+                return arr
+            vmin, vmax = info["min"], info["max"]
+            pool = info["pool"]
+            if info["distinct"] and (vmax - vmin + 1) >= n:
+                span = vmax - vmin + 1
+                if span <= 4000:
+                    arr = rng.sample(range(vmin, vmax + 1), n)
+                else:
+                    s = set()
+                    while len(s) < n:
+                        s.add(rng.randint(vmin, vmax))
+                    arr = list(s)
+                if mode == 1 or info["sorted"]:
+                    arr.sort()
+                elif mode == 2:
+                    arr.sort(reverse=True)
+                return arr
+            if mode == 0:
+                arr = [rng.choice(pool) for _ in range(n)]
+            elif mode == 1:
+                arr = [rng.randint(vmin, vmax) for _ in range(n)]
+            elif mode == 2:
+                # High-magnitude / extreme boundary regime within observed [vmin, vmax]
+                hi = max(vmin, vmax - max(1, (vmax - vmin) // 10))
+                arr = [rng.randint(hi, vmax) if (i % 3 != 0) else rng.choice((vmin, vmax)) for i in range(n)]
+            elif mode == 3:
+                arr = sorted(rng.randint(vmin, vmax) for _ in range(n))
+            elif mode == 4:
+                arr = sorted((rng.randint(vmin, vmax) for _ in range(n)), reverse=True)
+            elif mode == 5:
+                v = rng.choice((vmin, vmax, rng.choice(pool)))
+                arr = [v] * n
+            elif mode == 6:
+                lo_v = vmin
+                hi_v = vmax
+                arr = [lo_v if (i % 2 == 0) else hi_v for i in range(n)]
+            else:
+                k_vals = [rng.choice(pool) for _ in range(min(4, max(2, len(pool))))]
+                arr = [rng.choice(k_vals) for _ in range(n)]
+            if info["sorted"]:
+                arr.sort()
+            return arr
+
+        # First try clean downscaled slices from max_cases when single int_list/str or coupled simple args
+        if max_donors and primary_col is not None and arg_info[primary_col]["kind"] in ("int_list", "str"):
+            for md in max_donors:
+                p_val = md[primary_col]
+                if len(p_val) < 20:
+                    continue
+                for n in (20, 32, 50, 80, 120, 200):
+                    if n > len(p_val) or n > max_n_cap:
+                        continue
+                    ok_slice = True
+                    tup_list = list(copy.deepcopy(md))
+                    tup_list[primary_col] = p_val[:n]
+                    for ai in range(n_args):
+                        if ai == primary_col:
+                            continue
+                        if ai in same_len_as_primary:
+                            if len(md[ai]) >= n:
+                                tup_list[ai] = md[ai][:n]
+                            else:
+                                ok_slice = False
+                                break
+                        elif arg_info[ai].get("rel") == "eq_n":
+                            tup_list[ai] = n
+                        elif arg_info[ai].get("rel") == "le_n":
+                            tup_list[ai] = min(md[ai], n)
+                    if ok_slice:
+                        cand = tuple(tup_list)
+                        if schema_ok(cand, expected_tags):
+                            add_case(cand)
+                    if len(out) >= min(12, target_count):
+                        break
+                if len(out) >= min(12, target_count):
+                    break
+
+        # Synthesize remaining constraint-respecting medium-N cases up to target_count
+        attempt = 0
+        while len(out) < target_count and attempt < target_count * 4:
+            attempt += 1
+            n = valid_sizes[(attempt - 1) % len(valid_sizes)]
+            mode = (attempt - 1) % 8
+            base_donor = all_donors[(attempt - 1) % len(all_donors)]
+            built = []
+            for ai in range(n_args):
+                info = arg_info[ai]
+                kind = info["kind"]
+                cur_n = n if (ai == primary_col or ai in same_len_as_primary) else min(n, max(20, len(base_donor[ai]) if isinstance(base_donor[ai], (list, str)) else n))
+                if kind == "int_list":
+                    built.append(make_int_list(info, cur_n, mode))
+                elif kind == "str":
+                    chars = info["chars"]
+                    if mode == 5:
+                        built.append(rng.choice(chars) * cur_n)
+                    elif mode == 6 and len(chars) >= 2:
+                        c0, c1 = chars[0], chars[-1]
+                        built.append("".join(c0 if (i % 2 == 0) else c1 for i in range(cur_n)))
+                    else:
+                        built.append("".join(rng.choice(chars) for _ in range(cur_n)))
+                elif kind == "str_list":
+                    chars = info["chars"]
+                    lo_s, hi_s = info["min_slen"], info["max_slen"]
+                    built.append(["".join(rng.choice(chars) for _ in range(rng.randint(lo_s, hi_s))) for _ in range(cur_n)])
+                elif kind == "interval_list":
+                    lo, hi = info["min_u"], info["max_v"]
+                    ivs = []
+                    for _ in range(cur_n):
+                        a = rng.randint(lo, hi)
+                        b = rng.randint(lo, hi)
+                        ivs.append([min(a, b), max(a, b)])
+                    built.append(ivs)
+                elif kind == "edge_list":
+                    base = info["base"]
+                    nodes = cur_n
+                    edges = []
+                    for i in range(1, nodes):
+                        if mode == 1:
+                            p = i - 1  # chain
+                        elif mode == 2:
+                            p = 0      # star
+                        else:
+                            p = rng.randint(0, i - 1)
+                        u, v = p + base, i + base
+                        if info["row_len"] == 3:
+                            w = rng.choice(info["w_pool"]) if (info["w_pool"] and mode % 2 == 0) else rng.randint(info["min_w"], info["max_w"])
+                            edges.append([u, v, w])
+                        else:
+                            edges.append([u, v])
+                    built.append(edges)
+                elif kind == "int":
+                    rel = info.get("rel")
+                    if rel == "eq_n":
+                        built.append(n)
+                    elif rel == "le_n":
+                        lo = max(info["min"], 0)
+                        hi = min(n, max(lo, n))
+                        choices = [lo, min(1, hi), max(lo, hi // 2), max(lo, hi - 1), hi]
+                        built.append(choices[mode % len(choices)] if mode < 5 else rng.randint(lo, hi))
+                    else:
+                        if mode == 2:
+                            built.append(info["max"])
+                        elif mode == 5:
+                            built.append(info["min"])
+                        elif mode % 2 == 0 and info["pool"]:
+                            built.append(rng.choice(info["pool"]))
+                        else:
+                            built.append(rng.randint(info["min"], info["max"]))
+                else:
+                    built.append(copy.deepcopy(base_donor[ai]))
+            cand = tuple(built)
+            if schema_ok(cand, expected_tags):
+                add_case(cand)
+        return out[:target_count]
+
+    # Stdin mode fallback scaling
+    donors = []
+    for src in (small_cases, boundary_cases):
+        for s in src:
+            if isinstance(s, str) and s.strip():
+                donors.append(s.strip())
+    for t in pub_tests:
+        s = str(t.get("input", "")).strip()
+        if s:
+            donors.append(s)
+    if not donors:
+        return out
+
+    # Inspect 2-line `n [extra...]\n<n ints or string>` pattern
+    two_line_int_samples = []
+    two_line_str_samples = []
+    for s in donors:
+        lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+        if len(lines) == 2:
+            hdr = _parse_int_tokens(lines[0])
+            row = _parse_int_tokens(lines[1])
+            if hdr and len(hdr) >= 1 and row and len(row) == hdr[0] and hdr[0] >= 1:
+                two_line_int_samples.append((hdr, row))
+            elif hdr and len(hdr) >= 1 and len(lines[1]) == hdr[0] and " " not in lines[1]:
+                two_line_str_samples.append((hdr, lines[1]))
+
+    if two_line_int_samples:
+        flat_vals = [x for _, row in two_line_int_samples for x in row]
+        vmin, vmax = min(flat_vals), max(flat_vals)
+        n_hdr = len(two_line_int_samples[0][0])
+        same_hdr_len = all(len(h) == n_hdr for h, _ in two_line_int_samples)
+        extra_bounds = []
+        if same_hdr_len and n_hdr > 1:
+            for j in range(1, n_hdr):
+                ej = [h[j] for h, _ in two_line_int_samples]
+                le_n = all(0 <= h[j] <= h[0] for h, _ in two_line_int_samples)
+                extra_bounds.append((min(ej), max(ej), le_n, ej))
+        for idx in range(target_count * 2):
+            if len(out) >= target_count:
+                break
+            n = sizes[idx % len(sizes)]
+            mode = idx % 7
+            if mode == 0:
+                arr = [rng.choice(flat_vals) for _ in range(n)]
+            elif mode == 1:
+                arr = [rng.randint(vmin, vmax) for _ in range(n)]
+            elif mode == 2:
+                hi = max(vmin, vmax - max(1, (vmax - vmin) // 10))
+                arr = [rng.randint(hi, vmax) if (i % 3 != 0) else rng.choice((vmin, vmax)) for i in range(n)]
+            elif mode == 3:
+                arr = sorted(rng.randint(vmin, vmax) for _ in range(n))
+            elif mode == 4:
+                arr = sorted((rng.randint(vmin, vmax) for _ in range(n)), reverse=True)
+            elif mode == 5:
+                v = rng.choice((vmin, vmax, rng.choice(flat_vals)))
+                arr = [v] * n
+            else:
+                arr = [vmin if (i % 2 == 0) else vmax for i in range(n)]
+            hdr_out = [n]
+            for (emin, emax, le_n, epool) in extra_bounds:
+                if le_n:
+                    lo = max(emin, 0)
+                    choices = [lo, min(1, n), max(lo, n // 2), max(lo, n - 1), n]
+                    hdr_out.append(choices[mode % len(choices)] if mode < 5 else rng.randint(lo, n))
+                else:
+                    hdr_out.append(rng.choice(epool) if mode % 2 == 0 else rng.randint(emin, emax))
+            add_case(" ".join(str(x) for x in hdr_out) + "\n" + " ".join(str(x) for x in arr) + "\n")
+    elif two_line_str_samples:
+        chars = sorted(set("".join(s for _, s in two_line_str_samples))) or ["a", "b"]
+        n_hdr = len(two_line_str_samples[0][0])
+        same_hdr_len = all(len(h) == n_hdr for h, _ in two_line_str_samples)
+        extra_bounds = []
+        if same_hdr_len and n_hdr > 1:
+            for j in range(1, n_hdr):
+                ej = [h[j] for h, _ in two_line_str_samples]
+                le_n = all(0 <= h[j] <= h[0] for h, _ in two_line_str_samples)
+                extra_bounds.append((min(ej), max(ej), le_n, ej))
+        for idx in range(target_count * 2):
+            if len(out) >= target_count:
+                break
+            n = sizes[idx % len(sizes)]
+            mode = idx % 5
+            if mode == 0:
+                s = rng.choice(chars) * n
+            elif mode == 1 and len(chars) >= 2:
+                s = "".join(chars[0] if i % 2 == 0 else chars[-1] for i in range(n))
+            else:
+                s = "".join(rng.choice(chars) for _ in range(n))
+            hdr_out = [n]
+            for (emin, emax, le_n, epool) in extra_bounds:
+                if le_n:
+                    hdr_out.append(rng.randint(max(emin, 0), n))
+                else:
+                    hdr_out.append(rng.choice(epool))
+            add_case(" ".join(str(x) for x in hdr_out) + "\n" + s + "\n")
+
+    return out[:target_count]
+"#;
 
 /// Validate a standalone `gen_cases.py` module (boundary + small random + max-constraint TLE),
 /// completely decoupled from whether `oracle.py` succeeds or fails.
@@ -2796,6 +3301,7 @@ def synthesize_fallback_small_inputs(pub_tests):
             if s.strip():
                 add_case(s)
     return out
+{PY_MEDIUM_SCALER_LIB}
 
 gmod, syntax_err = load_module_with_salvage("gen_cases_mod.py", "gen_cases_mod")
 pub_tests = json.load(open("public_tests.json"))
@@ -2931,11 +3437,51 @@ if EXPECTED_MAX_SCALE > 0 and max_cases:
         )
         max_gen_err = f"{{max_gen_err}}; {{scale_msg}}" if max_gen_err else scale_msg
 
+medium_cases = []
+medium_gen_err = ""
+med_seen = set()
+if callable(getattr(gmod, "gen_medium_cases", None)):
+    try:
+        for c in list(gmod.gen_medium_cases(77))[:96]:
+            if TESTTYPE == "functional":
+                tup = c if isinstance(c, tuple) else (c,)
+                if schema_ok(tup, expected_tags):
+                    k = repr(tup)
+                    if k not in med_seen:
+                        med_seen.add(k)
+                        medium_cases.append(tup)
+            else:
+                if isinstance(c, str) and c.strip():
+                    if c not in med_seen:
+                        med_seen.add(c)
+                        medium_cases.append(c)
+            if len(medium_cases) >= 64:
+                break
+    except Exception as e:
+        medium_gen_err = f"gen_medium_cases: {{type(e).__name__}}: {{e}}"[:200]
+
+if len(medium_cases) < 64:
+    try:
+        fb_med = synthesize_fallback_medium_inputs(
+            combined_small, boundary_cases, max_cases, pub_tests, expected_tags, 64
+        )
+        for c in fb_med:
+            k = repr(c) if TESTTYPE == "functional" else str(c)
+            if k not in med_seen:
+                med_seen.add(k)
+                medium_cases.append(c)
+            if len(medium_cases) >= 64:
+                break
+    except Exception:
+        pass
+
 if TESTTYPE == "functional":
     with open("boundary_cases.pkl", "wb") as fh:
         pickle.dump(boundary_cases, fh)
     with open("small_inputs.pkl", "wb") as fh:
         pickle.dump(combined_small, fh)
+    with open("medium_cases.pkl", "wb") as fh:
+        pickle.dump(medium_cases, fh)
     with open("max_cases.pkl", "wb") as fh:
         pickle.dump(max_cases, fh)
 else:
@@ -2943,18 +3489,22 @@ else:
         json.dump(boundary_cases, fh)
     with open("small_inputs.json", "w", encoding="utf-8") as fh:
         json.dump(combined_small, fh)
+    with open("medium_cases.json", "w", encoding="utf-8") as fh:
+        json.dump(medium_cases, fh)
     with open("max_cases.json", "w", encoding="utf-8") as fh:
         json.dump(max_cases, fh)
 
 print(json.dumps({{
     "n_boundary_cases": len(boundary_cases),
     "n_small_inputs": len(combined_small),
+    "n_medium_cases": len(medium_cases),
     "n_max_cases": len(max_cases),
     "max_scale_ok": max_scale_ok,
     "observed_max_scale": observed_max_scale,
     "syntax_err": syntax_err,
     "boundary_err": boundary_err,
     "small_gen_err": small_gen_err,
+    "medium_gen_err": medium_gen_err,
     "max_gen_err": max_gen_err,
 }}))
 "#
@@ -2989,10 +3539,15 @@ print(json.dumps({{
             if out.status.success() {
                 if let Ok(parsed) = serde_json::from_str::<GenCasesValidationJson>(last_line) {
                     let _ = parsed.observed_max_scale;
+                    let _ = std::fs::write(
+                        stage0_dir.join("medium_cases_count.txt"),
+                        parsed.n_medium_cases.to_string(),
+                    );
                     let err_note = [
                         parsed.syntax_err,
                         parsed.boundary_err,
                         parsed.small_gen_err,
+                        parsed.medium_gen_err,
                         parsed.max_gen_err,
                     ]
                     .into_iter()
@@ -3448,6 +4003,7 @@ async fn validate_oracle_code(
 struct GenCasesTaskOutcome {
     n_boundary: usize,
     n_small: usize,
+    n_medium: usize,
     n_max: usize,
     max_scale_ok: bool,
     attempts: usize,
@@ -3478,9 +4034,19 @@ async fn run_stage0_gen_cases(
     let expected_max_scale = infer_expected_max_scale(problem_text);
     let mut best_artifacts: HashMap<&'static str, Vec<u8>> = HashMap::new();
     let artifact_names: &[&'static str] = if is_functional {
-        &["boundary_cases.pkl", "small_inputs.pkl", "max_cases.pkl"]
+        &[
+            "boundary_cases.pkl",
+            "small_inputs.pkl",
+            "medium_cases.pkl",
+            "max_cases.pkl",
+        ]
     } else {
-        &["boundary_cases.json", "small_inputs.json", "max_cases.json"]
+        &[
+            "boundary_cases.json",
+            "small_inputs.json",
+            "medium_cases.json",
+            "max_cases.json",
+        ]
     };
     let mut prev_code = String::new();
     let mut prev_err = String::new();
@@ -3566,6 +4132,10 @@ async fn run_stage0_gen_cases(
         if cur_score >= best_score {
             out.n_boundary = n_bnd;
             out.n_small = n_sm;
+            out.n_medium = std::fs::read_to_string(stage0_dir.join("medium_cases_count.txt"))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
             out.n_max = n_mx;
             out.max_scale_ok = scale_ok;
             out.error = err.clone();
@@ -3815,6 +4385,7 @@ async fn run_stage0_decoupled(
         unique_output: or_res.unique_output,
         n_boundary_cases: gen_res.n_boundary,
         n_small_inputs: gen_res.n_small,
+        n_medium_cases: gen_res.n_medium,
         n_oracle_pairs,
         n_max_cases: gen_res.n_max,
         attempts: gen_res.attempts + or_res.attempts,
@@ -3945,10 +4516,12 @@ fn copy_stage0_artifacts(stage0_dir: &Path, branch_dir: &Path) {
         "boundary_cases.pkl",
         "oracle_cases.pkl",
         "small_inputs.pkl",
+        "medium_cases.pkl",
         "max_cases.pkl",
         "boundary_cases.json",
         "oracle_cases.json",
         "small_inputs.json",
+        "medium_cases.json",
         "max_cases.json",
     ] {
         let src = stage0_dir.join(fname);
@@ -4095,6 +4668,8 @@ async fn run_branch_wave(
         let branch_dir = temp_root.join(&strategy.id);
         std::fs::create_dir_all(&branch_dir)?;
         copy_stage0_artifacts(stage0_dir, &branch_dir);
+        let stage0_dir_c = stage0_dir.to_path_buf();
+        let temp_root_c = temp_root.to_path_buf();
 
         join_set.spawn(async move {
             let b_t0 = Instant::now();
@@ -4157,6 +4732,18 @@ async fn run_branch_wave(
                 if cancel_c.is_cancelled() {
                     b_cancelled = true;
                     break;
+                }
+                // If another branch already passed public + small-N oracle + max-TLE cleanly
+                // (without medium-N disagreement) and we're past half the wave budget on R3+,
+                // stop hopeless retries so wall-clock is preserved for escalation/adjudication.
+                if rnd >= 3 && oracle_valid && n_oracle_pairs > 0 && k_branches > 1 {
+                    let w = cancel_c.winner.lock().unwrap();
+                    if !w.verified_candidates.is_empty()
+                        && !w.medium_diff_disagreed
+                        && wave_t0.elapsed() > wave_budget / 2
+                    {
+                        break;
+                    }
                 }
                 let elapsed = wave_t0.elapsed();
                 let min_needed = if rnd == 1 {
@@ -4353,17 +4940,44 @@ async fn run_branch_wave(
                 cur_code = code;
                 cur_feedback = ev.feedback.clone();
 
-                // Early-cancel check:
-                // - When `oracle_valid == true` (100% public + boundary + small oracle + max TLE passed),
-                //   or when `--oracle` was not requested / single branch: instant early-cancel!
+                // Early-cancel check (v2.5 Medium-N Differential Gate):
+                // - When `!oracle_requested || k_branches == 1`: instant early-cancel!
+                // - When `oracle_valid && n_oracle_pairs > 0 && k_branches > 1`:
+                //   DO NOT early-cancel on a single branch (small-N blind spot!). Wait until >= 2
+                //   independent branches pass public + small-N oracle + max-TLE, then run 64
+                //   medium-N (`N = 20..250`) differential cases across them:
+                //   * 100% agreement -> high-confidence consensus PASS -> instant early-cancel (0 extra LLM calls)!
+                //   * Any disagreement -> DO NOT early-cancel! Let post-wave Adjudicator resolve `x*`!
                 // - When `oracle_valid == false` and `--oracle` was requested with K > 1:
-                //   NEVER early-cancel! Let ALL K branches finish so we run full 200-case
-                //   cross-branch differential voting (and Mathematical Adjudicator on disagreement).
+                //   NEVER early-cancel! Let ALL K branches finish for cross-branch differential voting.
                 if ev.verified_all {
                     let mut should_cancel = false;
+                    let mut medium_snapshot: Option<Vec<(usize, usize, u64, String)>> = None;
                     {
                         let mut w = cancel_c.winner.lock().unwrap();
-                        if oracle_valid || !oracle_requested || k_branches == 1 {
+                        if !oracle_requested || k_branches == 1 {
+                            if w.branch_idx.is_none() {
+                                w.branch_idx = Some(b_idx);
+                                w.early_cancelled = k_branches > 1;
+                                w.winning_round = rnd;
+                                should_cancel = true;
+                            }
+                        } else if oracle_valid && n_oracle_pairs > 0 {
+                            if !w.verified_candidates.iter().any(|(idx, _, _, _)| *idx == b_idx) {
+                                w.verified_candidates.push((
+                                    b_idx,
+                                    rnd,
+                                    ev.runtime_ms,
+                                    cur_code.clone(),
+                                ));
+                            }
+                            if w.verified_candidates.len() >= 2
+                                && !w.medium_diff_disagreed
+                                && w.branch_idx.is_none()
+                            {
+                                medium_snapshot = Some(w.verified_candidates.clone());
+                            }
+                        } else if oracle_valid {
                             if w.branch_idx.is_none() {
                                 w.branch_idx = Some(b_idx);
                                 w.early_cancelled = k_branches > 1;
@@ -4374,6 +4988,83 @@ async fn run_branch_wave(
                             w.verified_sigs.insert(b_idx, sig.clone());
                         }
                     }
+
+                    if let Some(snap) = medium_snapshot {
+                        let probe_cands: Vec<ProbeCandidate<'_>> = snap
+                            .iter()
+                            .map(|(idx, _, rt, c)| ProbeCandidate {
+                                branch_idx: *idx,
+                                code: c.as_str(),
+                                tle_passed: true,
+                                runtime_ms: *rt,
+                            })
+                            .collect();
+                        let med_res = probe_medium_n_disagreements(
+                            &python_c,
+                            &stage0_dir_c,
+                            &temp_root_c,
+                            &public_tests_c,
+                            is_functional,
+                            &func_name_c,
+                            tle_ms,
+                            &probe_cands,
+                        )
+                        .await;
+                        let mut w = cancel_c.winner.lock().unwrap();
+                        if let Ok(mres) = med_res {
+                            if mres.probed_inputs > 0 {
+                                w.medium_diff_checked = true;
+                                w.medium_diff_cases = w.medium_diff_cases.max(mres.probed_inputs);
+                                w.medium_diff_branch_count =
+                                    w.medium_diff_branch_count.max(snap.len());
+                            }
+                            if mres.disagreement.is_some() {
+                                w.medium_diff_disagreed = true;
+                                w.medium_diff_agreed = false;
+                            } else if !w.medium_diff_disagreed
+                                && w.branch_idx.is_none()
+                                && mres.probed_inputs > 0
+                                && mres.agreeing_branches.len() >= 2
+                            {
+                                let win_bidx = mres.agreeing_branches[0];
+                                let win_rnd = snap
+                                    .iter()
+                                    .find(|(idx, _, _, _)| *idx == win_bidx)
+                                    .map(|(_, r, _, _)| *r)
+                                    .unwrap_or(rnd);
+                                w.medium_diff_agreed = true;
+                                w.branch_idx = Some(win_bidx);
+                                w.early_cancelled = k_branches > 1;
+                                w.winning_round = win_rnd;
+                                should_cancel = true;
+                            } else if !w.medium_diff_disagreed
+                                && w.branch_idx.is_none()
+                                && mres.probed_inputs == 0
+                            {
+                                // Fallback only if medium-N inputs could not be generated for this schema.
+                                let (win_bidx, win_rnd) = snap
+                                    .iter()
+                                    .min_by_key(|(idx, _, rt, _)| (*rt, *idx))
+                                    .map(|(idx, r, _, _)| (*idx, *r))
+                                    .unwrap_or((b_idx, rnd));
+                                w.branch_idx = Some(win_bidx);
+                                w.early_cancelled = k_branches > 1;
+                                w.winning_round = win_rnd;
+                                should_cancel = true;
+                            }
+                        } else if !w.medium_diff_disagreed && w.branch_idx.is_none() {
+                            let (win_bidx, win_rnd) = snap
+                                .iter()
+                                .min_by_key(|(idx, _, rt, _)| (*rt, *idx))
+                                .map(|(idx, r, _, _)| (*idx, *r))
+                                .unwrap_or((b_idx, rnd));
+                            w.branch_idx = Some(win_bidx);
+                            w.early_cancelled = k_branches > 1;
+                            w.winning_round = win_rnd;
+                            should_cancel = true;
+                        }
+                    }
+
                     if should_cancel {
                         cancel_c.trigger_cancel();
                     }
@@ -5032,6 +5723,430 @@ print(json.dumps({{"results": results}}))
     Ok(out)
 }
 
+/// Output of Medium-N (`N = 20..250`) Cross-Branch Differential Verification (v2.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediumDiffResult {
+    pub probed_inputs: usize,
+    pub agreeing_branches: Vec<usize>,
+    pub disagreement_count: usize,
+    pub disagreement: Option<(usize, usize, DisagreementCase, Vec<DisagreementCase>)>,
+}
+
+/// Medium-N (`N = 20..250`) Cross-Branch Differential Verification (v2.5):
+/// Runs all oracle-passing branches on 64 medium-N inputs (`medium_cases.{pkl,json}` from Stage 0,
+/// with automatic constraint-respecting fallback scaling when absent) under a strict per-input
+/// CPU timeout. Catches large-N / large-magnitude bugs (modulo, overflow, greedy/DP transitions,
+/// off-by-one boundaries) invisible to small-N (`N <= 8`) brute-force oracles!
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_medium_n_disagreements(
+    python_bin: &str,
+    stage0_dir: &Path,
+    temp_root: &Path,
+    public_tests: &[PublicTestCase],
+    is_functional: bool,
+    func_name: &str,
+    tle_ms: u64,
+    candidates: &[ProbeCandidate<'_>],
+) -> Result<MediumDiffResult> {
+    let mut out = MediumDiffResult::default();
+    if candidates.len() < 2 {
+        return Ok(out);
+    }
+
+    static MED_PROBE_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = MED_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_dir = temp_root.join(format!("medium_diff_{seq}"));
+    std::fs::create_dir_all(&probe_dir)?;
+    copy_stage0_artifacts(stage0_dir, &probe_dir);
+    std::fs::write(
+        probe_dir.join("public_tests.json"),
+        serde_json::to_string(public_tests).unwrap_or_else(|_| "[]".into()),
+    )?;
+
+    let (n_args, _) = infer_functional_arity(public_tests);
+    let mode_str = if is_functional { "functional" } else { "stdin" };
+    let build_script = format!(
+        r#"import ast, copy, json, pickle, random
+from pathlib import Path
+
+TESTTYPE = {mode_str:?}
+N_ARGS = {n_args}
+
+def pv(s):
+    s = s.strip()
+    try: return json.loads(s)
+    except Exception:
+        try: return ast.literal_eval(s)
+        except Exception: return s
+
+def type_tag(v):
+    if isinstance(v, bool): return "bool"
+    if isinstance(v, int): return "int"
+    if isinstance(v, float): return "float"
+    if isinstance(v, str): return "str"
+    if isinstance(v, list): return "list"
+    if isinstance(v, dict): return "dict"
+    return type(v).__name__
+
+def schema_ok(tup, expected_tags):
+    if len(tup) != N_ARGS:
+        return False
+    if not expected_tags or len(expected_tags) != N_ARGS:
+        return True
+    for val, want in zip(tup, expected_tags):
+        got = type_tag(val)
+        if want == "float" and got in ("int", "float"):
+            continue
+        if got != want:
+            return False
+    return True
+{PY_MEDIUM_SCALER_LIB}
+
+pub_tests = json.load(open("public_tests.json"))
+expected_tags = []
+if TESTTYPE == "functional" and pub_tests:
+    arg_lines = [ln for ln in str(pub_tests[0]["input"]).splitlines() if ln.strip() != ""]
+    expected_tags = [type_tag(pv(ln)) for ln in arg_lines]
+
+def load_artifact(base):
+    p = Path(f"{{base}}.pkl" if TESTTYPE == "functional" else f"{{base}}.json")
+    if not p.is_file():
+        return []
+    try:
+        return pickle.load(open(p, "rb")) if TESTTYPE == "functional" else json.load(open(p, encoding="utf-8"))
+    except Exception:
+        return []
+
+medium_raw = load_artifact("medium_cases")[:64]
+small_raw = load_artifact("small_inputs")[:120]
+boundary_raw = load_artifact("boundary_cases")[:50]
+max_raw = load_artifact("max_cases")[:3]
+
+seen = set()
+suite = []
+meta = []
+
+def push_case(c):
+    if TESTTYPE == "functional":
+        tup = c if isinstance(c, tuple) else (c,)
+        if not schema_ok(tup, expected_tags):
+            return
+        c = tup
+    else:
+        if not isinstance(c, str) or not c.strip():
+            return
+    try:
+        raw_repr = repr(c) if TESTTYPE == "functional" else str(c)
+    except Exception:
+        return
+    if raw_repr in seen:
+        return
+    seen.add(raw_repr)
+    idx = len(suite)
+    suite.append(c)
+    meta.append({{
+        "idx": idx,
+        "is_max": False,
+        "input_bytes": len(raw_repr),
+        "input_preview": raw_repr[:1200],
+    }})
+
+for c in medium_raw:
+    if len(suite) >= 64:
+        break
+    push_case(c)
+
+if len(suite) < 64:
+    try:
+        fb = synthesize_fallback_medium_inputs(
+            small_raw, boundary_raw, max_raw, pub_tests, expected_tags, 64
+        )
+        for c in fb:
+            if len(suite) >= 64:
+                break
+            push_case(c)
+    except Exception:
+        pass
+
+if TESTTYPE == "functional":
+    with open("medium_suite.pkl", "wb") as fh:
+        pickle.dump(suite, fh)
+else:
+    with open("medium_suite.json", "w", encoding="utf-8") as fh:
+        json.dump(suite, fh)
+with open("medium_meta.json", "w", encoding="utf-8") as fh:
+    json.dump(meta, fh)
+print(json.dumps({{"count": len(suite)}}))
+"#
+    );
+
+    let builder_path = probe_dir.join("_build_medium_suite.py");
+    std::fs::write(&builder_path, build_script)?;
+    let resolved_bin = exe::find(python_bin).unwrap_or_else(|| PathBuf::from(python_bin));
+    let mut bcmd = exe::tokio_command(&resolved_bin);
+    bcmd.arg(&builder_path)
+        .current_dir(&probe_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let bchild = bcmd.spawn().context("spawning medium-N suite builder")?;
+    match tokio::time::timeout(Duration::from_secs(8), bchild.wait_with_output()).await {
+        Ok(Ok(o)) if o.status.success() => {}
+        _ => return Ok(out),
+    }
+
+    let meta_raw = match std::fs::read_to_string(probe_dir.join("medium_meta.json")) {
+        Ok(s) => s,
+        Err(_) => return Ok(out),
+    };
+    let metas: Vec<ProbeCaseMetaJson> = match serde_json::from_str(&meta_raw) {
+        Ok(m) => m,
+        Err(_) => return Ok(out),
+    };
+    if metas.is_empty() {
+        return Ok(out);
+    }
+    out.probed_inputs = metas.len();
+
+    let fn_json = serde_json::to_string(func_name).unwrap_or_else(|_| "\"solve\"".into());
+    let per_case_timeout_s = ((tle_ms as f64) / 1000.0).clamp(0.25, 0.75);
+    let runner_script = format!(
+        r#"import copy, hashlib, io, json, math, pickle, signal, sys, time
+from pathlib import Path
+
+sys.setrecursionlimit(200000)
+TESTTYPE = {mode_str:?}
+FUNC_NAME = {fn_json}
+PER_CASE_TIMEOUT_S = {per_case_timeout_s:.3}
+SOL_PATH = sys.argv[1]
+
+class _CaseTimeout(Exception):
+    pass
+
+HAS_ITIMER = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
+if HAS_ITIMER:
+    def _alarm_handler(_s, _f):
+        raise _CaseTimeout()
+    signal.signal(signal.SIGALRM, _alarm_handler)
+
+def norm_s(s):
+    lines = [ln.rstrip() for ln in str(s).strip().splitlines()]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+def canonicalize(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        if math.isnan(v):
+            return "NaN"
+        if math.isinf(v):
+            return "Inf" if v > 0 else "-Inf"
+        r = round(v, 5)
+        return 0.0 if r == 0.0 else r
+    if isinstance(v, (list, tuple)):
+        return [canonicalize(x) for x in v]
+    return v
+
+raw_src = Path(SOL_PATH).read_text(encoding="utf-8", errors="replace")
+if TESTTYPE == "functional":
+    suite = pickle.load(open("medium_suite.pkl", "rb"))
+    preamble = (
+        "from typing import *\nfrom collections import *\nfrom itertools import *\n"
+        "from functools import *\nfrom heapq import *\nfrom bisect import *\n"
+        "import math, sys, re, json\nsys.setrecursionlimit(200000)\n\n"
+    )
+    ns = {{}}
+    exec(compile(preamble + raw_src, SOL_PATH, "exec"), ns)
+    fn = getattr(ns["Solution"](), FUNC_NAME) if "Solution" in ns else ns[FUNC_NAME]
+else:
+    suite = json.load(open("medium_suite.json", encoding="utf-8"))
+    code_obj = compile(raw_src, SOL_PATH, "exec")
+
+results = []
+t0 = time.monotonic()
+for idx, inp in enumerate(suite):
+    if time.monotonic() - t0 > 8.5:
+        break
+    try:
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, PER_CASE_TIMEOUT_S)
+        if TESTTYPE == "functional":
+            got = fn(*copy.deepcopy(inp))
+            out_str = repr(canonicalize(got))
+        else:
+            raw_bytes = str(inp).encode("utf-8")
+            fake_in = io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8")
+            raw_out_buf = io.BytesIO()
+            fake_out = io.TextIOWrapper(raw_out_buf, encoding="utf-8")
+            old_in, old_out = sys.stdin, sys.stdout
+            sys.stdin, sys.stdout = fake_in, fake_out
+            try:
+                exec(code_obj, {{"__name__": "__main__"}})
+            except SystemExit as se:
+                if se.code not in (None, 0):
+                    raise
+            finally:
+                try:
+                    fake_out.flush()
+                except Exception:
+                    pass
+                sys.stdin, sys.stdout = old_in, old_out
+            out_str = norm_s(raw_out_buf.getvalue().decode("utf-8", errors="replace"))
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+        h = hashlib.sha256(out_str.encode("utf-8")).hexdigest()[:16]
+        results.append([idx, True, out_str[:240], h])
+    except Exception:
+        if HAS_ITIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+        results.append([idx, False, "", ""])
+
+print(json.dumps({{"results": results}}))
+"#
+    );
+    let runner_path = probe_dir.join("_run_medium_cand.py");
+    std::fs::write(&runner_path, runner_script)?;
+
+    let mut join_set: JoinSet<(usize, Option<ProbeCandRunJson>)> = JoinSet::new();
+    for cand in candidates {
+        let sol_file = probe_dir.join(format!("med_cand_{}.py", cand.branch_idx));
+        std::fs::write(&sol_file, format!("{}\n", cand.code))?;
+        let py_bin = resolved_bin.clone();
+        let rpath = runner_path.clone();
+        let pdir = probe_dir.clone();
+        let bidx = cand.branch_idx;
+        join_set.spawn(async move {
+            let mut cmd = exe::tokio_command(&py_bin);
+            cmd.arg(&rpath)
+                .arg(&sol_file)
+                .current_dir(&pdir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let Ok(child) = cmd.spawn() else {
+                return (bidx, None);
+            };
+            let parsed =
+                match tokio::time::timeout(Duration::from_secs(12), child.wait_with_output()).await
+                {
+                    Ok(Ok(o)) if o.status.success() => {
+                        let stdout = String::from_utf8_lossy(&o.stdout);
+                        let last = stdout
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("");
+                        serde_json::from_str::<ProbeCandRunJson>(last).ok()
+                    }
+                    _ => None,
+                };
+            (bidx, parsed)
+        });
+    }
+
+    let mut per_branch: HashMap<usize, HashMap<usize, (String, String)>> = HashMap::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((bidx, Some(run))) = res {
+            let mut map: HashMap<usize, (String, String)> = HashMap::new();
+            for (cidx, ok, out_preview, out_hash) in run.results {
+                if ok {
+                    map.insert(cidx, (out_preview, out_hash));
+                }
+            }
+            if !map.is_empty() {
+                per_branch.insert(bidx, map);
+            }
+        }
+    }
+
+    let mut ordered: Vec<&ProbeCandidate<'_>> = candidates.iter().collect();
+    ordered.sort_by_key(|c| (std::cmp::Reverse(c.tle_passed), c.runtime_ms, c.branch_idx));
+
+    let mut best_disagreement: Option<(
+        bool,
+        usize,
+        usize,
+        usize,
+        DisagreementCase,
+        Vec<DisagreementCase>,
+    )> = None;
+    let mut compared_any_pair = false;
+
+    for i in 0..ordered.len() {
+        let Some(map_a) = per_branch.get(&ordered[i].branch_idx) else {
+            continue;
+        };
+        for j in (i + 1)..ordered.len() {
+            let Some(map_b) = per_branch.get(&ordered[j].branch_idx) else {
+                continue;
+            };
+            let mut diffs: Vec<DisagreementCase> = Vec::new();
+            let mut shared_ok = 0usize;
+            for m in &metas {
+                if let (Some((out_a, hash_a)), Some((out_b, hash_b))) =
+                    (map_a.get(&m.idx), map_b.get(&m.idx))
+                {
+                    shared_ok += 1;
+                    if hash_a != hash_b || out_a != out_b {
+                        diffs.push(DisagreementCase {
+                            case_idx: m.idx,
+                            input_repr: m.input_preview.clone(),
+                            output_a: out_a.clone(),
+                            output_b: out_b.clone(),
+                            input_bytes: m.input_bytes,
+                        });
+                    }
+                }
+            }
+            if shared_ok > 0 {
+                compared_any_pair = true;
+            }
+            if diffs.is_empty() {
+                continue;
+            }
+            let n_diffs = diffs.len();
+            diffs.sort_by_key(|d| (d.input_bytes, d.case_idx));
+            let minimal = diffs[0].clone();
+            let extra = select_diverse_extra_disagreements(&diffs);
+            let both_tle = ordered[i].tle_passed && ordered[j].tle_passed;
+            let should_replace = match &best_disagreement {
+                None => true,
+                Some((prev_both_tle, _, _, _, prev_min, _)) => {
+                    (both_tle, std::cmp::Reverse(minimal.input_bytes))
+                        > (*prev_both_tle, std::cmp::Reverse(prev_min.input_bytes))
+                }
+            };
+            if should_replace {
+                best_disagreement = Some((
+                    both_tle,
+                    n_diffs,
+                    ordered[i].branch_idx,
+                    ordered[j].branch_idx,
+                    minimal,
+                    extra,
+                ));
+            }
+        }
+    }
+
+    if let Some((_, n_diffs, a_idx, b_idx, minimal, extra)) = best_disagreement {
+        out.disagreement_count = n_diffs;
+        out.disagreement = Some((a_idx, b_idx, minimal, extra));
+    } else if compared_any_pair {
+        out.agreeing_branches = ordered
+            .iter()
+            .filter(|c| per_branch.contains_key(&c.branch_idx))
+            .map(|c| c.branch_idx)
+            .collect();
+    }
+
+    Ok(out)
+}
+
 /// Evaluate cross-branch differential voting with Fix 4B's fallback differential probe whenever
 /// `oracle_pairs == 0` (`!oracle_valid`) AND `>= 2` branches pass all public tests.
 #[allow(clippy::too_many_arguments)]
@@ -5327,6 +6442,16 @@ print(json.dumps({{"picked": picked}}))
 /// 2. Dual-oracle mode (`oracle_cross_dir == Some(dir)`): when two independent Stage-0 brute-force
 ///    oracles (`brute_a` vs `brute_b`) pass 100% of public examples yet disagree on `x*`. Hand-traces
 ///    `x*` against the exact problem specification and sets `rep.picked_side` to `"A"` or `"B"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdjudicatorMode<'a> {
+    /// Standard cross-branch disagreement when no Stage-0 oracle is available.
+    CrossBranch,
+    /// Dual independent brute-force oracle adjudication (`VERDICT: BRUTE_A` / `VERDICT: BRUTE_B`).
+    DualOracle(&'a Path),
+    /// Medium-N (`N = 20..250`) disagreement between two branches that both passed public + small-N oracle tests.
+    MediumNDiff,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_mathematical_adjudicator(
     client: &reqwest::Client,
@@ -5346,10 +6471,15 @@ async fn run_mathematical_adjudicator(
     extra: &[DisagreementCase],
     budget: Duration,
     semaphore: Option<&Arc<tokio::sync::Semaphore>>,
-    oracle_cross_dir: Option<&Path>,
+    mode: AdjudicatorMode<'_>,
 ) -> Result<(AdjudicatorReport, Option<(String, VerificationOutcome)>)> {
     let t0 = Instant::now();
+    let oracle_cross_dir = match mode {
+        AdjudicatorMode::DualOracle(dir) => Some(dir),
+        _ => None,
+    };
     let is_oracle_mode = oracle_cross_dir.is_some();
+    let is_medium_mode = matches!(mode, AdjudicatorMode::MediumNDiff);
     let mut rep = AdjudicatorReport {
         ran: true,
         branch_a: branch_a.report.branch_id.clone(),
@@ -5362,8 +6492,10 @@ async fn run_mathematical_adjudicator(
     };
 
     let adj_dir = temp_root.join(format!(
-        "adjudicator_{}_{}",
-        branch_a.report.branch_id, branch_b.report.branch_id
+        "adjudicator_{}_{}_{}",
+        if is_medium_mode { "med" } else { "std" },
+        branch_a.report.branch_id,
+        branch_b.report.branch_id
     ));
     std::fs::create_dir_all(&adj_dir)?;
     copy_stage0_artifacts(stage0_dir, &adj_dir);
@@ -5376,17 +6508,23 @@ async fn run_mathematical_adjudicator(
             .map(|d| {
                 format!(
                     "- input={}: A={} vs B={}",
-                    truncate_chars(&d.input_repr, 140),
+                    truncate_chars(&d.input_repr, if is_medium_mode { 260 } else { 140 }),
                     truncate_chars(&d.output_a, 80),
                     truncate_chars(&d.output_b, 80)
                 )
             })
             .collect();
-        format!("\nAdditional small distinguishing inputs:\n{}\n", lines.join("\n"))
+        format!(
+            "\nAdditional {}distinguishing inputs:\n{}\n",
+            if is_medium_mode { "medium-N " } else { "small " },
+            lines.join("\n")
+        )
     };
 
     let branch_qual = if is_oracle_mode {
         "are independent brute-force reference oracles that BOTH passed 100% of public examples"
+    } else if is_medium_mode {
+        "passed ALL public tests AND ALL small-N (N <= 8) brute-force oracle pairs"
     } else if branch_a.best_eval.tle_passed && branch_b.best_eval.tle_passed {
         "passed ALL public tests and max-constraint TLE checks"
     } else {
@@ -5408,6 +6546,22 @@ async fn run_mathematical_adjudicator(
             truncate_chars(&branch_b.best_code, 3800),
             branch_a.report.branch_id,
             branch_b.report.branch_id,
+        )
+    } else if is_medium_mode {
+        format!(
+            "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nMATHEMATICAL DISAGREEMENT ADJUDICATION (MEDIUM-N DIFFERENTIAL COUNTEREXAMPLE):\nTwo independent candidate solutions {branch_qual}, yet DISAGREE on the minimal medium-N (`N = 20..250`) input `x*`!\n\nMINIMAL MEDIUM-N DISTINGUISHING INPUT x* (case #{}, {} bytes):\n{}\n\n- Candidate A ({}) output on x*: {}\n- Candidate B ({}) output on x*: {}\n{extra_block}\nCandidate A ({}):\n```python\n{}\n```\n\nCandidate B ({}):\n```python\n{}\n```\n\nINSTRUCTIONS:\n1. Both candidates passed every small-N (`N <= 8`) oracle case, so the divergence is a LARGE-N / LARGE-MAGNITUDE defect! Audit BOTH candidates specifically for:\n   (a) missing/misplaced modulo (`10^9+7` / `998244353`), comparing post-modulo values instead of true values, or negative modulo;\n   (b) integer overflow, float precision loss, or fixed bit-width / horizon truncation;\n   (c) faulty greedy choice, premature pruning, or incomplete DP state/transition that holds for `N <= 8` but fails on `N >= 20`;\n   (d) boundary off-by-one, tie-breaking, or duplicate handling at medium/large scale.\n2. Prove mathematically which candidate violates the formal specification on `x*` (or whether BOTH contain flaws).\n3. Output ONLY a single complete, provably optimal, corrected ```python ... ``` solution passing all public tests, small-N oracle pairs, `x*`, and max constraints under {:.1}s.",
+            minimal.case_idx,
+            minimal.input_bytes,
+            truncate_chars(&minimal.input_repr, 1200),
+            branch_a.report.branch_id,
+            truncate_chars(&minimal.output_a, 200),
+            branch_b.report.branch_id,
+            truncate_chars(&minimal.output_b, 200),
+            branch_a.report.branch_id,
+            truncate_chars(&branch_a.best_code, 3800),
+            branch_b.report.branch_id,
+            truncate_chars(&branch_b.best_code, 3800),
+            (cli.tle_ms as f64) / 1000.0
         )
     } else {
         format!(
@@ -5501,13 +6655,14 @@ async fn run_mathematical_adjudicator(
         if code.trim().is_empty() {
             break;
         }
+        let verify_with_oracle = is_medium_mode;
         let ev = if is_functional {
             verify_functional_candidate(
                 &cli.python_bin,
                 &adj_dir,
                 &code,
                 func_name,
-                false,
+                verify_with_oracle,
                 max_valid,
                 cli.tle_ms,
                 cli.verify_cmd.as_deref(),
@@ -5519,7 +6674,7 @@ async fn run_mathematical_adjudicator(
                 &adj_dir,
                 &code,
                 public_tests,
-                false,
+                verify_with_oracle,
                 cli.tle_ms,
                 cli.verify_cmd.as_deref(),
             )
@@ -5536,7 +6691,12 @@ async fn run_mathematical_adjudicator(
             best_cand = Some((code.clone(), ev.clone()));
         }
 
-        if ev.public_all && ev.tle_passed && ev.verify_cmd_passed && ev.fuzz_crashes == 0 {
+        let adj_passed = if verify_with_oracle {
+            ev.verified_all
+        } else {
+            ev.public_all && ev.tle_passed && ev.verify_cmd_passed && ev.fuzz_crashes == 0
+        };
+        if adj_passed {
             rep.resolved = true;
             rep.improved = true;
             break;
@@ -6085,7 +7245,7 @@ print(json.dumps({{
         &extra,
         adj_budget,
         semaphore,
-        Some(&cross_dir),
+        AdjudicatorMode::DualOracle(&cross_dir),
     )
     .await?;
 
@@ -6373,8 +7533,11 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     )?;
 
     // Overall wall-clock safety deadline so `hanzo-gen solve` ALWAYS exits cleanly and writes outputs.
+    let direct_high_effort = matches!(cli.effort, SolveEffort::High | SolveEffort::XHigh);
     let total_wall_cap = Duration::from_secs(if cli.adaptive_escalate {
         cli.escalate_timeout_secs.max(cli.timeout_secs + 120)
+    } else if direct_high_effort {
+        cli.timeout_secs.max(30)
     } else {
         cli.timeout_secs + 150
     });
@@ -6412,32 +7575,53 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     let mut oracle_valid = stage0_report.oracle_valid;
     let max_valid = stage0_report.max_valid;
 
-    // ---- STAGE 1 / WAVE 1: Fast & Cheap K-Way Parallel Branching (`--effort low`) ----
-    let w1_strategies = default_branch_strategies(cli.parallel);
+    // ---- STAGE 1 / WAVE 1: K-Way Parallel Branching (fast `--effort low`, or direct high-effort on Hard) ----
+    let w1_strategies = if direct_high_effort && !cli.adaptive_escalate {
+        wave2_hard_branch_strategies(cli.parallel)
+    } else {
+        default_branch_strategies(cli.parallel)
+    };
     let k_branches = w1_strategies.len();
     let w1_max_rounds = cli.max_rounds.max(1);
-    let w1_secs = if cli.adaptive_escalate && total_wall_cap >= Duration::from_secs(360) {
-        cli.timeout_secs.min(145).max(10)
+    let w1_budget = if direct_high_effort && !cli.adaptive_escalate {
+        let s2_reserve = if cli.stage2 {
+            Duration::from_secs(125).min(total_wall_cap / 3)
+        } else {
+            Duration::ZERO
+        };
+        total_wall_cap
+            .saturating_sub(t_start.elapsed())
+            .saturating_sub(s2_reserve)
+            .max(Duration::from_secs(15))
+    } else if cli.adaptive_escalate && total_wall_cap >= Duration::from_secs(360) {
+        Duration::from_secs(cli.timeout_secs.min(145).max(10))
     } else {
-        cli.timeout_secs.max(10)
+        Duration::from_secs(cli.timeout_secs.max(10))
     };
-    let w1_budget = Duration::from_secs(w1_secs);
 
-    let w1 = run_branch_wave(
-        &client,
-        &chat_url,
-        cli,
-        system_prompt,
-        &shared_prefix,
-        &public_tests,
-        is_functional,
-        &func_name,
-        &stage0_dir,
-        temp_root.path(),
-        oracle_requested,
-        oracle_valid,
-        stage0_report.n_oracle_pairs,
-        max_valid,
+    let w1_cfg = if direct_high_effort {
+        WaveConfig {
+            strategies: w1_strategies,
+            branch_idx_offset: 0,
+            max_rounds: w1_max_rounds,
+            effort_r1: cli.effort,
+            effort_r2: cli.effort,
+            effort_r3: cli.effort,
+            max_tokens_r1: 8192,
+            max_tokens_r2: 8192,
+            max_tokens_r3: 8192,
+            think_r1_override: Some(1400),
+            think_r2: 1000,
+            think_r3: 900,
+            budget: w1_budget,
+            call_cap_r1: Duration::from_secs(165),
+            call_cap_repair: Duration::from_secs(140),
+            include_formal_checklist: true,
+            wave_hint: None,
+            seed_repair: None,
+            round1_first: true,
+        }
+    } else {
         WaveConfig {
             strategies: w1_strategies,
             branch_idx_offset: 0,
@@ -6458,7 +7642,25 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             wave_hint: None,
             seed_repair: None,
             round1_first: false,
-        },
+        }
+    };
+
+    let w1 = run_branch_wave(
+        &client,
+        &chat_url,
+        cli,
+        system_prompt,
+        &shared_prefix,
+        &public_tests,
+        is_functional,
+        &func_name,
+        &stage0_dir,
+        temp_root.path(),
+        oracle_requested,
+        oracle_valid,
+        stage0_report.n_oracle_pairs,
+        max_valid,
+        w1_cfg,
         semaphore.as_ref(),
     )
     .await?;
@@ -6466,6 +7668,13 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     let mut all_branches: Vec<BranchInternalResult> = w1.branches;
     let mut early_cancelled = w1.winner_snapshot.early_cancelled;
     let mut consensus_won = w1.winner_snapshot.consensus_won;
+    let mut medium_diff_checked = w1.winner_snapshot.medium_diff_checked;
+    let mut medium_diff_cases = w1.winner_snapshot.medium_diff_cases;
+    let mut medium_diff_agreed = w1.winner_snapshot.medium_diff_agreed;
+    let mut medium_diff_disagreements = usize::from(w1.winner_snapshot.medium_diff_disagreed);
+    let mut medium_diff_checked_branch_count = w1.winner_snapshot.medium_diff_branch_count;
+    let mut medium_diff_unresolved = false;
+    let mut medium_diff_hint: Option<String> = None;
     let mut chosen_idx = select_best_branch_idx(&all_branches, w1.winner_snapshot.branch_idx);
     let mut chosen_code = all_branches[chosen_idx].best_code.clone();
     let mut chosen_ev = all_branches[chosen_idx].best_eval.clone();
@@ -6476,10 +7685,9 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         all_branches[chosen_idx].report.rounds_done.max(1)
     };
 
-    // ---- Stage 1.5 (v2.4): Dual Independent Oracle Cross-Check & Poisoning Guard ----
-    // Zero overhead on Easy problems: triggers ONLY when `oracle_valid == true` AND Wave 1 did NOT
-    // achieve unanimous fast consensus (i.e. Wave-2 escalation would fire OR >= 1 public-passing
-    // branch disagreed with `brute_a` on `oracle_pairs`, including before a repair round).
+    // ---- Stage 1.5 (v2.4/v2.5): Dual Independent Oracle Cross-Check & Poisoning Guard ----
+    // Gated strictly so it runs ONLY after >= 1 branch passes all public tests (v2.5):
+    // never burn 2 high-effort oracle verification calls while 0 branches even pass public samples!
     let (w2_preview_escalate, _) = should_escalate_to_wave2(
         cli.adaptive_escalate,
         oracle_requested,
@@ -6489,6 +7697,9 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         consensus_won,
         false,
     );
+    let any_branch_passed_public = all_branches
+        .iter()
+        .any(|b| b.best_eval.public_all && !b.best_code.trim().is_empty());
     let any_pub_oracle_disagreement = all_branches.iter().any(|b| {
         b.report.saw_oracle_mismatch
             || (b.best_eval.public_all
@@ -6502,7 +7713,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         w2_preview_escalate,
         any_pub_oracle_disagreement,
     );
-    if run_dual_check {
+    if run_dual_check && (any_branch_passed_public || any_pub_oracle_disagreement) {
         let dual_rem = total_wall_cap
             .saturating_sub(t_start.elapsed())
             .min(Duration::from_secs(140));
@@ -6539,6 +7750,8 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                     // and re-verify both `best_code` and any pre-repair `first_oracle_mismatch_code`
                     // so poisoned branches lose `verified_all` and clean branches immediately recover.
                     early_cancelled = false;
+                    medium_diff_agreed = false;
+                    medium_diff_checked_branch_count = 0;
                     for br in &mut all_branches {
                         let b_dir = temp_root.path().join(&br.report.branch_id);
                         copy_stage0_artifacts(&stage0_dir, &b_dir);
@@ -6701,8 +7914,165 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         }
     }
 
-    // ---- Post-Wave-1 Cross-Branch Differential Voting, Fallback Probe & Adjudicator (when `!oracle_valid`) ----
+    // ---- Post-Wave-1 Cross-Branch Differential Voting, Fallback Probe & Adjudicator ----
     let mut adjudicator_report = AdjudicatorReport::default();
+
+    // ---- Stage 1.7 (v2.5): Post-Wave-1 Medium-N Cross-Branch Differential Verification ----
+    // When `oracle_valid && oracle_pairs > 0` and >= 2 independent branches passed ALL public +
+    // small-N oracle tests, verify them on 64 medium-N (`N = 20..250`) inputs.
+    // - 100% agreement -> high-confidence consensus PASS (0 extra LLM calls!).
+    // - Disagreement -> DO NOT early-cancel! Feed minimal medium-N counterexample `x*` into
+    //   the Adjudicator (or Wave 2 targeted repair) to catch modulo/overflow/greedy/off-by-one bugs!
+    if oracle_valid && stage0_report.n_oracle_pairs > 0 {
+        let oracle_passing_cands: Vec<ProbeCandidate<'_>> = all_branches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.best_eval.public_all
+                    && b.best_eval.oracle_all
+                    && !b.best_code.trim().is_empty()
+            })
+            .map(|(i, b)| ProbeCandidate {
+                branch_idx: i,
+                code: b.best_code.as_str(),
+                tle_passed: b.best_eval.tle_passed,
+                runtime_ms: b.best_eval.runtime_ms,
+            })
+            .collect();
+
+        let already_certified_same_set = medium_diff_agreed
+            && medium_diff_disagreements == 0
+            && oracle_passing_cands.len() == medium_diff_checked_branch_count;
+
+        if oracle_passing_cands.len() >= 2 && !already_certified_same_set {
+            if let Ok(med) = probe_medium_n_disagreements(
+                &cli.python_bin,
+                &stage0_dir,
+                temp_root.path(),
+                &public_tests,
+                is_functional,
+                &func_name,
+                cli.tle_ms,
+                &oracle_passing_cands,
+            )
+            .await
+            {
+                if med.probed_inputs > 0 {
+                    medium_diff_checked = true;
+                    medium_diff_cases = medium_diff_cases.max(med.probed_inputs);
+                    medium_diff_checked_branch_count = oracle_passing_cands.len();
+                }
+                if let Some((a_idx, b_idx, minimal, extra)) = med.disagreement {
+                    early_cancelled = false;
+                    medium_diff_agreed = false;
+                    medium_diff_disagreements = med.disagreement_count.max(1);
+                    medium_diff_hint = Some(format!(
+                        "MEDIUM-N DIFFERENTIAL DISAGREEMENT ({} vs {} BOTH passed all public + small-N oracle pairs, yet DISAGREED on medium-N input x*):\nx* = {}\n- {} output: {}\n- {} output: {}\nAudit for modulo, integer overflow, faulty greedy/DP transition, or off-by-one boundary at large N!",
+                        all_branches[a_idx].report.branch_id,
+                        all_branches[b_idx].report.branch_id,
+                        truncate_chars(&minimal.input_repr, 600),
+                        all_branches[a_idx].report.branch_id,
+                        truncate_chars(&minimal.output_a, 140),
+                        all_branches[b_idx].report.branch_id,
+                        truncate_chars(&minimal.output_b, 140),
+                    ));
+                    let adj_budget = total_wall_cap
+                        .saturating_sub(t_start.elapsed())
+                        .min(Duration::from_secs(210));
+                    if adj_budget >= Duration::from_secs(30) {
+                        let (adj_rep, adj_cand) = run_mathematical_adjudicator(
+                            &client,
+                            &chat_url,
+                            cli,
+                            system_prompt,
+                            &shared_prefix,
+                            &public_tests,
+                            is_functional,
+                            &func_name,
+                            &stage0_dir,
+                            temp_root.path(),
+                            max_valid,
+                            &all_branches[a_idx],
+                            &all_branches[b_idx],
+                            &minimal,
+                            &extra,
+                            adj_budget,
+                            semaphore.as_ref(),
+                            AdjudicatorMode::MediumNDiff,
+                        )
+                        .await?;
+                        adjudicator_report = adj_rep;
+                        if adjudicator_report.resolved {
+                            if let Some((adj_code, adj_ev)) = adj_cand {
+                                let adj_label = format!(
+                                    "adjudicator_med({}v{})",
+                                    all_branches[a_idx].report.branch_id,
+                                    all_branches[b_idx].report.branch_id
+                                );
+                                chosen_code = adj_code.clone();
+                                chosen_ev = adj_ev.clone();
+                                winning_branch = adj_label.clone();
+                                winning_round = 1;
+                                // Register adjudicated candidate with 0 branch tokens (usage is
+                                // already honestly tracked in `adjudicator_report`).
+                                let adj_idx = all_branches.len();
+                                all_branches.push(BranchInternalResult {
+                                    report: BranchReport {
+                                        branch_idx: adj_idx,
+                                        branch_id: adj_label,
+                                        label: "Medium-N Adjudicated Candidate".into(),
+                                        rounds_done: 1,
+                                        repair_improved: true,
+                                        public_passed: adj_ev.public_passed,
+                                        public_total: adj_ev.public_total,
+                                        public_all: adj_ev.public_all,
+                                        oracle_passed: adj_ev.oracle_passed,
+                                        oracle_total: adj_ev.oracle_total,
+                                        oracle_all: adj_ev.oracle_all,
+                                        tle_passed: adj_ev.tle_passed,
+                                        max_wall_ms: adj_ev.max_wall_ms,
+                                        verified_all: adj_ev.verified_all,
+                                        last_feedback: truncate_chars(&adj_ev.feedback, 220),
+                                        ..Default::default()
+                                    },
+                                    best_code: adj_code,
+                                    best_eval: adj_ev,
+                                    first_oracle_mismatch_code: None,
+                                });
+                                chosen_idx = adj_idx;
+                                medium_diff_unresolved = false;
+                            }
+                        } else {
+                            medium_diff_unresolved = true;
+                        }
+                    } else {
+                        medium_diff_unresolved = true;
+                    }
+                } else if med.probed_inputs > 0 && med.agreeing_branches.len() >= 2 {
+                    medium_diff_agreed = true;
+                    medium_diff_disagreements = 0;
+                    let best_agree = med
+                        .agreeing_branches
+                        .iter()
+                        .copied()
+                        .max_by_key(|&i| {
+                            candidate_rank_key(
+                                &all_branches[i].best_eval,
+                                &all_branches[i].best_code,
+                                1,
+                            )
+                        })
+                        .unwrap_or(chosen_idx);
+                    chosen_idx = best_agree;
+                    chosen_code = all_branches[best_agree].best_code.clone();
+                    chosen_ev = all_branches[best_agree].best_eval.clone();
+                    winning_branch = all_branches[best_agree].report.branch_id.clone();
+                    winning_round = all_branches[best_agree].report.rounds_done.max(1);
+                }
+            }
+        }
+    }
+
     if !oracle_valid && k_branches > 1 && (oracle_requested || !early_cancelled) {
         let w1_verdict = resolve_cross_branch_verdict_with_probe(
             &cli.python_bin,
@@ -6752,7 +8122,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                         &extra,
                         adj_budget,
                         semaphore.as_ref(),
-                        None,
+                        AdjudicatorMode::CrossBranch,
                     )
                     .await?;
                     adjudicator_report = adj_rep;
@@ -6823,7 +8193,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
 
     // ---- WAVE 2: Adaptive Deep `--effort high/xhigh` Escalation (ONLY if Wave 1 has NO verified winner!) ----
     let mut wave2_report = Wave2Report::default();
-    let (escalate, escalate_reason) = should_escalate_to_wave2(
+    let (mut escalate, mut escalate_reason) = should_escalate_to_wave2(
         cli.adaptive_escalate,
         oracle_requested,
         oracle_valid,
@@ -6832,6 +8202,10 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         consensus_won,
         adjudicator_report.resolved,
     );
+    if cli.adaptive_escalate && medium_diff_unresolved {
+        escalate = true;
+        escalate_reason = "wave1_medium_n_disagreement_unresolved";
+    }
     wave2_report.trigger_reason = escalate_reason.into();
 
     if escalate {
@@ -6846,7 +8220,9 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         let w2_budget = w2_rem.min(Duration::from_secs(300));
         if w2_budget >= Duration::from_secs(50) {
         wave2_report.escalated = true;
-        let w1_hint = build_wave2_paradigm_switch_hint(&all_branches, chosen_idx);
+        let w1_hint = medium_diff_hint
+            .clone()
+            .or_else(|| build_wave2_paradigm_switch_hint(&all_branches, chosen_idx));
         let seed_repair = if !chosen_code.trim().is_empty()
             && !chosen_ev.feedback.trim().is_empty()
             && chosen_ev.feedback != "no_attempt"
@@ -6990,7 +8366,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                         &extra,
                         adj2_budget,
                         semaphore.as_ref(),
-                        None,
+                        AdjudicatorMode::CrossBranch,
                     )
                     .await?;
                     // Accumulate honest telemetry if Adjudicator also ran in Wave 1.
@@ -7074,6 +8450,236 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                 wave2_report.verified_all = chosen_ev.verified_all;
             }
         }
+        if w2.winner_snapshot.medium_diff_checked {
+            medium_diff_checked = true;
+            medium_diff_cases = medium_diff_cases.max(w2.winner_snapshot.medium_diff_cases);
+            if w2.winner_snapshot.medium_diff_agreed && !w2.winner_snapshot.medium_diff_disagreed {
+                medium_diff_agreed = true;
+            }
+        }
+        }
+    }
+
+    // ---- Post-Wave-2 Deferred Dual Oracle Check (only if Wave 1 skipped because 0 branches passed public tests) ----
+    if oracle_valid && !stage0_report.oracle_dual_checked && wave2_report.escalated {
+        let any_pub_now = all_branches
+            .iter()
+            .any(|b| b.best_eval.public_all && !b.best_code.trim().is_empty());
+        let any_dis_now = all_branches.iter().any(|b| {
+            b.report.saw_oracle_mismatch
+                || (b.best_eval.public_all
+                    && b.best_eval.oracle_valid
+                    && !b.best_eval.oracle_all
+                    && !b.best_code.trim().is_empty())
+        });
+        if any_pub_now && (!chosen_ev.verified_all || any_dis_now) {
+            let dual_rem = total_wall_cap
+                .saturating_sub(t_start.elapsed())
+                .min(Duration::from_secs(120));
+            if dual_rem >= Duration::from_secs(25) {
+                if let Ok(dual_out) = cross_check_dual_oracles(
+                    &client,
+                    &chat_url,
+                    cli,
+                    &shared_prefix,
+                    &problem_text,
+                    &public_tests,
+                    is_functional,
+                    &func_name,
+                    &stage0_dir,
+                    temp_root.path(),
+                    dual_rem,
+                    semaphore.as_ref(),
+                )
+                .await
+                {
+                    stage0_report.api_calls += dual_out.api_calls;
+                    stage0_report.prompt_tokens += dual_out.prompt_tokens;
+                    stage0_report.completion_tokens += dual_out.completion_tokens;
+                    stage0_report.reasoning_tokens += dual_out.reasoning_tokens;
+                    stage0_report.wall_ms += dual_out.wall_ms;
+                    stage0_report.oracle_dual_checked = dual_out.checked;
+                    stage0_report.oracle_dual_verified = dual_out.oracle_dual_verified;
+                    stage0_report.oracle_dual_replaced = dual_out.replaced_with_brute_b;
+                    stage0_report.oracle_dual_disagreements = dual_out.disagreement_count;
+                    if dual_out.replaced_with_brute_b {
+                        stage0_report.n_oracle_pairs = dual_out.n_oracle_pairs;
+                        early_cancelled = false;
+                        medium_diff_agreed = false;
+                        medium_diff_checked_branch_count = 0;
+                        for br in &mut all_branches {
+                            let b_dir = temp_root.path().join(&br.report.branch_id);
+                            let _ = std::fs::create_dir_all(&b_dir);
+                            copy_stage0_artifacts(&stage0_dir, &b_dir);
+                            let mut cands = Vec::new();
+                            if !br.best_code.trim().is_empty() {
+                                cands.push(br.best_code.clone());
+                            }
+                            if let Some(ref pre) = br.first_oracle_mismatch_code {
+                                if !pre.trim().is_empty() && pre != &br.best_code {
+                                    cands.push(pre.clone());
+                                }
+                            }
+                            let mut best_re: Option<(String, VerificationOutcome)> = None;
+                            for cand_code in cands {
+                                let rev = if is_functional {
+                                    verify_functional_candidate(
+                                        &cli.python_bin,
+                                        &b_dir,
+                                        &cand_code,
+                                        &func_name,
+                                        oracle_valid,
+                                        max_valid,
+                                        cli.tle_ms,
+                                        cli.verify_cmd.as_deref(),
+                                    )
+                                    .await
+                                } else {
+                                    verify_stdin_candidate(
+                                        &cli.python_bin,
+                                        &b_dir,
+                                        &cand_code,
+                                        &public_tests,
+                                        oracle_valid,
+                                        cli.tle_ms,
+                                        cli.verify_cmd.as_deref(),
+                                    )
+                                    .await
+                                };
+                                let better = match &best_re {
+                                    None => true,
+                                    Some((bc, bev)) => {
+                                        candidate_rank_key(&rev, &cand_code, 0)
+                                            > candidate_rank_key(bev, bc, 0)
+                                    }
+                                };
+                                if better {
+                                    best_re = Some((cand_code, rev));
+                                }
+                            }
+                            if let Some((new_code, new_ev)) = best_re {
+                                br.report.oracle_passed = new_ev.oracle_passed;
+                                br.report.oracle_total = new_ev.oracle_total;
+                                br.report.oracle_all = new_ev.oracle_all;
+                                br.report.tle_passed = new_ev.tle_passed;
+                                br.report.max_wall_ms = new_ev.max_wall_ms;
+                                br.report.verified_all = new_ev.verified_all;
+                                br.report.last_feedback = truncate_chars(&new_ev.feedback, 220);
+                                br.best_code = new_code;
+                                br.best_eval = new_ev;
+                            }
+                        }
+                        chosen_idx = select_best_branch_idx(&all_branches, None);
+                        chosen_code = all_branches[chosen_idx].best_code.clone();
+                        chosen_ev = all_branches[chosen_idx].best_eval.clone();
+                        winning_branch = all_branches[chosen_idx].report.branch_id.clone();
+                        winning_round = all_branches[chosen_idx].report.rounds_done.max(1);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Post-Wave-2 Medium-N Cross-Branch Differential Check (across ALL Wave 1 + Wave 2 oracle-passing branches) ----
+    if oracle_valid && stage0_report.n_oracle_pairs > 0 && wave2_report.escalated {
+        let oracle_passing_all: Vec<ProbeCandidate<'_>> = all_branches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.best_eval.public_all
+                    && b.best_eval.oracle_all
+                    && !b.best_code.trim().is_empty()
+            })
+            .map(|(i, b)| ProbeCandidate {
+                branch_idx: i,
+                code: b.best_code.as_str(),
+                tle_passed: b.best_eval.tle_passed,
+                runtime_ms: b.best_eval.runtime_ms,
+            })
+            .collect();
+        let already_certified = medium_diff_agreed
+            && medium_diff_disagreements == 0
+            && oracle_passing_all.len() == medium_diff_checked_branch_count;
+        if oracle_passing_all.len() >= 2 && !already_certified {
+            if let Ok(med2) = probe_medium_n_disagreements(
+                &cli.python_bin,
+                &stage0_dir,
+                temp_root.path(),
+                &public_tests,
+                is_functional,
+                &func_name,
+                cli.tle_ms,
+                &oracle_passing_all,
+            )
+            .await
+            {
+                if med2.probed_inputs > 0 {
+                    medium_diff_checked = true;
+                    medium_diff_cases = medium_diff_cases.max(med2.probed_inputs);
+                }
+                if let Some((a_idx, b_idx, minimal, extra)) = med2.disagreement {
+                    early_cancelled = false;
+                    medium_diff_agreed = false;
+                    medium_diff_disagreements = med2.disagreement_count.max(1);
+                    let adj2_budget = total_wall_cap
+                        .saturating_sub(t_start.elapsed())
+                        .min(Duration::from_secs(180));
+                    if adj2_budget >= Duration::from_secs(30) {
+                        let (adj2_rep, adj2_cand) = run_mathematical_adjudicator(
+                            &client,
+                            &chat_url,
+                            cli,
+                            system_prompt,
+                            &shared_prefix,
+                            &public_tests,
+                            is_functional,
+                            &func_name,
+                            &stage0_dir,
+                            temp_root.path(),
+                            max_valid,
+                            &all_branches[a_idx],
+                            &all_branches[b_idx],
+                            &minimal,
+                            &extra,
+                            adj2_budget,
+                            semaphore.as_ref(),
+                            AdjudicatorMode::MediumNDiff,
+                        )
+                        .await?;
+                        adjudicator_report.ran = true;
+                        adjudicator_report.api_calls += adj2_rep.api_calls;
+                        adjudicator_report.prompt_tokens += adj2_rep.prompt_tokens;
+                        adjudicator_report.completion_tokens += adj2_rep.completion_tokens;
+                        adjudicator_report.reasoning_tokens += adj2_rep.reasoning_tokens;
+                        adjudicator_report.wall_ms += adj2_rep.wall_ms;
+                        adjudicator_report.branch_a = adj2_rep.branch_a;
+                        adjudicator_report.branch_b = adj2_rep.branch_b;
+                        adjudicator_report.minimal_input_bytes = adj2_rep.minimal_input_bytes;
+                        adjudicator_report.minimal_input_preview = adj2_rep.minimal_input_preview;
+                        adjudicator_report.branch_a_output = adj2_rep.branch_a_output;
+                        adjudicator_report.branch_b_output = adj2_rep.branch_b_output;
+                        if adj2_rep.resolved {
+                            adjudicator_report.resolved = true;
+                            adjudicator_report.improved = true;
+                            if let Some((adj_code, adj_ev)) = adj2_cand {
+                                chosen_code = adj_code;
+                                chosen_ev = adj_ev;
+                                winning_branch = format!(
+                                    "adjudicator_med({}v{})",
+                                    all_branches[a_idx].report.branch_id,
+                                    all_branches[b_idx].report.branch_id
+                                );
+                                winning_round = 1;
+                                wave2_report.improved = true;
+                                wave2_report.verified_all = chosen_ev.verified_all;
+                            }
+                        }
+                    }
+                } else if med2.probed_inputs > 0 && med2.agreeing_branches.len() >= 2 {
+                    medium_diff_agreed = true;
+                    medium_diff_disagreements = 0;
+                }
+            }
         }
     }
 
@@ -7301,6 +8907,10 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         oracle_valid,
         oracle_dual_verified: stage0_report.oracle_dual_verified,
         oracle_dual_replaced: stage0_report.oracle_dual_replaced,
+        medium_diff_checked,
+        medium_diff_cases,
+        medium_diff_agreed,
+        medium_diff_disagreements,
         early_cancelled,
         consensus_won,
         wave2_escalated: wave2_report.escalated,
@@ -9557,5 +11167,483 @@ def brute(nums):
             .await;
             assert!(ev.verified_all, "zero regression check failed: {}", ev.feedback);
         }
+    }
+
+    #[tokio::test]
+    async fn medium_n_cross_branch_diff_detects_disagreement_and_adjudicates() {
+        let prob = "Given an integer array nums, return sum(nums) % (10^9 + 7).\nConstraints:\n1 <= len(nums) <= 10^5\n1 <= nums[i] <= 10^9\n";
+        let tests = vec![
+            PublicTestCase {
+                input: "[1, 2, 3]\n".into(),
+                output: "6\n".into(),
+                testtype: Some("functional".into()),
+            },
+            PublicTestCase {
+                input: "[10, 20, 30]\n".into(),
+                output: "60\n".into(),
+                testtype: Some("functional".into()),
+            },
+        ];
+
+        // 1. Stage-0 generator prompt must request `gen_medium_cases(seed=77)` for both modes.
+        for is_func in [true, false] {
+            let prompt = build_gen_cases_prompt(prob, &tests, is_func, "modSum", Some(100_000), "", "");
+            assert!(prompt.contains("gen_medium_cases"), "is_func={is_func}");
+            assert!(prompt.contains("20..250"), "is_func={is_func}");
+        }
+
+        // Synthetic two-branch fixture:
+        // - Branch A agrees 100% on ALL public tests and ALL small-N (N <= 8) inputs,
+        //   but has a subtle large-N defect when len(nums) >= 40 (drops elements past index 39!).
+        // - Branch B computes the exact true sum % MOD for every N.
+        let buggy_large_n = "class Solution:\n    def modSum(self, nums):\n        MOD = 10**9 + 7\n        if len(nums) >= 40:\n            return sum(nums[:39]) % MOD\n        return sum(nums) % MOD\n";
+        let true_sol = "class Solution:\n    def modSum(self, nums):\n        MOD = 10**9 + 7\n        return sum(nums) % MOD\n";
+
+        // 2a. Direct Medium-N probe WITH explicit `gen_medium_cases()` (includes N=50)
+        let td = tempfile::tempdir().unwrap();
+        let stage0 = td.path().join("stage0");
+        std::fs::create_dir_all(&stage0).unwrap();
+        let gen_with_med = r#"
+def gen_boundary_cases():
+    return [([1],), ([10**9, 10**9],), ([5, 5, 5],)]
+def gen_small_cases(seed=42):
+    rng = random.Random(seed)
+    return [([rng.randint(1, 100) for _ in range(rng.randint(1, 8))],) for _ in range(30)]
+def gen_medium_cases(seed=77):
+    rng = random.Random(seed)
+    sizes = [20, 30, 50, 80, 120, 200]
+    return [([rng.randint(10**7, 10**9) for _ in range(sizes[i % len(sizes)])],) for i in range(64)]
+def gen_max_cases():
+    return [([10**9] * 2000,)]
+"#;
+        let (_b, _s, _m, gen_err) =
+            validate_gen_cases_code("python3", &stage0, gen_with_med, &tests, true).await;
+        assert!(gen_err.is_none(), "gen_err={gen_err:?}");
+        assert!(stage0.join("medium_cases.pkl").is_file());
+
+        let oracle_code = "UNIQUE_OUTPUT = True\ndef brute(nums):\n    return sum(nums) % (10**9 + 7)\n";
+        let pv = validate_oracle_pub_code("python3", &stage0, oracle_code, &tests, true).await;
+        assert!(pv.pub_all);
+        std::fs::write(stage0.join("oracle_mod.py"), format!("{PY_STAGE0_PREAMBLE}{oracle_code}\n")).unwrap();
+        let (n_pairs, p_err) = build_oracle_pairs("python3", &stage0, true).await;
+        assert!(p_err.is_none());
+        assert!(n_pairs >= 20);
+
+        // Confirm BOTH branches pass 100% of public + small-N oracle + max-TLE!
+        let ev_a = verify_functional_candidate("python3", &stage0, buggy_large_n, "modSum", true, true, 1500, None).await;
+        let ev_b = verify_functional_candidate("python3", &stage0, true_sol, "modSum", true, true, 1500, None).await;
+        assert!(ev_a.verified_all, "buggy_large_n must pass small-N oracle: {}", ev_a.feedback);
+        assert!(ev_b.verified_all, "true_sol must pass small-N oracle: {}", ev_b.feedback);
+
+        let med = probe_medium_n_disagreements(
+            "python3",
+            &stage0,
+            td.path(),
+            &tests,
+            true,
+            "modSum",
+            1500,
+            &[
+                ProbeCandidate { branch_idx: 0, code: buggy_large_n, tle_passed: true, runtime_ms: 5 },
+                ProbeCandidate { branch_idx: 1, code: true_sol, tle_passed: true, runtime_ms: 6 },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(med.probed_inputs, 64);
+        assert!(med.disagreement_count >= 1);
+        let (a_idx, b_idx, minimal, _extra) = med.disagreement.expect("must detect N=50 disagreement");
+        assert_eq!((a_idx, b_idx), (0, 1));
+        assert_ne!(minimal.output_a, minimal.output_b);
+
+        // 2b. Fallback scaling when `gen_medium_cases()` is ABSENT still generates 64 medium-N cases
+        //     and catches the N >= 40 disagreement!
+        let td_fb = tempfile::tempdir().unwrap();
+        let stage0_fb = td_fb.path().join("stage0");
+        std::fs::create_dir_all(&stage0_fb).unwrap();
+        let gen_no_med = r#"
+def gen_boundary_cases():
+    return [([1],), ([10**9, 10**9],), ([5, 5, 5],)]
+def gen_small_cases(seed=42):
+    rng = random.Random(seed)
+    return [([rng.randint(1, 1000) for _ in range(rng.randint(1, 8))],) for _ in range(30)]
+def gen_max_cases():
+    return [([10**9] * 1000,)]
+"#;
+        let (_b2, _s2, _m2, err2) =
+            validate_gen_cases_code("python3", &stage0_fb, gen_no_med, &tests, true).await;
+        assert!(err2.is_none(), "err2={err2:?}");
+        let med_fb = probe_medium_n_disagreements(
+            "python3",
+            &stage0_fb,
+            td_fb.path(),
+            &tests,
+            true,
+            "modSum",
+            1500,
+            &[
+                ProbeCandidate { branch_idx: 0, code: buggy_large_n, tle_passed: true, runtime_ms: 5 },
+                ProbeCandidate { branch_idx: 1, code: true_sol, tle_passed: true, runtime_ms: 6 },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(med_fb.probed_inputs, 64, "fallback scaling must produce 64 medium-N cases");
+        assert!(med_fb.disagreement.is_some(), "fallback scaling must catch N >= 40 disagreement");
+
+        // 2c. Two agreeing branches achieve 100% consensus on all 64 medium-N cases
+        let med_agree = probe_medium_n_disagreements(
+            "python3",
+            &stage0,
+            td.path(),
+            &tests,
+            true,
+            "modSum",
+            1500,
+            &[
+                ProbeCandidate { branch_idx: 0, code: true_sol, tle_passed: true, runtime_ms: 5 },
+                ProbeCandidate { branch_idx: 1, code: true_sol, tle_passed: true, runtime_ms: 6 },
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(med_agree.probed_inputs, 64);
+        assert!(med_agree.disagreement.is_none());
+        assert_eq!(med_agree.agreeing_branches, vec![0, 1]);
+
+        // 3. End-to-end mock HTTP `execute_solve`:
+        //    Branch A (`buggy_large_n`) and Branch B (`true_sol`) BOTH pass 100% of public + small-N oracle,
+        //    yet disagree at N=50 -> MUST NOT early-cancel, MUST invoke Medium-N Adjudicator with
+        //    `MEDIUM-N DIFFERENTIAL COUNTEREXAMPLE`, and MUST ship the adjudicated true solution!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_med_adj = Arc::new(AtomicBool::new(false));
+        let saw_med_adj_srv = Arc::clone(&saw_med_adj);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..24 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let adj_f = Arc::clone(&saw_med_adj_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+
+                    let content = if req.contains("MEDIUM-N DIFFERENTIAL COUNTEREXAMPLE") {
+                        adj_f.store(true, Ordering::SeqCst);
+                        "```python\nclass Solution:\n    def modSum(self, nums):\n        return sum(nums) % (10**9 + 7)\n```"
+                    } else if req.contains("gen_boundary_cases") {
+                        "```python\ndef gen_boundary_cases():\n    return [([1],), ([10**9, 10**9],), ([5, 5, 5],)]\ndef gen_small_cases(seed=42):\n    rng = random.Random(seed)\n    return [([rng.randint(1, 100) for _ in range(rng.randint(1, 8))],) for _ in range(30)]\ndef gen_medium_cases(seed=77):\n    rng = random.Random(seed)\n    return [([rng.randint(10**7, 10**9) for _ in range(50)],) for _ in range(64)]\ndef gen_max_cases():\n    return [([10**9] * 500,)]\n```"
+                    } else if req.contains("UNIQUE_OUTPUT") {
+                        "```python\nUNIQUE_OUTPUT = True\ndef brute(nums):\n    return sum(nums) % (10**9 + 7)\n```"
+                    } else if req.contains("Strategy A") {
+                        "```python\nclass Solution:\n    def modSum(self, nums):\n        MOD = 10**9 + 7\n        if len(nums) >= 40:\n            return sum(nums[:39]) % MOD\n        return sum(nums) % MOD\n```"
+                    } else {
+                        "```python\nclass Solution:\n    def modSum(self, nums):\n        MOD = 10**9 + 7\n        return sum(nums) % MOD\n```"
+                    };
+
+                    let resp_json = serde_json::json!({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 60, "completion_tokens": 30}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let td_e2e = tempfile::tempdir().unwrap();
+        let prob_path = td_e2e.path().join("p.md");
+        let tests_path = td_e2e.path().join("pub.json");
+        let out_path = td_e2e.path().join("sol.py");
+        std::fs::write(&prob_path, prob).unwrap();
+        std::fs::write(&tests_path, serde_json::to_string(&tests).unwrap()).unwrap();
+
+        let cli = SolveCli {
+            problem: prob_path,
+            public_tests: Some(tests_path),
+            verify_cmd: None,
+            starter_code: None,
+            func_name: Some("modSum".into()),
+            test_type: TestMode::Functional,
+            output: out_path.clone(),
+            report_json: None,
+            parallel: 2,
+            max_rounds: 1,
+            oracle: true,
+            lean: true,
+            stage2: false,
+            adaptive_escalate: false,
+            escalate_timeout_secs: 60,
+            max_concurrency: 0,
+            base_url: format!("http://{addr}"),
+            model: "mock".into(),
+            api_key: String::new(),
+            effort: SolveEffort::Low,
+            escalate_effort: SolveEffort::High,
+            timeout_secs: 30,
+            tle_ms: 1500,
+            python_bin: "python3".into(),
+            json: false,
+        };
+
+        let rep = execute_solve(&cli).await.unwrap();
+        server.abort();
+
+        assert!(rep.oracle_valid);
+        assert!(rep.medium_diff_checked, "medium-N diff check must run");
+        assert!(!rep.early_cancelled, "disagreeing branches MUST NOT early-cancel");
+        assert!(rep.medium_diff_disagreements >= 1);
+        assert!(rep.adjudicator_ran, "medium-N disagreement must invoke Adjudicator");
+        assert!(rep.adjudicator_resolved);
+        assert!(saw_med_adj.load(Ordering::SeqCst), "Adjudicator must receive MEDIUM-N DIFFERENTIAL COUNTEREXAMPLE");
+        assert!(rep.winning_branch.starts_with("adjudicator_med("));
+        let final_code = std::fs::read_to_string(&out_path).unwrap();
+        assert!(!final_code.contains("[:39]"), "buggy large-N branch must be replaced: {final_code}");
+
+        // 4. Easy-problem zero-overhead consensus check:
+        //    When >=2 oracle-passing branches AGREE 100% on all 64 medium-N cases,
+        //    early_cancel fires with ZERO Adjudicator / extra LLM calls!
+        let listener_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let server_ok = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut socket, _)) = listener_ok.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let content = if req.contains("gen_boundary_cases") {
+                        "```python\ndef gen_boundary_cases():\n    return [([1],), ([10**9, 10**9],), ([5, 5, 5],)]\ndef gen_small_cases(seed=42):\n    rng = random.Random(seed)\n    return [([rng.randint(1, 100) for _ in range(rng.randint(1, 8))],) for _ in range(30)]\ndef gen_medium_cases(seed=77):\n    rng = random.Random(seed)\n    return [([rng.randint(10**7, 10**9) for _ in range(50)],) for _ in range(64)]\ndef gen_max_cases():\n    return [([10**9] * 500,)]\n```"
+                    } else if req.contains("UNIQUE_OUTPUT") {
+                        "```python\nUNIQUE_OUTPUT = True\ndef brute(nums):\n    return sum(nums) % (10**9 + 7)\n```"
+                    } else {
+                        "```python\nclass Solution:\n    def modSum(self, nums):\n        return sum(nums) % (10**9 + 7)\n```"
+                    };
+                    let resp_json = serde_json::json!({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 25}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cli_ok = cli;
+        cli_ok.base_url = format!("http://{addr_ok}");
+        cli_ok.output = td_e2e.path().join("sol_ok.py");
+        let rep_ok = execute_solve(&cli_ok).await.unwrap();
+        server_ok.abort();
+
+        assert!(rep_ok.oracle_valid);
+        assert!(rep_ok.verified_all);
+        assert!(rep_ok.medium_diff_checked);
+        assert!(rep_ok.medium_diff_agreed);
+        assert_eq!(rep_ok.medium_diff_disagreements, 0);
+        assert!(rep_ok.early_cancelled);
+        assert!(!rep_ok.adjudicator_ran, "agreeing branches must incur 0 extra Adjudicator LLM calls");
+    }
+
+    #[tokio::test]
+    async fn candidate_rank_key_enforces_strict_public_test_dominance_and_dual_oracle_gate() {
+        let code = "def solve(x): return x";
+
+        // 1. Passing MORE public tests ALWAYS beats fewer public tests even with 300/300 oracle + TLE + votes!
+        let pub_2_of_3_no_oracle = VerificationOutcome {
+            public_passed: 2,
+            public_total: 3,
+            public_all: false,
+            oracle_valid: true,
+            oracle_passed: 0,
+            oracle_total: 300,
+            oracle_all: false,
+            tle_passed: false,
+            verify_cmd_passed: false,
+            verified_all: false,
+            runtime_ms: 500,
+            ..Default::default()
+        };
+        let pub_1_of_3_full_oracle = VerificationOutcome {
+            public_passed: 1,
+            public_total: 3,
+            public_all: false,
+            oracle_valid: true,
+            oracle_passed: 300,
+            oracle_total: 300,
+            oracle_all: true,
+            tle_passed: true,
+            verify_cmd_passed: true,
+            verified_all: true, // even a spurious verified_all MUST NOT override public_passed < public_total!
+            runtime_ms: 1,
+            ..Default::default()
+        };
+        assert!(
+            candidate_rank_key(&pub_2_of_3_no_oracle, code, 0)
+                > candidate_rank_key(&pub_1_of_3_full_oracle, code, 4),
+            "2/3 public tests must strictly dominate 1/3 public tests regardless of partial oracle/TLE/votes"
+        );
+
+        // 2. Passing ALL public tests (2/2) ALWAYS beats partial public (1/2) regardless of oracle!
+        let pub_all_zero_oracle = VerificationOutcome {
+            public_passed: 2,
+            public_total: 2,
+            public_all: true,
+            oracle_valid: true,
+            oracle_passed: 0,
+            oracle_total: 300,
+            oracle_all: false,
+            tle_passed: false,
+            verify_cmd_passed: true,
+            verified_all: false,
+            runtime_ms: 900,
+            ..Default::default()
+        };
+        let pub_half_full_oracle = VerificationOutcome {
+            public_passed: 1,
+            public_total: 2,
+            public_all: false,
+            oracle_valid: true,
+            oracle_passed: 300,
+            oracle_total: 300,
+            oracle_all: true,
+            tle_passed: true,
+            verify_cmd_passed: true,
+            verified_all: true,
+            runtime_ms: 1,
+            ..Default::default()
+        };
+        assert!(
+            candidate_rank_key(&pub_all_zero_oracle, code, 0)
+                > candidate_rank_key(&pub_half_full_oracle, code, 4),
+            "2/2 public tests must strictly dominate 1/2 public tests"
+        );
+
+        // 3. Within `public_all == true`, full verification & higher oracle score still win cleanly.
+        let pub_all_verified = VerificationOutcome {
+            public_passed: 2,
+            public_total: 2,
+            public_all: true,
+            oracle_valid: true,
+            oracle_passed: 300,
+            oracle_total: 300,
+            oracle_all: true,
+            tle_passed: true,
+            verify_cmd_passed: true,
+            verified_all: true,
+            runtime_ms: 10,
+            ..Default::default()
+        };
+        assert!(
+            candidate_rank_key(&pub_all_verified, code, 0)
+                > candidate_rank_key(&pub_all_zero_oracle, code, 0)
+        );
+
+        // 4. Dual Independent Oracle MUST NOT fire when 0 branches passed public tests!
+        let zero_pub_ev = VerificationOutcome {
+            public_passed: 1,
+            public_total: 2,
+            public_all: false,
+            oracle_valid: true,
+            oracle_passed: 0,
+            oracle_total: 300,
+            oracle_all: false,
+            verified_all: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            should_trigger_dual_oracle_crosscheck(true, &zero_pub_ev, true, false),
+            (false, "no_branch_passed_public_tests"),
+            "Dual Oracle must NOT burn 2 high-effort LLM calls while 0 branches pass public tests!"
+        );
+
+        // 5. Direct high-effort Wave-1 fast-path (`effort = High`, `adaptive_escalate = false`)
+        //    sends `reasoning_effort = "high"` and `max_tokens = 8192` immediately on Wave 1!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_direct_high = Arc::new(AtomicBool::new(false));
+        let saw_direct_high_srv = Arc::clone(&saw_direct_high);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&saw_direct_high_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.contains("\"reasoning_effort\":\"high\"")
+                        && req.contains("\"max_tokens\":8192")
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    let resp_json = serde_json::json!({
+                        "choices": [{"message": {"content": "```python\na, b = map(int, input().split())\nprint(a + b)\n```"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let td = tempfile::tempdir().unwrap();
+        let prob_path = td.path().join("p.md");
+        let tests_path = td.path().join("pub.json");
+        let out_path = td.path().join("sol.py");
+        std::fs::write(&prob_path, "Read a and b and print a + b.\n").unwrap();
+        std::fs::write(&tests_path, r#"[{"input":"2 3\n","output":"5\n"}]"#).unwrap();
+
+        let cli = SolveCli {
+            problem: prob_path,
+            public_tests: Some(tests_path),
+            verify_cmd: None,
+            starter_code: None,
+            func_name: None,
+            test_type: TestMode::Stdin,
+            output: out_path,
+            report_json: None,
+            parallel: 2,
+            max_rounds: 1,
+            oracle: false,
+            lean: true,
+            stage2: false,
+            adaptive_escalate: false,
+            escalate_timeout_secs: 60,
+            max_concurrency: 0,
+            base_url: format!("http://{addr}"),
+            model: "mock".into(),
+            api_key: String::new(),
+            effort: SolveEffort::High,
+            escalate_effort: SolveEffort::High,
+            timeout_secs: 60,
+            tle_ms: 1500,
+            python_bin: "python3".into(),
+            json: false,
+        };
+        let rep = execute_solve(&cli).await.unwrap();
+        server.abort();
+
+        assert!(saw_direct_high.load(Ordering::SeqCst), "direct high-effort Wave 1 must send high + 8192");
+        assert!(!rep.wave2_escalated);
+        assert!(rep.verified_all);
     }
 }
