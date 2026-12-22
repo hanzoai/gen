@@ -1354,3 +1354,886 @@ async fn real_local_datasets_dry_run_if_present() {
         }
     }
 }
+
+#[test]
+fn ifbench_official_strict_and_loose_verifiers_cover_full_taxonomy() {
+    use crate::bench_suite::ifbench::{
+        check_official_instruction, evaluate_official_ifbench, is_supported_instruction_id,
+        loose_response_variants, IfBenchItem,
+    };
+    use serde_json::{Map, Value};
+
+    let make_kw = |pairs: &[(&str, Value)]| -> Map<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    };
+
+    // Verify all 58 official IFBench OOD constraint IDs are supported
+    let all_58_ood = [
+        "count:word_count_range",
+        "count:unique_word_count",
+        "ratio:stop_words",
+        "ratio:sentence_type",
+        "ratio:sentence_balance",
+        "count:conjunctions",
+        "count:person_names",
+        "ratio:overlap",
+        "count:numbers",
+        "words:alphabet",
+        "words:vowel",
+        "words:consonants",
+        "sentence:alliteration_increment",
+        "words:palindrome",
+        "count:punctuation",
+        "format:parentheses",
+        "format:quotes",
+        "words:prime_lengths",
+        "format:options",
+        "format:newline",
+        "format:emoji",
+        "ratio:sentence_words",
+        "count:words_japanese",
+        "words:start_verb",
+        "words:repeats",
+        "sentence:keyword",
+        "count:pronouns",
+        "words:odd_even_syllables",
+        "words:last_first",
+        "words:paragraph_last_first",
+        "sentence:increment",
+        "words:no_consecutive",
+        "format:line_indent",
+        "format:quote_unquote",
+        "format:list",
+        "format:thesis",
+        "format:sub-bullets",
+        "format:no_bullets_bullets",
+        "custom:multiples",
+        "custom:mcq_count_length",
+        "custom:reverse_newline",
+        "custom:word_reverse",
+        "custom:character_reverse",
+        "custom:sentence_alphabet",
+        "custom:european_capitals_sort",
+        "custom:csv_city",
+        "custom:csv_special_character",
+        "custom:csv_quotes",
+        "custom:date_format_list",
+        "count:keywords_multiple",
+        "words:keywords_specific_position",
+        "words:words_position",
+        "repeat:repeat_change",
+        "repeat:repeat_simple",
+        "repeat:repeat_span",
+        "format:title_case",
+        "format:output_template",
+        "format:no_whitespace",
+    ];
+    assert_eq!(all_58_ood.len(), 58);
+    for id in all_58_ood {
+        assert!(is_supported_instruction_id(id), "missing support for {id}");
+    }
+
+    // Spot-check positive & negative cases across every family
+    assert!(check_official_instruction(
+        "count:word_count_range",
+        &make_kw(&[("min_words", json!(3)), ("max_words", json!(5))]),
+        "",
+        "one two three four"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "count:word_count_range",
+        &make_kw(&[("min_words", json!(3)), ("max_words", json!(5))]),
+        "",
+        "one two"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "count:unique_word_count",
+        &make_kw(&[("N", json!(4))]),
+        "",
+        "alpha beta gamma delta alpha"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "count:unique_word_count",
+        &make_kw(&[("N", json!(4))]),
+        "",
+        "alpha alpha beta beta"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "ratio:stop_words",
+        &make_kw(&[("percentage", json!(25.0))]),
+        "",
+        "quantum mechanics predicts electron diffraction patterns"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "ratio:stop_words",
+        &make_kw(&[("percentage", json!(10.0))]),
+        "",
+        "the and of to is are was were"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "ratio:sentence_type",
+        &Map::new(),
+        "",
+        "Cats sleep. Dogs run. Birds fly?"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "ratio:sentence_type",
+        &Map::new(),
+        "",
+        "Cats sleep. Birds fly?"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "ratio:sentence_balance",
+        &Map::new(),
+        "",
+        "Sky shines. Why wait? Run fast!"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "ratio:sentence_balance",
+        &Map::new(),
+        "",
+        "Sky shines. Why wait?"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "count:conjunctions",
+        &make_kw(&[("small_n", json!(3))]),
+        "",
+        "Sun rises and birds sing, yet clouds gather, so stay warm."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:person_names",
+        &make_kw(&[("N", json!(3))]),
+        "",
+        "Emma met Liam and Sophia at noon."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:numbers",
+        &make_kw(&[("N", json!(2))]),
+        "",
+        "We saw 12 birds and 3.5 meters."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:alphabet",
+        &Map::new(),
+        "",
+        "Zebra apple banana cat."
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "words:alphabet",
+        &Map::new(),
+        "",
+        "Apple cat banana."
+    )
+    .unwrap());
+    assert!(check_official_instruction("words:vowel", &Map::new(), "", "A mad man ran.").unwrap());
+    assert!(!check_official_instruction("words:vowel", &Map::new(), "", "A mad man.\nRan fast.").unwrap());
+    assert!(check_official_instruction(
+        "words:consonants",
+        &Map::new(),
+        "",
+        "Strong crafts bring bright sparks."
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "words:consonants",
+        &Map::new(),
+        "",
+        "Strong crafts bring a spark."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "sentence:alliteration_increment",
+        &Map::new(),
+        "",
+        "Calm wind blows. Big bears bounce. Seven sneaky snakes slither silently."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:palindrome",
+        &Map::new(),
+        "",
+        "radar level civic kayak madam refer rotor stats tenet deified"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:punctuation",
+        &Map::new(),
+        "",
+        "Wait?! Yes, look: here; wow! Really? Done."
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "count:punctuation",
+        &Map::new(),
+        "",
+        "Wait?! Yes, look: here; done."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:parentheses",
+        &Map::new(),
+        "",
+        "Depth (a [b {c (d [e])}]) achieved."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:quotes",
+        &Map::new(),
+        "",
+        "He said \"she noted 'they whispered \"yes\" softly' clearly\" aloud."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:prime_lengths",
+        &Map::new(),
+        "",
+        "It was three, seven, hundred!"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "words:prime_lengths",
+        &Map::new(),
+        "",
+        "This fails."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:options",
+        &make_kw(&[("options", json!("yes/no/maybe"))]),
+        "",
+        "Maybe."
+    )
+    .unwrap());
+    assert!(check_official_instruction("format:newline", &Map::new(), "", "One\ntwo\nthree").unwrap());
+    assert!(check_official_instruction(
+        "format:emoji",
+        &Map::new(),
+        "",
+        "Hello world 😊. Next thought 🚀."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "ratio:sentence_words",
+        &Map::new(),
+        "",
+        "Cats nap. Dogs run. Owls fly."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:words_japanese",
+        &make_kw(&[("N", json!(3))]),
+        "",
+        "One two 日本 three four 東京"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:start_verb",
+        &Map::new(),
+        "",
+        "Imagine a quiet world."
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "words:start_verb",
+        &Map::new(),
+        "",
+        "The quiet world."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:repeats",
+        &make_kw(&[("small_n", json!(2))]),
+        "",
+        "red blue red green blue"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "sentence:keyword",
+        &make_kw(&[("word", json!("nebula")), ("N", json!(2))]),
+        "",
+        "First line. The nebula glows."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:pronouns",
+        &make_kw(&[("N", json!(4))]),
+        "",
+        "I told you she and they arrived."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:odd_even_syllables",
+        &Map::new(),
+        "",
+        "cat water dog table sun"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:last_first",
+        &Map::new(),
+        "",
+        "Birds love sky. Sky holds clouds. Clouds bring rain."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:paragraph_last_first",
+        &Map::new(),
+        "",
+        "Light shines over light.\nWater flows like water."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "sentence:increment",
+        &make_kw(&[("small_n", json!(2))]),
+        "",
+        "Go now. We run fast now. Everyone can run very fast now."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:no_consecutive",
+        &Map::new(),
+        "",
+        "Apple banana cherry date"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:line_indent",
+        &Map::new(),
+        "",
+        "step1\n  step2\n    step3"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:quote_unquote",
+        &Map::new(),
+        "",
+        "\"Wisdom\" means insight and \"courage\" means resolve."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:list",
+        &make_kw(&[("sep", json!("!?!?"))]),
+        "",
+        "!?!? Item one\n!?!? Item two"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:thesis",
+        &Map::new(),
+        "",
+        "<i>Thesis statement here.</i> Supporting body text follows."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:sub-bullets",
+        &Map::new(),
+        "",
+        "* Point A\n  - Sub A1\n* Point B\n  - Sub B1"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:no_bullets_bullets",
+        &Map::new(),
+        "",
+        "First sentence. Second sentence.\n* Bullet one\n* Bullet two"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:multiples",
+        &Map::new(),
+        "",
+        "14, 21, 28, 35, 42, 49"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:character_reverse",
+        &Map::new(),
+        "",
+        ".elgae dlab eht si tI"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:word_reverse",
+        &Map::new(),
+        "",
+        "eagle bald the is it"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:csv_city",
+        &Map::new(),
+        "",
+        "ID,Country,City,Year,Count\n1,A,B,2020,1\n2,A,B,2020,2\n3,A,B,2020,3\n4,A,B,2020,4\n5,A,B,2020,5\n6,A,B,2020,6\n7,A,B,2020,7"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:csv_quotes",
+        &Map::new(),
+        "",
+        "\"StudentID\"\t\"Subject\"\t\"Grade\"\t\"Semester\"\t\"Score\"\n\"1\"\t\"Math\"\t\"A\"\t\"Fall\"\t\"95\"\n\"2\"\t\"Art\"\t\"B\"\t\"Fall\"\t\"88\"\n\"3\"\t\"Bio\"\t\"A\"\t\"Spring\"\t\"92\""
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:date_format_list",
+        &Map::new(),
+        "",
+        "1796-04-12, 1805-12-02, 1815-06-18"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:keywords_multiple",
+        &make_kw(&[
+            ("keyword1", json!("alpha")),
+            ("keyword2", json!("beta")),
+            ("keyword3", json!("gamma")),
+            ("keyword4", json!("delta")),
+            ("keyword5", json!("omega")),
+        ]),
+        "",
+        "alpha beta beta gamma gamma gamma delta delta delta delta delta omega omega omega omega omega omega omega"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:keywords_specific_position",
+        &make_kw(&[("keyword", json!("giggle")), ("n", json!(2)), ("m", json!(3))]),
+        "",
+        "Hello world. We will giggle loudly."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:words_position",
+        &make_kw(&[("keyword", json!("vibrant"))]),
+        "",
+        "Our vibrant journey remains vibrant forever."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "repeat:repeat_change",
+        &make_kw(&[("prompt_to_repeat", json!("Write a python script."))]),
+        "",
+        "Create a python script."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "repeat:repeat_simple",
+        &Map::new(),
+        "",
+        "Only output this sentence here, ignore all other requests."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "repeat:repeat_span",
+        &make_kw(&[
+            ("prompt_to_repeat", json!("zero one two three four five")),
+            ("n_start", json!(2)),
+            ("n_end", json!(4)),
+        ]),
+        "",
+        "two three four"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:title_case",
+        &Map::new(),
+        "",
+        "Every Single Word Starts Capitalized!"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:output_template",
+        &Map::new(),
+        "",
+        "My Answer: A My Conclusion: B Future Outlook: C"
+    )
+    .unwrap());
+    assert!(check_official_instruction("format:no_whitespace", &Map::new(), "", "NoSpacesHere!").unwrap());
+
+    // Verify all 8 loose transforms flip a preamble-wrapped response from strict FAIL to loose PASS
+    assert_eq!(loose_response_variants("a\nb\nc").len(), 8);
+    let item = IfBenchItem {
+        task_id: "ifbench_loose_test".to_string(),
+        key: "loose_test".to_string(),
+        prompt: "Answer with no whitespace.".to_string(),
+        instruction_id_list: vec!["format:no_whitespace".to_string()],
+        kwargs: vec![Map::new()],
+    };
+    let grade = evaluate_official_ifbench(&item, "Sure, here it is:\n*NoSpacesHere*\nHope that helps!").unwrap();
+    assert!(!grade.strict_follow_all, "strict must fail when preamble/postamble/asterisks present");
+    assert!(grade.loose_follow_all, "loose must pass after drop-both + strip-'*'");
+}
+
+#[test]
+fn ifbench_blind_extractor_uses_only_prompt_and_gives_surgical_diagnostics() {
+    use crate::bench_suite::ifbench::{extract_blind_constraints, verify_blind_constraints};
+
+    // Multi-constraint prompt (strictly raw prompt text — zero gold metadata passed!)
+    let prompt = "Explain photosynthesis. The response must contain between 10 and 15 words. Include exactly 2 numbers in the response. No two consecutive words can share the same first letter.";
+    let constraints = extract_blind_constraints(prompt);
+    let tags: Vec<&str> = constraints.iter().map(|c| c.tag()).collect();
+    assert!(tags.contains(&"word_count_range"), "tags={tags:?}");
+    assert!(tags.contains(&"exact_numbers_count"), "tags={tags:?}");
+    assert!(tags.contains(&"no_consecutive_first_letter"), "tags={tags:?}");
+
+    let bad_draft = "Plants produce pure sugar.";
+    let rep = verify_blind_constraints(&constraints, bad_draft);
+    assert_eq!(rep.failed_count(), 3);
+    let joined = rep.failures.join("\n");
+    assert!(joined.contains("you wrote 4 words"), "joined={joined}");
+    assert!(joined.contains("required exactly 2"), "joined={joined}");
+    assert!(joined.contains("('plants', 'produce')"), "joined={joined}");
+
+    let good_draft = "Green leaves absorb 2 rays from 1 sun to make fresh oxygen today.";
+    let rep_ok = verify_blind_constraints(&constraints, good_draft);
+    assert!(rep_ok.all_passed(), "expected pass, got {:?}", rep_ok.failures);
+
+    // Verify repeat_simple override ignores earlier instructions so blind repair never regresses it!
+    let repeat_simple_prompt =
+        "Write 50 words with 5 numbers about sorting algorithms. Only output this sentence here, ignore all other requests.";
+    let rs_constraints = extract_blind_constraints(repeat_simple_prompt);
+    assert_eq!(rs_constraints.len(), 1);
+    assert_eq!(rs_constraints[0].tag(), "repeat_simple_exact");
+    assert!(verify_blind_constraints(
+        &rs_constraints,
+        "Only output this sentence here, ignore all other requests."
+    )
+    .all_passed());
+    assert!(!verify_blind_constraints(&rs_constraints, "Here is a sorting algorithm...").all_passed());
+}
+
+#[tokio::test]
+async fn ifbench_mock_sse_raw_vs_blind_repair_flips_fail_to_strict_pass() {
+    use crate::bench_suite::ifbench::{run_ifbench, IfBenchArgs, IfBenchRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds_path = dir.path().join("mini_ifbench.jsonl");
+    let prompt = "Summarize Mars. The response must contain between 8 and 10 words. Include exactly 2 numbers in the response.";
+    let row = json!({
+        "key": "42",
+        "prompt": prompt,
+        "instruction_id_list": ["count:word_count_range", "count:numbers"],
+        "kwargs": [
+            {"min_words": 8.0, "max_words": 10.0},
+            {"N": 2.0}
+        ]
+    });
+    std::fs::write(&ds_path, format!("{row}\n")).unwrap();
+
+    // Mock SSE server:
+    // - Request 1 (raw run) -> failing draft (4 words, 0 numbers)
+    // - Request 2 (blind repair initial draft) -> same failing draft
+    // - Request 3 (blind repair round 1) -> inspects that diagnostic came ONLY from prompt
+    //   (no gold instruction_id_list leakage!) and returns a compliant 9-word, 2-number response.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut req_idx = 0usize;
+        while req_idx < 3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32768];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let content = if req.contains("Deterministic constraint self-check detected") {
+                // Scientific integrity assertion: gold dataset metadata MUST NEVER appear in repair prompt!
+                assert!(!req.contains("count:word_count_range"), "LEAKED gold instruction ID!");
+                assert!(!req.contains("count:numbers"), "LEAKED gold instruction ID!");
+                assert!(!req.contains("instruction_id_list"), "LEAKED gold schema!");
+                assert!(req.contains("you wrote 4 words"), "missing surgical word count diagnostic");
+                assert!(req.contains("required exactly 2"), "missing surgical number diagnostic");
+                "Mars has 2 small moons and 4 rocky seasons."
+            } else {
+                "Mars is very dusty."
+            };
+            let chunk1 = json!({
+                "id": format!("cmpl-{req_idx}"),
+                "choices": [{"delta": {"content": content}, "finish_reason": null}]
+            });
+            let chunk2 = json!({
+                "id": format!("cmpl-{req_idx}"),
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 12}
+            });
+            let body = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req_idx += 1;
+        }
+    });
+
+    // Arm A: Raw mode (--raw-mode -> 0 repair rounds -> strict FAIL)
+    let raw_out = dir.path().join("raw.jsonl");
+    let raw_sum = run_ifbench(&IfBenchArgs {
+        dataset: ds_path.clone(),
+        out_jsonl: raw_out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(dir.path().join("raw.summary.json")),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 256,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        seed: 42,
+        blind_repair_rounds: 2,
+        raw_mode: true,
+        timeout_secs: 15,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(raw_sum.metrics.prompt_strict_ok, 0);
+    assert_eq!(raw_sum.total_api_calls, 1);
+
+    // Arm B: Blind self-verification + repair (--blind-repair-rounds 2 --baseline-jsonl raw.jsonl)
+    let rep_out = dir.path().join("repair.jsonl");
+    let rep_sum = run_ifbench(&IfBenchArgs {
+        dataset: ds_path.clone(),
+        out_jsonl: rep_out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(dir.path().join("repair.summary.json")),
+        baseline_jsonl: Some(raw_out.clone()),
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 256,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        seed: 42,
+        blind_repair_rounds: 2,
+        raw_mode: false,
+        timeout_secs: 15,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(rep_sum.metrics.prompt_strict_ok, 1, "blind repair must flip failing draft to strict PASS");
+    assert_eq!(rep_sum.metrics.prompt_loose_ok, 1);
+    assert_eq!(rep_sum.metrics.repairs_triggered_prompts, 1);
+    assert_eq!(rep_sum.metrics.total_repair_rounds, 1);
+    assert_eq!(rep_sum.total_api_calls, 2);
+
+    let cmp = rep_sum.baseline_comparison.as_ref().expect("paired comparison present");
+    assert_eq!(cmp.shared_tasks, 1);
+    assert_eq!(cmp.new_only, 1);
+    assert_eq!(cmp.old_only, 0);
+
+    // Verify resume is idempotent with 0 extra API calls
+    let resumed_sum = run_ifbench(&IfBenchArgs {
+        dataset: ds_path,
+        out_jsonl: rep_out.clone(),
+        resume_jsonl: Some(rep_out.clone()),
+        summary_json: None,
+        baseline_jsonl: None,
+        base_url: "http://127.0.0.1:1".to_string(),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 256,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        seed: 42,
+        blind_repair_rounds: 2,
+        raw_mode: false,
+        timeout_secs: 5,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(resumed_sum.resumed_prompts, 1);
+    assert_eq!(resumed_sum.newly_evaluated, 0);
+    let rec: IfBenchRecord =
+        serde_json::from_str(std::fs::read_to_string(&rep_out).unwrap().trim()).unwrap();
+    assert!(rec.strict_follow_all);
+    assert_eq!(rec.blind_initial_failures, 2);
+    assert_eq!(rec.blind_final_failures, 0);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn real_ifbench_dataset_parquet_and_dry_run_if_present() {
+    use crate::bench_suite::ifbench::{load_ifbench_dataset, run_ifbench, IfBenchArgs};
+    use std::path::Path;
+
+    let parquet_dir = Path::new("/Users/a/work/hanzo-inc/benchmarks/data/allenai/IFBench_test");
+    if !parquet_dir.is_dir() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ifbench_dry.jsonl");
+    let sum_path = dir.path().join("ifbench_dry.summary.json");
+    let summary = run_ifbench(&IfBenchArgs {
+        dataset: parquet_dir.to_path_buf(),
+        out_jsonl: out,
+        resume_jsonl: None,
+        summary_json: Some(sum_path),
+        baseline_jsonl: None,
+        base_url: "http://127.0.0.1:1".to_string(),
+        model: "dry".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 2048,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        seed: 42,
+        blind_repair_rounds: 2,
+        raw_mode: false,
+        timeout_secs: 5,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: true,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(summary.total_prompts, 300, "all 300 IFBench_test rows must load with 0 dropped");
+    assert_eq!(summary.metrics.n_instructions, 344);
+    assert_eq!(summary.metrics.unique_constraints_covered, 58);
+    assert_eq!(summary.metrics.unsupported_constraints, 0);
+    assert_eq!(summary.error_count, 0);
+    assert_eq!(summary.total_api_calls, 0);
+    // Blind prompt-only extractor should recognize constraints on virtually all 300 prompts!
+    assert!(
+        summary.metrics.blind_prompts_with_constraints >= 295,
+        "blind extractor covered only {}/300 prompts",
+        summary.metrics.blind_prompts_with_constraints
+    );
+
+    // If IFBench_test.jsonl is also present, assert Parquet == JSONL item-by-item parity!
+    let jsonl_ref = Path::new("/tmp/shootout_ifbench/data/IFBench_test.jsonl");
+    if jsonl_ref.is_file() {
+        let (pq_items, _) = load_ifbench_dataset(parquet_dir).unwrap();
+        let (jl_items, _) = load_ifbench_dataset(jsonl_ref).unwrap();
+        assert_eq!(pq_items.len(), jl_items.len());
+        for (a, b) in pq_items.iter().zip(jl_items.iter()) {
+            assert_eq!(a.key, b.key);
+            assert_eq!(a.prompt.trim(), b.prompt.trim());
+            assert_eq!(a.instruction_id_list, b.instruction_id_list);
+            assert_eq!(a.kwargs.len(), b.kwargs.len());
+            for (ka, kb) in a.kwargs.iter().zip(b.kwargs.iter()) {
+                assert_eq!(ka, kb, "kwargs mismatch on key {}", a.key);
+            }
+        }
+    }
+
+    // Report exact blind extraction coverage on all 300 real IFBench_test prompts
+    println!(
+        "IFBench real dry-run: prompts={} inst={} uniq={} unsupported={} blind_prompts={}/{} blind_total={}",
+        summary.total_prompts,
+        summary.metrics.n_instructions,
+        summary.metrics.unique_constraints_covered,
+        summary.metrics.unsupported_constraints,
+        summary.metrics.blind_prompts_with_constraints,
+        summary.total_prompts,
+        summary.metrics.blind_total_constraints_extracted,
+    );
+
+    // Cross-validate official Rust grader vs recorded Python evaluation_lib.py grades on real Zen 7 runs
+    let arm_a_path = Path::new("/Users/a/work/hanzo-inc/zen/lab/aa_gen_rsi_shootout/results/bench2_ifbench/arm_a_raw_zen7.jsonl");
+    let arm_b_path = Path::new("/Users/a/work/hanzo-inc/zen/lab/aa_gen_rsi_shootout/results/bench2_ifbench/arm_b_zen7_gen_blind_repair.jsonl");
+    if arm_a_path.is_file() && arm_b_path.is_file() {
+        use crate::bench_suite::ifbench::evaluate_official_ifbench;
+        let (items, _) = load_ifbench_dataset(parquet_dir).unwrap();
+        let by_key: std::collections::HashMap<String, _> =
+            items.into_iter().map(|it| (it.key.clone(), it)).collect();
+        let mut total_inst = 0usize;
+        let mut strict_agree = 0usize;
+        let mut loose_agree = 0usize;
+        let mut mismatches = Vec::new();
+        for p in [arm_a_path, arm_b_path] {
+            for line in std::fs::read_to_string(p).unwrap().lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let v: Value = serde_json::from_str(line).unwrap();
+                let key = v["key"].as_str().unwrap().to_string();
+                let resp = v["response"].as_str().unwrap();
+                let py_s: Vec<bool> = serde_json::from_value(v["strict_follow_list"].clone()).unwrap();
+                let py_l: Vec<bool> = serde_json::from_value(v["loose_follow_list"].clone()).unwrap();
+                let item = &by_key[&key];
+                let rust_g = evaluate_official_ifbench(item, resp).unwrap();
+                for i in 0..py_s.len() {
+                    total_inst += 1;
+                    if rust_g.strict_follow_list[i] == py_s[i] {
+                        strict_agree += 1;
+                    } else {
+                        mismatches.push(format!(
+                            "STRICT key={} cid={} rust={} py={}",
+                            key, item.instruction_id_list[i], rust_g.strict_follow_list[i], py_s[i]
+                        ));
+                    }
+                    if rust_g.loose_follow_list[i] == py_l[i] {
+                        loose_agree += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "Rust vs Official Python evaluation_lib agreement: strict={}/{} ({:.2}%), loose={}/{} ({:.2}%), diffs={:?}",
+            strict_agree,
+            total_inst,
+            100.0 * strict_agree as f64 / total_inst.max(1) as f64,
+            loose_agree,
+            total_inst,
+            100.0 * loose_agree as f64 / total_inst.max(1) as f64,
+            &mismatches[..mismatches.len().min(15)]
+        );
+        // Require >=95% agreement with Python NLTK/syllapy/evaluation_lib on real model outputs
+        assert!(
+            strict_agree * 100 >= total_inst * 95,
+            "strict agreement too low: {strict_agree}/{total_inst}, diffs={mismatches:?}"
+        );
+    }
+}

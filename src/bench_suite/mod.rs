@@ -10,12 +10,15 @@
 //!   self-consistency majority voting and blind choice shuffling
 //! - `gen bench omniscience` — resumable pure-Rust AA-Omniscience calibrated abstention
 //!   evaluator (Kai-65 no-critic protocol)
+//! - `gen bench ifbench` — resumable pure-Rust IFBench instruction-following evaluator with
+//!   blind prompt-only self-verification & surgical repair and official post-commit scoring
 //! - `gen bench reward` — parallel multi-core GRPO/RLVR executable reward scorer
 //!   with group-relative advantage normalization
 //! - `gen bench stats` — exact Wilson 95% CI, exact paired McNemar test, and
 //!   deterministic paired bootstrap CI
 //! - `gen bench sync` — pure-Rust SHA-256 cryptographic receipt builder and uploader
 
+pub mod ifbench;
 pub mod lcb;
 pub mod lcr;
 pub mod omniscience;
@@ -91,6 +94,8 @@ pub enum BenchSubcommand {
     Qa(qa::QaBenchArgs),
     /// Run a resumable pure-Rust AA-Omniscience calibrated abstention benchmark (Kai-65 no-critic)
     Omniscience(omniscience::OmniscienceBenchArgs),
+    /// Run a resumable pure-Rust IFBench instruction-following benchmark with blind self-verification
+    Ifbench(ifbench::IfBenchArgs),
     /// Score GRPO/RLVR coding rollouts concurrently across CPU cores with group-relative advantages
     Reward(reward::RewardArgs),
     /// Compute exact Wilson 95% CIs, exact paired McNemar p-values, and paired bootstrap CIs
@@ -124,6 +129,7 @@ pub async fn run_argv(argv: &[String], root: Option<Root>) -> Result<()> {
         BenchSubcommand::Lcr(args) => lcr::run_lcr_bench_cli(&args).await,
         BenchSubcommand::Qa(args) => qa::run_qa_bench_cli(&args).await,
         BenchSubcommand::Omniscience(args) => omniscience::run_omniscience_bench_cli(&args).await,
+        BenchSubcommand::Ifbench(args) => ifbench::run_ifbench_cli(&args).await,
         BenchSubcommand::Reward(args) => reward::run_reward_cli(&args).await,
         BenchSubcommand::Stats(args) => stats::run_stats_cli(&args),
         BenchSubcommand::Sync(args) => science_sync::run_science_sync_cli(&args, root.as_ref()).await,
