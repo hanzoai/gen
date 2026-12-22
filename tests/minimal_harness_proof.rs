@@ -119,8 +119,12 @@ fn minimal_prompt_timeout_schema_and_adaptive_model_routing_hold() {
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["function"]["name"], "shell");
     assert_eq!(arr[1]["function"]["name"], "repl");
-    assert!(arr[0].pointer("/function/parameters/properties/timeout_secs").is_some());
-    assert!(arr[1].pointer("/function/parameters/properties/timeout_secs").is_some());
+    assert!(arr[0]
+        .pointer("/function/parameters/properties/timeout_secs")
+        .is_some());
+    assert!(arr[1]
+        .pointer("/function/parameters/properties/timeout_secs")
+        .is_some());
     const { assert!(DEFAULT_COMMAND_TIMEOUT_SECS > 30) };
     const { assert!(DEFAULT_MAX_COMMAND_TIMEOUT_SECS >= 600) };
     let policy = MinimalPolicy::default();
@@ -128,7 +132,9 @@ fn minimal_prompt_timeout_schema_and_adaptive_model_routing_hold() {
 
     // 3. Measurable schema byte reduction vs structured baseline (4 executable workspace tools).
     let min_bytes = serde_json::to_vec(&tools).unwrap().len();
-    let std_bytes = serde_json::to_vec(&structured_reference_tools_schema()).unwrap().len();
+    let std_bytes = serde_json::to_vec(&structured_reference_tools_schema())
+        .unwrap()
+        .len();
     assert!(
         min_bytes < std_bytes,
         "expected schema byte reduction: minimal={min_bytes} vs structured={std_bytes}"
@@ -136,17 +142,49 @@ fn minimal_prompt_timeout_schema_and_adaptive_model_routing_hold() {
 
     // 4. Exact 3 canonical profile names ONLY (no alias zoo) + model-tier routing.
     assert_eq!(HarnessProfile::default(), HarnessProfile::Adaptive);
-    assert_eq!(HarnessProfile::parse("minimal").unwrap(), HarnessProfile::Minimal);
-    assert_eq!(HarnessProfile::parse("adaptive").unwrap(), HarnessProfile::Adaptive);
-    assert_eq!(HarnessProfile::parse("structured").unwrap(), HarnessProfile::Structured);
-    for rejected in ["freehand", "shell-only", "single-shell", "auto", "standard", "default"] {
-        assert!(HarnessProfile::parse(rejected).is_err(), "alias `{rejected}` must be rejected");
+    assert_eq!(
+        HarnessProfile::parse("minimal").unwrap(),
+        HarnessProfile::Minimal
+    );
+    assert_eq!(
+        HarnessProfile::parse("adaptive").unwrap(),
+        HarnessProfile::Adaptive
+    );
+    assert_eq!(
+        HarnessProfile::parse("structured").unwrap(),
+        HarnessProfile::Structured
+    );
+    for rejected in [
+        "freehand",
+        "shell-only",
+        "single-shell",
+        "auto",
+        "standard",
+        "default",
+    ] {
+        assert!(
+            HarnessProfile::parse(rejected).is_err(),
+            "alias `{rejected}` must be rejected"
+        );
     }
-    for frontier in ["enso-ultra", "enso-max", "enso-pro", "enso-auto", "claude-opus-4-6", "gpt-5"] {
-        assert_eq!(HarnessProfile::select_for_model(frontier), HarnessProfile::Minimal);
+    for frontier in [
+        "enso-ultra",
+        "enso-max",
+        "enso-pro",
+        "enso-auto",
+        "claude-opus-4-6",
+        "gpt-5",
+    ] {
+        assert_eq!(
+            HarnessProfile::select_for_model(frontier),
+            HarnessProfile::Minimal
+        );
     }
     for small in ["enso-flash", "gpt-4o-mini", "claude-haiku-4-5", "qwen3-8b"] {
-        assert_eq!(HarnessProfile::select_for_model(small), HarnessProfile::Structured);
+        assert_eq!(
+            HarnessProfile::select_for_model(small),
+            HarnessProfile::Structured
+        );
     }
 }
 
@@ -227,14 +265,25 @@ async fn serialized_wire_proof_single_shell_timeout_secs_live_meter_and_model_hi
 
     assert!(res.ok);
     assert_eq!(res.text.as_deref(), Some("minimal-verified"));
-    assert_eq!(res.policy_violations, 1, "workdir escape must be blocked externally");
-    assert_eq!(res.profile_status.as_ref().unwrap().model_facing_tool_count, 2);
+    assert_eq!(
+        res.policy_violations, 1,
+        "workdir escape must be blocked externally"
+    );
+    assert_eq!(
+        res.profile_status.as_ref().unwrap().model_facing_tool_count,
+        2
+    );
 
     let captured = server.requests();
     assert_eq!(captured.len(), 2);
     for (idx, req) in captured.iter().enumerate() {
         let tools = req["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2, "turn {} must serialize exactly 2 minimal tools", idx + 1);
+        assert_eq!(
+            tools.len(),
+            2,
+            "turn {} must serialize exactly 2 minimal tools",
+            idx + 1
+        );
         assert_eq!(tools[0]["function"]["name"], "shell");
         assert_eq!(tools[1]["function"]["name"], "repl");
         assert_eq!(req["messages"][0]["content"], MINIMAL_SYSTEM_PROMPT);
@@ -243,7 +292,10 @@ async fn serialized_wire_proof_single_shell_timeout_secs_live_meter_and_model_hi
     // Turn 2 serialized wire payload reflects model-pruned history + live `[meter]` line.
     let turn2_msgs = captured[1]["messages"].as_array().unwrap();
     let serialized_msgs = serde_json::to_string(turn2_msgs).unwrap();
-    assert!(serialized_msgs.contains("pruned-summary"), "model edit to GEN_HISTORY_FILE must apply");
+    assert!(
+        serialized_msgs.contains("pruned-summary"),
+        "model edit to GEN_HISTORY_FILE must apply"
+    );
     assert!(
         !serialized_msgs.contains("VERY_BULKY_INITIAL_PROMPT_FOR_MODEL_PRUNING"),
         "bulky message pruned via GEN_HISTORY_FILE must not remain in working context"
@@ -284,7 +336,14 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     // 1. Zero-config default (NO `--profile` flag, NO env vars): frontier models
     // automatically get verified minimal (1 shell tool), smaller models get structured.
     let auto_frontier = Command::new(gen_bin())
-        .args(["eval", "inspect", "--model", "enso-ultra", "--json", "--cwd"])
+        .args([
+            "eval",
+            "inspect",
+            "--model",
+            "enso-ultra",
+            "--json",
+            "--cwd",
+        ])
         .arg(ws.path())
         .env("HOME", empty_home.path())
         .output()
@@ -301,10 +360,20 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     assert_eq!(af_json["effectiveToolCount"], 2);
     assert_eq!(af_json["tools"], json!(["shell", "repl"]));
     assert!(af_json["systemPromptWords"].as_u64().unwrap() <= 250);
-    assert_eq!(af_json["boundaries"]["modelEditableHistoryEnv"], "GEN_HISTORY_FILE");
+    assert_eq!(
+        af_json["boundaries"]["modelEditableHistoryEnv"],
+        "GEN_HISTORY_FILE"
+    );
 
     let auto_small = Command::new(gen_bin())
-        .args(["eval", "inspect", "--model", "enso-flash", "--json", "--cwd"])
+        .args([
+            "eval",
+            "inspect",
+            "--model",
+            "enso-flash",
+            "--json",
+            "--cwd",
+        ])
         .arg(ws.path())
         .env("HOME", empty_home.path())
         .output()
@@ -330,7 +399,16 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
 
     // 3. External harness (`--backend claude --profile minimal`) is NEVER labeled minimal.
     let ext_out = Command::new(gen_bin())
-        .args(["eval", "inspect", "--profile", "minimal", "--backend", "claude", "--json", "--cwd"])
+        .args([
+            "eval",
+            "inspect",
+            "--profile",
+            "minimal",
+            "--backend",
+            "claude",
+            "--json",
+            "--cwd",
+        ])
         .arg(ws.path())
         .env("HOME", empty_home.path())
         .output()
@@ -346,21 +424,28 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
         .env("HOME", empty_home.path())
         .output()
         .unwrap();
-    assert!(bench_out.status.success(), "stderr: {}", String::from_utf8_lossy(&bench_out.stderr));
+    assert!(
+        bench_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
     let bench_json: Value = serde_json::from_slice(&bench_out.stdout).unwrap();
     assert_eq!(bench_json["liveModelEvaluated"], false);
     assert_eq!(bench_json["profiles"][1]["profile"], "minimal");
     assert_eq!(bench_json["profiles"][1]["effectiveToolCount"], 2);
     assert_eq!(bench_json["profiles"][1]["unauthorizedActions"], 0);
     assert!(
-        bench_json["profiles"][1]["toolSchemaBytes"].as_u64().unwrap()
-            < bench_json["profiles"][0]["toolSchemaBytes"].as_u64().unwrap()
+        bench_json["profiles"][1]["toolSchemaBytes"]
+            .as_u64()
+            .unwrap()
+            < bench_json["profiles"][0]["toolSchemaBytes"]
+                .as_u64()
+                .unwrap()
     );
 
     // Verify HOME stayed 100% untouched.
     assert_eq!(std::fs::read_dir(empty_home.path()).unwrap().count(), 0);
 }
-
 
 struct StatusCaptureServer {
     base_url: String,
@@ -491,10 +576,15 @@ async fn minimal_retries_transient_502_503_and_does_not_retry_401() {
     .unwrap();
     assert!(res.ok);
     assert_eq!(res.text.as_deref(), Some("recovered-after-502-503"));
-    assert_eq!(retry_srv.hits(), 3, "expected 2 transient retries + 1 success");
+    assert_eq!(
+        retry_srv.hits(),
+        3,
+        "expected 2 transient retries + 1 success"
+    );
 
     // 2. Non-retryable 401 fails immediately on attempt 1 (zero retries).
-    let auth_srv = StatusCaptureServer::start(vec![(401, json!({ "error": "unauthorized" }))]).await;
+    let auth_srv =
+        StatusCaptureServer::start(vec![(401, json!({ "error": "unauthorized" }))]).await;
     let routing_401 = Route::Via(Routing::Gateway {
         api: auth_srv.base_url.clone(),
         token: "bad-tok".into(),
@@ -524,8 +614,12 @@ async fn minimal_retries_transient_502_503_and_does_not_retry_401() {
     assert_eq!(auth_srv.hits(), 1, "401 must never be retried");
 
     // 3. `[meter]` includes `cached=<N>` when cached prompt tokens > 0, omits when 0.
-    let with_cache = hanzo_gen::embedded::minimal::format_live_meter(1, 200, 12, 96, 1000, 10000, 3);
-    assert_eq!(with_cache, "[meter] turn=1 in=200 out=12 cached=96 ctx=10% elapsed=3s");
+    let with_cache =
+        hanzo_gen::embedded::minimal::format_live_meter(1, 200, 12, 96, 1000, 10000, 3);
+    assert_eq!(
+        with_cache,
+        "[meter] turn=1 in=200 out=12 cached=96 ctx=10% elapsed=3s"
+    );
     let no_cache = hanzo_gen::embedded::minimal::format_live_meter(1, 200, 12, 0, 1000, 10000, 3);
     assert_eq!(no_cache, "[meter] turn=1 in=200 out=12 ctx=10% elapsed=3s");
 }
@@ -605,11 +699,15 @@ async fn workspace_write_os_sandbox_blocks_outside_writes_while_allowing_workspa
     .unwrap();
 
     assert!(res.ok);
-    assert_eq!(std::fs::read_to_string(ws.join("inside.txt")).unwrap().trim(), "INSIDE_OK");
-    // On Linux with `bwrap` or macOS with `sandbox-exec`, the out-of-workspace
+    assert_eq!(
+        std::fs::read_to_string(ws.join("inside.txt"))
+            .unwrap()
+            .trim(),
+        "INSIDE_OK"
+    );
+    // On Linux with Landlock LSM or macOS with `sandbox-exec`, the out-of-workspace
     // file MUST NOT exist on the host filesystem.
-    let has_os_sandbox = hanzo_gen::exe::find("bwrap").is_some()
-        || hanzo_gen::exe::find("sandbox-exec").is_some();
+    let has_os_sandbox = hanzo_gen::runner::readonly_supported();
     if has_os_sandbox {
         assert!(
             !escaped.exists(),
@@ -639,7 +737,8 @@ async fn workspace_write_os_sandbox_blocks_outside_writes_while_allowing_workspa
 
 #[cfg(unix)]
 #[tokio::test]
-async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stderr_while_protecting_audit() {
+async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stderr_while_protecting_audit(
+) {
     let root_dir = tempfile::tempdir().unwrap();
     let parent = tempfile::tempdir().unwrap();
     let main_repo = parent.path().join("main-repo");
@@ -670,9 +769,19 @@ async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stde
     run_git(&main_repo, &["commit", "-q", "-m", "init"]);
     run_git(
         &main_repo,
-        &["worktree", "add", "-q", "-b", "feat/wt", wt_dir.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/wt",
+            wt_dir.to_str().unwrap(),
+        ],
     );
-    assert!(wt_dir.join(".git").is_file(), "worktree must have .git file");
+    assert!(
+        wt_dir.join(".git").is_file(),
+        "worktree must have .git file"
+    );
 
     let root = Root::at(root_dir.path());
     // Step 1: atomic `$GEN_HISTORY_FILE` temp+mv edit, git worktree commit, `$TMPDIR` write,
@@ -779,7 +888,10 @@ async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stde
     .unwrap();
     assert_eq!(step1_msg["exit_code"], 0, "step1 failed: {step1_msg}");
     let step1_out = step1_msg["output"].as_str().unwrap_or("");
-    assert!(step1_out.contains("stderr-ok"), "stderr write must work: {step1_out}");
+    assert!(
+        step1_out.contains("stderr-ok"),
+        "stderr write must work: {step1_out}"
+    );
 
     // Atomic `$GEN_HISTORY_FILE` edit took effect on step 2's prompt context!
     let turn2_serialized = serde_json::to_string(&captured[1]["messages"]).unwrap();
@@ -802,7 +914,10 @@ async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stde
     .unwrap();
     assert_eq!(step2_msg["exit_code"], 0, "step2 failed: {step2_msg}");
     assert!(
-        step2_msg["output"].as_str().unwrap_or("").contains("persist-ok"),
+        step2_msg["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("persist-ok"),
         "TMPDIR must persist across shell turns: {step2_msg}"
     );
 
@@ -814,10 +929,9 @@ async fn workspace_write_allows_atomic_history_edit_git_worktree_tmpdir_and_stde
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "wt commit");
 
-    // On Linux with `bwrap` or macOS with `sandbox-exec`, immutable `audit_transcript.jsonl`
+    // On Linux with Landlock LSM or macOS with `sandbox-exec`, immutable `audit_transcript.jsonl`
     // MUST have rejected tampering!
-    let has_os_sandbox = hanzo_gen::exe::find("bwrap").is_some()
-        || hanzo_gen::exe::find("sandbox-exec").is_some();
+    let has_os_sandbox = hanzo_gen::runner::readonly_supported();
     if has_os_sandbox {
         assert!(
             step1_out.contains("AUDIT_PROTECTED"),

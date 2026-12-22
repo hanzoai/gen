@@ -21,7 +21,12 @@ use super::gdp_mirror::{
 };
 use super::omniscience::{run_omniscience, OmniscienceMetrics};
 use super::runner::{checkpoint_path_for, DEFAULT_ITEM_TIMEOUT_SECS};
+use super::terminal_bench::{
+    extract_shell_script_fence, run_terminal_bench_in, TerminalBenchMetrics,
+    DEFAULT_TERMINAL_BENCH_MAX_TURNS,
+};
 use super::{AbstentionPolicy, HmemMode, WedgeKind, WedgeRunConfig};
+use crate::embedded::minimal::confined::Sandbox;
 
 const TEST_SHA: &str = "7cc6be2eefdb7c97a1e9ecf474979dad81c4e154637e065bff5a9308d650153c";
 const TEST_TOK_SHA: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff";
@@ -230,6 +235,7 @@ fn base_cfg(wedge: WedgeKind, suite: std::path::PathBuf, engine_url: String) -> 
         resume: false,
         concurrency: 1,
         item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
+        max_turns: None,
     }
 }
 
@@ -718,5 +724,131 @@ async fn gdp_mirror_verify_py_runs_in_confined_repl_without_workspace_escape() {
     assert_eq!(gm_py.citation_accuracy, Some(1.0));
     assert_eq!(rec_py.items[0].py_verified, Some(true));
     assert!(rec_py.items[0].detail.contains("py_verified=16.34"));
+    srv.task.abort();
+}
+
+#[test]
+fn cli_parses_max_turns_and_rejects_zero() {
+    let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let default_cfg = parse_args(&args(&[
+        "terminal-bench",
+        "--suite",
+        "tb.jsonl",
+        "--engine-url",
+        "http://127.0.0.1:36900",
+        "--checkpoint-sha256",
+        TEST_SHA,
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(default_cfg.max_turns, None);
+
+    let explicit_cfg = parse_args(&args(&[
+        "terminal-bench",
+        "--suite",
+        "tb.jsonl",
+        "--engine-url",
+        "http://127.0.0.1:36900",
+        "--checkpoint-sha256",
+        TEST_SHA,
+        "--max-turns",
+        "1",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(explicit_cfg.max_turns, Some(1));
+
+    assert!(parse_args(&args(&[
+        "terminal-bench",
+        "--suite",
+        "tb.jsonl",
+        "--engine-url",
+        "http://127.0.0.1:36900",
+        "--checkpoint-sha256",
+        TEST_SHA,
+        "--max-turns=0",
+    ]))
+    .is_err());
+
+    assert_eq!(extract_shell_script_fence("DONE"), None);
+    assert_eq!(
+        extract_shell_script_fence("<think>plan</think>\n```bash\nls /app\n```"),
+        Some("ls /app".to_string())
+    );
+    assert_eq!(extract_shell_script_fence("```python\nprint(1)\n```"), None);
+    assert_eq!(DEFAULT_TERMINAL_BENCH_MAX_TURNS, 12);
+}
+
+#[tokio::test]
+async fn terminal_bench_multiturn_runs_in_hanzo_vm_at_app_and_hides_verify_cmd() {
+    if !Sandbox::detect().is_kernel() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let suite = tmp.path().join("tb_vm.jsonl");
+    let secret_verify = "SECRET_VERIFY_SENTINEL_9f8e7d";
+    let task = json!({
+        "id": "vm-multiturn-app-tmp",
+        "group": "frontier",
+        "prompt": "Create /app/move.txt and /tmp/out.txt matching /app/seed.txt",
+        "setup_files": { "seed.txt": "g2g4 e2e4\n" },
+        "verify_cmd": format!("echo {secret_verify} >/dev/null; test \"$(cat /app/move.txt)\" = \"$(cat /app/seed.txt)\" && test \"$(cat /tmp/out.txt)\" = \"ok\""),
+        "timeout_secs": 30
+    });
+    std::fs::write(&suite, format!("{task}\n")).unwrap();
+
+    let srv = start_dynamic_engine(Arc::new(|body, seq| {
+        let serialized = serde_json::to_string(&body).unwrap_or_default();
+        assert!(
+            !serialized.contains("SECRET_VERIFY_SENTINEL_9f8e7d"),
+            "verify_cmd must never leak into engine prompt: {serialized}"
+        );
+        let content = match seq {
+            0 => "```sh\npwd && cat /app/seed.txt\n```".to_string(),
+            1 => {
+                assert!(
+                    serialized.contains("/app") && serialized.contains("g2g4 e2e4"),
+                    "turn 2 must receive stdout from guest /app: {serialized}"
+                );
+                "```sh\ncp /app/seed.txt /app/move.txt && printf ok > /tmp/out.txt\n```".to_string()
+            }
+            _ => "DONE".to_string(),
+        };
+        DynamicReply {
+            status: 200,
+            content,
+            request_id: format!("tb-mt-{seq}"),
+            delay_ms: 0,
+            logprobs: None,
+        }
+    }))
+    .await;
+
+    let mut cfg = base_cfg(WedgeKind::TerminalBench, suite.clone(), srv.url.clone());
+    cfg.max_turns = Some(4);
+    let rec = run_terminal_bench_in(&cfg, Sandbox::Kernel).await.unwrap();
+    let m: TerminalBenchMetrics = serde_json::from_value(rec.metrics).unwrap();
+    assert_eq!(m.combined_passed, 1, "items: {:?}", rec.items);
+    assert_eq!(m.frontier_passed, 1);
+    assert_eq!(m.max_turns, 4);
+    assert_eq!(rec.items[0].turns_used, Some(3));
+    let digest = m.vm_measurement_sha384.as_deref().unwrap_or("");
+    assert_eq!(
+        digest.len(),
+        96,
+        "expected 96-hex SHA-384 vm measurement, got {digest}"
+    );
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    // --max-turns 1 executes exactly 1 turn inside the same native microVM.
+    let mut cfg_one = base_cfg(WedgeKind::TerminalBench, suite, srv.url.clone());
+    cfg_one.max_turns = Some(1);
+    let rec_one = run_terminal_bench_in(&cfg_one, Sandbox::Kernel)
+        .await
+        .unwrap();
+    let m_one: TerminalBenchMetrics = serde_json::from_value(rec_one.metrics).unwrap();
+    assert_eq!(m_one.max_turns, 1);
+    assert_eq!(rec_one.items[0].turns_used, Some(1));
+    assert_eq!(m_one.combined_passed, 0);
     srv.task.abort();
 }

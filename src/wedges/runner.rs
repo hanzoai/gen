@@ -283,6 +283,7 @@ fn infra_error_record(id: String, group: Option<String>, msg: String) -> WedgeIt
         confidence: None,
         margin: None,
         py_verified: None,
+        turns_used: None,
         session_memory_evidence: None,
     }
 }

@@ -216,8 +216,8 @@ impl ReplPool {
 
     /// Execute one stateful REPL evaluation in the confined workspace.
     pub async fn execute(&mut self, req: ReplExecRequest<'_>) -> Result<ReplExecOutcome> {
-        let ws = std::fs::canonicalize(req.workspace)
-            .unwrap_or_else(|_| req.workspace.to_path_buf());
+        let ws =
+            std::fs::canonicalize(req.workspace).unwrap_or_else(|_| req.workspace.to_path_buf());
         let key = KernelKey {
             workspace: ws.clone(),
             lang: req.lang,
@@ -408,12 +408,7 @@ impl ReplPool {
                 crate::private::write(&src_dir.join("main.rs"), wrapped.as_bytes())?;
 
                 let mut build = crate::exe::tokio_command(cargo);
-                build.args([
-                    "build",
-                    "--quiet",
-                    "--offline",
-                    "--manifest-path",
-                ]);
+                build.args(["build", "--quiet", "--offline", "--manifest-path"]);
                 build.arg(sandbox_scratch.join("Cargo.toml"));
                 build.arg("--target-dir");
                 build.arg(sandbox_scratch.join("target"));
@@ -453,7 +448,11 @@ impl ReplPool {
                 std::fs::create_dir_all(&gocache_host)?;
                 std::fs::create_dir_all(&gotmp_host)?;
 
-                let bin_name = if cfg!(windows) { "repl_bin.exe" } else { "repl_bin" };
+                let bin_name = if cfg!(windows) {
+                    "repl_bin.exe"
+                } else {
+                    "repl_bin"
+                };
                 let bin_sb = sandbox_scratch.join(bin_name);
                 let mut build = crate::exe::tokio_command(go_bin);
                 build.arg("build");
@@ -482,8 +481,8 @@ impl ReplPool {
                 bin_sb
             }
             ReplLang::Cpp => {
-                let Some(cxx) = find_tool(req.root, "clang++", &[])
-                    .or_else(|| find_tool(req.root, "g++", &[]))
+                let Some(cxx) =
+                    find_tool(req.root, "clang++", &[]).or_else(|| find_tool(req.root, "g++", &[]))
                 else {
                     return tool_missing_outcome(req.lang, "clang++ or g++", reset_applied);
                 };
@@ -559,7 +558,11 @@ struct NdjsonFrame {
 async fn eval_ndjson_turn(kernel: &mut PersistentKernel, code: &str) -> Result<TurnResult> {
     let mut line = serde_json::to_string(&json!({ "code": code }))?;
     line.push('\n');
-    kernel.stdin.write_all(line.as_bytes()).await.context("writing to repl stdin")?;
+    kernel
+        .stdin
+        .write_all(line.as_bytes())
+        .await
+        .context("writing to repl stdin")?;
     kernel.stdin.flush().await.context("flushing repl stdin")?;
 
     let mut extra_stdout = Vec::<u8>::new();
@@ -588,7 +591,9 @@ async fn eval_ndjson_turn(kernel: &mut PersistentKernel, code: &str) -> Result<T
                 raw.extend_from_slice(err_tail.as_bytes());
             }
             if raw.is_empty() {
-                raw.extend_from_slice(b"repl kernel exited unexpectedly (will restart on next call)");
+                raw.extend_from_slice(
+                    b"repl kernel exited unexpectedly (will restart on next call)",
+                );
             }
             return Ok(TurnResult::Exited {
                 exit_code: if status_code == 0 { 1 } else { status_code },
@@ -714,7 +719,10 @@ async fn spawn_persistent_kernel(
         ReplLang::Js => build_js_command(root, false)?,
         ReplLang::Ts => build_js_command(root, true)?,
         ReplLang::Sh => build_sh_command()?,
-        _ => bail!("language {} is not a persistent process kernel", lang.as_str()),
+        _ => bail!(
+            "language {} is not a persistent process kernel",
+            lang.as_str()
+        ),
     };
 
     let mut launch = confine_launch(
@@ -732,9 +740,18 @@ async fn spawn_persistent_kernel(
         .spawn()
         .with_context(|| format!("spawning persistent {} repl kernel", lang.as_str()))?;
     let pid = child.id();
-    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("repl child missing stdin"))?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("repl child missing stdout"))?;
-    let stderr = child.stderr.take().ok_or_else(|| anyhow!("repl child missing stderr"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("repl child missing stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("repl child missing stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("repl child missing stderr"))?;
 
     if lang == ReplLang::Sh {
         // Merge stderr into stdout synchronously so all output arrives before the sentinel.
@@ -805,13 +822,18 @@ fn confine_launch(
             root: root.clone(),
         };
         recipe.guard(&mut launch)?;
-    } else if !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access") {
+    } else if !policy
+        .sandbox_mode
+        .eq_ignore_ascii_case("danger-full-access")
+    {
         guard_workspace_write(&mut launch, root, workspace, history_file, session_tmp);
     }
 
-    launch
-        .command
-        .stdin(if pipe_stdin { Stdio::piped() } else { Stdio::null() });
+    launch.command.stdin(if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     launch.command.stdout(Stdio::piped());
     launch.command.stderr(Stdio::piped());
     launch.command.kill_on_drop(true);
@@ -880,7 +902,13 @@ fn build_js_command(root: &Root, is_ts: bool) -> Result<tokio::process::Command>
         if let Some(n) = &node {
             if node_supports_ts_strip(n) {
                 let mut cmd = crate::exe::tokio_command(n);
-                cmd.args(["--no-warnings", "-e", JS_REPL_DRIVER, "--", "--hanzo-repl-ts"]);
+                cmd.args([
+                    "--no-warnings",
+                    "-e",
+                    JS_REPL_DRIVER,
+                    "--",
+                    "--hanzo-repl-ts",
+                ]);
                 return Ok(cmd);
             }
         }
@@ -912,7 +940,10 @@ fn build_js_command(root: &Root, is_ts: bool) -> Result<tokio::process::Command>
         }
         return Ok(cmd);
     }
-    bail!("neither node nor bun found on PATH for {} repl", if is_ts { "ts" } else { "js" })
+    bail!(
+        "neither node nor bun found on PATH for {} repl",
+        if is_ts { "ts" } else { "js" }
+    )
 }
 
 fn build_sh_command() -> Result<tokio::process::Command> {
@@ -951,7 +982,9 @@ async fn run_oneshot_confined(
     let pid = child.id();
 
     let timed = tokio::time::timeout(timeout, child.wait_with_output()).await;
-    let confined = !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access");
+    let confined = !policy
+        .sandbox_mode
+        .eq_ignore_ascii_case("danger-full-access");
     if timed.is_err() || confined {
         #[cfg(unix)]
         if let Some(p) = pid {
@@ -1070,19 +1103,11 @@ fn scratch_subdir(session_tmp: &Path, workspace: &Path, lang: ReplLang) -> PathB
     session_tmp.join(format!("repl-{}-{ws_hash}", lang.as_str()))
 }
 
-fn sandbox_scratch_path(session_tmp: &Path, host_scratch: &Path, policy: &MinimalPolicy) -> PathBuf {
-    #[cfg(target_os = "linux")]
-    {
-        let uses_bwrap_tmp = !policy.is_read_only()
-            && !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access")
-            && super::shell::bwrap_workspace_supported();
-        if uses_bwrap_tmp {
-            if let Ok(rel) = host_scratch.strip_prefix(session_tmp) {
-                return PathBuf::from("/tmp").join(rel);
-            }
-        }
-    }
-    let _ = (session_tmp, policy);
+fn sandbox_scratch_path(
+    _session_tmp: &Path,
+    host_scratch: &Path,
+    _policy: &MinimalPolicy,
+) -> PathBuf {
     host_scratch.to_path_buf()
 }
 
@@ -1115,7 +1140,9 @@ fn wrap_go_source(code: &str) -> String {
     } else if code.contains("func main(") || code.contains("func main (") {
         format!("package main\n\n{code}\n")
     } else {
-        format!("package main\n\nimport \"fmt\"\n\nvar _ = fmt.Print\n\nfunc main() {{\n{code}\n}}\n")
+        format!(
+            "package main\n\nimport \"fmt\"\n\nvar _ = fmt.Print\n\nfunc main() {{\n{code}\n}}\n"
+        )
     }
 }
 
@@ -1575,18 +1602,32 @@ mod tests {
 
         // Also assert confine_launch explicitly removes all STRIPPED_SHELL_ENV keys.
         let mut cmd = crate::exe::tokio_command("true");
-        for k in ["HANZO_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HANZO_ENGINE_TOKEN"] {
+        for k in [
+            "HANZO_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "HANZO_ENGINE_TOKEN",
+        ] {
             cmd.env(k, "super-secret-token");
         }
         let launch = confine_launch(cmd, &root, ws.path(), &policy, None, None, true).unwrap();
-        for k in ["HANZO_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HANZO_ENGINE_TOKEN"] {
+        for k in [
+            "HANZO_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "HANZO_ENGINE_TOKEN",
+        ] {
             let entry = launch
                 .command
                 .as_std()
                 .get_envs()
                 .find(|(ek, _)| *ek == k)
                 .map(|(_, ev)| ev);
-            assert_eq!(entry, Some(None), "{k} must be stripped from repl subprocess");
+            assert_eq!(
+                entry,
+                Some(None),
+                "{k} must be stripped from repl subprocess"
+            );
         }
     }
 

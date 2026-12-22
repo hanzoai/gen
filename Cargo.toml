@@ -41,3 +41,7 @@ which = "6.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))'.dependencies]
+vm-core = { git = "https://factory.hanzo.ai/hanzoai/vm.git", rev = "22feeae83ca573fa73032b2065b6b03adf3623fb", package = "vm-core" }
+vm-measure = { git = "https://factory.hanzo.ai/hanzoai/vm.git", rev = "22feeae83ca573fa73032b2065b6b03adf3623fb", package = "vm-measure" }

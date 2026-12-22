@@ -141,6 +141,37 @@ pub struct WedgeRunConfig {
     pub resume: bool,
     pub concurrency: usize,
     pub item_timeout_s: u64,
+    pub max_turns: Option<usize>,
+}
+
+/// One role/content message in a multi-turn `/v1/chat/completions` conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+        }
+    }
 }
 
 /// Wire payload matching `hanzo_engine::memory::session::SessionRequest`.
@@ -191,6 +222,8 @@ pub struct WedgeItemRecord {
     pub margin: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub py_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns_used: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_memory_evidence: Option<Value>,
 }
@@ -364,12 +397,37 @@ impl DirectEngineClient {
             hmem_mode,
             controller_sha256,
         )?;
+        let messages = [
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(user_content),
+        ];
+        self.chat_completion_messages(
+            &messages,
+            session_memory,
+            temperature,
+            max_tokens,
+            request_logprobs,
+            timeout,
+        )
+        .await
+    }
+
+    /// Execute one non-streaming `/v1/chat/completions` turn for an explicit
+    /// multi-turn `messages` array, reusing pinned identity checks, HMEM session
+    /// memory payloads, logprobs, and hard per-call timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_completion_messages(
+        &self,
+        messages: &[ChatMessage],
+        session_memory: Option<SessionMemoryRequest>,
+        temperature: f64,
+        max_tokens: u32,
+        request_logprobs: bool,
+        timeout: Duration,
+    ) -> Result<ChatTurnOutput> {
         let mut body = json!({
             "model": self.verified.model_id,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_content }
-            ],
+            "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": false

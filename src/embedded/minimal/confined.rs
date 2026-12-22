@@ -1,22 +1,21 @@
-//! Running a task author's command (a setup script, a grader) in the kernel sandbox.
+//! Running untrusted task setup, agent shell turns, and graders inside a native
+//! `hanzo-vm` microVM (`vm-core` — zero `bwrap`, zero `sandbox-exec`, zero Docker).
 //!
-//! A grader is code, and the model has had the workspace it grades. It runs on a copy of
-//! the workspace and sees only what it needs of the machine:
+//! Every `Sandbox::Kernel` execution boots a disposable hardware-isolated guest
+//! kernel (KVM on Linux arm64, cloud-hypervisor on Linux x86_64, Apple
+//! Virtualization.framework on macOS) with:
+//! - Zero network device attached (guest loopback `lo` only).
+//! - Zero host directory mounts (files enter and exit strictly over token-gated vsock).
+//! - Native writable `/app` workspace and isolated `/tmp`, discarded on drop.
+//! - Extend-only SHA-384 launch measurement (`vm-measure`) over kernel, cmdline,
+//!   and rootfs for Science Ledger provenance.
 //!
-//! - Linux: bubblewrap with every namespace unshared (no network), `/usr` and the system
-//!   libraries read-only, a fresh `/tmp`, and the one directory it may write. No home
-//!   directory exists in it: not `~/.hanzo`, not `~/.kube`, not `~/.ssh`. Programs the host keeps
-//!   elsewhere (NixOS) are bound read-only from the directories of the host's `PATH`.
-//! - macOS: `sandbox-exec` with the network denied, writes allowed only in the one
-//!   directory, and reads denied under the user's home and the temporary directory.
-//!
-//! Its environment is `PATH`, `HOME` (the directory it is graded in) and `LANG`, and
-//! nothing else; no credential of the harness is in a list to be forgotten from. Where the
-//! host has neither sandbox ([`Sandbox::Absent`]) the same command runs with the same
-//! environment and no kernel confinement, and a run that measures an engine refuses that.
+//! Where the host lacks virtualization support or `~/.hanzo/vm` assets
+//! ([`Sandbox::Absent`]), commands run with a cleared environment only, and
+//! [`Sandbox::require_kernel`] refuses measured/trainable runs fail-closed.
 
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,10 +23,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Most bytes read from either stream before the command is called over-long.
 const LIMIT: u64 = 1 << 20;
 
+/// Workspace transfer bounds matching `eval/workspace.rs`.
+const MAX_COPY_BYTES: u64 = 256 << 20;
+const MAX_COPY_ENTRIES: usize = 100_000;
+
 /// What a command is run in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sandbox {
-    /// The kernel sandbox of this host, described above.
+    /// Native `hanzo-vm` hardware-isolated microVM (zero network, zero host mounts).
     Kernel,
     /// Nothing but a cleared environment.
     Absent,
@@ -38,225 +41,568 @@ pub(crate) enum Sandbox {
 }
 
 impl Sandbox {
-    /// What this host has: the kernel sandbox when a trial command runs in it, else nothing.
+    /// What this host has: native `hanzo-vm` microVM when virtualization and guest
+    /// assets are ready, else nothing.
     pub(crate) fn detect() -> Self {
-        static KERNEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *KERNEL.get_or_init(kernel_works) {
-            Self::Kernel
-        } else {
-            Self::Absent
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
+        ))]
+        {
+            if microvm::supported() {
+                return Self::Kernel;
+            }
         }
+        Self::Absent
     }
 
     pub(crate) fn is_kernel(self) -> bool {
         self == Self::Kernel
     }
 
-    /// Refuse unless the kernel sandbox is in force: a run that measures an engine, or could
-    /// feed training, is not made on a host where the model's code cannot be confined.
+    /// Refuse unless native `hanzo-vm` microVM isolation is in force: a run that
+    /// measures an engine, or could feed training, does not proceed without it.
     pub(crate) fn require_kernel(self) -> Result<()> {
         if self.is_kernel() {
             return Ok(());
         }
         bail!(
-            "this host has no kernel sandbox the graders can run in (bubblewrap with unprivileged user namespaces on Linux, sandbox-exec on macOS); a run against an engine does not go on without one"
+            "this host has no native hanzo-vm microVM sandbox (requires /dev/kvm and /dev/vhost-vsock on Linux arm64, /dev/kvm on Linux x86_64, or Virtualization.framework on macOS, plus ~/.hanzo/vm guest assets from `hanzo-vm init`); a run against an engine does not go on without one"
         )
     }
 }
 
-/// The directories of `path` a command inside the sandbox must also find its programs in, and
-/// that are not already in it: absolute, existing, not under `covered` (what the sandbox binds
-/// anyway) or `hidden` (where it is kept out), each once. A host that keeps its programs outside
-/// `/usr` (NixOS: `/run/current-system/sw/bin`) is found through this, not through a bind of `/run`.
-fn host_tool_dirs(path: &std::ffi::OsStr, covered: &[&Path], hidden: &[PathBuf]) -> Vec<PathBuf> {
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut out = Vec::new();
-    for dir in std::env::split_paths(path).filter(|d| d.is_absolute()) {
-        let Ok(real) = std::fs::canonicalize(&dir) else {
-            continue;
-        };
-        let under = |root: &Path| real.starts_with(root) || dir.starts_with(root);
-        if !real.is_dir() || seen.contains(&real) || covered.iter().any(|r| under(r)) || hidden.iter().any(|r| under(r)) {
-            continue;
+/// Persistent native `hanzo-vm` microVM handle for a single task (multi-turn agent
+/// execution + deterministic verifier inside the same isolated `/app` and `/tmp`).
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+pub(crate) use microvm::TaskVm;
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+mod microvm {
+    use super::{LIMIT, MAX_COPY_BYTES, MAX_COPY_ENTRIES};
+    use anyhow::{bail, Context, Result};
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use vm_core::{frame, Sandbox as VmSandbox, VirtualMachine, VmState};
+
+    const GUEST_PATH_ENV: &str = "/usr/local/bin:/usr/bin:/bin";
+    const DEFAULT_CPUS: usize = 1;
+    const DEFAULT_MEMORY_MB: u64 = 512;
+
+    #[derive(Debug, Clone)]
+    struct VmAssets {
+        data_dir: PathBuf,
+        kernel: PathBuf,
+        initrd: Option<PathBuf>,
+        rootfs: PathBuf,
+    }
+
+    fn resolve_assets() -> Result<VmAssets> {
+        let data_dir = PathBuf::from(vm_core::default_data_dir());
+        let kernel = data_dir.join("Image");
+        if !kernel.is_file() {
+            bail!(
+                "hanzo-vm kernel not found at {} (run `hanzo-vm init`)",
+                kernel.display()
+            );
         }
-        seen.push(real);
-        out.push(dir);
-    }
-    out
-}
-
-/// A command of the sandbox, with the files it needs kept alive until it ends.
-struct Wrapped {
-    command: std::process::Command,
-    _keep: Vec<tempfile::TempPath>,
-}
-
-/// The command, wrapped in the kernel sandbox of this host, or `None` where there is none.
-fn kernel_command(cwd: &Path, script: &str) -> Option<Wrapped> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::wrap(cwd, script)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::wrap(cwd, script)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (cwd, script);
-        None
-    }
-}
-
-/// A trial: the grader's own sandbox runs a shell, and so does the model's.
-fn kernel_works() -> bool {
-    #[cfg(target_os = "linux")]
-    if !super::shell::bwrap_workspace_supported() {
-        return false;
-    }
-    let Ok(dir) = tempfile::tempdir() else {
-        return false;
-    };
-    let Some(mut wrapped) = kernel_command(dir.path(), "exit 0") else {
-        return false;
-    };
-    wrapped
-        .command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use super::{host_tool_dirs, Wrapped};
-    use std::ffi::OsString;
-    use std::path::{Path, PathBuf};
-
-    /// Where the system's programs and libraries are on every layout this runs on; each one that
-    /// is a link on this host (`/bin` to `usr/bin`) is made the same link inside.
-    const SYSTEM: [&str; 6] = ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"];
-    /// The few files of `/etc` a dynamic loader and an interpreter read.
-    const ETC: [&str; 8] = [
-        "/etc/ld.so.cache",
-        "/etc/ld.so.conf",
-        "/etc/ld.so.conf.d",
-        "/etc/alternatives",
-        "/etc/passwd",
-        "/etc/group",
-        "/etc/nsswitch.conf",
-        "/etc/localtime",
-    ];
-
-    pub(super) fn wrap(cwd: &Path, script: &str) -> Option<Wrapped> {
-        let bwrap = crate::exe::find("bwrap")?;
-        let cwd = std::fs::canonicalize(cwd).ok()?;
-        // bwrap passes the environment it is started with to the command: that is the three
-        // variables `exe::confined` gives it, and nothing else.
-        let mut args: Vec<OsString> = ["--unshare-all", "--die-with-parent", "--new-session"]
-            .into_iter()
-            .map(OsString::from)
-            .collect();
-        args.extend(["--ro-bind".into(), "/usr".into(), "/usr".into()]);
-        for dir in SYSTEM {
-            let dir = Path::new(dir);
-            match std::fs::read_link(dir) {
-                Ok(target) => {
-                    args.extend(["--symlink".into(), target.into_os_string(), dir.as_os_str().to_owned()]);
+        let initrd = {
+            let p = data_dir.join("initramfs.cpio.gz");
+            p.is_file().then_some(p)
+        };
+        let rootfs = if let Ok(ckpt) = std::env::var("HANZO_VM_CHECKPOINT") {
+            let ckpt = ckpt.trim();
+            if !ckpt.is_empty() {
+                vm_core::validate_checkpoint_name(ckpt).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let p = data_dir.join("checkpoints").join(format!("{ckpt}.ext4"));
+                if !p.is_file() {
+                    bail!("hanzo-vm checkpoint `{ckpt}` not found at {}", p.display());
                 }
-                Err(_) if dir.is_dir() => args.extend(["--ro-bind".into(), dir.into(), dir.into()]),
-                Err(_) => {}
+                p
+            } else {
+                default_rootfs(&data_dir)?
+            }
+        } else {
+            default_rootfs(&data_dir)?
+        };
+        Ok(VmAssets {
+            data_dir,
+            kernel,
+            initrd,
+            rootfs,
+        })
+    }
+
+    fn default_rootfs(data_dir: &Path) -> Result<PathBuf> {
+        let tbench = data_dir.join("checkpoints").join("tbench-base.ext4");
+        if tbench.is_file() {
+            return Ok(tbench);
+        }
+        let base = data_dir.join("rootfs.ext4");
+        if base.is_file() {
+            return Ok(base);
+        }
+        bail!(
+            "hanzo-vm rootfs not found at {} (run `hanzo-vm init`)",
+            base.display()
+        )
+    }
+
+    fn host_devices_ready() -> bool {
+        if !VirtualMachine::supported() {
+            return false;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::fs::OpenOptions;
+            let kvm_ok = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm")
+                .is_ok();
+            let vsock_ok = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/vhost-vsock")
+                .is_ok();
+            kvm_ok && vsock_ok
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm")
+                .is_ok()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+    }
+
+    pub(super) fn supported() -> bool {
+        host_devices_ready() && resolve_assets().is_ok()
+    }
+
+    fn measure_launch(assets: &VmAssets, cmdline: &str) -> Result<String> {
+        let mut cache = vm_measure::Cache::open(assets.data_dir.join("digests.json"));
+        let mut log = vm_measure::Log::default();
+        log.file("kernel", &assets.kernel, &mut cache)?;
+        log.text("cmdline", cmdline);
+        log.file("root", &assets.rootfs, &mut cache)?;
+        cache.save();
+        Ok(log.register().hex())
+    }
+
+    fn clone_rootfs(src: &Path, dst: &Path) -> Result<()> {
+        let src_s = src.to_string_lossy();
+        let dst_s = dst.to_string_lossy();
+        #[cfg(target_os = "linux")]
+        {
+            vm_core::clone_file(&src_s, &dst_s)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (src_s, dst_s);
+            std::fs::copy(src, dst).with_context(|| {
+                format!("cloning rootfs {} -> {}", src.display(), dst.display())
+            })?;
+            Ok(())
+        }
+    }
+
+    fn guest_join(base: &str, rel: &Path) -> Result<String> {
+        let mut out = PathBuf::from(base);
+        for c in rel.components() {
+            match c {
+                Component::Normal(s) => out.push(s),
+                Component::CurDir => {}
+                _ => bail!("unsafe relative path `{}`", rel.display()),
             }
         }
-        for file in ETC.iter().map(Path::new).chain([Path::new("/nix")]).filter(|p| p.exists()) {
-            args.extend(["--ro-bind".into(), file.into(), file.into()]);
+        Ok(out.to_string_lossy().into_owned())
+    }
+
+    fn validate_guest_abs_path(path: &str) -> Result<()> {
+        let p = Path::new(path);
+        if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+            bail!("unsafe guest path `{path}`");
         }
-        // The programs the host keeps outside what is bound above, found where the host's PATH says.
-        let hidden: Vec<PathBuf> = ["/home", "/root", "/run/user", "/var/tmp", "/tmp"]
-            .into_iter()
-            .map(PathBuf::from)
-            .chain(crate::root::host_home())
-            .chain(std::env::temp_dir().canonicalize().ok())
-            .collect();
-        let covered: Vec<&Path> = ["/usr", "/nix"].into_iter().chain(SYSTEM).map(Path::new).collect();
-        let extra = host_tool_dirs(&crate::exe::search_path(), &covered, &hidden);
-        for dir in &extra {
-            args.extend(["--ro-bind".into(), dir.into(), dir.into()]);
+        Ok(())
+    }
+
+    /// Persistent disposable `hanzo-vm` microVM owning one CoW rootfs clone.
+    pub(crate) struct TaskVm {
+        vm: Arc<VmSandbox>,
+        _instance_dir: tempfile::TempDir,
+        pub measurement_sha384: String,
+    }
+
+    impl TaskVm {
+        /// Boot a fresh isolated microVM with zero network and zero host mounts.
+        pub(crate) async fn boot(cpus: usize, memory_mb: u64) -> Result<Self> {
+            tokio::task::spawn_blocking(move || Self::boot_blocking(cpus, memory_mb))
+                .await
+                .context("joining hanzo-vm boot task")?
         }
-        let mut path: Vec<PathBuf> = ["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from).into();
-        path.extend(extra);
-        let path = std::env::join_paths(path).ok()?;
-        args.extend(["--dev".into(), "/dev".into(), "--proc".into(), "/proc".into(), "--tmpfs".into(), "/tmp".into()]);
-        args.extend(["--bind".into(), cwd.clone().into_os_string(), cwd.clone().into_os_string()]);
-        args.extend(["--chdir".into(), cwd.clone().into_os_string()]);
-        args.extend(["--".into(), "/bin/sh".into(), "-c".into(), script.into()]);
-        let mut command = crate::exe::confined(bwrap, &path, &cwd);
-        command.args(args).current_dir(&cwd);
-        Some(Wrapped { command, _keep: Vec::new() })
+
+        pub(crate) async fn boot_default() -> Result<Self> {
+            Self::boot(DEFAULT_CPUS, DEFAULT_MEMORY_MB).await
+        }
+
+        fn boot_blocking(cpus: usize, memory_mb: u64) -> Result<Self> {
+            let assets = resolve_assets()?;
+            let cmdline = vm_core::command_line(false, false);
+            let measurement_sha384 = measure_launch(&assets, &cmdline)
+                .context("computing hanzo-vm SHA-384 launch measurement")?;
+
+            let instances_root = assets.data_dir.join("instances");
+            std::fs::create_dir_all(&instances_root)
+                .with_context(|| format!("creating {}", instances_root.display()))?;
+            let instance_dir = tempfile::Builder::new()
+                .prefix("gen-vm-")
+                .tempdir_in(&instances_root)
+                .context("creating disposable hanzo-vm instance directory")?;
+            let work_rootfs = instance_dir.path().join("rootfs.ext4");
+            clone_rootfs(&assets.rootfs, &work_rootfs)?;
+
+            let mut builder = VmSandbox::builder()
+                .kernel(assets.kernel.to_string_lossy().into_owned())
+                .rootfs(work_rootfs.to_string_lossy().into_owned())
+                .cpus(cpus.max(1))
+                .memory_mb(memory_mb.max(256))
+                .console(false)
+                .verbose(false)
+                .sync_disk(false);
+            if let Some(ref initrd) = assets.initrd {
+                builder = builder.initrd(initrd.to_string_lossy().into_owned());
+            }
+
+            let vm = builder.build().context("building hanzo-vm sandbox")?;
+            vm.start().context("starting hanzo-vm microVM")?;
+            if let Err(e) = vm.wait_ready() {
+                let _ = vm.stop();
+                return Err(e).context("waiting for hanzo-vm guest vsock readiness");
+            }
+            vm.mkdir("/app", true)
+                .context("creating /app inside hanzo-vm guest")?;
+            vm.mkdir("/tmp", true)
+                .context("ensuring /tmp inside hanzo-vm guest")?;
+            let _ = vm.chmod("/tmp", 0o1777);
+
+            Ok(Self {
+                vm: Arc::new(vm),
+                _instance_dir: instance_dir,
+                measurement_sha384,
+            })
+        }
+
+        /// Write a single file inside the guest microVM, creating parent directories.
+        pub(crate) async fn write_file(&self, guest_path: &str, content: &[u8]) -> Result<()> {
+            validate_guest_abs_path(guest_path)?;
+            let vm = self.vm.clone();
+            let path = guest_path.to_string();
+            let data = content.to_vec();
+            tokio::task::spawn_blocking(move || {
+                if let Some(parent) = Path::new(&path).parent() {
+                    let ps = parent.to_string_lossy();
+                    if !ps.is_empty() && ps != "/" {
+                        vm.mkdir(&ps, true)?;
+                    }
+                }
+                vm.write_file(&path, &data)
+            })
+            .await
+            .context("joining hanzo-vm write_file task")?
+        }
+
+        /// Copy regular files and directories from `host_dir` into `guest_dir` (never
+        /// following symlinks).
+        pub(crate) async fn copy_tree_in(&self, host_dir: &Path, guest_dir: &str) -> Result<()> {
+            let vm = self.vm.clone();
+            let host = host_dir.to_path_buf();
+            let guest = guest_dir.to_string();
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = 0u64;
+                let mut entries = 0usize;
+                upload_dir(&vm, &host, &host, &guest, &mut bytes, &mut entries)
+            })
+            .await
+            .context("joining hanzo-vm copy_tree_in task")?
+        }
+
+        /// Copy regular files and directories from `guest_dir` back to `host_dir`
+        /// (skipping symlinks and enforcing copy caps).
+        pub(crate) async fn copy_tree_out(&self, guest_dir: &str, host_dir: &Path) -> Result<()> {
+            let vm = self.vm.clone();
+            let guest = guest_dir.to_string();
+            let host = host_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = 0u64;
+                let mut entries = 0usize;
+                download_dir(&vm, &guest, &host, &mut bytes, &mut entries)
+            })
+            .await
+            .context("joining hanzo-vm copy_tree_out task")?
+        }
+
+        /// Execute `script` inside the microVM at `cwd` with a strictly cleared
+        /// environment (`PATH`, `HOME`, `LANG` only), optional `stdin`, hard timeout
+        /// (exit 124), and 1 MiB per-stream cap (exit 125).
+        pub(crate) async fn exec(
+            &self,
+            script: &str,
+            cwd: &str,
+            timeout: Duration,
+            stdin: Option<&str>,
+        ) -> Result<(i32, String, String)> {
+            let vm = self.vm.clone();
+            let script = script.to_string();
+            let cwd = cwd.to_string();
+            let stdin = stdin.map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                exec_blocking(&vm, &script, &cwd, timeout, stdin.as_deref())
+            })
+            .await
+            .context("joining hanzo-vm exec task")?
+        }
+
+        /// Terminate the guest microVM immediately (hardware-level process kill).
+        pub(crate) fn stop_now(&self) {
+            if self.vm.state() == VmState::Running || self.vm.state() == VmState::Paused {
+                let _ = self.vm.stop();
+            }
+        }
+    }
+
+    impl Drop for TaskVm {
+        fn drop(&mut self) {
+            let _ = self.vm.stop();
+        }
+    }
+
+    fn upload_dir(
+        vm: &VmSandbox,
+        root: &Path,
+        current: &Path,
+        guest_root: &str,
+        bytes: &mut u64,
+        entries: &mut usize,
+    ) -> Result<()> {
+        for entry in std::fs::read_dir(current)
+            .with_context(|| format!("reading host dir {}", current.display()))?
+        {
+            let entry = entry?;
+            *entries += 1;
+            if *entries > MAX_COPY_ENTRIES {
+                bail!("workspace has more than {MAX_COPY_ENTRIES} entries");
+            }
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            let rel = path.strip_prefix(root)?;
+            let guest_path = guest_join(guest_root, rel)?;
+            if kind.is_dir() {
+                vm.mkdir(&guest_path, true)?;
+                upload_dir(vm, root, &path, guest_root, bytes, entries)?;
+            } else if kind.is_file() {
+                let meta = entry.metadata()?;
+                *bytes += meta.len();
+                if *bytes > MAX_COPY_BYTES {
+                    bail!("workspace is larger than {} MiB", MAX_COPY_BYTES >> 20);
+                }
+                let data = std::fs::read(&path)?;
+                vm.write_file(&guest_path, &data)?;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o111 != 0 {
+                    let _ = vm.chmod(&guest_path, mode);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn download_dir(
+        vm: &VmSandbox,
+        guest_dir: &str,
+        host_dir: &Path,
+        bytes: &mut u64,
+        entries: &mut usize,
+    ) -> Result<()> {
+        std::fs::create_dir_all(host_dir)?;
+        let resp = vm.read_dir(guest_dir)?;
+        for entry in resp.entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            *entries += 1;
+            if *entries > MAX_COPY_ENTRIES {
+                bail!("guest workspace has more than {MAX_COPY_ENTRIES} entries");
+            }
+            let child_guest = format!("{}/{}", guest_dir.trim_end_matches('/'), entry.name);
+            let child_host = host_dir.join(&entry.name);
+            match entry.entry_type.as_str() {
+                "dir" => {
+                    download_dir(vm, &child_guest, &child_host, bytes, entries)?;
+                }
+                "file" => {
+                    *bytes += entry.size;
+                    if *bytes > MAX_COPY_BYTES {
+                        bail!(
+                            "guest workspace is larger than {} MiB",
+                            MAX_COPY_BYTES >> 20
+                        );
+                    }
+                    let data = vm.read_file(&child_guest)?;
+                    std::fs::write(&child_host, data)?;
+                }
+                _ => {
+                    // Never copy symlinks out of the guest microVM.
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_blocking(
+        vm: &VmSandbox,
+        script: &str,
+        cwd: &str,
+        timeout: Duration,
+        stdin: Option<&str>,
+    ) -> Result<(i32, String, String)> {
+        let stdin_path = if let Some(text) = stdin {
+            let nonce: u64 = rand::random();
+            let path = format!("/tmp/.hanzo-stdin-{nonce:016x}");
+            vm.write_file(&path, format!("{text}\n").as_bytes())?;
+            Some(path)
+        } else {
+            None
+        };
+
+        let home_val = format!("HOME={cwd}");
+        let path_val = format!("PATH={GUEST_PATH_ENV}");
+        let argv: Vec<&str> = if let Some(ref sp) = stdin_path {
+            vec![
+                "/usr/bin/env",
+                "-i",
+                &path_val,
+                &home_val,
+                "LANG=C.UTF-8",
+                "/bin/sh",
+                "-c",
+                "rc=0; /bin/sh -c \"$1\" < \"$2\" || rc=$?; rm -f \"$2\"; exit $rc",
+                "_",
+                script,
+                sp,
+            ]
+        } else {
+            vec![
+                "/usr/bin/env",
+                "-i",
+                &path_val,
+                &home_val,
+                "LANG=C.UTF-8",
+                "/bin/sh",
+                "-c",
+                script,
+            ]
+        };
+
+        let stream = vm
+            .open_exec(&argv, &HashMap::new(), Some(cwd))
+            .context("opening vsock exec inside hanzo-vm")?;
+        let mut writer = stream.try_clone()?;
+        let mut reader = stream;
+
+        let deadline = Instant::now() + timeout;
+        let mut out = Vec::<u8>::new();
+        let mut err = Vec::<u8>::new();
+        let mut exit_code = 0i32;
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = frame::write_frame(&mut writer, frame::KILL, &[]);
+                let _ = writer.flush();
+                if let Some(ref sp) = stdin_path {
+                    let _ = vm.remove(sp, false);
+                }
+                return Ok((124, String::new(), "command timed out".into()));
+            }
+            let slice = (deadline - now).min(Duration::from_millis(50));
+            let _ = reader.set_read_timeout(Some(slice.max(Duration::from_millis(1))));
+            match frame::read_frame(&mut reader) {
+                Ok(Some((frame::STDOUT, payload))) => {
+                    if out.len() as u64 + payload.len() as u64 > LIMIT {
+                        let _ = frame::write_frame(&mut writer, frame::KILL, &[]);
+                        let _ = writer.flush();
+                        return Ok((125, String::new(), "command output limit exceeded".into()));
+                    }
+                    out.extend_from_slice(&payload);
+                }
+                Ok(Some((frame::STDERR, payload))) => {
+                    if err.len() as u64 + payload.len() as u64 > LIMIT {
+                        let _ = frame::write_frame(&mut writer, frame::KILL, &[]);
+                        let _ = writer.flush();
+                        return Ok((125, String::new(), "command output limit exceeded".into()));
+                    }
+                    err.extend_from_slice(&payload);
+                }
+                Ok(Some((frame::EXIT, payload))) => {
+                    exit_code = frame::parse_exit_code(&payload).unwrap_or(0);
+                    break;
+                }
+                Ok(Some((frame::ERROR, payload))) => {
+                    err.extend_from_slice(&payload);
+                    exit_code = 1;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    let is_timeout = matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    );
+                    if is_timeout {
+                        continue;
+                    }
+                    return Err(e).context("reading vsock exec frame from hanzo-vm");
+                }
+            }
+        }
+
+        Ok((
+            exit_code,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        ))
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos {
-    use super::Wrapped;
-    use std::path::{Path, PathBuf};
-
-    fn escape(raw: &str) -> String {
-        raw.replace('\\', "\\\\").replace('"', "\\\"")
-    }
-
-    /// The Seatbelt profile: no network; writes only in `cwd` (and the null and tty devices);
-    /// no reading of data under `hidden`, except in `cwd` itself. A path there can still be stat'ed,
-    /// because a program that looks for its repository does it for every parent of the directory it
-    /// is in.
-    pub(super) fn profile(cwd: &Path, hidden: &[PathBuf]) -> String {
-        let mut out = String::from("(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n");
-        out.push_str("(allow file-write*\n  (literal \"/dev/null\")\n  (literal \"/dev/zero\")\n  (literal \"/dev/tty\")\n  (literal \"/dev/stdout\")\n  (literal \"/dev/stderr\")\n  (subpath \"/dev/fd\")\n");
-        out.push_str(&format!("  (subpath \"{}\"))\n", escape(&cwd.to_string_lossy())));
-        for dir in hidden {
-            out.push_str(&format!("(deny file-read-data (subpath \"{}\"))\n", escape(&dir.to_string_lossy())));
-        }
-        // The operation named in the deny, not `file-read*`: a rule for the operation itself wins.
-        out.push_str(&format!("(allow file-read-data (subpath \"{}\"))\n", escape(&cwd.to_string_lossy())));
-        out
-    }
-
-    /// Where a grader may not read: the user's home, every home, and the temporary directory
-    /// (which holds the other tasks' workspaces and the harness's own scratch).
-    fn hidden() -> Vec<PathBuf> {
-        let mut dirs = vec![PathBuf::from("/Users"), PathBuf::from("/private/var/root")];
-        dirs.extend(crate::root::host_home());
-        dirs.push(std::env::temp_dir());
-        dirs.into_iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect()
-    }
-
-    pub(super) fn wrap_hiding(cwd: &Path, script: &str, hidden: &[PathBuf]) -> Option<Wrapped> {
-        let sandbox_exec = crate::exe::find("sandbox-exec")?;
-        let cwd = std::fs::canonicalize(cwd).ok()?;
-        let file = tempfile::NamedTempFile::new().ok()?;
-        crate::private::write(file.path(), profile(&cwd, hidden).as_bytes()).ok()?;
-        let path = file.into_temp_path();
-        // Programs are found where the host keeps them, less what is under the home it hides.
-        let host_path = crate::exe::search_path();
-        let kept = super::host_tool_dirs(&host_path, &[], hidden);
-        let mut command = crate::exe::confined(sandbox_exec, &std::env::join_paths(kept).ok()?, &cwd);
-        command
-            .arg("-f")
-            .arg(&path)
-            .args(["/bin/sh", "-c", script])
-            .current_dir(&cwd);
-        Some(Wrapped { command, _keep: vec![path] })
-    }
-
-    pub(super) fn wrap(cwd: &Path, script: &str) -> Option<Wrapped> {
-        wrap_hiding(cwd, script, &hidden())
-    }
-}
-
-/// Run `script` in `cwd` (the only place it may write) with `stdin` on its standard input,
-/// and return `(exit code, stdout, stderr)`. A timeout is 124 and an over-long stream is 125.
+/// Run `script` in `cwd` (the only directory it may affect) with `stdin` on its
+/// standard input, returning `(exit code, stdout, stderr)`. A timeout is 124 and
+/// an over-long stream is 125.
 pub(crate) async fn run_confined(
     cwd: &Path,
     script: &str,
@@ -264,17 +610,48 @@ pub(crate) async fn run_confined(
     stdin: Option<&str>,
     sandbox: Sandbox,
 ) -> Result<(i32, String, String)> {
-    let wrapped = match sandbox {
-        Sandbox::Kernel => kernel_command(cwd, script).context("the kernel sandbox of this host could not be set up")?,
-        Sandbox::Absent => Wrapped { command: unconfined(cwd, script), _keep: Vec::new() },
-        Sandbox::Host => Wrapped { command: host_unconfined(cwd, script), _keep: Vec::new() },
-    };
-    run(wrapped, stdin, timeout).await
+    match sandbox {
+        Sandbox::Kernel => {
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                )
+            ))]
+            {
+                let vm = TaskVm::boot_default().await?;
+                vm.copy_tree_in(cwd, "/app").await?;
+                let res = vm.exec(script, "/app", timeout, stdin).await?;
+                if res.0 != 124 {
+                    vm.copy_tree_out("/app", cwd).await?;
+                }
+                vm.stop_now();
+                Ok(res)
+            }
+            #[cfg(not(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                )
+            )))]
+            {
+                let _ = (cwd, script, timeout, stdin);
+                bail!("native hanzo-vm microVM backend is unavailable on this target")
+            }
+        }
+        Sandbox::Absent => run_host_cmd(unconfined(cwd, script), stdin, timeout).await,
+        Sandbox::Host => run_host_cmd(host_unconfined(cwd, script), stdin, timeout).await,
+    }
 }
 
 fn host_unconfined(cwd: &Path, script: &str) -> std::process::Command {
     let (shell, flag) = if cfg!(windows) {
-        (crate::exe::find("powershell").unwrap_or_else(|| "powershell".into()), "-Command")
+        (
+            crate::exe::find("powershell").unwrap_or_else(|| "powershell".into()),
+            "-Command",
+        )
     } else {
         (
             crate::exe::find("bash")
@@ -294,9 +671,15 @@ fn host_unconfined(cwd: &Path, script: &str) -> std::process::Command {
 
 fn unconfined(cwd: &Path, script: &str) -> std::process::Command {
     let (shell, flag) = if cfg!(windows) {
-        (crate::exe::find("powershell").unwrap_or_else(|| "powershell".into()), "-Command")
+        (
+            crate::exe::find("powershell").unwrap_or_else(|| "powershell".into()),
+            "-Command",
+        )
     } else {
-        (crate::exe::find("sh").unwrap_or_else(|| "/bin/sh".into()), "-c")
+        (
+            crate::exe::find("sh").unwrap_or_else(|| "/bin/sh".into()),
+            "-c",
+        )
     };
     let mut cmd = crate::exe::confined(shell, &crate::exe::search_path(), cwd);
     if cfg!(windows) {
@@ -306,11 +689,19 @@ fn unconfined(cwd: &Path, script: &str) -> std::process::Command {
     cmd
 }
 
-async fn run(wrapped: Wrapped, stdin: Option<&str>, timeout: Duration) -> Result<(i32, String, String)> {
-    let mut command = tokio::process::Command::from(wrapped.command);
+async fn run_host_cmd(
+    std_cmd: std::process::Command,
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> Result<(i32, String, String)> {
+    let mut command = tokio::process::Command::from(std_cmd);
     command
         .kill_on_drop(true)
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -320,17 +711,26 @@ async fn run(wrapped: Wrapped, stdin: Option<&str>, timeout: Duration) -> Result
     #[cfg(unix)]
     let pid = child.id();
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        // A command that ends without reading its input is not an error of ours.
         let _ = pipe.write_all(format!("{text}\n").as_bytes()).await;
     }
-    let stdout = child.stdout.take().context("confined command has no stdout")?;
-    let stderr = child.stderr.take().context("confined command has no stderr")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("confined command has no stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("confined command has no stderr")?;
     let mut out = Vec::new();
     let mut err = Vec::new();
     let result = tokio::time::timeout(timeout, async {
         let mut stdout = stdout.take(LIMIT + 1);
         let mut stderr = stderr.take(LIMIT + 1);
-        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), child.wait())
+        tokio::try_join!(
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err),
+            child.wait()
+        )
     })
     .await;
     let code = match result {
@@ -354,11 +754,14 @@ async fn run(wrapped: Wrapped, stdin: Option<&str>, timeout: Duration) -> Result
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
-    drop(wrapped._keep);
     if out.len() > LIMIT as usize || err.len() > LIMIT as usize {
         return Ok((125, String::new(), "command output limit exceeded".into()));
     }
-    Ok((code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
+    Ok((
+        code,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -366,67 +769,67 @@ mod tests {
     use super::*;
 
     async fn run_in(dir: &Path, script: &str, sandbox: Sandbox) -> (i32, String, String) {
-        run_confined(dir, script, Duration::from_secs(20), None, sandbox).await.unwrap()
+        run_confined(dir, script, Duration::from_secs(20), None, sandbox)
+            .await
+            .unwrap()
     }
 
-    /// Nothing the harness holds is in a confined command's environment, whether or not a sandbox
-    /// is: it is cleared, and only `PATH`, `HOME` and `LANG` are put back.
     #[tokio::test]
     async fn a_confined_command_gets_only_path_home_and_lang() {
         let dir = tempfile::tempdir().unwrap();
         for sandbox in [Sandbox::Absent, Sandbox::detect()] {
-            let (code, out, _) = run_in(dir.path(), "env | sed 's/=.*//' | sort | tr '\\n' ' '", sandbox).await;
+            let (code, out, _) = run_in(
+                dir.path(),
+                "env | sed 's/=.*//' | sort | tr '\\n' ' '",
+                sandbox,
+            )
+            .await;
             assert_eq!(code, 0, "{sandbox:?}");
-            let names: Vec<&str> = out.split_whitespace().filter(|n| !matches!(*n, "PWD" | "SHLVL" | "_" | "OLDPWD")).collect();
+            let names: Vec<&str> = out
+                .split_whitespace()
+                .filter(|n| !matches!(*n, "PWD" | "SHLVL" | "_" | "OLDPWD"))
+                .collect();
             assert_eq!(names.join(" "), "HOME LANG PATH", "{sandbox:?}: {out}");
         }
-    }
-
-    /// A host that keeps its programs outside `/usr` (NixOS) is found through its `PATH`: the
-    /// directories that exist, are absolute, are not bound already and are not where the sandbox
-    /// keeps a command out of, each once.
-    #[test]
-    fn the_directories_of_the_hosts_path_a_command_may_find_programs_in() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = |name: &str| {
-            let d = root.path().join(name);
-            std::fs::create_dir_all(&d).unwrap();
-            d
-        };
-        let (sw, bound, home, opt) = (dir("sw/bin"), dir("usr/bin"), dir("home/z/.cargo/bin"), dir("opt/bin"));
-        let path = std::env::join_paths([
-            sw.clone(),
-            PathBuf::from("bin"),
-            bound,
-            home,
-            root.path().join("gone"),
-            sw.clone(),
-            opt.clone(),
-        ])
-        .unwrap();
-        let got = host_tool_dirs(&path, &[&root.path().join("usr")], &[root.path().join("home")]);
-        assert_eq!(got, [sw, opt]);
     }
 
     #[tokio::test]
     async fn the_input_reaches_the_command_and_a_command_that_ignores_it_is_no_error() {
         let dir = tempfile::tempdir().unwrap();
-        let (code, out, _) = run_confined(dir.path(), "read x; echo got:$x", Duration::from_secs(20), Some("abc"), Sandbox::detect())
-            .await
-            .unwrap();
+        let (code, out, _) = run_confined(
+            dir.path(),
+            "read x; echo got:$x",
+            Duration::from_secs(20),
+            Some("abc"),
+            Sandbox::detect(),
+        )
+        .await
+        .unwrap();
         assert_eq!((code, out.trim()), (0, "got:abc"));
-        let (code, _, _) = run_confined(dir.path(), "true", Duration::from_secs(20), Some("abc"), Sandbox::detect())
-            .await
-            .unwrap();
+        let (code, _, _) = run_confined(
+            dir.path(),
+            "true",
+            Duration::from_secs(20),
+            Some("abc"),
+            Sandbox::detect(),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
     }
 
     #[tokio::test]
     async fn a_confined_command_times_out() {
         let dir = tempfile::tempdir().unwrap();
-        let (code, _, err) = run_confined(dir.path(), "sleep 30", Duration::from_millis(300), None, Sandbox::detect())
-            .await
-            .unwrap();
+        let (code, _, err) = run_confined(
+            dir.path(),
+            "sleep 30",
+            Duration::from_millis(300),
+            None,
+            Sandbox::detect(),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 124);
         assert!(err.contains("timed out"));
     }
@@ -436,7 +839,7 @@ mod tests {
         assert!(Sandbox::Kernel.require_kernel().is_ok());
         for s in [Sandbox::Absent, Sandbox::Host] {
             let why = s.require_kernel().unwrap_err().to_string();
-            assert!(why.contains("no kernel sandbox"), "{s:?}: {why}");
+            assert!(why.contains("no native hanzo-vm"), "{s:?}: {why}");
         }
     }
 
@@ -453,14 +856,19 @@ mod tests {
         let (home, secret) = out.split_once('|').unwrap();
         assert_eq!(secret, "", "secrets must stay stripped in Host sandbox");
         if let Some(expected_home) = crate::root::host_home() {
-            assert_eq!(home, expected_home.to_string_lossy(), "Host sandbox preserves host HOME for user toolchains");
+            assert_eq!(
+                home,
+                expected_home.to_string_lossy(),
+                "Host sandbox preserves host HOME for user toolchains"
+            );
         }
     }
 
-    /// Where the host has a kernel sandbox: a command writes in its own directory and nowhere
-    /// else, reads nothing of another temporary directory, and cannot open a connection.
+    /// Where native `hanzo-vm` is available: commands execute inside a hardware-isolated
+    /// guest kernel at `/app`, cannot touch host directories, cannot read other temporary
+    /// directories, and cannot reach host loopback listeners.
     #[tokio::test]
-    async fn the_kernel_sandbox_keeps_a_command_to_its_directory_and_off_the_network() {
+    async fn hanzo_vm_keeps_a_command_to_its_directory_and_off_the_network() {
         if !Sandbox::detect().is_kernel() {
             return;
         }
@@ -469,18 +877,37 @@ mod tests {
         std::fs::write(elsewhere.path().join("secret"), "token").unwrap();
         let outside = elsewhere.path().join("written");
 
-        let (code, _, _) = run_in(dir.path(), "echo mine > mine", Sandbox::Kernel).await;
+        let (code, out, _) = run_in(dir.path(), "pwd; echo mine > mine", Sandbox::Kernel).await;
         assert_eq!(code, 0);
+        assert_eq!(out.trim(), "/app");
         assert!(dir.path().join("mine").is_file());
 
-        let (code, _, _) = run_in(dir.path(), &format!("echo x > {}", outside.display()), Sandbox::Kernel).await;
-        assert_ne!(code, 0, "a write outside the directory must be refused");
+        let (code, _, _) = run_in(
+            dir.path(),
+            &format!("echo x > {}", outside.display()),
+            Sandbox::Kernel,
+        )
+        .await;
+        assert_ne!(code, 0, "a write outside /app must fail");
         assert!(!outside.exists());
 
-        let (code, out, _) = run_in(dir.path(), &format!("cat {}/secret", elsewhere.path().display()), Sandbox::Kernel).await;
-        assert!(code != 0 && !out.contains("token"), "another temporary directory must not be readable: {out}");
-        // The same command, with no sandbox, reads it: the refusal above is the sandbox's.
-        let (code, out, _) = run_in(dir.path(), &format!("cat {}/secret", elsewhere.path().display()), Sandbox::Absent).await;
+        let (code, out, _) = run_in(
+            dir.path(),
+            &format!("cat {}/secret", elsewhere.path().display()),
+            Sandbox::Kernel,
+        )
+        .await;
+        assert!(
+            code != 0 && !out.contains("token"),
+            "another host temporary directory must not be readable: {out}"
+        );
+        // Control: unconfined reads the host secret.
+        let (code, out, _) = run_in(
+            dir.path(),
+            &format!("cat {}/secret", elsewhere.path().display()),
+            Sandbox::Absent,
+        )
+        .await;
         assert_eq!((code, out.trim()), (0, "token"));
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -489,40 +916,8 @@ mod tests {
             "python3 -I -c \"import socket; socket.create_connection(('127.0.0.1', {port}), 3)\""
         );
         let (code, _, _) = run_in(dir.path(), &dial, Sandbox::Absent).await;
-        assert_eq!(code, 0, "the control: with no sandbox the connection is made");
+        assert_eq!(code, 0, "control: unconfined reaches host listener");
         let (code, _, _) = run_in(dir.path(), &dial, Sandbox::Kernel).await;
-        assert_ne!(code, 0, "no connection may be made from the kernel sandbox");
-    }
-
-    /// The home directory is not in the sandbox: a file there is out of reach.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn the_seatbelt_profile_hides_what_it_is_told_to_hide() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir(home.path().join(".hanzo")).unwrap();
-        std::fs::write(home.path().join(".hanzo/token"), "secret").unwrap();
-        let hidden = [std::fs::canonicalize(home.path()).unwrap()];
-        let mut wrapped = macos::wrap_hiding(dir.path(), &format!("cat {}/.hanzo/token", home.path().display()), &hidden).unwrap();
-        let out = wrapped.command.output().unwrap();
-        assert!(!out.status.success() && !String::from_utf8_lossy(&out.stdout).contains("secret"), "{out:?}");
-        let mut wrapped = macos::wrap_hiding(dir.path(), &format!("cat {}/.hanzo/token", home.path().display()), &[]).unwrap();
-        let out = wrapped.command.output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "secret");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_command_inside_a_hidden_directory_knows_where_it_is_and_cannot_read_its_neighbours() {
-        let parent = tempfile::tempdir().unwrap();
-        let cwd = parent.path().join("work");
-        std::fs::create_dir(&cwd).unwrap();
-        std::fs::write(parent.path().join("neighbour"), "secret").unwrap();
-        let hidden = [std::fs::canonicalize(parent.path()).unwrap()];
-        let mut wrapped = macos::wrap_hiding(&cwd, "/bin/pwd -P; cat ../neighbour", &hidden).unwrap();
-        let out = wrapped.command.output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(stdout.trim(), std::fs::canonicalize(&cwd).unwrap().to_string_lossy(), "{out:?}");
-        assert!(!stdout.contains("secret"));
+        assert_ne!(code, 0, "hanzo-vm guest must not reach host listener");
     }
 }

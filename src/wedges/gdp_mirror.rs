@@ -709,6 +709,7 @@ pub async fn run_gdp_mirror(cfg: &WedgeRunConfig) -> Result<WedgeReceipt> {
                     confidence: None,
                     margin: None,
                     py_verified,
+                    turns_used: None,
                     session_memory_evidence: out.session_memory_evidence,
                 })
             }

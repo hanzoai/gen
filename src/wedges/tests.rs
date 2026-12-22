@@ -474,6 +474,7 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
                 confidence: None,
                 margin: None,
                 py_verified: None,
+                turns_used: None,
                 session_memory_evidence: None,
             },
             WedgeItemRecord {
@@ -493,6 +494,7 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
                 confidence: None,
                 margin: None,
                 py_verified: None,
+                turns_used: None,
                 session_memory_evidence: None,
             },
             WedgeItemRecord {
@@ -512,6 +514,7 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
                 confidence: None,
                 margin: None,
                 py_verified: None,
+                turns_used: None,
                 session_memory_evidence: None,
             },
         ],
@@ -577,6 +580,7 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
         resume: false,
         concurrency: 1,
         item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
+        max_turns: None,
     })
     .await
     .unwrap();
@@ -642,6 +646,7 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
         resume: false,
         concurrency: 1,
         item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
+        max_turns: None,
     })
     .await
     .unwrap();
@@ -717,6 +722,7 @@ async fn end_to_end_terminal_bench_confined_and_infra_fail_closed() {
             resume: false,
             concurrency: 1,
             item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
+            max_turns: Some(1),
         },
         Sandbox::Kernel,
     )
@@ -785,6 +791,7 @@ async fn end_to_end_terminal_bench_confined_and_infra_fail_closed() {
             resume: false,
             concurrency: 1,
             item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
+            max_turns: Some(1),
         },
         Sandbox::Kernel,
     )

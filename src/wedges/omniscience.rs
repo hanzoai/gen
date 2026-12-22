@@ -406,6 +406,7 @@ async fn eval_omniscience_item(
                 confidence: out.token_confidence,
                 margin: out.token_margin,
                 py_verified: None,
+                turns_used: None,
                 session_memory_evidence: out.session_memory_evidence,
             })
         }
@@ -475,6 +476,7 @@ async fn eval_omniscience_item(
                 confidence: Some(decision.confidence),
                 margin: Some(decision.margin),
                 py_verified: None,
+                turns_used: None,
                 session_memory_evidence: first.session_memory_evidence.clone(),
             })
         }

@@ -81,7 +81,10 @@ pub struct MinimalPolicy {
 impl std::fmt::Debug for MinimalPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MinimalPolicy")
-            .field("default_command_timeout_secs", &self.default_command_timeout_secs)
+            .field(
+                "default_command_timeout_secs",
+                &self.default_command_timeout_secs,
+            )
             .field("max_command_timeout_secs", &self.max_command_timeout_secs)
             .field("max_output_bytes", &self.max_output_bytes)
             .field("max_steps", &self.max_steps)
@@ -157,7 +160,11 @@ pub fn clamp_timeout(requested_secs: Option<u64>, policy: &MinimalPolicy) -> Dur
 
 /// The single platform shell tool schema exposed in native minimal mode.
 pub fn platform_shell_tool_schema() -> Value {
-    let shell_hint = if cfg!(windows) { "powershell" } else { "bash/sh" };
+    let shell_hint = if cfg!(windows) {
+        "powershell"
+    } else {
+        "bash/sh"
+    };
     json!({
         "type": "function",
         "function": {
@@ -331,7 +338,11 @@ pub(crate) fn strip_secrets(cmd: &mut std::process::Command) {
     }
 }
 
-pub(super) fn resolve_workdir(workspace: &Path, rel: Option<&str>, sandbox_mode: &str) -> Result<PathBuf> {
+pub(super) fn resolve_workdir(
+    workspace: &Path,
+    rel: Option<&str>,
+    sandbox_mode: &str,
+) -> Result<PathBuf> {
     let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let Some(raw) = rel.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(ws);
@@ -340,9 +351,14 @@ pub(super) fn resolve_workdir(workspace: &Path, rel: Option<&str>, sandbox_mode:
     let allow_escape = sandbox_mode.eq_ignore_ascii_case("danger-full-access");
     if !allow_escape {
         if candidate.is_absolute() {
-            bail!("workdir '{raw}' denied: absolute paths outside workspace are forbidden by sandbox");
+            bail!(
+                "workdir '{raw}' denied: absolute paths outside workspace are forbidden by sandbox"
+            );
         }
-        if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
             bail!("workdir '{raw}' denied: path traversal ('..') is forbidden by sandbox");
         }
     }
@@ -352,7 +368,10 @@ pub(super) fn resolve_workdir(workspace: &Path, rel: Option<&str>, sandbox_mode:
         ws.join(candidate)
     };
     if !joined.is_dir() {
-        bail!("workdir '{}' does not exist or is not a directory", joined.display());
+        bail!(
+            "workdir '{}' does not exist or is not a directory",
+            joined.display()
+        );
     }
     if !allow_escape {
         let canon = std::fs::canonicalize(&joined).unwrap_or_else(|_| joined.clone());
@@ -441,7 +460,10 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         launch.command.stdout(std::process::Stdio::piped());
         launch.command.stderr(std::process::Stdio::piped());
         launch.command.kill_on_drop(true);
-    } else if !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access") {
+    } else if !policy
+        .sandbox_mode
+        .eq_ignore_ascii_case("danger-full-access")
+    {
         guard_workspace_write(&mut launch, root, workspace, history_file, session_tmp);
     }
 
@@ -457,7 +479,9 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
 
     let timed = tokio::time::timeout(timeout, child.wait_with_output()).await;
     // Nothing a command started outlives it, except where the policy says the command is trusted.
-    let confined = !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access");
+    let confined = !policy
+        .sandbox_mode
+        .eq_ignore_ascii_case("danger-full-access");
     if timed.is_err() || confined {
         #[cfg(unix)]
         if let Some(pid) = child_pid {
@@ -472,7 +496,9 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
     if confined {
         let left = super::reap::sweep(&tag).await;
         if left > 0 {
-            bail!("{left} process(es) the command started are still running and could not be stopped");
+            bail!(
+                "{left} process(es) the command started are still running and could not be stopped"
+            );
         }
     }
 
@@ -511,12 +537,12 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
     }
 }
 
-/// Apply kernel-enforced workspace-write confinement (`bwrap` on Linux,
-/// `sandbox-exec` on macOS) so writes outside `workspace`, its resolved git
-/// worktree metadata, the dedicated `$GEN_HISTORY_FILE` context directory,
-/// per-session scratch tmp, and existing user toolchain caches are denied by
-/// the OS kernel. Gracefully falls back only when no working OS sandbox binary
-/// is available.
+/// Apply kernel-enforced workspace-write confinement (native Linux Landlock LSM
+/// via direct syscalls — zero `bwrap` — or `sandbox-exec` on macOS) so writes
+/// outside `workspace`, its resolved git worktree metadata, the dedicated
+/// `$GEN_HISTORY_FILE` context directory, per-session scratch tmp, and existing
+/// user toolchain caches are denied by the OS kernel. Gracefully falls back only
+/// when the host kernel lacks Landlock / Seatbelt support.
 pub(crate) fn guard_workspace_write(
     launch: &mut Launch,
     root: &Root,
@@ -526,40 +552,27 @@ pub(crate) fn guard_workspace_write(
 ) {
     #[cfg(target_os = "linux")]
     {
-        if !bwrap_workspace_supported() {
+        if !super::landlock::supported() {
             return;
         }
-        let Some(bwrap) = crate::exe::find("bwrap") else {
-            return;
-        };
         let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        let mut prefix: Vec<std::ffi::OsString> = vec![
-            "--ro-bind".into(),
-            "/".into(),
-            "/".into(),
-            "--dev".into(),
-            "/dev".into(),
-            "--proc".into(),
-            "/proc".into(),
-            // Its own pid namespace: it ends with the command, and takes with it whatever the
-            // command started, `setsid` or not. Nothing outside can be seen or signalled from in it.
-            "--unshare-pid".into(),
-        ];
-        if let Some(tmp) = session_tmp.filter(|p| p.is_dir()) {
-            let t = std::fs::canonicalize(tmp).unwrap_or_else(|_| tmp.to_path_buf());
-            prefix.extend(["--bind".into(), t.clone().into(), "/tmp".into()]);
-            if Path::new("/var/tmp").is_dir() {
-                prefix.extend(["--bind".into(), t.into(), "/var/tmp".into()]);
-            }
-        } else {
-            prefix.extend(["--tmpfs".into(), "/tmp".into()]);
-            if Path::new("/var/tmp").is_dir() {
-                prefix.extend(["--tmpfs".into(), "/var/tmp".into()]);
-            }
-        }
         let mut rw_dirs: Vec<PathBuf> = vec![ws.clone()];
         rw_dirs.extend(resolve_git_worktree_dirs(&ws));
         rw_dirs.extend(toolchain_cache_dirs(root));
+        if let Some(tmp) = session_tmp.filter(|p| p.is_dir()) {
+            let t = std::fs::canonicalize(tmp).unwrap_or_else(|_| tmp.to_path_buf());
+            rw_dirs.push(t.clone());
+            launch.command.env("TMPDIR", t);
+        } else {
+            let sys_tmp = PathBuf::from("/tmp");
+            if sys_tmp.is_dir() {
+                rw_dirs.push(sys_tmp);
+            }
+            let var_tmp = PathBuf::from("/var/tmp");
+            if var_tmp.is_dir() {
+                rw_dirs.push(var_tmp);
+            }
+        }
         if let Some(hist) = history_file {
             if let Some(ctx_dir) = editable_history_dir(hist) {
                 rw_dirs.push(ctx_dir);
@@ -569,11 +582,7 @@ pub(crate) fn guard_workspace_write(
             }
         }
         dedup_paths(&mut rw_dirs);
-        for dir in rw_dirs {
-            prefix.extend(["--bind".into(), dir.clone().into(), dir.into()]);
-        }
-        prefix.extend(["--die-with-parent".into(), "--".into()]);
-        wrap_launch_command(launch, &bwrap, &prefix, Some(Path::new("/tmp")));
+        let _ = super::landlock::apply_rw_allowlist(&mut launch.command, &rw_dirs);
     }
 
     #[cfg(target_os = "macos")]
@@ -747,44 +756,12 @@ fn dedup_paths(paths: &mut Vec<PathBuf>) {
     paths.retain(|p| seen.insert(p.clone()));
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn bwrap_workspace_supported() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        let Some(bwrap) = crate::exe::find("bwrap") else {
-            return false;
-        };
-        let probe = crate::exe::find("true").unwrap_or_else(|| PathBuf::from("/bin/true"));
-        crate::exe::command(&bwrap)
-            .args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--unshare-pid",
-                "--tmpfs",
-                "/tmp",
-                "--die-with-parent",
-                "--",
-            ])
-            .arg(probe)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
-}
-
 #[cfg(target_os = "macos")]
 fn sbpl_escape(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn wrap_launch_command(
     launch: &mut Launch,
     wrapper: &Path,
@@ -859,7 +836,11 @@ mod tests {
         strip_secrets(&mut cmd);
         for var in held {
             let seen = cmd.get_envs().find(|(k, _)| *k == var).map(|(_, v)| v);
-            assert_eq!(seen, Some(None), "{var} must be removed from what the model's shell inherits");
+            assert_eq!(
+                seen,
+                Some(None),
+                "{var} must be removed from what the model's shell inherits"
+            );
         }
     }
 
@@ -869,7 +850,10 @@ mod tests {
 
     async fn run(ws: &Path, mode: &str, command: &str) -> ShellExecOutcome {
         let (root, spill) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let policy = MinimalPolicy { sandbox_mode: mode.to_string(), ..Default::default() };
+        let policy = MinimalPolicy {
+            sandbox_mode: mode.to_string(),
+            ..Default::default()
+        };
         execute_shell_tool(ShellExecRequest {
             root: &Root::at(root.path()),
             workspace: ws,
@@ -892,7 +876,10 @@ mod tests {
         assert!(out.output.contains("started"), "{}", out.output);
         let left = reap::carriers(&reap::tag(ws.path()));
         let _ = reap::sweep(&reap::tag(ws.path())).await;
-        assert!(left.is_empty(), "{left:?} outlived the command that started it");
+        assert!(
+            left.is_empty(),
+            "{left:?} outlived the command that started it"
+        );
     }
 
     /// The policy that trusts the command (the user's own machine, no sandbox) is the one that may leave a server running.
@@ -903,7 +890,11 @@ mod tests {
         assert!(out.output.contains("started"), "{}", out.output);
         let found = reap::carriers(&reap::tag(ws.path()));
         let left = reap::sweep(&reap::tag(ws.path())).await;
-        assert_eq!(found.len(), 1, "the trusted command's process is still there");
+        assert_eq!(
+            found.len(),
+            1,
+            "the trusted command's process is still there"
+        );
         assert_eq!(left, 0, "and is found and stopped when the tag is swept");
     }
 }
