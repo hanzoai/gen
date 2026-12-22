@@ -967,6 +967,7 @@ async fn qa_and_omniscience_dry_run_and_resume_idempotency_zero_llm_calls() {
         seed: 42,
         majority_k: 3,
         shuffle_choices: false,
+        verify_code: false,
         timeout_secs: 5,
         max_concurrency: 2,
         max_retries: 0,
@@ -1150,6 +1151,7 @@ async fn qa_and_omniscience_live_mock_sse_end_to_end() {
         seed: 42,
         majority_k: 3,
         shuffle_choices: false,
+        verify_code: false,
         timeout_secs: 15,
         max_concurrency: 1,
         max_retries: 0,
@@ -1251,6 +1253,7 @@ async fn real_local_datasets_dry_run_if_present() {
             seed: 42,
             majority_k: 1,
             shuffle_choices: false,
+            verify_code: false,
             timeout_secs: 5,
             max_concurrency: 1,
             max_retries: 0,
@@ -1291,6 +1294,7 @@ async fn real_local_datasets_dry_run_if_present() {
             seed: 42,
             majority_k: 1,
             shuffle_choices: true,
+            verify_code: false,
             timeout_secs: 5,
             max_concurrency: 1,
             max_retries: 0,
@@ -2938,4 +2942,557 @@ async fn tb_hanzo_vm_cold_boot_smoke_and_zero_orphan_cleanup() {
         !process_group_alive(pgid),
         "hanzo-vm process group {pgid} must be completely reaped (0 orphans!)"
     );
+}
+
+// ===========================================================================
+// QA Max-Score Upgrade Tests (`--verify-code`, `--passes`, `xhigh`/60k, Live JoinSet Flush)
+// ===========================================================================
+
+/// Read a full HTTP/1.1 request (headers + Content-Length body) from a mock TCP socket.
+async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        let Ok(n) = sock.read(&mut buf).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                for line in hdr_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(hend) = header_end {
+            if raw.len() >= hend + content_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).to_string()
+}
+
+fn extract_http_json_body(raw_http: &str) -> Value {
+    let body = raw_http
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(raw_http);
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn qa_wire_serialization_passes_xhigh_max_tokens_and_sandbox_bounds() {
+    use crate::bench_suite::qa::{
+        build_chat_request_json, execute_verification_python_sandbox, extract_verification_python,
+        is_gpqa_calculation_question, should_run_verify_code, ChatMessage, ChatRequestParams,
+        QaSuite, VERIFY_CODE_MAX_OUTPUT_CHARS,
+    };
+    use crate::bench_suite::{BenchCli, BenchSubcommand};
+    use clap::Parser;
+    use std::time::Duration;
+
+    // 1. Wire JSON serialization: --passes 3, --effort xhigh, --max-tokens 56000
+    let params = ChatRequestParams {
+        model: "zen-7-35b-a3b".to_string(),
+        messages: vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("Solve it."),
+        ],
+        max_tokens: 56_000,
+        temperature: 0.6,
+        top_p: 0.95,
+        effort: Some("xhigh".to_string()),
+        passes: Some(3),
+        seed: Some(42),
+        enable_thinking: true,
+        timeout: Duration::from_secs(14_400),
+    };
+    let wire = build_chat_request_json(&params);
+    assert_eq!(wire["passes"], json!(3));
+    assert_eq!(wire["reasoning_effort"], json!("xhigh"));
+    assert_eq!(wire["max_tokens"], json!(56_000));
+    assert_eq!(wire["stream"], json!(true));
+    assert_eq!(wire["enable_thinking"], json!(true));
+
+    // passes == 1 or None must NOT emit `passes`
+    let mut single_pass = params.clone();
+    single_pass.passes = Some(1);
+    assert!(build_chat_request_json(&single_pass).get("passes").is_none());
+    single_pass.passes = None;
+    assert!(build_chat_request_json(&single_pass).get("passes").is_none());
+
+    // 2. CLI parsing supports --passes 3, --effort xhigh, --max-tokens 60000, --timeout-secs 14400, --verify-code
+    let cli = BenchCli::try_parse_from([
+        "gen bench",
+        "qa",
+        "--suite",
+        "aime2025",
+        "--dataset",
+        "aime.jsonl",
+        "--out-jsonl",
+        "out.jsonl",
+        "--effort",
+        "xhigh",
+        "--passes",
+        "3",
+        "--max-tokens",
+        "60000",
+        "--timeout-secs",
+        "14400",
+        "--verify-code",
+    ])
+    .expect("CLI parse must succeed");
+    let BenchSubcommand::Qa(qa_args) = cli.command else {
+        panic!("expected Qa subcommand");
+    };
+    assert_eq!(qa_args.effort, "xhigh");
+    assert_eq!(qa_args.passes, 3);
+    assert_eq!(qa_args.max_tokens, 60_000);
+    assert_eq!(qa_args.timeout_secs, 14_400);
+    assert!(qa_args.verify_code);
+
+    // 3. Verify-code trigger policy (blind!)
+    assert!(should_run_verify_code(
+        true,
+        QaSuite::Aime2025,
+        "Find N.",
+        1,
+        &[Some("63".into())],
+        false
+    ));
+    assert!(!should_run_verify_code(
+        false,
+        QaSuite::Aime2025,
+        "Find N.",
+        1,
+        &[Some("63".into())],
+        false
+    ));
+    // Unanimous k=3 skips verification
+    assert!(!should_run_verify_code(
+        true,
+        QaSuite::Aime2025,
+        "Find N.",
+        3,
+        &[Some("60".into()), Some("60".into()), Some("60".into())],
+        false
+    ));
+    // Disagreement in k=3 triggers verification
+    assert!(should_run_verify_code(
+        true,
+        QaSuite::Aime2025,
+        "Find N.",
+        3,
+        &[Some("63".into()), Some("60".into()), Some("63".into())],
+        false
+    ));
+    assert!(is_gpqa_calculation_question(
+        "Calculate the energy gap for a particle of mass 1.5e-27 kg at 300 K in eV."
+    ));
+    assert!(!is_gpqa_calculation_question(
+        "Which biologist proposed the endosymbiotic theory of mitochondria?"
+    ));
+
+    // 4. Python extraction strips <think> and picks last python block
+    let extracted = extract_verification_python(
+        "<think>```python\nprint(999)\n```</think>\nHere is the script:\n```python\nprint(60)\n```",
+    )
+    .expect("extract python");
+    assert_eq!(extracted, "print(60)");
+
+    // 5. Sandbox execution: clean env, exact output, stdout cap (4096), and killpg timeout
+    let ok_res = execute_verification_python_sandbox(
+        "import os, math\nassert 'OPENAI_API_KEY' not in os.environ\nprint(math.factorial(5) // 2)",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(ok_res.exit_ok, "stderr={}", ok_res.stderr);
+    assert!(!ok_res.timed_out);
+    assert_eq!(ok_res.stdout.trim(), "60");
+
+    let cap_res = execute_verification_python_sandbox(
+        "print('A' * 12000)",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(cap_res.exit_ok);
+    assert!(
+        cap_res.stdout.chars().count() <= VERIFY_CODE_MAX_OUTPUT_CHARS,
+        "stdout exceeded cap: {} chars",
+        cap_res.stdout.chars().count()
+    );
+
+    let tle_res = execute_verification_python_sandbox(
+        "import time\ntime.sleep(30)",
+        Duration::from_millis(250),
+    )
+    .await;
+    assert!(tle_res.timed_out);
+    assert!(!tle_res.exit_ok);
+    assert!(tle_res.wall_ms < 4_000, "wall_ms={}", tle_res.wall_ms);
+}
+
+#[tokio::test]
+async fn qa_blind_verify_code_flips_wrong_branch_via_sandbox_zero_gold_leak() {
+    use crate::bench_suite::qa::{
+        run_qa_bench_cli, QaBenchArgs, QaBenchRecord, QaBenchSummary, QaSuite,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    // Spin up an in-process mock SSE server (ZERO GPU / external LLM calls)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_idx = Arc::new(AtomicUsize::new(0));
+    let req_idx_srv = req_idx.clone();
+    let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = captured_bodies.clone();
+
+    let server = tokio::spawn(async move {
+        // Expect 6 total requests across 2 items:
+        // Item 1 (AIME2025-I-14, k=1, --verify-code):
+        //   req 0: Branch 1 -> wrong arithmetic \boxed{63} (finish_reason = "length" to also test truncation!)
+        //   req 1: Verification script -> Python script computing exact 12 * 5 = 60
+        //   req 2: Final adjudication -> sees sandbox stdout VERIFIED_ANSWER: 60 -> flips to \boxed{60}
+        // Item 2 (AIME2025-I-15, k=2, --verify-code):
+        //   req 3: Branch 1 -> \boxed{735}
+        //   req 4: Branch 2 -> \boxed{735} (unanimous -> skips code verification!)
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = req_idx_srv.fetch_add(1, Ordering::SeqCst);
+            let raw_req = read_full_http_request(&mut sock).await;
+            let body = extract_http_json_body(&raw_req);
+            captured_srv.lock().await.push(body);
+
+            let (content, finish_reason) = match idx {
+                0 => (
+                    "Working through the geometry, I estimate \\boxed{63}.".to_string(),
+                    "length",
+                ),
+                1 => (
+                    "Let's verify independently in Python:\n```python\nfrom fractions import Fraction\nans = int(Fraction(12 * 5, 1))\nprint(f'VERIFIED_ANSWER: {ans}')\n```".to_string(),
+                    "stop",
+                ),
+                2 => (
+                    "The sandboxed script independently computed 60 and disproved candidate 63. Final answer: \\boxed{60}.".to_string(),
+                    "stop",
+                ),
+                _ => ("Verified \\boxed{735}.".to_string(), "stop"),
+            };
+
+            let chunk1 = json!({
+                "choices": [{"delta": {"reasoning_content": "checking"}, "finish_reason": null}]
+            });
+            let chunk2 = json!({
+                "choices": [{"delta": {"content": content}, "finish_reason": finish_reason}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 40, "completion_tokens_details": {"reasoning_tokens": 10}}
+            });
+            let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Item 1: k=1 with --verify-code, --passes 3, --effort xhigh, --max-tokens 56000
+    // Note: gold=60 NEVER appears in the question text!
+    let ds1 = dir.path().join("aime_i14.jsonl");
+    std::fs::write(
+        &ds1,
+        "{\"id\":\"AIME2025-I-14\",\"part\":\"AIME2025-I\",\"question\":\"Compute the exact integer value of twelve times five.\",\"answer\":60}\n",
+    )
+    .unwrap();
+    let out1 = dir.path().join("aime_i14_out.jsonl");
+    let sum1 = dir.path().join("aime_i14_sum.json");
+
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: ds1,
+        out_jsonl: out1.clone(),
+        resume_jsonl: None,
+        summary_json: Some(sum1.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7-xhigh".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 56_000,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 3,
+        seed: 42,
+        majority_k: 1,
+        shuffle_choices: false,
+        verify_code: true,
+        timeout_secs: 14_400,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    let rec1_line = std::fs::read_to_string(&out1).unwrap();
+    let rec1: QaBenchRecord = serde_json::from_str(rec1_line.trim()).unwrap();
+    assert_eq!(rec1.pred.as_deref(), Some("60"));
+    assert!(rec1.passed, "adjudication should flip 63 -> 60 and pass");
+    assert_eq!(rec1.votes, vec![Some("63".to_string())]);
+    assert!(rec1.truncated, "branch 1 hit finish_reason=length");
+    assert_eq!(rec1.branch_truncated, vec![true]);
+    assert!(rec1.verify_code_ran);
+    assert!(rec1.verify_code_exit_ok);
+    assert!(rec1.verify_code_flipped);
+    assert!(
+        rec1.verify_code_stdout_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("VERIFIED_ANSWER: 60"),
+        "preview={:?}",
+        rec1.verify_code_stdout_preview
+    );
+    assert_eq!(rec1.api_calls, 3);
+
+    let s1: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&sum1).unwrap()).unwrap();
+    assert_eq!(s1.passed, 1);
+    assert_eq!(s1.passes, 3);
+    assert!(s1.verify_code);
+    assert_eq!(s1.truncated_count, 1);
+    assert_eq!(s1.verify_code_ran_count, 1);
+    assert_eq!(s1.verify_code_flipped_count, 1);
+
+    // Item 2: k=2 unanimous -> MUST skip blind verification (only 2 API calls)
+    let ds2 = dir.path().join("aime_i15.jsonl");
+    std::fs::write(
+        &ds2,
+        "{\"id\":\"AIME2025-I-15\",\"part\":\"AIME2025-I\",\"question\":\"Find the integer product.\",\"answer\":735}\n",
+    )
+    .unwrap();
+    let out2 = dir.path().join("aime_i15_out.jsonl");
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: ds2,
+        out_jsonl: out2.clone(),
+        resume_jsonl: None,
+        summary_json: None,
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7-xhigh".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 56_000,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 3,
+        seed: 42,
+        majority_k: 2,
+        shuffle_choices: false,
+        verify_code: true,
+        timeout_secs: 60,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    let rec2: QaBenchRecord =
+        serde_json::from_str(std::fs::read_to_string(&out2).unwrap().trim()).unwrap();
+    assert!(rec2.passed);
+    assert_eq!(rec2.api_calls, 2);
+    assert!(!rec2.verify_code_ran, "unanimous k=2 should skip verify_code");
+    assert!(!rec2.verify_code_flipped);
+    assert!(!rec2.truncated);
+    assert_eq!(rec2.branch_truncated, vec![false, false]);
+
+    // Verify wire payloads & STRICT ZERO GOLD LEAKAGE across all 3 turns of Item 1!
+    let bodies = captured_bodies.lock().await;
+    assert_eq!(bodies.len(), 5);
+    for b in bodies.iter().take(3) {
+        assert_eq!(b["passes"], json!(3));
+        assert_eq!(b["reasoning_effort"], json!("xhigh"));
+        assert_eq!(b["max_tokens"], json!(56_000));
+    }
+    // Turn 0 (initial branch) and Turn 1 (script prompt) messages MUST NEVER contain gold "60"!
+    let turn0_msgs = bodies[0]["messages"].to_string();
+    let turn1_msgs = bodies[1]["messages"].to_string();
+    let turn2_msgs = bodies[2]["messages"].to_string();
+    assert!(!turn0_msgs.contains("60"), "gold leaked into turn 0 messages: {turn0_msgs}");
+    assert!(!turn1_msgs.contains("60"), "gold leaked into turn 1 messages: {turn1_msgs}");
+    assert!(turn1_msgs.contains("63"), "turn 1 must include candidate 63");
+    // Turn 2 (adjudication) receives "VERIFIED_ANSWER: 60" ONLY from actual sandbox stdout!
+    assert!(
+        turn2_msgs.contains("VERIFIED_ANSWER: 60"),
+        "turn 2 must receive real sandbox stdout: {turn2_msgs}"
+    );
+}
+
+#[tokio::test]
+async fn qa_incremental_joinset_flush_streams_jsonl_live_under_concurrency() {
+    use crate::bench_suite::qa::{run_qa_bench_cli, QaBenchArgs, QaBenchSummary, QaSuite};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dir.path().join("aime_conc.jsonl");
+    std::fs::write(
+        &ds,
+        concat!(
+            "{\"id\":\"Q1\",\"part\":\"AIME2025-I\",\"question\":\"MARKER_Q1 compute 10\",\"answer\":10}\n",
+            "{\"id\":\"Q2\",\"part\":\"AIME2025-I\",\"question\":\"MARKER_Q2 compute 20\",\"answer\":20}\n",
+            "{\"id\":\"Q3\",\"part\":\"AIME2025-I\",\"question\":\"MARKER_Q3 compute 30\",\"answer\":30}\n",
+            "{\"id\":\"Q4\",\"part\":\"AIME2025-I\",\"question\":\"MARKER_Q4 compute 40\",\"answer\":40}\n"
+        ),
+    )
+    .unwrap();
+    let out = dir.path().join("aime_conc_out.jsonl");
+    let sum = dir.path().join("aime_conc_sum.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_q1_flushed_live = Arc::new(AtomicBool::new(false));
+    let saw_flag = saw_q1_flushed_live.clone();
+    let out_watch = out.clone();
+
+    // Concurrent mock SSE server:
+    // - Q1 returns immediately.
+    // - Q2 and Q3 wait until Q1 is ACTUALLY flushed to `out_jsonl` on disk before replying.
+    //   With `--max-concurrency 2` and 4 items, Q1 + Q2 start first; Q1 finishes and MUST flush
+    //   live inside `while join_set.len() >= conc` BEFORE Q3/Q4 complete (otherwise Q2 + Q3 would
+    //   never observe Q1 on disk!).
+    let server = tokio::spawn(async move {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let out_p = out_watch.clone();
+            let flag = saw_flag.clone();
+            handles.push(tokio::spawn(async move {
+                let raw_req = read_full_http_request(&mut sock).await;
+                let ans = if raw_req.contains("MARKER_Q1") {
+                    "10"
+                } else if raw_req.contains("MARKER_Q2") {
+                    // Wait until Q1 is flushed live to disk while Q2 is still in flight!
+                    for _ in 0..200 {
+                        if let Ok(content) = std::fs::read_to_string(&out_p) {
+                            if content.contains("\"id\":\"Q1\"") {
+                                flag.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    "20"
+                } else if raw_req.contains("MARKER_Q3") {
+                    for _ in 0..200 {
+                        if let Ok(content) = std::fs::read_to_string(&out_p) {
+                            if content.contains("\"id\":\"Q1\"") {
+                                flag.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    "30"
+                } else {
+                    "40"
+                };
+
+                let chunk = json!({
+                    "choices": [{"delta": {"content": format!("\\boxed{{{ans}}}")}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10}
+                });
+                let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    });
+
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: ds,
+        out_jsonl: out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(sum.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 1024,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 1,
+        seed: 42,
+        majority_k: 1,
+        shuffle_choices: false,
+        verify_code: false,
+        timeout_secs: 15,
+        max_concurrency: 2,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    assert!(
+        saw_q1_flushed_live.load(Ordering::SeqCst),
+        "Q1 MUST be flushed live to --out-jsonl while Q2/Q3 are still in flight under --max-concurrency 2"
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 4);
+    let summary: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+    assert_eq!(summary.passed, 4);
+    assert_eq!(summary.total_questions, 4);
 }

@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
@@ -87,6 +89,13 @@ pub struct ChatCompletionOutcome {
     pub wall_ms: u64,
     pub ttft_ms: Option<f64>,
     pub error: Option<String>,
+}
+
+impl ChatCompletionOutcome {
+    /// True when the inference server terminated generation due to hitting `max_tokens`.
+    pub fn is_truncated(&self) -> bool {
+        self.finish_reason.eq_ignore_ascii_case("length")
+    }
 }
 
 /// Resolve an OpenAI-compatible `/v1/chat/completions` URL from any base URL
@@ -656,6 +665,18 @@ pub struct QaBenchRecord {
     #[serde(default)]
     pub finish_reason: String,
     #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_truncated: Vec<bool>,
+    #[serde(default)]
+    pub verify_code_ran: bool,
+    #[serde(default)]
+    pub verify_code_exit_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_code_stdout_preview: Option<String>,
+    #[serde(default)]
+    pub verify_code_flipped: bool,
+    #[serde(default)]
     pub prompt_tokens: u64,
     #[serde(default)]
     pub completion_tokens: u64,
@@ -710,8 +731,12 @@ pub struct QaBenchSummary {
     pub max_tokens: u32,
     pub temperature: f64,
     pub top_p: f64,
+    #[serde(default)]
+    pub passes: usize,
     pub majority_k: usize,
     pub shuffle_choices: bool,
+    #[serde(default)]
+    pub verify_code: bool,
     pub dry_run: bool,
     pub total_questions: usize,
     pub resumed_questions: usize,
@@ -720,6 +745,12 @@ pub struct QaBenchSummary {
     pub accuracy_pct: f64,
     pub error_count: usize,
     pub unparsed_count: usize,
+    #[serde(default)]
+    pub truncated_count: usize,
+    #[serde(default)]
+    pub verify_code_ran_count: usize,
+    #[serde(default)]
+    pub verify_code_flipped_count: usize,
     pub overall_wilson_95: WilsonCi,
     pub by_group: Vec<QaGroupSummary>,
     pub prompt_tokens: u64,
@@ -772,7 +803,7 @@ pub struct QaBenchArgs {
     /// Reasoning effort level (`off|none|minimal|low|medium|high|xhigh|max`)
     #[arg(long, default_value = "xhigh")]
     pub effort: String,
-    /// Maximum completion tokens per LLM call (0 = suite default: 65536 for AIME2025, 32768 for GPQA)
+    /// Maximum completion tokens per LLM call (0 = suite default: 65536 for AIME2025, 32768 for GPQA; supports up to 60000+ without artificial clamp)
     #[arg(long, default_value_t = 0)]
     pub max_tokens: u32,
     /// Sampling temperature
@@ -781,7 +812,7 @@ pub struct QaBenchArgs {
     /// Nucleus sampling top-p
     #[arg(long, default_value_t = 0.95)]
     pub top_p: f64,
-    /// Multi-pass recurrence count passed to inference server (`passes`)
+    /// Multi-pass engine recurrence count passed to inference server (`passes`, omitted when 1)
     #[arg(long, default_value_t = 1)]
     pub passes: usize,
     /// Base deterministic seed (sample `i` in `--majority-k` uses `seed + i`)
@@ -793,7 +824,10 @@ pub struct QaBenchArgs {
     /// Deterministically shuffle GPQA A/B/C/D options per item and remap gold letter blindly
     #[arg(long, default_value_t = false)]
     pub shuffle_choices: bool,
-    /// Per-call HTTP timeout in seconds
+    /// Enable blind sandboxed Python code verification & adjudication (zero access to gold answer)
+    #[arg(long, default_value_t = false)]
+    pub verify_code: bool,
+    /// Per-call HTTP timeout in seconds (supports up to 14400+ without artificial lower clamp)
     #[arg(long, default_value_t = 1800)]
     pub timeout_secs: u64,
     /// Maximum simultaneous in-flight question evaluations
@@ -1614,6 +1648,678 @@ pub fn prepare_gpqa_prompt(
 }
 
 // ---------------------------------------------------------------------------
+// Blind Sandboxed Code-Verification & Adjudication (`--verify-code`)
+// ---------------------------------------------------------------------------
+
+/// Hard wall-clock timeout for each sandboxed Python verification script.
+pub const VERIFY_CODE_TIMEOUT_SECS: u64 = 15;
+/// Maximum characters retained from sandbox stdout or stderr.
+pub const VERIFY_CODE_MAX_OUTPUT_CHARS: usize = 4096;
+/// Maximum characters stored in JSONL `verify_code_stdout_preview`.
+pub const VERIFY_CODE_PREVIEW_CHARS: usize = 512;
+/// Maximum raw bytes read from each sandbox stream pipe to prevent OOM on runaway prints.
+const VERIFY_CODE_MAX_PIPE_BYTES: usize = 32 * 1024;
+
+/// Outcome of executing a model-generated verification script in the bounded sandbox.
+#[derive(Debug, Clone, Default)]
+pub struct CodeSandboxResult {
+    pub exit_ok: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub wall_ms: u64,
+}
+
+fn cap_output_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let suffix = "\n...[truncated]";
+    let keep = max_chars.saturating_sub(suffix.len());
+    let mut out: String = s.chars().take(keep).collect();
+    out.push_str(suffix);
+    out
+}
+
+/// Heuristic detecting quantitative / calculation GPQA science questions suitable for
+/// blind Python verification (never touches gold answers).
+pub fn is_gpqa_calculation_question(question: &str) -> bool {
+    let lower = question.to_ascii_lowercase();
+    let digit_count = question.bytes().filter(u8::is_ascii_digit).count();
+    let has_math_syntax = question.contains("\\frac")
+        || question.contains("\\sqrt")
+        || question.contains("10^")
+        || question.contains("e^")
+        || question.contains(" = ")
+        || question.contains("×")
+        || question.contains("·");
+    let has_calc_keyword = [
+        "calculate",
+        "compute",
+        "determine the value",
+        "find the",
+        "how many",
+        "what is the ratio",
+        "what is the probability",
+        "what is the energy",
+        "what is the frequency",
+        "what is the wavelength",
+        "what is the velocity",
+        "what is the mass",
+        "what is the temperature",
+        "what is the concentration",
+        "what is the ph",
+        "what is the distance",
+        "what is the time",
+        "what is the angle",
+        "what is the volume",
+        "what is the pressure",
+        "what is the current",
+        "what is the voltage",
+        "what is the power",
+        "what is the rate",
+        "eigenvalue",
+        "integral",
+        "derivative",
+        "molar",
+        "gev",
+        "mev",
+        "kev",
+        "ev",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    (digit_count >= 2 && (has_math_syntax || has_calc_keyword))
+        || (has_math_syntax && has_calc_keyword)
+}
+
+/// Decide blindly whether to trigger sandboxed Python verification & adjudication.
+///
+/// Triggers iff `--verify-code` is enabled, not all branches errored, the suite/problem
+/// is eligible (all AIME 2025 problems; calculation GPQA problems), AND either
+/// `majority_k == 1` OR the branches did NOT unanimously agree on one parsed answer.
+pub fn should_run_verify_code(
+    verify_code: bool,
+    suite: QaSuite,
+    blind_question: &str,
+    majority_k: usize,
+    votes: &[Option<String>],
+    all_errored: bool,
+) -> bool {
+    if !verify_code || all_errored {
+        return false;
+    }
+    let suite_eligible = match suite {
+        QaSuite::Aime2025 => true,
+        QaSuite::Gpqa => is_gpqa_calculation_question(blind_question),
+    };
+    if !suite_eligible {
+        return false;
+    }
+    if majority_k <= 1 {
+        return true;
+    }
+    // Check whether all `k` branches unanimously agreed on the same non-empty answer.
+    let Some(first) = votes.first().and_then(Option::as_deref) else {
+        return true;
+    };
+    let unanimous = votes.len() == majority_k
+        && votes.iter().all(|v| v.as_deref() == Some(first));
+    !unanimous
+}
+
+/// Extract a self-contained Python verification script from a model response.
+///
+/// Strips `<think>...</think>` first, prefers the last non-empty ```` ```python ```` or
+/// ```` ```py ```` fenced block, and falls back to the last non-empty generic fenced block.
+pub fn extract_verification_python(text: &str) -> Option<String> {
+    let stripped = strip_think_tags(text);
+    let target = if stripped.is_empty() {
+        text.trim()
+    } else {
+        stripped.as_str()
+    };
+    if target.is_empty() {
+        return None;
+    }
+
+    let mut python_blocks: Vec<String> = Vec::new();
+    let mut generic_blocks: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut is_python_fence = false;
+    let mut cur = String::new();
+
+    for line in target.lines() {
+        let trimmed = line.trim();
+        if !in_fence {
+            if let Some(rest) = trimmed.strip_prefix("```") {
+                let lang = rest.trim().to_ascii_lowercase();
+                let lang_tok = lang.split_whitespace().next().unwrap_or("");
+                in_fence = true;
+                is_python_fence = matches!(lang_tok, "python" | "python3" | "py");
+                cur.clear();
+            }
+        } else if trimmed.starts_with("```") {
+            let block = cur.trim().to_string();
+            if !block.is_empty() {
+                if is_python_fence {
+                    python_blocks.push(block);
+                } else {
+                    generic_blocks.push(block);
+                }
+            }
+            in_fence = false;
+            is_python_fence = false;
+            cur.clear();
+        } else {
+            cur.push_str(line);
+            cur.push('\n');
+        }
+    }
+
+    python_blocks
+        .pop()
+        .or_else(|| generic_blocks.pop())
+}
+
+#[cfg(unix)]
+fn killpg_terminate_and_reap(pgid: u32, grace_ms: u64) {
+    let pgrp = pgid as libc::pid_t;
+    if pgrp <= 0 {
+        return;
+    }
+    unsafe {
+        if libc::killpg(pgrp, 0) != 0 {
+            return;
+        }
+        let _ = libc::killpg(pgrp, libc::SIGTERM);
+    }
+    let steps = (grace_ms / 20).max(1);
+    for _ in 0..steps {
+        std::thread::sleep(Duration::from_millis(20));
+        let alive = unsafe { libc::killpg(pgrp, 0) == 0 };
+        if !alive {
+            return;
+        }
+    }
+    unsafe {
+        let _ = libc::killpg(pgrp, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn killpg_terminate_and_reap(_pgid: u32, _grace_ms: u64) {}
+
+#[cfg(unix)]
+fn killpg_force(pgid: u32) {
+    let pgrp = pgid as libc::pid_t;
+    if pgrp > 0 {
+        unsafe {
+            let _ = libc::killpg(pgrp, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn killpg_force(_pgid: u32) {}
+
+async fn read_pipe_bounded<R>(mut reader: R, max_bytes: usize) -> String
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let take = (max_bytes - captured.len()).min(n);
+                    captured.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&captured).to_string();
+    if truncated && !text.ends_with("...[truncated]") {
+        text.push_str("\n...[truncated]");
+    }
+    cap_output_chars(&text, VERIFY_CODE_MAX_OUTPUT_CHARS)
+}
+
+/// Execute a verification script inside a strict CPU/wall-time bounded sandbox:
+/// isolated temporary directory, clean environment (zero secrets/API keys),
+/// disabled proxy/network env, bounded stdout/stderr (`4096` chars), hard timeout,
+/// and deterministic Unix process-group cleanup (`killpg`).
+pub async fn execute_verification_python_sandbox(
+    code: &str,
+    timeout: Duration,
+) -> CodeSandboxResult {
+    let t0 = Instant::now();
+    let tmp_dir = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => {
+            return CodeSandboxResult {
+                stderr: format!("sandbox tempdir error: {e}"),
+                wall_ms: t0.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        }
+    };
+
+    let script_path = tmp_dir.path().join("verify.py");
+    if let Err(e) = std::fs::write(&script_path, code) {
+        return CodeSandboxResult {
+            stderr: format!("sandbox script write error: {e}"),
+            wall_ms: t0.elapsed().as_millis() as u64,
+            ..Default::default()
+        };
+    }
+
+    let path_env = std::env::var("PATH")
+        .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
+
+    let mut cmd = tokio::process::Command::new("python3");
+    cmd.arg(&script_path)
+        .current_dir(tmp_dir.path())
+        .env_clear()
+        .env("PATH", path_env)
+        .env("HOME", tmp_dir.path())
+        .env("TMPDIR", tmp_dir.path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONUNBUFFERED", "1")
+        .env("LC_ALL", "C.UTF-8")
+        .env("LANG", "C.UTF-8")
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .env("MKL_NUM_THREADS", "1")
+        .env("NO_PROXY", "*")
+        .env("HTTP_PROXY", "http://127.0.0.1:0")
+        .env("HTTPS_PROXY", "http://127.0.0.1:0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return CodeSandboxResult {
+                stderr: format!("sandbox python3 spawn error: {e}"),
+                wall_ms: t0.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        }
+    };
+
+    let pgid = child.id();
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(read_pipe_bounded(s, VERIFY_CODE_MAX_PIPE_BYTES)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(read_pipe_bounded(s, VERIFY_CODE_MAX_PIPE_BYTES)));
+
+    let (exit_ok, exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            if let Some(p) = pgid {
+                killpg_force(p);
+            }
+            (status.success(), status.code(), false)
+        }
+        Ok(Err(e)) => {
+            if let Some(p) = pgid {
+                killpg_force(p);
+            }
+            return CodeSandboxResult {
+                stderr: format!("sandbox wait error: {e}"),
+                wall_ms: t0.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        }
+        Err(_) => {
+            if let Some(p) = pgid {
+                let _ = tokio::task::spawn_blocking(move || killpg_terminate_and_reap(p, 100)).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            (false, None, true)
+        }
+    };
+
+    let stdout = match stdout_task {
+        Some(h) => tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let mut stderr = match stderr_task {
+        Some(h) => tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    if timed_out {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!(
+            "sandbox_timeout({:.1}s): killed process group",
+            timeout.as_secs_f64()
+        ));
+        stderr = cap_output_chars(&stderr, VERIFY_CODE_MAX_OUTPUT_CHARS);
+    }
+
+    CodeSandboxResult {
+        exit_ok,
+        exit_code,
+        timed_out,
+        stdout,
+        stderr,
+        wall_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+fn collect_unique_candidates(votes: &[Option<String>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in votes.iter().flatten() {
+        if !out.contains(v) {
+            out.push(v.clone());
+        }
+    }
+    out
+}
+
+fn build_verify_code_script_messages(
+    suite: QaSuite,
+    blind_question: &str,
+    candidates: &[String],
+) -> Vec<ChatMessage> {
+    let cand_list = if candidates.is_empty() {
+        "(none parsed)".to_string()
+    } else {
+        format!("[{}]", candidates.join(", "))
+    };
+    match suite {
+        QaSuite::Aime2025 => vec![
+            ChatMessage::system(
+                "You are an International Mathematical Olympiad gold medalist and computational \
+                 mathematics specialist. Write a clean, self-contained Python 3 verification script \
+                 (using standard library math/fractions/itertools/decimal, or sympy/numpy if installed) \
+                 to independently solve and verify the problem. Never assume prior candidate answers \
+                 are right; independently verify equations, small cases, and exact integer results.",
+            ),
+            ChatMessage::user(format!(
+                "Problem:\n{blind_question}\n\n\
+                 Candidate answer(s) from prior reasoning branch(es): {cand_list}\n\n\
+                 Write a self-contained Python 3 verification script inside a single ```python ... ``` \
+                 code block that:\n\
+                 1. Independently checks the problem's equations, constraints, and small cases.\n\
+                 2. Uses exact arithmetic (int, Fraction, Decimal, or sympy) where possible to avoid rounding errors.\n\
+                 3. Tests the candidate answer(s) {cand_list} and independently computes the verified integer answer (0..999).\n\
+                 4. Finishes in well under 10 seconds and prints the verified integer answer clearly (e.g. `VERIFIED_ANSWER: <int>`)."
+            )),
+        ],
+        QaSuite::Gpqa => vec![
+            ChatMessage::system(
+                "You are a PhD-level computational scientist specializing in physics, chemistry, and \
+                 molecular biology. Write a clean, self-contained Python 3 verification script \
+                 (using math/fractions/decimal/cmath, or numpy/scipy/sympy if installed) to independently \
+                 compute and check the quantitative calculations in the problem.",
+            ),
+            ChatMessage::user(format!(
+                "Problem:\n{blind_question}\n\n\
+                 Candidate choice(s) from prior reasoning branch(es): {cand_list}\n\n\
+                 Write a self-contained Python 3 verification script inside a single ```python ... ``` \
+                 code block that independently computes the relevant quantities, compares them with \
+                 choices (A), (B), (C), (D), finishes in well under 10 seconds, and prints the verified \
+                 choice clearly (e.g. `VERIFIED_CHOICE: <A|B|C|D>`)."
+            )),
+        ],
+    }
+}
+
+fn build_verify_code_adjudication_messages(
+    suite: QaSuite,
+    blind_question: &str,
+    candidates: &[String],
+    script: &str,
+    sandbox: &CodeSandboxResult,
+) -> Vec<ChatMessage> {
+    let cand_list = if candidates.is_empty() {
+        "(none parsed)".to_string()
+    } else {
+        format!("[{}]", candidates.join(", "))
+    };
+    let status_str = if sandbox.timed_out {
+        "timed_out".to_string()
+    } else if sandbox.exit_ok {
+        "exit_code=0 (ok)".to_string()
+    } else {
+        format!("exit_code={:?} (failed)", sandbox.exit_code)
+    };
+    let stdout_disp = if sandbox.stdout.trim().is_empty() {
+        "(empty)".to_string()
+    } else {
+        cap_output_chars(sandbox.stdout.trim(), VERIFY_CODE_MAX_OUTPUT_CHARS)
+    };
+    let stderr_disp = if sandbox.stderr.trim().is_empty() {
+        "(empty)".to_string()
+    } else {
+        cap_output_chars(sandbox.stderr.trim(), VERIFY_CODE_MAX_OUTPUT_CHARS)
+    };
+    let sys_prompt = match suite {
+        QaSuite::Aime2025 => AIME2025_SYSTEM_PROMPT,
+        QaSuite::Gpqa => GPQA_SYSTEM_PROMPT,
+    };
+    let format_reminder = match suite {
+        QaSuite::Aime2025 => "Put ONLY the single verified integer in [0, 999] inside \\boxed{} at the end.",
+        QaSuite::Gpqa => "Put ONLY the single verified choice letter inside \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D} at the end.",
+    };
+    vec![
+        ChatMessage::system(sys_prompt),
+        ChatMessage::user(format!(
+            "Problem:\n{blind_question}\n\n\
+             Prior reasoning branch candidate answer(s): {cand_list}\n\n\
+             An independent Python verification script was executed in a sandbox:\n\
+             ```python\n{script}\n```\n\n\
+             Sandbox status: {status_str}\n\
+             Stdout:\n```\n{stdout_disp}\n```\n\
+             Stderr:\n```\n{stderr_disp}\n```\n\n\
+             Audit both the problem statement and the verification script + sandbox output carefully. \
+             Determine the single true final answer. {format_reminder}"
+        )),
+    ]
+}
+
+struct VerifyCodeOutcome {
+    ran: bool,
+    exit_ok: bool,
+    stdout_preview: Option<String>,
+    pred: Option<String>,
+    method: String,
+    raw: String,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+    api_calls: usize,
+    truncated: bool,
+    finish_reason: Option<String>,
+    content_tail: Option<String>,
+}
+
+/// Run strictly blind code verification + adjudication (ZERO access to gold answer).
+#[allow(clippy::too_many_arguments)]
+async fn run_blind_code_verification(
+    client: &reqwest::Client,
+    url: &str,
+    args: &QaBenchArgs,
+    blind_question: &str,
+    votes: &[Option<String>],
+    max_tokens: u32,
+    timeout: Duration,
+) -> VerifyCodeOutcome {
+    let mut res = VerifyCodeOutcome {
+        ran: false,
+        exit_ok: false,
+        stdout_preview: None,
+        pred: None,
+        method: String::new(),
+        raw: String::new(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        reasoning_tokens: 0,
+        api_calls: 0,
+        truncated: false,
+        finish_reason: None,
+        content_tail: None,
+    };
+
+    let candidates = collect_unique_candidates(votes);
+
+    // 1. Ask model (same effort/passes) for a self-contained Python verification script.
+    let script_params = ChatRequestParams {
+        model: args.model.clone(),
+        messages: build_verify_code_script_messages(args.suite, blind_question, &candidates),
+        max_tokens,
+        temperature: args.temperature,
+        top_p: args.top_p,
+        effort: Some(args.effort.clone()),
+        passes: (args.passes > 1).then_some(args.passes),
+        seed: Some(args.seed.saturating_add(1_000)),
+        enable_thinking: true,
+        timeout,
+    };
+    let (script_out, script_attempts) =
+        call_chat_with_retries(client, url, &args.api_key, &script_params, args.max_retries).await;
+    res.api_calls += script_attempts;
+    res.prompt_tokens = res.prompt_tokens.saturating_add(script_out.prompt_tokens);
+    res.completion_tokens = res
+        .completion_tokens
+        .saturating_add(script_out.completion_tokens);
+    res.reasoning_tokens = res
+        .reasoning_tokens
+        .saturating_add(script_out.reasoning_tokens);
+    res.truncated |= script_out.is_truncated();
+
+    if script_out.error.is_some() {
+        return res;
+    }
+
+    let script = extract_verification_python(&script_out.content)
+        .or_else(|| extract_verification_python(&script_out.reasoning));
+    let Some(script) = script else {
+        return res;
+    };
+
+    // 2. Execute script in strict 15s isolated sandbox with process-group cleanup (killpg).
+    let sandbox = execute_verification_python_sandbox(
+        &script,
+        Duration::from_secs(VERIFY_CODE_TIMEOUT_SECS),
+    )
+    .await;
+    res.ran = true;
+    res.exit_ok = sandbox.exit_ok;
+    let preview_src = if !sandbox.stdout.trim().is_empty() {
+        Some(sandbox.stdout.trim().to_string())
+    } else if !sandbox.stderr.trim().is_empty() {
+        Some(format!("[stderr] {}", sandbox.stderr.trim()))
+    } else if sandbox.timed_out {
+        Some("[timeout]".to_string())
+    } else {
+        None
+    };
+    res.stdout_preview = preview_src.map(|s| cap_output_chars(&s, VERIFY_CODE_PREVIEW_CHARS));
+
+    // 3. Feed exact script + stdout/stderr to a clean final adjudication turn.
+    let adj_params = ChatRequestParams {
+        model: args.model.clone(),
+        messages: build_verify_code_adjudication_messages(
+            args.suite,
+            blind_question,
+            &candidates,
+            &script,
+            &sandbox,
+        ),
+        max_tokens,
+        temperature: args.temperature,
+        top_p: args.top_p,
+        effort: Some(args.effort.clone()),
+        passes: (args.passes > 1).then_some(args.passes),
+        seed: Some(args.seed.saturating_add(2_000)),
+        enable_thinking: true,
+        timeout,
+    };
+    let (adj_out, adj_attempts) =
+        call_chat_with_retries(client, url, &args.api_key, &adj_params, args.max_retries).await;
+    res.api_calls += adj_attempts;
+    res.prompt_tokens = res.prompt_tokens.saturating_add(adj_out.prompt_tokens);
+    res.completion_tokens = res
+        .completion_tokens
+        .saturating_add(adj_out.completion_tokens);
+    res.reasoning_tokens = res
+        .reasoning_tokens
+        .saturating_add(adj_out.reasoning_tokens);
+    res.truncated |= adj_out.is_truncated();
+    if !adj_out.finish_reason.is_empty() {
+        res.finish_reason = Some(adj_out.finish_reason.clone());
+    }
+    if !adj_out.content.is_empty() {
+        res.content_tail = Some(tail_chars(&adj_out.content, 360).to_string());
+    }
+
+    if adj_out.error.is_some() {
+        return res;
+    }
+
+    let (pred_opt, method, raw_ext) = match args.suite {
+        QaSuite::Aime2025 => {
+            let (p, m, r) = extract_aime_int(&adj_out.content);
+            if let Some(v) = p {
+                (Some(v.to_string()), m.to_string(), r)
+            } else if !adj_out.reasoning.is_empty() {
+                let (p2, m2, r2) = extract_aime_int(&adj_out.reasoning);
+                (p2.map(|v| v.to_string()), format!("reasoning_{m2}"), r2)
+            } else {
+                (None, m.to_string(), r)
+            }
+        }
+        QaSuite::Gpqa => {
+            let (p, m, r) = extract_gpqa_letter(&adj_out.content);
+            if let Some(ch) = p {
+                (Some(ch.to_string()), m.to_string(), r)
+            } else if !adj_out.reasoning.is_empty() {
+                let (p2, m2, r2) = extract_gpqa_letter(&adj_out.reasoning);
+                (p2.map(|c| c.to_string()), format!("reasoning_{m2}"), r2)
+            } else {
+                (None, m.to_string(), r)
+            }
+        }
+    };
+    res.pred = pred_opt;
+    res.method = method;
+    res.raw = raw_ext;
+    res
+}
+
+// ---------------------------------------------------------------------------
 // Resume Loader & Summary Aggregator
 // ---------------------------------------------------------------------------
 
@@ -1657,8 +2363,10 @@ pub fn summarize_qa_records(
     max_tokens: u32,
     temperature: f64,
     top_p: f64,
+    passes: usize,
     majority_k: usize,
     shuffle_choices: bool,
+    verify_code: bool,
     dry_run: bool,
     resumed_questions: usize,
     newly_evaluated: usize,
@@ -1672,6 +2380,9 @@ pub fn summarize_qa_records(
         .iter()
         .filter(|r| !r.dry_run && r.error.is_none() && r.pred.is_none())
         .count();
+    let truncated_count = records.iter().filter(|r| r.truncated).count();
+    let verify_code_ran_count = records.iter().filter(|r| r.verify_code_ran).count();
+    let verify_code_flipped_count = records.iter().filter(|r| r.verify_code_flipped).count();
 
     let mut groups: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut pt = 0u64;
@@ -1727,8 +2438,10 @@ pub fn summarize_qa_records(
         max_tokens,
         temperature,
         top_p,
+        passes,
         majority_k,
         shuffle_choices,
+        verify_code,
         dry_run,
         total_questions: total,
         resumed_questions,
@@ -1737,6 +2450,9 @@ pub fn summarize_qa_records(
         accuracy_pct,
         error_count,
         unparsed_count,
+        truncated_count,
+        verify_code_ran_count,
+        verify_code_flipped_count,
         overall_wilson_95: wilson_ci(passed, total, Z_95),
         by_group,
         prompt_tokens: pt,
@@ -1806,6 +2522,12 @@ async fn evaluate_qa_item(
             votes: Vec::new(),
             choice_permutation: permutation,
             finish_reason: "dry_run".to_string(),
+            truncated: false,
+            branch_truncated: Vec::new(),
+            verify_code_ran: false,
+            verify_code_exit_ok: false,
+            verify_code_stdout_preview: None,
+            verify_code_flipped: false,
             prompt_tokens: 0,
             completion_tokens: 0,
             reasoning_tokens: 0,
@@ -1825,6 +2547,8 @@ async fn evaluate_qa_item(
     let mut votes: Vec<Option<String>> = Vec::with_capacity(k);
     let mut methods: Vec<String> = Vec::with_capacity(k);
     let mut raws: Vec<String> = Vec::with_capacity(k);
+    let mut branch_truncated: Vec<bool> = Vec::with_capacity(k);
+    let mut any_truncated = false;
     let mut pt = 0u64;
     let mut ct = 0u64;
     let mut rt = 0u64;
@@ -1858,6 +2582,9 @@ async fn evaluate_qa_item(
         ct = ct.saturating_add(out.completion_tokens);
         rt = rt.saturating_add(out.reasoning_tokens);
         last_finish = out.finish_reason.clone();
+        let is_trunc = out.is_truncated();
+        branch_truncated.push(is_trunc);
+        any_truncated |= is_trunc;
         if first_ttft.is_none() {
             first_ttft = out.ttft_ms;
         }
@@ -1901,16 +2628,17 @@ async fn evaluate_qa_item(
         raws.push(raw_ext);
     }
 
-    let final_pred = if k == 1 {
+    let pre_verify_pred = if k == 1 {
         votes.first().cloned().flatten()
     } else {
         majority_vote(&votes)
     };
-    let winning_idx = final_pred
+    let winning_idx = pre_verify_pred
         .as_deref()
         .and_then(|fp| votes.iter().position(|v| v.as_deref() == Some(fp)))
         .unwrap_or(0);
-    let extract_method = if k > 1 {
+    let mut final_pred = pre_verify_pred.clone();
+    let mut extract_method = if k > 1 {
         format!(
             "majority_{k}({})",
             methods.get(winning_idx).map(String::as_str).unwrap_or("unparsed")
@@ -1921,9 +2649,48 @@ async fn evaluate_qa_item(
             .cloned()
             .unwrap_or_else(|| "unparsed".to_string())
     };
-    let raw_extracted = raws.get(winning_idx).cloned().unwrap_or_default();
+    let mut raw_extracted = raws.get(winning_idx).cloned().unwrap_or_default();
 
     let all_errored = votes.iter().all(Option::is_none) && last_err.is_some();
+
+    let mut verify_code_ran = false;
+    let mut verify_code_exit_ok = false;
+    let mut verify_code_stdout_preview: Option<String> = None;
+    let mut verify_code_flipped = false;
+
+    if should_run_verify_code(args.verify_code, args.suite, &user_prompt, k, &votes, all_errored) {
+        let vc = run_blind_code_verification(
+            &client,
+            &url,
+            &args,
+            &user_prompt,
+            &votes,
+            max_tokens,
+            timeout,
+        )
+        .await;
+        api_calls += vc.api_calls;
+        pt = pt.saturating_add(vc.prompt_tokens);
+        ct = ct.saturating_add(vc.completion_tokens);
+        rt = rt.saturating_add(vc.reasoning_tokens);
+        any_truncated |= vc.truncated;
+        verify_code_ran = vc.ran;
+        verify_code_exit_ok = vc.exit_ok;
+        verify_code_stdout_preview = vc.stdout_preview;
+        if let Some(fr) = vc.finish_reason {
+            last_finish = fr;
+        }
+        if let Some(tail) = vc.content_tail {
+            last_tail = Some(tail);
+        }
+        if let Some(adj_pred) = vc.pred {
+            verify_code_flipped = pre_verify_pred.as_deref() != Some(adj_pred.as_str());
+            final_pred = Some(adj_pred);
+            extract_method = format!("verify_code({})", vc.method);
+            raw_extracted = vc.raw;
+        }
+    }
+
     let passed = !all_errored && final_pred.as_deref() == Some(presented_gold.as_str());
 
     QaBenchRecord {
@@ -1942,6 +2709,12 @@ async fn evaluate_qa_item(
         votes,
         choice_permutation: permutation,
         finish_reason: last_finish,
+        truncated: any_truncated,
+        branch_truncated,
+        verify_code_ran,
+        verify_code_exit_ok,
+        verify_code_stdout_preview,
+        verify_code_flipped,
         prompt_tokens: pt,
         completion_tokens: ct,
         reasoning_tokens: rt,
@@ -1953,6 +2726,47 @@ async fn evaluate_qa_item(
         content_tail: last_tail,
         error: if all_errored { last_err } else { None },
     }
+}
+
+fn print_qa_progress(
+    suite: QaSuite,
+    total_selected: usize,
+    all_records: &[QaBenchRecord],
+    rec: &QaBenchRecord,
+) {
+    let done = all_records.len();
+    let ok = all_records.iter().filter(|r| r.passed).count();
+    let mut flags = String::new();
+    if rec.truncated {
+        flags.push_str(" [TRUNC]");
+    }
+    if rec.verify_code_ran {
+        flags.push_str(if rec.verify_code_flipped {
+            " [verify_code:FLIP]"
+        } else if rec.verify_code_exit_ok {
+            " [verify_code:ok]"
+        } else {
+            " [verify_code:err]"
+        });
+    }
+    eprintln!(
+        "  [gen bench qa:{} {:3}/{:3}] {:14} ({:11}) {} gold={} pred={} tok={}/{} wall={:.1}s{} | running={}/{} ({:.1}%)",
+        suite.as_str(),
+        done,
+        total_selected,
+        rec.id,
+        rec.group,
+        if rec.passed { "PASS" } else { "FAIL" },
+        rec.presented_gold.as_deref().unwrap_or(&rec.gold),
+        rec.pred.as_deref().unwrap_or("None"),
+        rec.prompt_tokens,
+        rec.completion_tokens,
+        rec.wall_ms as f64 / 1000.0,
+        flags,
+        ok,
+        done,
+        100.0 * ok as f64 / done.max(1) as f64
+    );
 }
 
 /// Execute `gen bench qa`.
@@ -2044,30 +2858,25 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
             all_records.push(rec.clone());
             newly_evaluated += 1;
             if !args.dry_run {
-                let done = all_records.len();
-                let ok = all_records.iter().filter(|r| r.passed).count();
-                eprintln!(
-                    "  [gen bench qa:{} {:3}/{:3}] {:14} ({:11}) {} gold={} pred={} tok={}/{} wall={:.1}s | running={}/{} ({:.1}%)",
-                    args.suite.as_str(),
-                    done,
-                    total_selected,
-                    rec.id,
-                    rec.group,
-                    if rec.passed { "PASS" } else { "FAIL" },
-                    rec.presented_gold.as_deref().unwrap_or(&rec.gold),
-                    rec.pred.as_deref().unwrap_or("None"),
-                    rec.prompt_tokens,
-                    rec.completion_tokens,
-                    rec.wall_ms as f64 / 1000.0,
-                    ok,
-                    done,
-                    100.0 * ok as f64 / done.max(1) as f64
-                );
+                print_qa_progress(args.suite, total_selected, &all_records, &rec);
             }
         }
     } else {
-        let mut join_set = JoinSet::new();
+        let mut join_set: JoinSet<QaBenchRecord> = JoinSet::new();
         for item in pending {
+            while join_set.len() >= conc {
+                if let Some(res) = join_set.join_next().await {
+                    let rec = res?;
+                    {
+                        let mut f = out_lock.lock().await;
+                        writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+                        f.flush()?;
+                    }
+                    all_records.push(rec.clone());
+                    newly_evaluated += 1;
+                    print_qa_progress(args.suite, total_selected, &all_records, &rec);
+                }
+            }
             let permit = sem.clone().acquire_owned().await?;
             let c = client.clone();
             let u = url.clone();
@@ -2086,25 +2895,7 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
             }
             all_records.push(rec.clone());
             newly_evaluated += 1;
-            let done = all_records.len();
-            let ok = all_records.iter().filter(|r| r.passed).count();
-            eprintln!(
-                "  [gen bench qa:{} {:3}/{:3}] {:14} ({:11}) {} gold={} pred={} tok={}/{} wall={:.1}s | running={}/{} ({:.1}%)",
-                args.suite.as_str(),
-                done,
-                total_selected,
-                rec.id,
-                rec.group,
-                if rec.passed { "PASS" } else { "FAIL" },
-                rec.presented_gold.as_deref().unwrap_or(&rec.gold),
-                rec.pred.as_deref().unwrap_or("None"),
-                rec.prompt_tokens,
-                rec.completion_tokens,
-                rec.wall_ms as f64 / 1000.0,
-                ok,
-                done,
-                100.0 * ok as f64 / done.max(1) as f64
-            );
+            print_qa_progress(args.suite, total_selected, &all_records, &rec);
         }
     }
 
@@ -2141,8 +2932,10 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
         max_tokens,
         args.temperature,
         args.top_p,
+        args.passes.max(1),
         args.majority_k.max(1),
         args.shuffle_choices,
+        args.verify_code,
         args.dry_run,
         resumed_count,
         newly_evaluated,
