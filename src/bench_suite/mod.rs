@@ -6,8 +6,8 @@
 //!   `hanzo-gen`'s native Rust `solve` engine directly in-process
 //! - `gen bench lcr` — resumable pure-Rust AA-LCR long-context document reasoning
 //!   benchmark runner invoking `hanzo-gen`'s native `doc-solve` engine in-process
-//! - `gen bench qa` — resumable pure-Rust AIME 2025 & GPQA Diamond evaluator with
-//!   self-consistency majority voting and blind choice shuffling
+//! - `gen bench qa` — resumable pure-Rust AIME 2025, GPQA Diamond & HLE-Diamond evaluator with
+//!   self-consistency majority voting, blind choice shuffling, and sandboxed code verification
 //! - `gen bench omniscience` — resumable pure-Rust AA-Omniscience calibrated abstention
 //!   evaluator (Kai-65 no-critic protocol)
 //! - `gen bench ifbench` — resumable pure-Rust IFBench instruction-following evaluator with
@@ -94,7 +94,7 @@ pub enum BenchSubcommand {
     Code(lcb::CodeBenchArgs),
     /// Run a resumable pure-Rust AA-LCR benchmark using the native in-process `doc-solve` engine
     Lcr(lcr::LcrBenchArgs),
-    /// Run a resumable pure-Rust AIME 2025 or GPQA Diamond QA benchmark
+    /// Run a resumable pure-Rust AIME 2025, GPQA Diamond, or HLE-Diamond QA benchmark
     Qa(qa::QaBenchArgs),
     /// Run a resumable pure-Rust AA-Omniscience calibrated abstention benchmark (Kai-65 no-critic)
     Omniscience(omniscience::OmniscienceBenchArgs),

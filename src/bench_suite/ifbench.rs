@@ -858,7 +858,7 @@ fn read_parquet_column_chunk(
         .map(|v| v as usize);
 
     let mut dict: Vec<ParquetScalar> = Vec::new();
-    let mut cursor = dict_page_offset.unwrap_or(data_page_offset);
+    let mut cursor = dict_page_offset.filter(|&o| o > 0).unwrap_or(data_page_offset);
     let mut rep_levels = Vec::with_capacity(total_values);
     let mut values = Vec::with_capacity(total_values);
 
@@ -1209,6 +1209,116 @@ fn parse_ifbench_parquet(raw_bytes: &[u8], path: &Path) -> Result<Vec<IfBenchIte
     }
 
     Ok(all_items)
+}
+
+/// Read selected flat top-level columns from a Parquet buffer using the pure-Rust
+/// reader (supporting UNCOMPRESSED, SNAPPY, and GZIP codecs without extra crates).
+///
+/// Columns listed in `non_empty_bool_cols` are converted per row into
+/// `Value::Bool(!s.trim().is_empty())` so large payloads (e.g. embedded base64 images)
+/// are never retained in memory.
+pub(crate) fn read_parquet_selected_columns(
+    raw_bytes: &[u8],
+    path: &Path,
+    wanted_cols: &[&str],
+    non_empty_bool_cols: &[&str],
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    if raw_bytes.len() < 12
+        || &raw_bytes[..4] != b"PAR1"
+        || &raw_bytes[raw_bytes.len() - 4..] != b"PAR1"
+    {
+        bail!(
+            "{} is not a valid Parquet file (missing PAR1 magic)",
+            path.display()
+        );
+    }
+    let footer_len = u32::from_le_bytes(
+        raw_bytes[raw_bytes.len() - 8..raw_bytes.len() - 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if footer_len + 12 > raw_bytes.len() {
+        bail!(
+            "{} has invalid Parquet footer length {footer_len}",
+            path.display()
+        );
+    }
+    let footer = &raw_bytes[raw_bytes.len() - 8 - footer_len..raw_bytes.len() - 8];
+    let mut fpos = 0usize;
+    let meta = parse_thrift_struct(footer, &mut fpos)
+        .with_context(|| format!("decoding Parquet footer in {}", path.display()))?;
+
+    let schema_list = meta
+        .get(&2)
+        .and_then(ThriftVal::as_list)
+        .ok_or_else(|| anyhow!("Parquet {} missing schema", path.display()))?;
+    let mut s_idx = 0usize;
+    let mut prefix = Vec::new();
+    let mut leaves = Vec::new();
+    collect_parquet_leaf_schemas(schema_list, &mut s_idx, &mut prefix, 0, 0, &mut leaves)?;
+    let leaf_by_path: HashMap<Vec<String>, ParquetLeafSchema> =
+        leaves.into_iter().map(|l| (l.path.clone(), l)).collect();
+
+    let row_groups = meta
+        .get(&4)
+        .and_then(ThriftVal::as_list)
+        .ok_or_else(|| anyhow!("Parquet {} missing row_groups", path.display()))?;
+
+    let mut all_rows: Vec<BTreeMap<String, Value>> = Vec::new();
+    for rg_val in row_groups {
+        let rg = rg_val
+            .as_struct()
+            .ok_or_else(|| anyhow!("invalid row_group struct"))?;
+        let rg_rows = rg.get(&3).and_then(ThriftVal::as_i64).unwrap_or(0) as usize;
+        let cols = rg
+            .get(&1)
+            .and_then(ThriftVal::as_list)
+            .ok_or_else(|| anyhow!("row_group missing columns"))?;
+
+        let mut rows: Vec<BTreeMap<String, Value>> = vec![BTreeMap::new(); rg_rows];
+        for col_val in cols {
+            let col = col_val
+                .as_struct()
+                .ok_or_else(|| anyhow!("invalid column chunk"))?;
+            let cm = col
+                .get(&3)
+                .and_then(ThriftVal::as_struct)
+                .ok_or_else(|| anyhow!("column chunk missing meta_data"))?;
+            let path_vec: Vec<String> = cm
+                .get(&3)
+                .and_then(ThriftVal::as_list)
+                .ok_or_else(|| anyhow!("column missing path_in_schema"))?
+                .iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect();
+            if path_vec.len() != 1 {
+                continue;
+            }
+            let col_name = path_vec[0].as_str();
+            let is_bool_only = non_empty_bool_cols.contains(&col_name);
+            if !is_bool_only && !wanted_cols.contains(&col_name) {
+                continue;
+            }
+            let leaf = leaf_by_path
+                .get(&path_vec)
+                .ok_or_else(|| anyhow!("column path {:?} not found in schema", path_vec))?;
+            let data = read_parquet_column_chunk(raw_bytes, cm, leaf)?;
+            for (i, val_opt) in data.values.into_iter().enumerate().take(rg_rows) {
+                if is_bool_only {
+                    let non_empty = val_opt.is_some_and(|sc| match sc {
+                        ParquetScalar::Str(s) => !s.trim().is_empty(),
+                        _ => true,
+                    });
+                    rows[i].insert(col_name.to_string(), Value::Bool(non_empty));
+                } else if let Some(sc) = val_opt {
+                    rows[i].insert(col_name.to_string(), sc.to_json_value());
+                }
+            }
+        }
+        all_rows.extend(rows);
+    }
+
+    Ok(all_rows)
 }
 
 // ---------------------------------------------------------------------------

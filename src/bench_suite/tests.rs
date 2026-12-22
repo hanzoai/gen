@@ -1558,6 +1558,9 @@ fn gpqa_extraction_ignores_reasoning_noise_and_shuffles_deterministically() {
         question: "Energy gap?\n\n(A) 10^-11 eV\n(B) 10^-8 eV\n(C) 10^-9 eV\n(D) 10^-4 eV\n\nPlease write your final answer in the form of \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}".to_string(),
         gold: "D".to_string(),
         choices: None,
+        answer_type: None,
+        raw_subject: None,
+        partition: None,
     };
 
     let p1 = prepare_gpqa_prompt(&item, true, 42);
@@ -1740,6 +1743,7 @@ async fn qa_and_omniscience_dry_run_and_resume_idempotency_zero_llm_calls() {
         seed: 42,
         majority_k: 3,
         shuffle_choices: false,
+        text_only: true,
         verify_code: false,
         timeout_secs: 5,
         max_concurrency: 2,
@@ -1924,6 +1928,7 @@ async fn qa_and_omniscience_live_mock_sse_end_to_end() {
         seed: 42,
         majority_k: 3,
         shuffle_choices: false,
+        text_only: true,
         verify_code: false,
         timeout_secs: 15,
         max_concurrency: 1,
@@ -2027,6 +2032,7 @@ async fn real_local_datasets_dry_run_if_present() {
             seed: 42,
             majority_k: 1,
             shuffle_choices: false,
+            text_only: true,
             verify_code: false,
             timeout_secs: 5,
             max_concurrency: 1,
@@ -2068,6 +2074,7 @@ async fn real_local_datasets_dry_run_if_present() {
             seed: 42,
             majority_k: 1,
             shuffle_choices: true,
+            text_only: true,
             verify_code: false,
             timeout_secs: 5,
             max_concurrency: 1,
@@ -4024,6 +4031,7 @@ async fn qa_blind_verify_code_flips_wrong_branch_via_sandbox_zero_gold_leak() {
         seed: 42,
         majority_k: 1,
         shuffle_choices: false,
+        text_only: true,
         verify_code: true,
         timeout_secs: 14_400,
         max_concurrency: 1,
@@ -4091,6 +4099,7 @@ async fn qa_blind_verify_code_flips_wrong_branch_via_sandbox_zero_gold_leak() {
         seed: 42,
         majority_k: 2,
         shuffle_choices: false,
+        text_only: true,
         verify_code: true,
         timeout_secs: 60,
         max_concurrency: 1,
@@ -4246,6 +4255,7 @@ async fn qa_incremental_joinset_flush_streams_jsonl_live_under_concurrency() {
         seed: 42,
         majority_k: 1,
         shuffle_choices: false,
+        text_only: true,
         verify_code: false,
         timeout_secs: 15,
         max_concurrency: 2,
@@ -4274,4 +4284,415 @@ async fn qa_incremental_joinset_flush_streams_jsonl_live_under_concurrency() {
         serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
     assert_eq!(summary.passed, 4);
     assert_eq!(summary.total_questions, 4);
+}
+
+#[test]
+fn hle_diamond_extraction_normalization_and_grading() {
+    use crate::bench_suite::qa::{
+        extract_hle_choice_letter, extract_hle_exact_answer, grade_hle_answer,
+        normalize_hle_exact_answer, parse_hle_numeric, QaSuite,
+    };
+
+    // Default max tokens by effort
+    assert_eq!(QaSuite::HleDiamond.default_max_tokens(), 32_768);
+    assert_eq!(
+        QaSuite::HleDiamond.default_max_tokens_for_effort("high"),
+        32_768
+    );
+    assert_eq!(
+        QaSuite::HleDiamond.default_max_tokens_for_effort("xhigh"),
+        49_152
+    );
+
+    // multipleChoice extraction supports A..Z (e.g. A..L on HLE-Diamond)
+    assert_eq!(
+        extract_hle_choice_letter("<think>maybe B or J</think>\nFinal: \\boxed{K}").0,
+        Some('K')
+    );
+    assert_eq!(
+        extract_hle_choice_letter("Thus \\boxed{\\text{G}}.").0,
+        Some('G')
+    );
+    assert_eq!(
+        extract_hle_choice_letter("Eliminating A-G, Answer: H").0,
+        Some('H')
+    );
+    assert_eq!(
+        extract_hle_choice_letter("Hence the correct multiplicity is:\n(L)").0,
+        Some('L')
+    );
+    // Must not misread words starting with a letter inside \boxed{...}
+    assert_eq!(extract_hle_choice_letter("\\boxed{False}").0, None);
+
+    // exactMatch extraction
+    let (ans, method, _) =
+        extract_hle_exact_answer("<think>check 1/3</think>\nTherefore \\boxed{\\frac{3}{4}}.");
+    assert_eq!(ans.as_deref(), Some("\\frac{3}{4}"));
+    assert_eq!(method, "boxed");
+
+    let (ans2, method2, _) =
+        extract_hle_exact_answer("After simplifying, the final answer is: 1,250.");
+    assert_eq!(ans2.as_deref(), Some("1,250"));
+    assert_eq!(method2, "answer_phrase");
+
+    // Normalization & numeric equivalence
+    assert_eq!(normalize_hle_exact_answer("$\\infty$."), "\\infty");
+    assert_eq!(normalize_hle_exact_answer("∞"), "\\infty");
+    assert_eq!(normalize_hle_exact_answer("\"Time to know\""), "time to know");
+    assert_eq!(normalize_hle_exact_answer("1,000,000"), "1000000");
+    assert_eq!(normalize_hle_exact_answer("(1, 2, 3)"), "(1, 2, 3)");
+    assert!((parse_hle_numeric("\\frac{3}{4}").unwrap() - 0.75).abs() < 1e-12);
+    assert!((parse_hle_numeric("-\\frac{1}{2}").unwrap() + 0.5).abs() < 1e-12);
+
+    // Grader: exactMatch
+    assert!(grade_hle_answer("\\dfrac{3}{4}", "0.75", Some("exactMatch")));
+    assert!(grade_hle_answer("1,000", "1000.0", Some("exactMatch")));
+    assert!(grade_hle_answer("2 \\pi", "2\\pi", Some("exactMatch")));
+    assert!(grade_hle_answer("$\\infty$", "$\\infty$.", Some("exactMatch")));
+    assert!(grade_hle_answer("Time To Know", "\"Time to know\"", Some("exactMatch")));
+    assert!(!grade_hle_answer("0.74", "0.75", Some("exactMatch")));
+    assert!(!grade_hle_answer("50%", "50", Some("exactMatch")));
+    assert!(grade_hle_answer("50\\%", "50%", Some("exactMatch")));
+
+    // Grader: multipleChoice
+    assert!(grade_hle_answer("k", "K", Some("multipleChoice")));
+    assert!(grade_hle_answer("\\text{L}", "L", Some("multipleChoice")));
+    assert!(!grade_hle_answer("A", "K", Some("multipleChoice")));
+}
+
+#[tokio::test]
+async fn hle_diamond_parquet_and_jsonl_loading_text_only_and_dry_run() {
+    use crate::bench_suite::qa::{
+        load_qa_dataset_with_options, run_qa_bench_cli, QaBenchArgs, QaBenchRecord,
+        QaBenchSummary, QaSuite,
+    };
+    use crate::bench_suite::{BenchCli, BenchSubcommand};
+    use arrow_array::{RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use clap::Parser;
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::{Compression as ParquetCompression, ZstdLevel};
+    use parquet::file::properties::WriterProperties;
+    use std::sync::Arc;
+
+    // 1. CLI alias & --text-only flag parsing
+    for suite_flag in ["hle-diamond", "hle", "hle_diamond"] {
+        let cli = BenchCli::try_parse_from([
+            "gen bench",
+            "qa",
+            "--suite",
+            suite_flag,
+            "--dataset",
+            "hle.parquet",
+            "--out-jsonl",
+            "out.jsonl",
+            "--dry-run",
+        ])
+        .expect("CLI parse must succeed");
+        let BenchSubcommand::Qa(args) = cli.command else {
+            panic!("expected Qa subcommand");
+        };
+        assert_eq!(args.suite, QaSuite::HleDiamond);
+        assert!(args.text_only, "text_only must default to true");
+    }
+    let cli_all = BenchCli::try_parse_from([
+        "gen bench",
+        "qa",
+        "--suite",
+        "hle-diamond",
+        "--dataset",
+        "hle.parquet",
+        "--out-jsonl",
+        "out.jsonl",
+        "--text-only",
+        "false",
+    ])
+    .expect("CLI parse --text-only false must succeed");
+    let BenchSubcommand::Qa(args_all) = cli_all.command else {
+        panic!("expected Qa subcommand");
+    };
+    assert!(!args_all.text_only);
+
+    // 2. Write synthetic HLE-Diamond ZSTD Parquet with 3 text-only rows + 1 multimodal row
+    let dir = tempfile::tempdir().unwrap();
+    let pq_path = dir.path().join("hle_diamond_sample.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("question", DataType::Utf8, false),
+        Field::new("image", DataType::Utf8, true),
+        Field::new("answer", DataType::Utf8, false),
+        Field::new("answer_type", DataType::Utf8, false),
+        Field::new("category", DataType::Utf8, false),
+        Field::new("raw_subject", DataType::Utf8, false),
+        Field::new("partition", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["hle-1", "hle-2", "hle-3", "hle-4"])),
+            Arc::new(StringArray::from(vec![
+                "Compute the exact value of 3/4.",
+                "Pick the right option from A..K:\nA. one\nK. eleven",
+                "Look at the attached spectrum image and identify the peak.",
+                "Find the trace of the 2x2 identity matrix.",
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some(""),
+                None,
+                Some("data:image/png;base64,iVBORw0KGgo="),
+                Some(""),
+            ])),
+            Arc::new(StringArray::from(vec!["0.75", "K", "1720 cm^-1", "2"])),
+            Arc::new(StringArray::from(vec![
+                "exactMatch",
+                "multipleChoice",
+                "exactMatch",
+                "exactMatch",
+            ])),
+            Arc::new(StringArray::from(vec![
+                "Math",
+                "Chemistry",
+                "Physics",
+                "Math",
+            ])),
+            Arc::new(StringArray::from(vec![
+                "Algebra",
+                "Spectroscopy",
+                "Optics",
+                "Linear Algebra",
+            ])),
+            Arc::new(StringArray::from(vec![
+                "reasoning",
+                "knowledge",
+                "reasoning",
+                "reasoning",
+            ])),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_compression(ParquetCompression::ZSTD(ZstdLevel::try_new(1).unwrap()))
+        .build();
+    {
+        let f = std::fs::File::create(&pq_path).unwrap();
+        let mut writer = ArrowWriter::try_new(f, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    // text_only = true skips 1 multimodal row
+    let loaded_text = load_qa_dataset_with_options(&pq_path, QaSuite::HleDiamond, true).unwrap();
+    assert_eq!(loaded_text.total_rows, 4);
+    assert_eq!(loaded_text.skipped_multimodal, 1);
+    assert_eq!(loaded_text.items.len(), 3);
+    assert_eq!(loaded_text.items[0].group, "Math");
+    assert_eq!(loaded_text.items[1].answer_type.as_deref(), Some("multipleChoice"));
+    assert_eq!(loaded_text.items[1].gold, "K");
+    assert_eq!(loaded_text.items[2].raw_subject.as_deref(), Some("Linear Algebra"));
+    assert_eq!(loaded_text.items[2].partition.as_deref(), Some("reasoning"));
+
+    // text_only = false keeps all 4 rows
+    let loaded_all = load_qa_dataset_with_options(&pq_path, QaSuite::HleDiamond, false).unwrap();
+    assert_eq!(loaded_all.items.len(), 4);
+    assert_eq!(loaded_all.skipped_multimodal, 0);
+
+    // 3. Dry-run on Parquet (unreachable URL proves ZERO LLM calls)
+    let out_jsonl = dir.path().join("hle_dry.jsonl");
+    let sum_json = dir.path().join("hle_dry_sum.json");
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::HleDiamond,
+        dataset: pq_path.clone(),
+        out_jsonl: out_jsonl.clone(),
+        resume_jsonl: None,
+        summary_json: Some(sum_json.clone()),
+        baseline_jsonl: None,
+        base_url: "http://127.0.0.1:1".to_string(),
+        model: "dry-hle".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 0,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 1,
+        seed: 42,
+        majority_k: 1,
+        shuffle_choices: false,
+        text_only: true,
+        verify_code: false,
+        timeout_secs: 5,
+        max_concurrency: 2,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: true,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    let summary: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&sum_json).unwrap()).unwrap();
+    assert_eq!(summary.suite, "hle-diamond");
+    assert!(summary.dry_run);
+    assert!(summary.text_only);
+    assert_eq!(summary.skipped_multimodal, 1);
+    assert_eq!(summary.total_questions, 3);
+    assert_eq!(summary.total_api_calls, 0);
+    assert_eq!(summary.max_tokens, 49_152);
+    assert_eq!(summary.by_group.len(), 2); // Chemistry (1), Math (2)
+
+    let recs: Vec<QaBenchRecord> = std::fs::read_to_string(&out_jsonl)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[0].answer_type.as_deref(), Some("exactMatch"));
+    assert_eq!(recs[1].answer_type.as_deref(), Some("multipleChoice"));
+
+    // 4. JSONL fallback loader also filters multimodal rows cleanly
+    let jsonl_path = dir.path().join("hle_sample.jsonl");
+    std::fs::write(
+        &jsonl_path,
+        concat!(
+            "{\"id\":\"j1\",\"question\":\"Q1\",\"image\":\"\",\"answer\":\"42\",\"answer_type\":\"exactMatch\",\"category\":\"Math\",\"raw_subject\":\"Number Theory\",\"partition\":\"reasoning\"}\n",
+            "{\"id\":\"j2\",\"question\":\"Q2\",\"image\":\"data:image/jpeg;base64,abc\",\"answer\":\"B\",\"answer_type\":\"multipleChoice\",\"category\":\"Physics\",\"raw_subject\":\"Optics\",\"partition\":\"knowledge\"}\n"
+        ),
+    )
+    .unwrap();
+    let loaded_jsonl =
+        load_qa_dataset_with_options(&jsonl_path, QaSuite::HleDiamond, true).unwrap();
+    assert_eq!(loaded_jsonl.total_rows, 2);
+    assert_eq!(loaded_jsonl.skipped_multimodal, 1);
+    assert_eq!(loaded_jsonl.items.len(), 1);
+    assert_eq!(loaded_jsonl.items[0].id, "j1");
+}
+
+#[tokio::test]
+async fn hle_diamond_mock_sse_grading_and_blind_verify_code_zero_gold_leak() {
+    use crate::bench_suite::qa::{
+        run_qa_bench_cli, QaBenchArgs, QaBenchRecord, QaBenchSummary, QaSuite,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_idx = Arc::new(AtomicUsize::new(0));
+    let req_idx_srv = req_idx.clone();
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = captured.clone();
+
+    let server = tokio::spawn(async move {
+        // Item 1 (exactMatch math, --verify-code):
+        //   req 0: wrong branch \boxed{0.5}
+        //   req 1: Python verification script computing Fraction(3, 4)
+        //   req 2: adjudication flips to \boxed{\frac{3}{4}} (grades PASS against gold "0.75")
+        // Item 2 (multipleChoice non-calc, --verify-code skipped):
+        //   req 3: \boxed{K} (grades PASS against gold "K")
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = req_idx_srv.fetch_add(1, Ordering::SeqCst);
+            let raw_req = read_full_http_request(&mut sock).await;
+            let body = extract_http_json_body(&raw_req);
+            captured_srv.lock().await.push(body);
+
+            let content = match idx {
+                0 => "Initial estimate: \\boxed{0.5}".to_string(),
+                1 => "```python\nfrom fractions import Fraction\nprint('VERIFIED_ANSWER:', Fraction(3, 4))\n```".to_string(),
+                2 => "The sandbox verified 3/4. Final answer: \\boxed{\\frac{3}{4}}".to_string(),
+                _ => "Therefore the exact option is \\boxed{K}.".to_string(),
+            };
+            let chunk = json!({
+                "choices": [{"delta": {"content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20}
+            });
+            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dir.path().join("hle_mock.jsonl");
+    // Gold "0.75" never appears in item 1's question text!
+    std::fs::write(
+        &ds,
+        concat!(
+            "{\"id\":\"hle-ex-1\",\"question\":\"Compute the exact rational value of the fraction 3/4 using exact arithmetic.\",\"image\":\"\",\"answer\":\"0.75\",\"answer_type\":\"exactMatch\",\"category\":\"Math\",\"raw_subject\":\"Arithmetic\",\"partition\":\"reasoning\"}\n",
+            "{\"id\":\"hle-mc-2\",\"question\":\"Which Roman numeral letter corresponds to the eleventh option?\\nA. alpha\\nK. kappa\",\"image\":\"\",\"answer\":\"K\",\"answer_type\":\"multipleChoice\",\"category\":\"Humanities\",\"raw_subject\":\"Classics\",\"partition\":\"knowledge\"}\n"
+        ),
+    )
+    .unwrap();
+    let out = dir.path().join("hle_mock_out.jsonl");
+    let sum = dir.path().join("hle_mock_sum.json");
+
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::HleDiamond,
+        dataset: ds,
+        out_jsonl: out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(sum.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-hle".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 0,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 1,
+        seed: 42,
+        majority_k: 1,
+        shuffle_choices: false,
+        text_only: true,
+        verify_code: true,
+        timeout_secs: 30,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    let recs: Vec<QaBenchRecord> = std::fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(recs.len(), 2);
+    assert!(recs[0].passed, "3/4 must grade equal to 0.75");
+    assert!(recs[0].verify_code_ran);
+    assert!(recs[0].verify_code_flipped);
+    assert!(recs[1].passed, "K must match K");
+    assert!(!recs[1].verify_code_ran);
+
+    let summary: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+    assert_eq!(summary.passed, 2);
+    assert_eq!(summary.total_questions, 2);
+    assert_eq!(summary.verify_code_ran_count, 1);
+    assert_eq!(summary.verify_code_flipped_count, 1);
+
+    // Zero gold leak check on item 1 turns 0 & 1
+    let bodies = captured.lock().await;
+    assert_eq!(bodies.len(), 4);
+    assert!(!bodies[0]["messages"].to_string().contains("0.75"));
+    assert!(!bodies[1]["messages"].to_string().contains("0.75"));
+    assert!(bodies[2]["messages"]
+        .to_string()
+        .contains("VERIFIED_ANSWER: 3/4"));
 }

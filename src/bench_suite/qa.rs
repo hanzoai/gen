@@ -1,4 +1,5 @@
-//! Pure-Rust resumable QA benchmark runner (`gen bench qa`) for AIME 2025 and GPQA Diamond.
+//! Pure-Rust resumable QA benchmark runner (`gen bench qa`) for AIME 2025, GPQA Diamond,
+//! and CAIS HLE-Diamond.
 //!
 //! Replaces external Python benchmark wrappers completely (ZERO Python, ZERO new crates):
 //! - `--suite aime2025`: exact 0..999 integer extraction (`\boxed{...}` -> `FINAL_ANSWER:` ->
@@ -7,6 +8,10 @@
 //! - `--suite gpqa`: blind 4-choice A/B/C/D extraction (strips `<think>...</think>` reasoning
 //!   noise, handles `\boxed{C}`, `Answer: B`, `(D)`), optional `--shuffle-choices` deterministic
 //!   choice shuffling with canonical gold remapping, Physics / Chemistry / Biology breakdown
+//! - `--suite hle-diamond`: native pure-Rust `.parquet` & `.jsonl` loader with `--text-only`
+//!   multimodal filtering (`skipped_multimodal` telemetry), category breakdown, deterministic
+//!   `exactMatch` (LaTeX/whitespace/comma/numeric + case-insensitive) and `multipleChoice`
+//!   (canonical A..Z letter) grading, and full `--verify-code` / `--majority-k` / `--passes` support
 //! - Crash-safe incremental `--out-jsonl` + `--resume-jsonl`
 //! - Exact Wilson 95% CIs, optional paired McNemar + bootstrap vs `--baseline-jsonl` via `stats.rs`
 //! - Pure-Rust OpenAI-compatible streaming SSE `/v1/chat/completions` client reusing
@@ -21,9 +26,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    LargeBinaryArray, LargeStringArray, RecordBatchReader, StringArray, StringViewArray,
+    UInt32Array, UInt64Array,
+};
 use clap::{Args, ValueEnum};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ProjectionMask;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
@@ -589,6 +601,10 @@ pub enum QaSuite {
     /// Official GPQA Diamond (198 PhD-level science 4-choice A/B/C/D questions)
     #[value(alias = "gpqa-diamond", alias = "gpqa_diamond")]
     Gpqa,
+    /// Official CAIS HLE-Diamond (Humanity's Last Exam Diamond: exactMatch & multipleChoice)
+    #[value(name = "hle-diamond", alias = "hle", alias = "hle_diamond")]
+    #[serde(rename = "hle-diamond")]
+    HleDiamond,
 }
 
 impl QaSuite {
@@ -596,6 +612,7 @@ impl QaSuite {
         match self {
             Self::Aime2025 => "aime2025",
             Self::Gpqa => "gpqa",
+            Self::HleDiamond => "hle-diamond",
         }
     }
 
@@ -603,6 +620,22 @@ impl QaSuite {
         match self {
             Self::Aime2025 => 65_536,
             Self::Gpqa => 32_768,
+            Self::HleDiamond => 32_768,
+        }
+    }
+
+    pub fn default_max_tokens_for_effort(self, effort: &str) -> u32 {
+        match self {
+            Self::Aime2025 => 65_536,
+            Self::Gpqa => 32_768,
+            Self::HleDiamond => {
+                let e = effort.trim().to_ascii_lowercase();
+                if e == "xhigh" || e == "max" {
+                    49_152
+                } else {
+                    32_768
+                }
+            }
         }
     }
 }
@@ -616,7 +649,15 @@ pub const GPQA_SYSTEM_PROMPT: &str = "You are a PhD-level research scientist spe
 Analyze the problem rigorously from first principles before choosing the single best answer. \
 Conclude with your final choice clearly formatted as \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}.";
 
-/// Normalized QA dataset item supporting both AIME 2025 and GPQA Diamond.
+pub const HLE_EXACT_SYSTEM_PROMPT: &str = "You are a world-leading research scientist and domain expert. \
+Solve the question rigorously from first principles and verify every step, calculation, and edge case. \
+Conclude with ONLY your exact final answer inside \\boxed{...} at the end of your response.";
+
+pub const HLE_MC_SYSTEM_PROMPT: &str = "You are a world-leading research scientist and domain expert. \
+Analyze the question rigorously from first principles before selecting the single best answer option. \
+Conclude with ONLY the exact final option letter inside \\boxed{...} (for example, \\boxed{A}) at the end of your response.";
+
+/// Normalized QA dataset item supporting AIME 2025, GPQA Diamond, and HLE-Diamond.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QaDatasetItem {
     pub id: String,
@@ -626,6 +667,24 @@ pub struct QaDatasetItem {
     /// Optional explicit 4 choices when provided separately from `question`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<String>>,
+    /// Optional answer type (`exactMatch` or `multipleChoice` for HLE-Diamond).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_type: Option<String>,
+    /// Optional fine-grained subject label (`raw_subject` for HLE-Diamond).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_subject: Option<String>,
+    /// Optional dataset partition (`reasoning` / `knowledge` for HLE-Diamond).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
+}
+
+/// Loaded QA dataset bundle with SHA-256 receipt and multimodal filtering telemetry.
+#[derive(Debug, Clone)]
+pub struct LoadedQaDataset {
+    pub items: Vec<QaDatasetItem>,
+    pub sha256: String,
+    pub total_rows: usize,
+    pub skipped_multimodal: usize,
 }
 
 /// Canonical per-question result record written to `--out-jsonl`.
@@ -642,6 +701,12 @@ pub struct QaBenchRecord {
     pub suite: String,
     #[serde(default)]
     pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
     #[serde(default)]
     pub gold: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -736,6 +801,10 @@ pub struct QaBenchSummary {
     pub majority_k: usize,
     pub shuffle_choices: bool,
     #[serde(default)]
+    pub text_only: bool,
+    #[serde(default)]
+    pub skipped_multimodal: usize,
+    #[serde(default)]
     pub verify_code: bool,
     pub dry_run: bool,
     pub total_questions: usize,
@@ -769,10 +838,10 @@ pub struct QaBenchSummary {
 /// CLI arguments for `gen bench qa`.
 #[derive(Args, Debug, Clone)]
 pub struct QaBenchArgs {
-    /// QA benchmark suite (`aime2025` or `gpqa`)
+    /// QA benchmark suite (`aime2025`, `gpqa`, or `hle-diamond`)
     #[arg(long, value_enum)]
     pub suite: QaSuite,
-    /// Path to dataset JSONL file (e.g. `aime2025_30.jsonl` or `gpqa_diamond_questions.jsonl`)
+    /// Path to dataset file or directory (`.jsonl`, `.parquet`, or HF dataset dir)
     #[arg(long)]
     pub dataset: PathBuf,
     /// Output JSONL path for canonical per-question records
@@ -803,7 +872,7 @@ pub struct QaBenchArgs {
     /// Reasoning effort level (`off|none|minimal|low|medium|high|xhigh|max`)
     #[arg(long, default_value = "xhigh")]
     pub effort: String,
-    /// Maximum completion tokens per LLM call (0 = suite default: 65536 for AIME2025, 32768 for GPQA; supports up to 60000+ without artificial clamp)
+    /// Maximum completion tokens per LLM call (0 = suite default: 65536 AIME2025, 32768 GPQA, 32768 HLE-Diamond or 49152 for xhigh)
     #[arg(long, default_value_t = 0)]
     pub max_tokens: u32,
     /// Sampling temperature
@@ -824,6 +893,15 @@ pub struct QaBenchArgs {
     /// Deterministically shuffle GPQA A/B/C/D options per item and remap gold letter blindly
     #[arg(long, default_value_t = false)]
     pub shuffle_choices: bool,
+    /// Filter out multimodal rows with non-empty `image` (default `true` for text-only HLE-Diamond runs)
+    #[arg(
+        long,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = clap::ArgAction::Set
+    )]
+    pub text_only: bool,
     /// Enable blind sandboxed Python code verification & adjudication (zero access to gold answer)
     #[arg(long, default_value_t = false)]
     pub verify_code: bool,
@@ -851,155 +929,527 @@ pub struct QaBenchArgs {
 }
 
 // ---------------------------------------------------------------------------
-// Dataset Loaders (AIME 2025 & GPQA Diamond)
+// Dataset Loaders (AIME 2025, GPQA Diamond & HLE-Diamond: Parquet + JSONL)
 // ---------------------------------------------------------------------------
 
-/// Load a QA dataset JSONL for either AIME 2025 or GPQA Diamond.
-pub fn load_qa_dataset(path: &Path, suite: QaSuite) -> Result<(Vec<QaDatasetItem>, String)> {
-    let raw_bytes =
-        std::fs::read(path).with_context(|| format!("reading QA dataset {}", path.display()))?;
-    let digest = sha256_hex(&raw_bytes);
-    let body = String::from_utf8(raw_bytes)
-        .with_context(|| format!("UTF-8 decoding QA dataset {}", path.display()))?;
+fn arrow_cell_to_json(col: &dyn Array, row: usize) -> Value {
+    if col.is_null(row) {
+        return Value::Null;
+    }
+    let any = col.as_any();
+    if let Some(a) = any.downcast_ref::<StringArray>() {
+        return Value::String(a.value(row).to_string());
+    }
+    if let Some(a) = any.downcast_ref::<LargeStringArray>() {
+        return Value::String(a.value(row).to_string());
+    }
+    if let Some(a) = any.downcast_ref::<StringViewArray>() {
+        return Value::String(a.value(row).to_string());
+    }
+    if let Some(a) = any.downcast_ref::<Int64Array>() {
+        return Value::from(a.value(row));
+    }
+    if let Some(a) = any.downcast_ref::<Int32Array>() {
+        return Value::from(a.value(row));
+    }
+    if let Some(a) = any.downcast_ref::<UInt64Array>() {
+        return Value::from(a.value(row));
+    }
+    if let Some(a) = any.downcast_ref::<UInt32Array>() {
+        return Value::from(a.value(row));
+    }
+    if let Some(a) = any.downcast_ref::<Float64Array>() {
+        return Value::from(a.value(row));
+    }
+    if let Some(a) = any.downcast_ref::<Float32Array>() {
+        return Value::from(a.value(row));
+    }
+    if let Some(a) = any.downcast_ref::<BooleanArray>() {
+        return Value::Bool(a.value(row));
+    }
+    if let Some(a) = any.downcast_ref::<BinaryArray>() {
+        return Value::String(String::from_utf8_lossy(a.value(row)).to_string());
+    }
+    if let Some(a) = any.downcast_ref::<LargeBinaryArray>() {
+        return Value::String(String::from_utf8_lossy(a.value(row)).to_string());
+    }
+    Value::Null
+}
 
-    let mut items = Vec::new();
-    for (idx, line) in body.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+fn arrow_cell_is_non_empty(col: &dyn Array, row: usize) -> bool {
+    if col.is_null(row) {
+        return false;
+    }
+    let any = col.as_any();
+    if let Some(a) = any.downcast_ref::<StringArray>() {
+        return !a.value(row).trim().is_empty();
+    }
+    if let Some(a) = any.downcast_ref::<LargeStringArray>() {
+        return !a.value(row).trim().is_empty();
+    }
+    if let Some(a) = any.downcast_ref::<StringViewArray>() {
+        return !a.value(row).trim().is_empty();
+    }
+    if let Some(a) = any.downcast_ref::<BinaryArray>() {
+        return !a.value(row).is_empty()
+            && !String::from_utf8_lossy(a.value(row)).trim().is_empty();
+    }
+    if let Some(a) = any.downcast_ref::<LargeBinaryArray>() {
+        return !a.value(row).is_empty()
+            && !String::from_utf8_lossy(a.value(row)).trim().is_empty();
+    }
+    if let Some(a) = any.downcast_ref::<BooleanArray>() {
+        return a.value(row);
+    }
+    true
+}
+
+fn resolve_qa_dataset_files(path: &Path) -> Result<Vec<PathBuf>> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !path.is_dir() {
+        bail!("QA dataset path does not exist: {}", path.display());
+    }
+    let mut parquets = Vec::new();
+    for dir in [path.join("data"), path.to_path_buf()] {
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(&dir)? {
+                let p = entry?.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
+                {
+                    parquets.push(p);
+                }
+            }
+            if !parquets.is_empty() {
+                parquets.sort();
+                return Ok(parquets);
+            }
         }
-        let val: Value = serde_json::from_str(trimmed)
-            .with_context(|| format!("parsing {} line {}", path.display(), idx + 1))?;
+    }
+    let mut jsonls = Vec::new();
+    for dir in [path.to_path_buf(), path.join("data")] {
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(&dir)? {
+                let p = entry?.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+                {
+                    jsonls.push(p);
+                }
+            }
+            if !jsonls.is_empty() {
+                jsonls.sort();
+                return Ok(jsonls);
+            }
+        }
+    }
+    bail!(
+        "no .parquet or .jsonl QA dataset files found under {}",
+        path.display()
+    )
+}
 
-        let id = val
-            .get("id")
-            .or_else(|| val.get("task_id"))
-            .or_else(|| val.get("question_id"))
-            .map(|v| match v {
+fn read_qa_parquet_rows(raw_bytes: &[u8], path: &Path) -> Result<Vec<Value>> {
+    const WANTED_COLS: &[&str] = &[
+        "id",
+        "task_id",
+        "question_id",
+        "question",
+        "problem",
+        "prompt",
+        "answer",
+        "gold",
+        "raw_answer",
+        "correct_letter",
+        "answer_type",
+        "category",
+        "domain",
+        "subdomain",
+        "part",
+        "split",
+        "raw_subject",
+        "partition",
+        "image",
+    ];
+    const BOOL_ONLY_COLS: &[&str] = &["image"];
+
+    // 1. Native `parquet` + `arrow-array` reader with column projection (UNCOMPRESSED / ZSTD).
+    let arrow_res: Result<Vec<Value>> = (|| {
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(raw_bytes))
+                .with_context(|| format!("opening parquet {}", path.display()))?;
+        let pq_schema = builder.parquet_schema();
+        let wanted_leaves: Vec<usize> = pq_schema
+            .columns()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, col)| {
+                let parts = col.path().parts();
+                (parts.len() == 1 && WANTED_COLS.contains(&parts[0].as_str())).then_some(i)
+            })
+            .collect();
+        let mask = ProjectionMask::leaves(pq_schema, wanted_leaves);
+        let reader = builder
+            .with_projection(mask)
+            .build()
+            .with_context(|| format!("building parquet reader for {}", path.display()))?;
+        let schema = reader.schema();
+        let mut rows = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res
+                .with_context(|| format!("reading parquet batch from {}", path.display()))?;
+            for r in 0..batch.num_rows() {
+                let mut obj = Map::new();
+                for (c_idx, field) in schema.fields().iter().enumerate() {
+                    let name = field.name();
+                    if BOOL_ONLY_COLS.contains(&name.as_str()) {
+                        obj.insert(
+                            name.clone(),
+                            Value::Bool(arrow_cell_is_non_empty(batch.column(c_idx).as_ref(), r)),
+                        );
+                    } else {
+                        let val = arrow_cell_to_json(batch.column(c_idx).as_ref(), r);
+                        if !val.is_null() {
+                            obj.insert(name.clone(), val);
+                        }
+                    }
+                }
+                rows.push(Value::Object(obj));
+            }
+        }
+        Ok(rows)
+    })();
+
+    match arrow_res {
+        Ok(rows) => Ok(rows),
+        Err(arrow_err) => {
+            // 2. Fallback for SNAPPY / GZIP Parquet files (e.g. HuggingFace datasets) via our
+            //    zero-dependency pure-Rust Parquet reader in `ifbench.rs` (ZERO extra crates).
+            let flat_rows = crate::bench_suite::ifbench::read_parquet_selected_columns(
+                raw_bytes,
+                path,
+                WANTED_COLS,
+                BOOL_ONLY_COLS,
+            )
+            .with_context(|| {
+                format!(
+                    "reading parquet {} (arrow reader error: {arrow_err})",
+                    path.display()
+                )
+            })?;
+            Ok(flat_rows
+                .into_iter()
+                .map(|m| Value::Object(m.into_iter().collect()))
+                .collect())
+        }
+    }
+}
+
+fn json_row_has_image(val: &Value) -> bool {
+    if let Some(img) = val.get("image") {
+        match img {
+            Value::Null => {}
+            Value::Bool(b) => return *b,
+            Value::String(s) => return !s.trim().is_empty(),
+            Value::Array(a) => return !a.is_empty(),
+            Value::Object(m) => return !m.is_empty(),
+            Value::Number(_) => return true,
+        }
+    }
+    if let Some(Value::Bool(b)) = val.get("has_image") {
+        return *b;
+    }
+    false
+}
+
+fn parse_qa_row_value(
+    val: &Value,
+    suite: QaSuite,
+    path: &Path,
+    row_idx: usize,
+    text_only: bool,
+) -> Result<Option<QaDatasetItem>> {
+    if suite == QaSuite::HleDiamond && text_only && json_row_has_image(val) {
+        return Ok(None);
+    }
+
+    let id = val
+        .get("id")
+        .or_else(|| val.get("task_id"))
+        .or_else(|| val.get("question_id"))
+        .map(|v| match v {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            other => other.to_string(),
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}-{:04}", suite.as_str(), row_idx + 1));
+
+    let question = val
+        .get("question")
+        .or_else(|| val.get("problem"))
+        .or_else(|| val.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing question/problem field in {} row {}",
+                path.display(),
+                row_idx + 1
+            )
+        })?
+        .to_string();
+
+    let (group, gold, choices, answer_type, raw_subject, partition) = match suite {
+        QaSuite::Aime2025 => {
+            let part = val
+                .get("part")
+                .or_else(|| val.get("split"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if id.contains("II") {
+                        "AIME2025-II".to_string()
+                    } else if id.contains("-I-") || id.ends_with("-I") {
+                        "AIME2025-I".to_string()
+                    } else {
+                        "AIME2025".to_string()
+                    }
+                });
+            let ans_val = val
+                .get("answer")
+                .or_else(|| val.get("gold"))
+                .or_else(|| val.get("raw_answer"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing answer/gold in AIME2025 {} row {}",
+                        path.display(),
+                        row_idx + 1
+                    )
+                })?;
+            let gold_int: i32 = match ans_val {
+                Value::Number(n) => n
+                    .as_i64()
+                    .and_then(|x| i32::try_from(x).ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("non-integer AIME answer at row {}", row_idx + 1)
+                    })?,
+                Value::String(s) => s.trim().parse::<i32>().with_context(|| {
+                    format!("parsing integer AIME answer {s:?} at row {}", row_idx + 1)
+                })?,
+                other => bail!("invalid AIME answer {other} at row {}", row_idx + 1),
+            };
+            if !(0..=999).contains(&gold_int) {
+                bail!(
+                    "AIME answer {gold_int} out of 0..=999 range at {} row {}",
+                    path.display(),
+                    row_idx + 1
+                );
+            }
+            (part, gold_int.to_string(), None, None, None, None)
+        }
+        QaSuite::Gpqa => {
+            let domain = val
+                .get("domain")
+                .or_else(|| val.get("subdomain"))
+                .or_else(|| val.get("category"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unknown")
+                .to_string();
+            let raw_gold = val
+                .get("gold")
+                .or_else(|| val.get("answer"))
+                .or_else(|| val.get("correct_letter"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| matches!(s.as_str(), "A" | "B" | "C" | "D"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing/invalid GPQA gold letter A..D in {} row {}",
+                        path.display(),
+                        row_idx + 1
+                    )
+                })?;
+            let choices = val
+                .get("choices")
+                .or_else(|| val.get("options"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| v.len() == 4);
+            (domain, raw_gold, choices, None, None, None)
+        }
+        QaSuite::HleDiamond => {
+            let category = val
+                .get("category")
+                .or_else(|| val.get("domain"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Other")
+                .to_string();
+            let ans_val = val
+                .get("answer")
+                .or_else(|| val.get("gold"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing answer/gold in HLE-Diamond {} row {}",
+                        path.display(),
+                        row_idx + 1
+                    )
+                })?;
+            let raw_answer = match ans_val {
                 Value::String(s) => s.trim().to_string(),
                 Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
                 other => other.to_string(),
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{}-{:03}", suite.as_str(), idx + 1));
-
-        let question = val
-            .get("question")
-            .or_else(|| val.get("problem"))
-            .or_else(|| val.get("prompt"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "missing question/problem field in {} line {}",
+            };
+            if raw_answer.is_empty() {
+                bail!(
+                    "empty answer/gold in HLE-Diamond {} row {}",
                     path.display(),
-                    idx + 1
-                )
-            })?
-            .to_string();
+                    row_idx + 1
+                );
+            }
+            let answer_type_str = val
+                .get("answer_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "exactMatch".to_string());
+            let raw_subject = val
+                .get("raw_subject")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let partition = val
+                .get("partition")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let gold = if answer_type_str.eq_ignore_ascii_case("multipleChoice") {
+                parse_hle_choice_letter_clean(&raw_answer)
+                    .map(|c| c.to_string())
+                    .unwrap_or(raw_answer)
+            } else {
+                raw_answer
+            };
+            (
+                category,
+                gold,
+                None,
+                Some(answer_type_str),
+                raw_subject,
+                partition,
+            )
+        }
+    };
 
-        let (group, gold, choices) = match suite {
-            QaSuite::Aime2025 => {
-                let part = val
-                    .get("part")
-                    .or_else(|| val.get("split"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| {
-                        if id.contains("II") {
-                            "AIME2025-II".to_string()
-                        } else if id.contains("-I-") || id.ends_with("-I") {
-                            "AIME2025-I".to_string()
-                        } else {
-                            "AIME2025".to_string()
-                        }
-                    });
-                let ans_val = val
-                    .get("answer")
-                    .or_else(|| val.get("gold"))
-                    .or_else(|| val.get("raw_answer"))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "missing answer/gold in AIME2025 {} line {}",
-                            path.display(),
-                            idx + 1
-                        )
-                    })?;
-                let gold_int: i32 = match ans_val {
-                    Value::Number(n) => n
-                        .as_i64()
-                        .and_then(|x| i32::try_from(x).ok())
-                        .ok_or_else(|| anyhow::anyhow!("non-integer AIME answer at line {}", idx + 1))?,
-                    Value::String(s) => s
-                        .trim()
-                        .parse::<i32>()
-                        .with_context(|| format!("parsing integer AIME answer {s:?} at line {}", idx + 1))?,
-                    other => bail!("invalid AIME answer {other} at line {}", idx + 1),
-                };
-                if !(0..=999).contains(&gold_int) {
-                    bail!(
-                        "AIME answer {gold_int} out of 0..=999 range at {} line {}",
-                        path.display(),
-                        idx + 1
-                    );
+    Ok(Some(QaDatasetItem {
+        id,
+        group,
+        question,
+        gold,
+        choices,
+        answer_type,
+        raw_subject,
+        partition,
+    }))
+}
+
+/// Load a QA dataset (`.parquet`, `.jsonl`, or directory) with explicit multimodal filtering.
+pub fn load_qa_dataset_with_options(
+    path: &Path,
+    suite: QaSuite,
+    text_only: bool,
+) -> Result<LoadedQaDataset> {
+    let files = resolve_qa_dataset_files(path)?;
+    let mut items = Vec::new();
+    let mut total_rows = 0usize;
+    let mut skipped_multimodal = 0usize;
+    let mut file_digests: Vec<String> = Vec::with_capacity(files.len());
+
+    for file in &files {
+        let raw_bytes =
+            std::fs::read(file).with_context(|| format!("reading QA dataset {}", file.display()))?;
+        file_digests.push(sha256_hex(&raw_bytes));
+
+        let is_parquet = (raw_bytes.len() >= 8
+            && &raw_bytes[..4] == b"PAR1"
+            && &raw_bytes[raw_bytes.len() - 4..] == b"PAR1")
+            || file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
+
+        if is_parquet {
+            let rows = read_qa_parquet_rows(&raw_bytes, file)?;
+            for (idx, val) in rows.iter().enumerate() {
+                total_rows += 1;
+                match parse_qa_row_value(val, suite, file, idx, text_only)? {
+                    Some(item) => items.push(item),
+                    None => skipped_multimodal += 1,
                 }
-                (part, gold_int.to_string(), None)
             }
-            QaSuite::Gpqa => {
-                let domain = val
-                    .get("domain")
-                    .or_else(|| val.get("subdomain"))
-                    .or_else(|| val.get("category"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Unknown")
-                    .to_string();
-                let raw_gold = val
-                    .get("gold")
-                    .or_else(|| val.get("answer"))
-                    .or_else(|| val.get("correct_letter"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_uppercase())
-                    .filter(|s| matches!(s.as_str(), "A" | "B" | "C" | "D"))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "missing/invalid GPQA gold letter A..D in {} line {}",
-                            path.display(),
-                            idx + 1
-                        )
-                    })?;
-                let choices = val
-                    .get("choices")
-                    .or_else(|| val.get("options"))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(|s| s.trim().to_string())
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|v| v.len() == 4);
-                (domain, raw_gold, choices)
+        } else {
+            let body = String::from_utf8(raw_bytes)
+                .with_context(|| format!("UTF-8 decoding QA dataset {}", file.display()))?;
+            for (idx, line) in body.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let val: Value = serde_json::from_str(trimmed)
+                    .with_context(|| format!("parsing {} line {}", file.display(), idx + 1))?;
+                total_rows += 1;
+                match parse_qa_row_value(&val, suite, file, idx, text_only)? {
+                    Some(item) => items.push(item),
+                    None => skipped_multimodal += 1,
+                }
             }
-        };
-
-        items.push(QaDatasetItem {
-            id,
-            group,
-            question,
-            gold,
-            choices,
-        });
+        }
     }
 
     if items.is_empty() {
         bail!("QA dataset {} contained 0 valid items", path.display());
     }
-    Ok((items, digest))
+
+    let digest = if file_digests.len() == 1 {
+        file_digests.remove(0)
+    } else {
+        sha256_hex(file_digests.join(":").as_bytes())
+    };
+
+    Ok(LoadedQaDataset {
+        items,
+        sha256: digest,
+        total_rows,
+        skipped_multimodal,
+    })
+}
+
+/// Load a QA dataset (`.jsonl` or `.parquet`) for AIME 2025, GPQA Diamond, or HLE-Diamond.
+pub fn load_qa_dataset(path: &Path, suite: QaSuite) -> Result<(Vec<QaDatasetItem>, String)> {
+    let loaded = load_qa_dataset_with_options(path, suite, true)?;
+    Ok((loaded.items, loaded.sha256))
 }
 
 // ---------------------------------------------------------------------------
@@ -1648,6 +2098,658 @@ pub fn prepare_gpqa_prompt(
 }
 
 // ---------------------------------------------------------------------------
+// HLE-Diamond Extraction & Strict Deterministic Normalization / Grading
+// ---------------------------------------------------------------------------
+
+fn unwrap_balanced_latex_cmd(input: &str, cmd_prefix: &str) -> String {
+    let mut s = input.to_string();
+    loop {
+        let Some(pos) = s.find(cmd_prefix) else {
+            break;
+        };
+        let start = pos + cmd_prefix.len();
+        let bytes = s.as_bytes();
+        let mut depth = 0usize;
+        let mut j = start;
+        let mut found = None;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'{' => depth += 1,
+                b'}' => {
+                    if depth == 0 {
+                        found = Some(j);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(end) = found else {
+            break;
+        };
+        let mut next = String::with_capacity(s.len());
+        next.push_str(&s[..pos]);
+        next.push_str(&s[start..end]);
+        next.push_str(&s[end + 1..]);
+        s = next;
+    }
+    s
+}
+
+fn strip_outer_answer_delimiters(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for _ in 0..6 {
+        let prev_len = s.len();
+        let trimmed = s.trim();
+        let next = if let Some(inner) = trimmed.strip_prefix("$$").and_then(|t| t.strip_suffix("$$"))
+        {
+            inner.trim()
+        } else if let Some(inner) = trimmed.strip_prefix('$').and_then(|t| t.strip_suffix('$')) {
+            inner.trim()
+        } else if let Some(inner) = trimmed
+            .strip_prefix("\\(")
+            .and_then(|t| t.strip_suffix("\\)"))
+        {
+            inner.trim()
+        } else if let Some(inner) = trimmed
+            .strip_prefix("\\[")
+            .and_then(|t| t.strip_suffix("\\]"))
+        {
+            inner.trim()
+        } else if let Some(inner) = trimmed.strip_prefix("**").and_then(|t| t.strip_suffix("**")) {
+            inner.trim()
+        } else if let Some(inner) = trimmed.strip_prefix('`').and_then(|t| t.strip_suffix('`')) {
+            inner.trim()
+        } else if trimmed.len() >= 2
+            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        {
+            trimmed[1..trimmed.len() - 1].trim()
+        } else {
+            trimmed
+        };
+        s = next.to_string();
+        if s.len() == prev_len {
+            break;
+        }
+    }
+    s
+}
+
+/// Remove thousands-separator commas inside numeric literals (`1,000,000` -> `1000000`,
+/// `12,345.6` -> `12345.6`) while preserving commas in tuples/lists (`(1, 2, 3)`).
+fn strip_thousands_commas(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b','
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && i + 3 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3].is_ascii_digit()
+            && (i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit())
+        {
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Deterministic canonical normalizer for HLE-Diamond `exactMatch` answers.
+///
+/// Normalizes outer math/quote delimiters, LaTeX text/font wrappers, spacing macros,
+/// thousands-separator commas, trailing sentence periods, whitespace, and Unicode case.
+pub fn normalize_hle_exact_answer(raw: &str) -> String {
+    let mut s = strip_outer_answer_delimiters(raw);
+    for _ in 0..8 {
+        let prev = s.clone();
+        for cmd in [
+            "\\boxed{",
+            "\\text{",
+            "\\mathrm{",
+            "\\mathbf{",
+            "\\textbf{",
+            "\\textit{",
+            "\\mathit{",
+            "\\mathcal{",
+            "\\mathbb{",
+            "\\operatorname{",
+            "\\boldsymbol{",
+            "\\rm{",
+            "\\bf{",
+        ] {
+            s = unwrap_balanced_latex_cmd(&s, cmd);
+        }
+        s = strip_outer_answer_delimiters(&s);
+        if s == prev {
+            break;
+        }
+    }
+
+    s = s
+        .replace("\\displaystyle", "")
+        .replace("\\textstyle", "")
+        .replace("\\scriptstyle", "")
+        .replace("\\left", "")
+        .replace("\\right", "")
+        .replace("\\dfrac", "\\frac")
+        .replace("\\tfrac", "\\frac")
+        .replace("\\cdot", "*")
+        .replace("\\times", "*")
+        .replace("^\\circ", "")
+        .replace('°', "")
+        .replace("\\%", "%")
+        .replace("\\qquad", " ")
+        .replace("\\quad", " ")
+        .replace("\\,", " ")
+        .replace("\\;", " ")
+        .replace("\\:", " ")
+        .replace("\\!", "")
+        .replace("\\ ", " ")
+        .replace('∞', "\\infty")
+        .replace('π', "\\pi")
+        .replace(['−', '–', '—'], "-")
+        .replace(['×', '·'], "*")
+        .replace('$', "");
+
+    s = strip_thousands_commas(&s);
+
+    // Strip trailing sentence period (e.g. `$\infty$.` -> `\infty`) without breaking `..`
+    let trimmed = s.trim();
+    let no_dot = if trimmed.ends_with('.') && !trimmed.ends_with("..") {
+        trimmed.trim_end_matches('.').trim()
+    } else {
+        trimmed
+    };
+
+    // Collapse internal whitespace and lowercase
+    let collapsed = no_dot.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.to_lowercase()
+}
+
+fn parse_latex_frac(norm: &str) -> Option<(String, String)> {
+    let rest = norm.strip_prefix("\\frac{")?;
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut num_end = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    num_end = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let num_end = num_end?;
+    let num = rest[..num_end].trim().to_string();
+    let after_num = rest[num_end + 1..].trim_start();
+    let den_rest = after_num.strip_prefix('{')?;
+    let den_bytes = den_rest.as_bytes();
+    let mut depth2 = 0usize;
+    let mut j = 0usize;
+    let mut den_end = None;
+    while j < den_bytes.len() {
+        match den_bytes[j] {
+            b'{' => depth2 += 1,
+            b'}' => {
+                if depth2 == 0 {
+                    den_end = Some(j);
+                    break;
+                }
+                depth2 -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let den_end = den_end?;
+    if !den_rest[den_end + 1..].trim().is_empty() {
+        return None;
+    }
+    let den = den_rest[..den_end].trim().to_string();
+    Some((num, den))
+}
+
+/// Parse a normalized HLE exact answer as a finite numeric scalar (supports integers,
+/// decimals, scientific notation, `a/b`, and `\frac{a}{b}`).
+pub fn parse_hle_numeric(norm: &str) -> Option<f64> {
+    let s = norm.trim().replace(' ', "");
+    if s.is_empty() || s.contains('%') {
+        return None;
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        if v.is_finite() {
+            return Some(if v == 0.0 { 0.0 } else { v });
+        }
+    }
+    if let Some(rest) = s.strip_prefix('-') {
+        if rest.starts_with("\\frac{") {
+            return parse_hle_numeric(rest).map(|v| if v == 0.0 { 0.0 } else { -v });
+        }
+    }
+    if let Some(rest) = s.strip_prefix('+') {
+        return parse_hle_numeric(rest);
+    }
+    if let Some((num_s, den_s)) = parse_latex_frac(&s) {
+        let num = parse_hle_numeric(&num_s)?;
+        let den = parse_hle_numeric(&den_s)?;
+        if den != 0.0 {
+            let v = num / den;
+            if v.is_finite() {
+                return Some(if v == 0.0 { 0.0 } else { v });
+            }
+        }
+    }
+    if let Some((a, b)) = s.split_once('/') {
+        if !b.contains('/') {
+            let num = a.parse::<f64>().ok()?;
+            let den = b.parse::<f64>().ok()?;
+            if num.is_finite() && den.is_finite() && den != 0.0 {
+                let v = num / den;
+                if v.is_finite() {
+                    return Some(if v == 0.0 { 0.0 } else { v });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn looks_symbolic_math(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_ascii_digit()
+            || matches!(c, '\\' | '^' | '_' | '/' | '*' | '+' | '=' | '(' | ')' | '[' | ']')
+    })
+}
+
+/// Parse a single canonical uppercase option letter `A..=Z` from a cleaned HLE choice payload.
+pub fn parse_hle_choice_letter_clean(raw: &str) -> Option<char> {
+    let cleaned = strip_latex_wrappers(raw);
+    let trimmed = cleaned
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '`' | '(' | ')' | '[' | ']' | '.' | ':' | ' '));
+    let mut chars = trimmed.chars();
+    let first = chars.next()?.to_ascii_uppercase();
+    if !first.is_ascii_uppercase() {
+        return None;
+    }
+    match chars.next() {
+        None => Some(first),
+        Some(c) if matches!(c, '.' | ')' | ':') => Some(first),
+        _ => None,
+    }
+}
+
+fn extract_first_hle_letter_after_cue(window: &str) -> Option<(char, String)> {
+    let trimmed = window.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '*' | '`' | ':' | '=' | '$' | '\\')
+    });
+    let stripped = trimmed
+        .strip_prefix("option ")
+        .or_else(|| trimmed.strip_prefix("Option "))
+        .or_else(|| trimmed.strip_prefix("choice "))
+        .or_else(|| trimmed.strip_prefix("Choice "))
+        .or_else(|| trimmed.strip_prefix("letter "))
+        .or_else(|| trimmed.strip_prefix("Letter "))
+        .unwrap_or(trimmed)
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '`' | '(' | '['));
+
+    let bytes = stripped.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let ch = (bytes[0] as char).to_ascii_uppercase();
+    if !ch.is_ascii_uppercase() {
+        return None;
+    }
+    let next_ok = bytes.len() == 1 || !bytes[1].is_ascii_alphanumeric();
+    if next_ok {
+        return Some((ch, stripped[..1].to_string()));
+    }
+    None
+}
+
+fn parse_standalone_hle_choice_line(line: &str) -> Option<char> {
+    let trimmed = line
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '`' | '$'));
+    let trimmed = trimmed.trim();
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next()?.to_ascii_uppercase();
+        return ch.is_ascii_uppercase().then_some(ch);
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 3
+        && ((bytes[0] == b'(' && bytes[2] == b')') || (bytes[0] == b'[' && bytes[2] == b']'))
+    {
+        let ch = (bytes[1] as char).to_ascii_uppercase();
+        return ch.is_ascii_uppercase().then_some(ch);
+    }
+    if bytes.len() == 2 && matches!(bytes[1], b'.' | b')') {
+        let ch = (bytes[0] as char).to_ascii_uppercase();
+        return ch.is_ascii_uppercase().then_some(ch);
+    }
+    None
+}
+
+/// Extract an HLE-Diamond multiple-choice letter (`A`..`Z`, since HLE items can have >4 options).
+pub fn extract_hle_choice_letter(text: &str) -> (Option<char>, &'static str, String) {
+    let stripped = strip_think_tags(text);
+    let vis = if stripped.is_empty() {
+        text.trim()
+    } else {
+        stripped.as_str()
+    };
+    if vis.is_empty() {
+        return (None, "empty", String::new());
+    }
+
+    // 1. Balanced \boxed{...} (last valid match wins)
+    let boxed = find_balanced_boxed(vis);
+    for raw in boxed.iter().rev() {
+        if let Some(ch) = parse_hle_choice_letter_clean(raw) {
+            return (Some(ch), "boxed", raw.clone());
+        }
+    }
+
+    // 2. Explicit answer declaration phrases (last match wins)
+    let lower = vis.to_ascii_lowercase();
+    let cues = [
+        "final_answer:",
+        "final answer is",
+        "final answer:",
+        "correct answer is",
+        "correct answer:",
+        "correct option is",
+        "correct option:",
+        "correct choice is",
+        "correct choice:",
+        "the answer is",
+        "answer is",
+        "answer:",
+    ];
+    let mut best_phrase: Option<(usize, char, String)> = None;
+    for cue in cues {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(cue) {
+            let abs = from + rel;
+            let after = &vis[abs + cue.len()..];
+            let cap = after.find('\n').unwrap_or(after.len()).min(48);
+            let window = &after[..cap];
+            if let Some((ch, raw)) = extract_first_hle_letter_after_cue(window) {
+                if best_phrase.as_ref().is_none_or(|(pos, _, _)| abs >= *pos) {
+                    best_phrase = Some((abs, ch, raw));
+                }
+            }
+            from = abs + cue.len();
+        }
+    }
+    if let Some((_, ch, raw)) = best_phrase {
+        return (Some(ch), "answer_phrase", raw);
+    }
+
+    // 3. Standalone letter line at end (e.g. `**K**`, `(G)`, `E.`, `D)`)
+    for line in vis.lines().rev() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(ch) = parse_standalone_hle_choice_line(t) {
+            return (Some(ch), "standalone_line", t.to_string());
+        }
+        break;
+    }
+
+    // 4. Explicit parenthesized `(A)`..`(Z)` in last 200 chars
+    let tail = tail_chars(vis, 200);
+    let tail_bytes = tail.as_bytes();
+    let mut last_paren: Option<char> = None;
+    for i in 0..tail_bytes.len().saturating_sub(2) {
+        if tail_bytes[i] == b'('
+            && tail_bytes[i + 2] == b')'
+            && tail_bytes[i + 1].is_ascii_uppercase()
+        {
+            last_paren = Some(tail_bytes[i + 1] as char);
+        }
+    }
+    if let Some(ch) = last_paren {
+        return (Some(ch), "paren_letter", format!("({ch})"));
+    }
+
+    (None, "unparsed", String::new())
+}
+
+/// Extract an HLE-Diamond `exactMatch` answer string from a model response.
+pub fn extract_hle_exact_answer(text: &str) -> (Option<String>, &'static str, String) {
+    let stripped = strip_think_tags(text);
+    let vis = if stripped.is_empty() {
+        text.trim()
+    } else {
+        stripped.as_str()
+    };
+    if vis.is_empty() {
+        return (None, "empty", String::new());
+    }
+
+    // 1. Balanced \boxed{...} (last non-empty match wins)
+    let boxed = find_balanced_boxed(vis);
+    for raw in boxed.iter().rev() {
+        let t = raw.trim();
+        if !t.is_empty() {
+            return (Some(t.to_string()), "boxed", raw.clone());
+        }
+    }
+
+    // 2. Explicit answer declaration phrases in tail
+    let tail = tail_chars(vis, 800);
+    let tail_lower = tail.to_ascii_lowercase();
+    let cues = [
+        "final_answer:",
+        "final_answer =",
+        "final answer is",
+        "final answer:",
+        "final answer =",
+        "exact answer is",
+        "exact answer:",
+        "the answer is",
+        "answer is",
+        "answer:",
+        "answer =",
+    ];
+    let mut best_phrase: Option<(usize, String)> = None;
+    for cue in cues {
+        let mut from = 0usize;
+        while let Some(rel) = tail_lower[from..].find(cue) {
+            let abs = from + rel;
+            let after = &tail[abs + cue.len()..];
+            let line = after.lines().next().unwrap_or(after);
+            let cleaned = line
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '='))
+                .trim()
+                .trim_end_matches('.')
+                .trim();
+            if !cleaned.is_empty() && best_phrase.as_ref().is_none_or(|(pos, _)| abs >= *pos) {
+                best_phrase = Some((abs, cleaned.to_string()));
+            }
+            from = abs + cue.len();
+        }
+    }
+    if let Some((_, ans)) = best_phrase {
+        return (Some(ans.clone()), "answer_phrase", ans);
+    }
+
+    // 3. Concise final non-empty line fallback
+    if let Some(last_line) = vis.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+        if last_line.chars().count() <= 120 && !last_line.ends_with('?') {
+            let cleaned = strip_outer_answer_delimiters(last_line);
+            if !cleaned.is_empty() {
+                return (Some(cleaned.clone()), "last_line", last_line.to_string());
+            }
+        }
+    }
+
+    (None, "unparsed", String::new())
+}
+
+/// Strictly deterministic HLE-Diamond grader for both `exactMatch` and `multipleChoice`.
+pub fn grade_hle_answer(pred: &str, gold: &str, answer_type: Option<&str>) -> bool {
+    if answer_type.is_some_and(|t| t.eq_ignore_ascii_case("multipleChoice")) {
+        let p = parse_hle_choice_letter_clean(pred);
+        let g = parse_hle_choice_letter_clean(gold);
+        return match (p, g) {
+            (Some(pc), Some(gc)) => pc == gc,
+            _ => pred.trim().eq_ignore_ascii_case(gold.trim()),
+        };
+    }
+
+    let p_norm = normalize_hle_exact_answer(pred);
+    let g_norm = normalize_hle_exact_answer(gold);
+    if p_norm.is_empty() || g_norm.is_empty() {
+        return false;
+    }
+    if p_norm == g_norm {
+        return true;
+    }
+    // Space-insensitive match for symbolic/mathematical expressions (e.g. `2 \pi` vs `2\pi`)
+    if looks_symbolic_math(&p_norm) && looks_symbolic_math(&g_norm) {
+        let p_compact: String = p_norm.chars().filter(|c| !c.is_whitespace()).collect();
+        let g_compact: String = g_norm.chars().filter(|c| !c.is_whitespace()).collect();
+        if p_compact == g_compact {
+            return true;
+        }
+    }
+    // Strict numeric equivalence (e.g. `0.5` == `1/2` == `\frac{1}{2}`, `1,000` == `1000.0`)
+    if let (Some(pv), Some(gv)) = (parse_hle_numeric(&p_norm), parse_hle_numeric(&g_norm)) {
+        let tol = 1e-9 * pv.abs().max(gv.abs()).max(1.0);
+        if (pv - gv).abs() <= tol {
+            return true;
+        }
+    }
+    false
+}
+
+/// Heuristic detecting mathematical / computational / quantitative HLE-Diamond questions
+/// eligible for blind sandboxed Python verification (never touches gold answers).
+pub fn is_hle_verifiable_question(question: &str) -> bool {
+    if is_gpqa_calculation_question(question) {
+        return true;
+    }
+    let lower = question.to_ascii_lowercase();
+    let has_latex = question.contains("\\begin{")
+        || question.contains("\\sum")
+        || question.contains("\\int")
+        || question.contains("\\prod")
+        || question.contains("\\lim")
+        || question.contains("\\binom")
+        || question.contains("\\pmod");
+    let has_quant_kw = [
+        "polynomial",
+        "matrix",
+        "determinant",
+        "eigenvalue",
+        "prime",
+        "modulo",
+        "remainder",
+        "divisor",
+        "factorial",
+        "fraction",
+        "equation",
+        "integral",
+        "derivative",
+        "combinator",
+        "graph",
+        "recurrence",
+        "sequence",
+        "series",
+        "algorithm",
+        "complexity",
+        "circuit",
+        "qubit",
+        "differential equation",
+        "manifold",
+        "homology",
+        "cohomology",
+        "expected value",
+        "variance",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    has_latex || has_quant_kw
+}
+
+fn extract_hle_prediction(
+    content: &str,
+    reasoning: &str,
+    answer_type: Option<&str>,
+) -> (Option<String>, String, String) {
+    if answer_type.is_some_and(|t| t.eq_ignore_ascii_case("multipleChoice")) {
+        let (p, m, r) = extract_hle_choice_letter(content);
+        if let Some(ch) = p {
+            (Some(ch.to_string()), m.to_string(), r)
+        } else if !reasoning.is_empty() {
+            let (p2, m2, r2) = extract_hle_choice_letter(reasoning);
+            (p2.map(|c| c.to_string()), format!("reasoning_{m2}"), r2)
+        } else {
+            (None, m.to_string(), r)
+        }
+    } else {
+        let (p, m, r) = extract_hle_exact_answer(content);
+        if let Some(ans) = p {
+            (Some(ans), m.to_string(), r)
+        } else if !reasoning.is_empty() {
+            let (p2, m2, r2) = extract_hle_exact_answer(reasoning);
+            (p2, format!("reasoning_{m2}"), r2)
+        } else {
+            (None, m.to_string(), r)
+        }
+    }
+}
+
+fn majority_vote_hle(votes: &[Option<String>], answer_type: Option<&str>) -> Option<String> {
+    if answer_type.is_some_and(|t| t.eq_ignore_ascii_case("multipleChoice")) {
+        return majority_vote(votes);
+    }
+    let mut counts: HashMap<String, (usize, usize, String)> = HashMap::new();
+    for (idx, v) in votes.iter().enumerate() {
+        if let Some(ans) = v.as_deref() {
+            let key = normalize_hle_exact_answer(ans);
+            if key.is_empty() {
+                continue;
+            }
+            counts
+                .entry(key)
+                .and_modify(|(c, _, _)| *c += 1)
+                .or_insert_with(|| (1, idx, ans.to_string()));
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|(a_k, (a_cnt, a_first, _)), (b_k, (b_cnt, b_first, _))| {
+            a_cnt
+                .cmp(b_cnt)
+                .then_with(|| b_first.cmp(a_first))
+                .then_with(|| b_k.cmp(a_k))
+        })
+        .map(|(_, (_, _, rep))| rep)
+}
+
+// ---------------------------------------------------------------------------
 // Blind Sandboxed Code-Verification & Adjudication (`--verify-code`)
 // ---------------------------------------------------------------------------
 
@@ -1753,6 +2855,7 @@ pub fn should_run_verify_code(
     let suite_eligible = match suite {
         QaSuite::Aime2025 => true,
         QaSuite::Gpqa => is_gpqa_calculation_question(blind_question),
+        QaSuite::HleDiamond => is_hle_verifiable_question(blind_question),
     };
     if !suite_eligible {
         return false;
@@ -2093,11 +3196,31 @@ fn build_verify_code_script_messages(
                  choice clearly (e.g. `VERIFIED_CHOICE: <A|B|C|D>`)."
             )),
         ],
+        QaSuite::HleDiamond => vec![
+            ChatMessage::system(
+                "You are a world-leading computational scientist and mathematician. Write a clean, \
+                 self-contained Python 3 verification script (using standard library \
+                 math/fractions/itertools/decimal/cmath, or sympy/numpy/scipy if installed) to \
+                 independently compute, check small cases, and verify the problem from first principles. \
+                 Never assume prior candidate answers are right.",
+            ),
+            ChatMessage::user(format!(
+                "Problem:\n{blind_question}\n\n\
+                 Candidate answer(s) from prior reasoning branch(es): {cand_list}\n\n\
+                 Write a self-contained Python 3 verification script inside a single ```python ... ``` \
+                 code block that:\n\
+                 1. Independently verifies equations, calculations, algebraic identities, or small cases.\n\
+                 2. Uses exact arithmetic where possible to avoid rounding errors.\n\
+                 3. Tests candidate answer(s) {cand_list} and computes the verified final answer.\n\
+                 4. Finishes in well under 10 seconds and prints the verified answer clearly (e.g. `VERIFIED_ANSWER: <answer>`)."
+            )),
+        ],
     }
 }
 
 fn build_verify_code_adjudication_messages(
     suite: QaSuite,
+    answer_type: Option<&str>,
     blind_question: &str,
     candidates: &[String],
     script: &str,
@@ -2125,13 +3248,19 @@ fn build_verify_code_adjudication_messages(
     } else {
         cap_output_chars(sandbox.stderr.trim(), VERIFY_CODE_MAX_OUTPUT_CHARS)
     };
+    let is_hle_mc = suite == QaSuite::HleDiamond
+        && answer_type.is_some_and(|t| t.eq_ignore_ascii_case("multipleChoice"));
     let sys_prompt = match suite {
         QaSuite::Aime2025 => AIME2025_SYSTEM_PROMPT,
         QaSuite::Gpqa => GPQA_SYSTEM_PROMPT,
+        QaSuite::HleDiamond if is_hle_mc => HLE_MC_SYSTEM_PROMPT,
+        QaSuite::HleDiamond => HLE_EXACT_SYSTEM_PROMPT,
     };
     let format_reminder = match suite {
         QaSuite::Aime2025 => "Put ONLY the single verified integer in [0, 999] inside \\boxed{} at the end.",
         QaSuite::Gpqa => "Put ONLY the single verified choice letter inside \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D} at the end.",
+        QaSuite::HleDiamond if is_hle_mc => "Put ONLY the single verified option letter inside \\boxed{...} at the end.",
+        QaSuite::HleDiamond => "Put ONLY the exact verified final answer inside \\boxed{...} at the end.",
     };
     vec![
         ChatMessage::system(sys_prompt),
@@ -2171,6 +3300,7 @@ async fn run_blind_code_verification(
     client: &reqwest::Client,
     url: &str,
     args: &QaBenchArgs,
+    answer_type: Option<&str>,
     blind_question: &str,
     votes: &[Option<String>],
     max_tokens: u32,
@@ -2253,6 +3383,7 @@ async fn run_blind_code_verification(
         model: args.model.clone(),
         messages: build_verify_code_adjudication_messages(
             args.suite,
+            answer_type,
             blind_question,
             &candidates,
             &script,
@@ -2312,6 +3443,9 @@ async fn run_blind_code_verification(
                 (None, m.to_string(), r)
             }
         }
+        QaSuite::HleDiamond => {
+            extract_hle_prediction(&adj_out.content, &adj_out.reasoning, answer_type)
+        }
     };
     res.pred = pred_opt;
     res.method = method;
@@ -2366,6 +3500,8 @@ pub fn summarize_qa_records(
     passes: usize,
     majority_k: usize,
     shuffle_choices: bool,
+    text_only: bool,
+    skipped_multimodal: usize,
     verify_code: bool,
     dry_run: bool,
     resumed_questions: usize,
@@ -2441,6 +3577,8 @@ pub fn summarize_qa_records(
         passes,
         majority_k,
         shuffle_choices,
+        text_only,
+        skipped_multimodal,
         verify_code,
         dry_run,
         total_questions: total,
@@ -2503,6 +3641,33 @@ async fn evaluate_qa_item(
                 Some(prep.permutation),
             )
         }
+        QaSuite::HleDiamond => {
+            let is_mc = item
+                .answer_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("multipleChoice"));
+            if is_mc {
+                (
+                    HLE_MC_SYSTEM_PROMPT.to_string(),
+                    format!(
+                        "{}\n\nProvide ONLY the exact final option letter inside \\boxed{{...}} at the end of your response.",
+                        item.question
+                    ),
+                    item.gold.clone(),
+                    None,
+                )
+            } else {
+                (
+                    HLE_EXACT_SYSTEM_PROMPT.to_string(),
+                    format!(
+                        "{}\n\nProvide ONLY your exact final answer inside \\boxed{{...}} at the end of your response.",
+                        item.question
+                    ),
+                    item.gold.clone(),
+                    None,
+                )
+            }
+        }
     };
 
     if args.dry_run {
@@ -2511,6 +3676,9 @@ async fn evaluate_qa_item(
             task_id: item.id.clone(),
             suite: args.suite.as_str().to_string(),
             group: item.group.clone(),
+            answer_type: item.answer_type.clone(),
+            raw_subject: item.raw_subject.clone(),
+            partition: item.partition.clone(),
             gold: item.gold.clone(),
             presented_gold: Some(presented_gold),
             pred: None,
@@ -2622,6 +3790,11 @@ async fn evaluate_qa_item(
                     (None, m.to_string(), r)
                 }
             }
+            QaSuite::HleDiamond => extract_hle_prediction(
+                &out.content,
+                &out.reasoning,
+                item.answer_type.as_deref(),
+            ),
         };
         votes.push(pred_opt);
         methods.push(method);
@@ -2630,6 +3803,8 @@ async fn evaluate_qa_item(
 
     let pre_verify_pred = if k == 1 {
         votes.first().cloned().flatten()
+    } else if args.suite == QaSuite::HleDiamond {
+        majority_vote_hle(&votes, item.answer_type.as_deref())
     } else {
         majority_vote(&votes)
     };
@@ -2663,6 +3838,7 @@ async fn evaluate_qa_item(
             &client,
             &url,
             &args,
+            item.answer_type.as_deref(),
             &user_prompt,
             &votes,
             max_tokens,
@@ -2691,13 +3867,27 @@ async fn evaluate_qa_item(
         }
     }
 
-    let passed = !all_errored && final_pred.as_deref() == Some(presented_gold.as_str());
+    let passed = if all_errored {
+        false
+    } else {
+        match args.suite {
+            QaSuite::Aime2025 | QaSuite::Gpqa => {
+                final_pred.as_deref() == Some(presented_gold.as_str())
+            }
+            QaSuite::HleDiamond => final_pred.as_deref().is_some_and(|pred| {
+                grade_hle_answer(pred, &presented_gold, item.answer_type.as_deref())
+            }),
+        }
+    };
 
     QaBenchRecord {
         id: item.id.clone(),
         task_id: item.id.clone(),
         suite: args.suite.as_str().to_string(),
         group: item.group.clone(),
+        answer_type: item.answer_type.clone(),
+        raw_subject: item.raw_subject.clone(),
+        partition: item.partition.clone(),
         gold: item.gold.clone(),
         presented_gold: Some(presented_gold),
         pred: final_pred,
@@ -2771,7 +3961,10 @@ fn print_qa_progress(
 
 /// Execute `gen bench qa`.
 pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
-    let (mut items, dataset_sha256) = load_qa_dataset(&args.dataset, args.suite)?;
+    let loaded = load_qa_dataset_with_options(&args.dataset, args.suite, args.text_only)?;
+    let mut items = loaded.items;
+    let dataset_sha256 = loaded.sha256;
+    let skipped_multimodal = loaded.skipped_multimodal;
 
     if let Some(only) = &args.only_ids {
         let want: HashSet<String> = only
@@ -2820,7 +4013,7 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
     let max_tokens = if args.max_tokens > 0 {
         args.max_tokens
     } else {
-        args.suite.default_max_tokens()
+        args.suite.default_max_tokens_for_effort(&args.effort)
     };
 
     let pending: Vec<QaDatasetItem> = items
@@ -2935,6 +4128,8 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
         args.passes.max(1),
         args.majority_k.max(1),
         args.shuffle_choices,
+        args.text_only,
+        skipped_multimodal,
         args.verify_code,
         args.dry_run,
         resumed_count,
@@ -2956,12 +4151,14 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else if args.dry_run {
         println!(
-            "bench qa:{} (dry-run) | parsed={} groups={} majority_k={} shuffle={} | api_calls={}",
+            "bench qa:{} (dry-run) | parsed={} skipped_multimodal={} groups={} majority_k={} shuffle={} text_only={} | api_calls={}",
             summary.suite,
             summary.total_questions,
+            summary.skipped_multimodal,
             summary.by_group.len(),
             summary.majority_k,
             summary.shuffle_choices,
+            summary.text_only,
             summary.total_api_calls
         );
     } else {
