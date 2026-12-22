@@ -730,6 +730,7 @@ dependencies = [
  "parquet",
  "rand 0.8.6",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

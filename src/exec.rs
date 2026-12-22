@@ -25,7 +25,7 @@ use crate::embedded::minimal::{
 };
 use crate::host::{self, Host};
 use crate::native_repl::resolve_native_route;
-use crate::policy::{is_policy_flag, InferencePolicy};
+use crate::policy::{is_bool_policy_flag, is_policy_flag, InferencePolicy};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::routing::{resolve_approval, resolve_effort, resolve_profile, resolve_routing};
@@ -167,6 +167,8 @@ OPTIONS:
       --loop-passes <N>              Recurrent loop pass count (1..=9)
       --early-halt-rms <FLOAT>       Early-halt relative RMS threshold ([0.0, 1.0])
       --qsa-top-k <TOKENS>           Sparse-attention top-k budget (power of 2 in 256..=65536)
+      --qsa-unlimited-window         Enable Tier 0 unlimited QSA token window
+      --qsa-prefill-chunk <TOKENS>   Tier 0 QSA prefill chunk size (power of 2 in 256..=131072)
       --router-temp <FLOAT>          MoE router logit temperature ([0.5, 2.0])
       --effort-gate <FLOAT>          Continuous reasoning-effort gate ([0.0, 1.0])
       --resume <SESSION_ID>          Resume a previous native session
@@ -249,6 +251,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
             "--max-steps" | "--max-wall-secs" | "--max-cost-usd" | "--max-tokens" => {
                 let value = next_val(&mut i, a)?;
                 out.limits.set(a, &value)?;
+            }
+            flag if is_bool_policy_flag(flag) => {
+                out.inference_policy.set(flag, "true")?;
             }
             flag if is_policy_flag(flag) => {
                 let value = next_val(&mut i, flag)?;

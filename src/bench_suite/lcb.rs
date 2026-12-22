@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+// Stdio imported inside functions as needed
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -179,6 +180,46 @@ pub struct CodingBenchRecord {
     pub tool_commit: String,
     #[serde(default)]
     pub exe_sha256: String,
+    #[serde(default)]
+    pub oracle_valid: bool,
+    #[serde(default)]
+    pub oracle_pairs: usize,
+    #[serde(default)]
+    pub oracle_dual_checked: bool,
+    #[serde(default)]
+    pub oracle_dual_verified: bool,
+    #[serde(default)]
+    pub oracle_dual_replaced: bool,
+    #[serde(default)]
+    pub oracle_dual_disagreements: usize,
+    #[serde(default)]
+    pub medium_diff_checked: bool,
+    #[serde(default)]
+    pub medium_diff_agreed: bool,
+    #[serde(default)]
+    pub medium_diff_disagreements: usize,
+    #[serde(default)]
+    pub max_valid: bool,
+    #[serde(default)]
+    pub early_cancelled: bool,
+    #[serde(default)]
+    pub consensus_won: bool,
+    #[serde(default)]
+    pub wave2_escalated: bool,
+    #[serde(default)]
+    pub adjudicator_ran: bool,
+    #[serde(default)]
+    pub adjudicator_resolved: bool,
+    #[serde(default)]
+    pub stage2_ran: bool,
+    #[serde(default)]
+    pub stage2_improved: bool,
+    #[serde(default)]
+    pub winning_round: usize,
+    #[serde(default)]
+    pub max_wall_ms: u64,
+    #[serde(default)]
+    pub verified_all: bool,
 }
 
 /// What the generation phase produced for one problem.
@@ -197,6 +238,26 @@ pub struct GenOutcome {
     pub winning_branch: String,
     pub served_models: Vec<String>,
     pub gen_ms: u64,
+    pub oracle_valid: bool,
+    pub oracle_pairs: usize,
+    pub oracle_dual_checked: bool,
+    pub oracle_dual_verified: bool,
+    pub oracle_dual_replaced: bool,
+    pub oracle_dual_disagreements: usize,
+    pub medium_diff_checked: bool,
+    pub medium_diff_agreed: bool,
+    pub medium_diff_disagreements: usize,
+    pub max_valid: bool,
+    pub early_cancelled: bool,
+    pub consensus_won: bool,
+    pub wave2_escalated: bool,
+    pub adjudicator_ran: bool,
+    pub adjudicator_resolved: bool,
+    pub stage2_ran: bool,
+    pub stage2_improved: bool,
+    pub winning_round: usize,
+    pub max_wall_ms: u64,
+    pub verified_all: bool,
 }
 
 /// Limits applied to generation and grading, which do not share an allowance.
@@ -329,6 +390,18 @@ pub struct CodeBenchArgs {
     /// Seed for `--sample`
     #[arg(long, default_value_t = 42)]
     pub sample_seed: u64,
+    /// Optional deterministic stratified selection: first N problems per difficulty (`easy`, `medium`, `hard`) sorted by question_id
+    #[arg(long)]
+    pub per_diff: Option<usize>,
+    /// Optional comma-separated list of task IDs or question IDs to evaluate
+    #[arg(long)]
+    pub task_ids: Option<String>,
+    /// Optional cap on number of private tests graded per problem (e.g. 25 for LiveCodeBench v6)
+    #[arg(long)]
+    pub max_private_tests: Option<usize>,
+    /// Optional per-test timeout in ms for blind grading (defaults to --tle-ms)
+    #[arg(long)]
+    pub grade_tle_ms: Option<u64>,
     /// Validate dataset parsing, zero-leakage split, and stats pipeline without calling a live model server
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
@@ -403,7 +476,8 @@ pub struct CodeBenchArgs {
     pub json: bool,
 }
 
-/// Parse a coding benchmark dataset JSONL file.
+/// Parse a coding benchmark dataset JSONL file (supports both standard `CodingBenchProblem`
+/// JSONL and raw LiveCodeBench `test6.jsonl` with base64+zlib+pickle `private_test_cases`).
 pub fn load_dataset(path: &Path) -> Result<Vec<CodingBenchProblem>> {
     let body = std::fs::read_to_string(path)
         .with_context(|| format!("reading dataset JSONL {}", path.display()))?;
@@ -426,6 +500,32 @@ pub fn load_dataset(path: &Path) -> Result<Vec<CodingBenchProblem>> {
         problems.push(p);
     }
     Ok(problems)
+}
+
+/// Deterministically select the first `per_diff` problems per difficulty (`easy`, `medium`, `hard`)
+/// sorted ascending by `question_id` (matching LiveCodeBench v6 stratified-36 exactly).
+pub fn stratify_by_difficulty(
+    problems: Vec<CodingBenchProblem>,
+    per_diff: usize,
+) -> Vec<CodingBenchProblem> {
+    let mut buckets: BTreeMap<String, Vec<CodingBenchProblem>> = BTreeMap::new();
+    for p in problems {
+        let d = canonical_difficulty(&p.difficulty);
+        buckets.entry(d).or_default().push(p);
+    }
+    let mut out = Vec::new();
+    for diff in ["easy", "medium", "hard"] {
+        if let Some(mut rows) = buckets.remove(diff) {
+            rows.sort_by(|a, b| {
+                let qa = a.id.strip_prefix("lcbv6_").unwrap_or(&a.id);
+                let qb = b.id.strip_prefix("lcbv6_").unwrap_or(&b.id);
+                qa.cmp(qb)
+            });
+            rows.truncate(per_diff);
+            out.extend(rows);
+        }
+    }
+    out
 }
 
 /// Load already-completed benchmark records for resumable execution.
@@ -486,6 +586,63 @@ pub fn materialize_solver_workspace(
         starter_code_path,
         output_path,
     })
+}
+
+/// Decode a LiveCodeBench `private_test_cases` payload (plain JSON or base64+zlib+pickled str)
+/// using the strict single-string pickle decoder in [`crate::bench_suite::official`].
+pub fn decode_lcb_private_tests(raw: &str) -> Result<Vec<PublicTestCase>> {
+    crate::bench_suite::official::decode_private_tests(raw)
+}
+
+/// Grade both public and private tests in either stdin or functional mode using the strict
+/// isolated official grader. Returns `(public_passed, private_grade_outcome)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn grade_solution_blind_with_mode(
+    python_bin: &str,
+    solution_code: &str,
+    public_tests: &[PublicTestCase],
+    private_tests: &[PublicTestCase],
+    mode: TestMode,
+    func_name: Option<&str>,
+    per_test_tle_ms: u64,
+    max_private_tests: Option<usize>,
+) -> Result<(usize, BlindGradeOutcome)> {
+    let grade_mode = match mode {
+        TestMode::Functional => match func_name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) => GradeMode::Functional {
+                func_name: n.to_string(),
+            },
+            None => {
+                return Ok((
+                    0,
+                    no_grade(private_tests.len(), "functional problem has no func_name"),
+                ));
+            }
+        },
+        TestMode::Stdin => GradeMode::Stdin,
+        TestMode::Auto => match func_name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) => GradeMode::Functional {
+                func_name: n.to_string(),
+            },
+            None => GradeMode::Stdin,
+        },
+    };
+    let budget = Duration::from_secs(120);
+    let pub_passed = if public_tests.is_empty() {
+        0
+    } else {
+        grade_blind(python_bin, &grade_mode, solution_code, public_tests, per_test_tle_ms, budget)
+            .await?
+            .private_passed
+    };
+    let priv_slice = match max_private_tests {
+        Some(cap) => &private_tests[..private_tests.len().min(cap)],
+        None => private_tests,
+    };
+    let priv_grade =
+        grade_blind(python_bin, &grade_mode, solution_code, priv_slice, per_test_tle_ms, budget)
+            .await?;
+    Ok((pub_passed, priv_grade))
 }
 
 /// Exact source text the grader executes and the sidecar stores.
@@ -860,6 +1017,60 @@ pub struct SummaryInputs<'a> {
     pub zero_leakage_verified: bool,
 }
 
+/// Build the per-problem `SolveCli` configuration for `gen bench code` (v2.5).
+///
+/// When `args.adaptive_escalate` is enabled and `difficulty == "hard"`, skips the doomed Wave-1
+/// `--effort low` burn and starts directly at `args.escalate_effort` with the full
+/// `args.escalate_timeout_secs` budget. Keeps fast Wave-1 `--effort low` strictly for `easy` and
+/// `medium` (and any non-hard difficulty).
+pub fn build_solve_cli_for_problem(
+    args: &CodeBenchArgs,
+    problem: &CodingBenchProblem,
+    ws_files: &SolverWorkspaceFiles,
+    test_mode: TestMode,
+) -> SolveCli {
+    let is_hard_direct =
+        args.adaptive_escalate && canonical_difficulty(&problem.difficulty) == "hard";
+    let (effort, timeout_secs, escalate_timeout_secs, adaptive_escalate) = if is_hard_direct {
+        let full_budget = args.escalate_timeout_secs.max(args.timeout_secs);
+        (args.escalate_effort, full_budget, full_budget, false)
+    } else {
+        (
+            args.effort,
+            args.timeout_secs,
+            args.escalate_timeout_secs,
+            args.adaptive_escalate,
+        )
+    };
+    SolveCli {
+        problem: ws_files.problem_path.clone(),
+        public_tests: ws_files.public_tests_path.clone(),
+        verify_cmd: None,
+        starter_code: ws_files.starter_code_path.clone(),
+        func_name: problem.func_name.clone(),
+        test_type: test_mode,
+        output: ws_files.output_path.clone(),
+        report_json: None,
+        parallel: args.parallel,
+        max_rounds: args.max_rounds,
+        oracle: args.oracle,
+        lean: true,
+        stage2: true,
+        adaptive_escalate,
+        escalate_timeout_secs,
+        max_concurrency: args.max_concurrency,
+        base_url: args.base_url.clone(),
+        model: args.model.clone(),
+        api_key: args.api_key.clone(),
+        effort,
+        escalate_effort: args.escalate_effort,
+        timeout_secs,
+        tle_ms: args.tle_ms,
+        python_bin: args.python_bin.clone(),
+        json: false,
+    }
+}
+
 /// Build summary metrics, difficulty breakdown, Wilson CIs, and deterministic summary SHA-256.
 pub fn summarize_records(
     records: &[CodingBenchRecord],
@@ -1224,39 +1435,38 @@ pub async fn finish_record(
         contest_date: problem.contest_date.clone(),
         tool_commit: prov.tool_commit.clone(),
         exe_sha256: prov.exe_sha256.clone(),
+        oracle_valid: gen.oracle_valid,
+        oracle_pairs: gen.oracle_pairs,
+        oracle_dual_checked: gen.oracle_dual_checked,
+        oracle_dual_verified: gen.oracle_dual_verified,
+        oracle_dual_replaced: gen.oracle_dual_replaced,
+        oracle_dual_disagreements: gen.oracle_dual_disagreements,
+        medium_diff_checked: gen.medium_diff_checked,
+        medium_diff_agreed: gen.medium_diff_agreed,
+        medium_diff_disagreements: gen.medium_diff_disagreements,
+        max_valid: gen.max_valid,
+        early_cancelled: gen.early_cancelled,
+        consensus_won: gen.consensus_won,
+        wave2_escalated: gen.wave2_escalated,
+        adjudicator_ran: gen.adjudicator_ran,
+        adjudicator_resolved: gen.adjudicator_resolved,
+        stage2_ran: gen.stage2_ran,
+        stage2_improved: gen.stage2_improved,
+        winning_round: gen.winning_round,
+        max_wall_ms: gen.max_wall_ms,
+        verified_all: gen.verified_all,
     })
 }
 
 /// Run `solve` on one problem under a hard generation limit.
 async fn generate(args: &CodeBenchArgs, ws_files: &SolverWorkspaceFiles, problem: &CodingBenchProblem) -> GenOutcome {
     let t0 = Instant::now();
-    let solve_cli = SolveCli {
-        problem: ws_files.problem_path.clone(),
-        public_tests: ws_files.public_tests_path.clone(),
-        verify_cmd: None,
-        starter_code: ws_files.starter_code_path.clone(),
-        func_name: problem.func_name.clone(),
-        test_type: parse_test_mode(problem.test_type.as_deref()),
-        output: ws_files.output_path.clone(),
-        report_json: None,
-        parallel: args.parallel,
-        max_rounds: args.max_rounds,
-        oracle: args.oracle,
-        lean: true,
-        stage2: true,
-        adaptive_escalate: args.adaptive_escalate,
-        escalate_timeout_secs: args.escalate_timeout_secs,
-        max_concurrency: args.max_concurrency,
-        escalate_effort: args.escalate_effort,
-        base_url: args.base_url.clone(),
-        model: args.model.clone(),
-        api_key: args.api_key.clone(),
-        effort: args.effort,
-        timeout_secs: args.timeout_secs,
-        tle_ms: args.tle_ms,
-        python_bin: args.python_bin.clone(),
-        json: false,
-    };
+    let solve_cli = build_solve_cli_for_problem(
+        args,
+        problem,
+        ws_files,
+        parse_test_mode(problem.test_type.as_deref()),
+    );
     let limit = Duration::from_secs(args.gen_hard_limit_secs.max(1));
     match tokio::time::timeout(limit, execute_solve(&solve_cli)).await {
         Err(_) => GenOutcome {
@@ -1291,6 +1501,26 @@ async fn generate(args: &CodeBenchArgs, ws_files: &SolverWorkspaceFiles, problem
                 winning_branch: report.winning_branch,
                 served_models: report.served_models,
                 gen_ms: t0.elapsed().as_millis() as u64,
+                oracle_valid: report.oracle_valid,
+                oracle_pairs: report.stage0_report.n_oracle_pairs,
+                oracle_dual_checked: report.stage0_report.oracle_dual_checked,
+                oracle_dual_verified: report.stage0_report.oracle_dual_verified,
+                oracle_dual_replaced: report.stage0_report.oracle_dual_replaced,
+                oracle_dual_disagreements: report.stage0_report.oracle_dual_disagreements,
+                medium_diff_checked: report.medium_diff_checked,
+                medium_diff_agreed: report.medium_diff_agreed,
+                medium_diff_disagreements: report.medium_diff_disagreements,
+                max_valid: report.stage0_report.max_valid,
+                early_cancelled: report.early_cancelled,
+                consensus_won: report.consensus_won,
+                wave2_escalated: report.wave2_escalated,
+                adjudicator_ran: report.adjudicator_ran,
+                adjudicator_resolved: report.adjudicator_resolved,
+                stage2_ran: report.stage2_report.ran,
+                stage2_improved: report.stage2_report.improved,
+                winning_round: report.winning_round,
+                max_wall_ms: report.max_wall_ms,
+                verified_all: report.verified_all,
             }
         }
     }
@@ -1299,8 +1529,26 @@ async fn generate(args: &CodeBenchArgs, ws_files: &SolverWorkspaceFiles, problem
 /// Execute `gen bench code`.
 pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
     let dataset_sha256 = sha256_file(&args.dataset)?;
+    let mut loaded = load_dataset(&args.dataset)?;
+    if let Some(per_diff) = args.per_diff {
+        loaded = stratify_by_difficulty(loaded, per_diff);
+    }
+    if let Some(raw_ids) = &args.task_ids {
+        let wanted: HashSet<String> = raw_ids
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !wanted.is_empty() {
+            loaded.retain(|p| {
+                let raw_qid = p.id.strip_prefix("lcbv6_").unwrap_or(&p.id);
+                wanted.contains(&p.id) || wanted.contains(raw_qid)
+            });
+        }
+    }
     let (problems, selection) = select_problems(
-        load_dataset(&args.dataset)?,
+        loaded,
         args.limit,
         args.sample,
         args.sample_seed,
@@ -1310,7 +1558,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         python_bin: args.python_bin.clone(),
         gen_timeout_secs: args.timeout_secs,
         gen_hard_limit_secs: args.gen_hard_limit_secs,
-        grade_tle_ms: args.tle_ms,
+        grade_tle_ms: args.grade_tle_ms.unwrap_or(args.tle_ms),
         grade_budget_secs: args.grade_budget_secs,
     };
 
@@ -1382,11 +1630,15 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         );
 
         let rec = if args.dry_run {
+            let priv_cap = args
+                .max_private_tests
+                .map(|c| problem.private_tests.len().min(c))
+                .unwrap_or(problem.private_tests.len());
             CodingBenchRecord {
                 id: problem.id.clone(),
                 difficulty: canonical_difficulty(&problem.difficulty),
                 public_total: problem.public_tests.len(),
-                private_total: problem.private_tests.len(),
+                private_total: priv_cap,
                 private_loaded: problem.private_tests.len(),
                 wall_ms: t0.elapsed().as_millis() as u64,
                 winning_branch: "dry_run".to_string(),
@@ -1408,8 +1660,58 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         writeln!(out_file, "{}", serde_json::to_string(&rec)?)?;
         out_file.flush()?;
         completed_ids.insert(rec.id.clone());
-        all_records.push(rec);
+        all_records.push(rec.clone());
         newly_evaluated += 1;
+
+        if !args.dry_run {
+            let done = all_records.len();
+            let ok = all_records.iter().filter(|r| r.passed).count();
+            let e_ok = all_records
+                .iter()
+                .filter(|r| r.difficulty == "easy" && r.passed)
+                .count();
+            let m_ok = all_records
+                .iter()
+                .filter(|r| r.difficulty == "medium" && r.passed)
+                .count();
+            let h_ok = all_records
+                .iter()
+                .filter(|r| r.difficulty == "hard" && r.passed)
+                .count();
+            eprintln!(
+                "  [gen bench code {:2}/{:2}] {:12} ({:6}) pass={} pub={}/{} priv={:2}/{:2} or={}({:3}) mx={} ec={} w2={} adj={}/{} s2={}/{} win={}:R{} tok={}/{} wall={:.1}s | running={}/{} ({:.1}%, E={} M={} H={}) | {}",
+                done,
+                problems.len(),
+                rec.id,
+                rec.difficulty,
+                u8::from(rec.passed),
+                rec.public_passed,
+                rec.public_total,
+                rec.private_passed,
+                rec.private_total,
+                u8::from(rec.oracle_valid),
+                rec.oracle_pairs,
+                u8::from(rec.max_valid),
+                u8::from(rec.early_cancelled),
+                u8::from(rec.wave2_escalated),
+                u8::from(rec.adjudicator_ran),
+                u8::from(rec.adjudicator_resolved),
+                u8::from(rec.stage2_ran),
+                u8::from(rec.stage2_improved),
+                rec.winning_branch,
+                rec.winning_round,
+                rec.prompt_tokens,
+                rec.completion_tokens,
+                rec.wall_ms as f64 / 1000.0,
+                ok,
+                done,
+                100.0 * ok as f64 / done.max(1) as f64,
+                e_ok,
+                m_ok,
+                h_ok,
+                if rec.passed { "OK" } else { rec.grade_detail.as_str() }
+            );
+        }
     }
 
     drop(out_file);

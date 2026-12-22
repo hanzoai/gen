@@ -360,6 +360,7 @@ pub async fn execute_science_sync(
         "title": title,
         "kind": args.kind,
         "visibility": "private",
+        "publishable": false,
         "media_type": media_type,
         "sha256": artifact_sha256,
         "content": content_b64,
@@ -443,6 +444,8 @@ pub async fn execute_science_sync(
         "surface": surface,
         "upstreamRef": upstream_ref,
         "status": "complete",
+        "visibility": "private",
+        "publishable": false,
         "runRef": {
             "runId": args.run_id,
             "studyId": args.study_id,

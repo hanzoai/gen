@@ -21,6 +21,10 @@ pub const MAX_EARLY_HALT_RMS: f32 = 1.0;
 pub const MIN_QSA_TOP_K: usize = 256;
 /// Maximum allowed QSA/LSA top-k token budget (power of 2).
 pub const MAX_QSA_TOP_K: usize = 65_536;
+/// Minimum allowed QSA unlimited-window prefill chunk size (power of 2).
+pub const MIN_QSA_PREFILL_CHUNK: usize = 256;
+/// Maximum allowed QSA unlimited-window prefill chunk size (power of 2).
+pub const MAX_QSA_PREFILL_CHUNK: usize = 131_072;
 /// Minimum allowed MoE router temperature.
 pub const MIN_ROUTER_TEMP: f32 = 0.5;
 /// Maximum allowed MoE router temperature.
@@ -47,6 +51,14 @@ pub struct InferencePolicy {
     #[arg(long, value_name = "TOKENS")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qsa_top_k: Option<usize>,
+    /// Tier 0 unlimited QSA token window (`--qsa-unlimited-window`)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qsa_unlimited_window: Option<bool>,
+    /// Tier 0 QSA prefill chunk size in tokens (power of 2 in 256..=131072)
+    #[arg(long, value_name = "TOKENS")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qsa_prefill_chunk: Option<usize>,
     /// MoE router logit temperature ([0.5, 2.0])
     #[arg(long, value_name = "FLOAT")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +76,8 @@ impl InferencePolicy {
         self.loop_passes.is_none()
             && self.early_halt_rms.is_none()
             && self.qsa_top_k.is_none()
+            && self.qsa_unlimited_window.is_none()
+            && self.qsa_prefill_chunk.is_none()
             && self.router_temp.is_none()
             && self.effort_gate.is_none()
     }
@@ -89,6 +103,15 @@ impl InferencePolicy {
             if !(MIN_QSA_TOP_K..=MAX_QSA_TOP_K).contains(&top_k) || !top_k.is_power_of_two() {
                 bail!(
                     "inference_policy.qsa_top_k must be a power of 2 in {MIN_QSA_TOP_K}..={MAX_QSA_TOP_K}, got {top_k}"
+                );
+            }
+        }
+        if let Some(chunk) = self.qsa_prefill_chunk {
+            if !(MIN_QSA_PREFILL_CHUNK..=MAX_QSA_PREFILL_CHUNK).contains(&chunk)
+                || !chunk.is_power_of_two()
+            {
+                bail!(
+                    "inference_policy.qsa_prefill_chunk must be a power of 2 in {MIN_QSA_PREFILL_CHUNK}..={MAX_QSA_PREFILL_CHUNK}, got {chunk}"
                 );
             }
         }
@@ -131,6 +154,14 @@ impl InferencePolicy {
                 Some(v) => Some(v),
                 None => defaults.qsa_top_k,
             },
+            qsa_unlimited_window: match self.qsa_unlimited_window {
+                Some(v) => Some(v),
+                None => defaults.qsa_unlimited_window,
+            },
+            qsa_prefill_chunk: match self.qsa_prefill_chunk {
+                Some(v) => Some(v),
+                None => defaults.qsa_prefill_chunk,
+            },
             router_temp: match self.router_temp {
                 Some(v) => Some(v),
                 None => defaults.router_temp,
@@ -157,6 +188,14 @@ impl InferencePolicy {
             "loop_passes" => self.loop_passes = Some(raw.parse().map_err(|_| bad("an integer (1..=9)"))?),
             "early_halt_rms" => self.early_halt_rms = Some(raw.parse().map_err(|_| bad("a float in [0.0, 1.0]"))?),
             "qsa_top_k" => self.qsa_top_k = Some(raw.parse().map_err(|_| bad("a power-of-2 integer (256..=65536)"))?),
+            "qsa_unlimited_window" => {
+                self.qsa_unlimited_window = Some(match raw.to_ascii_lowercase().as_str() {
+                    "" | "true" | "1" | "yes" | "on" => true,
+                    "false" | "0" | "no" | "off" => false,
+                    _ => return Err(bad("a boolean (true|false)")),
+                })
+            }
+            "qsa_prefill_chunk" => self.qsa_prefill_chunk = Some(raw.parse().map_err(|_| bad("a power-of-2 integer (256..=131072)"))?),
             "router_temp" => self.router_temp = Some(raw.parse().map_err(|_| bad("a float in [0.5, 2.0]"))?),
             "effort_gate" => self.effort_gate = Some(raw.parse().map_err(|_| bad("a float in [0.0, 1.0]"))?),
             _ => return Ok(false),
@@ -180,12 +219,23 @@ pub fn is_empty_opt(policy: &Option<InferencePolicy>) -> bool {
     policy.is_none_or(|p| p.is_empty())
 }
 
-/// Returns `true` when `flag` is one of the five CLI flags of [`InferencePolicy`].
+/// Returns `true` when `flag` is one of the CLI flags of [`InferencePolicy`].
 pub fn is_policy_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "--loop-passes" | "--early-halt-rms" | "--qsa-top-k" | "--router-temp" | "--effort-gate"
+        "--loop-passes"
+            | "--early-halt-rms"
+            | "--qsa-top-k"
+            | "--qsa-unlimited-window"
+            | "--qsa-prefill-chunk"
+            | "--router-temp"
+            | "--effort-gate"
     )
+}
+
+/// Returns `true` when `flag` is a boolean [`InferencePolicy`] toggle that does not require a value.
+pub fn is_bool_policy_flag(flag: &str) -> bool {
+    flag == "--qsa-unlimited-window"
 }
 
 #[cfg(test)]

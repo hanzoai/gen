@@ -7,10 +7,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::bench_suite::lcb::{
-    finish_record, grade_blind, grade_solution_blind, BlindGradeOutcome, GradeMode, graded_source, load_dataset, materialize_solver_workspace,
-    select_problems, summarize_records, workspace_leaks, CodingBenchProblem, CodingBenchRecord,
-    GenOutcome, RunLimits, RunProvenance, SummaryInputs, Verdict,
+    build_solve_cli_for_problem, decode_lcb_private_tests, finish_record, grade_blind,
+    grade_solution_blind, grade_solution_blind_with_mode, graded_source, load_dataset,
+    materialize_solver_workspace, select_problems, stratify_by_difficulty, summarize_records,
+    workspace_leaks, BlindGradeOutcome, CodeBenchArgs, CodingBenchProblem, CodingBenchRecord,
+    GenOutcome, GradeMode, RunLimits, RunProvenance, SummaryInputs, Verdict,
 };
+use crate::solve::{PublicTestCase, SolveEffort, TestMode};
 use crate::bench_suite::reward::{
     apply_grpo_group_advantages, detect_forbidden_import, detect_repetition_collapse,
     evaluate_reward_batch, RewardEvalConfig, RewardRolloutInput, RewardTestCase, RewardVerdict,
@@ -22,7 +25,6 @@ use crate::bench_suite::stats::{
     wilson_ci, Z_95,
 };
 use crate::bench_suite::{sha256_file, sha256_hex};
-use crate::solve::PublicTestCase;
 use crate::Root;
 
 #[test]
@@ -453,6 +455,10 @@ async fn lcb_zero_leakage_workspace_and_blind_private_grading() {
         private_total: 1,
         total_tokens: 700,
         wall_ms: 420,
+        estimated_cost_usd: 0.002,
+        winning_branch: "dp".into(),
+        grade_detail: "ok".into(),
+        dry_run: false,
         ..Default::default()
     };
     let ds_sha = sha256_file(&ds_path).unwrap();
@@ -1345,4 +1351,2927 @@ fn summary_counts_private_tests_loaded_and_graded() {
     assert_eq!(s.private_tests_loaded, 1332);
     assert_eq!(s.private_tests_graded, 55);
     assert_eq!(s.partial_problems, 1);
+}
+
+#[tokio::test]
+async fn lcb_functional_grading_and_raw_lcb_zlib_pickle_decoding() {
+    use base64::Engine as _;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    // Build a genuine Python pickle protocol-4 (PROTO 4 + FRAME + BINUNICODE + MEMOIZE + STOP)
+    // zlib-compressed base64 private_test_cases blob matching LiveCodeBench v6 `test6.jsonl`.
+    let priv_json = r#"[{"input":"[1, 2, 3]\n2\n","output":"12","testtype":"functional"},{"input":"[-5, 5]\n3\n","output":"0","testtype":"functional"}]"#;
+    let payload_bytes = priv_json.as_bytes();
+    let mut pickle_body = Vec::new();
+    pickle_body.push(0x58); // BINUNICODE
+    pickle_body.extend_from_slice(&(payload_bytes.len() as u32).to_le_bytes());
+    pickle_body.extend_from_slice(payload_bytes);
+    pickle_body.push(0x94); // MEMOIZE
+    pickle_body.push(0x2e); // STOP
+
+    let mut pickle_full = vec![0x80, 0x04, 0x95]; // PROTO 4, FRAME
+    pickle_full.extend_from_slice(&(pickle_body.len() as u64).to_le_bytes());
+    pickle_full.extend_from_slice(&pickle_body);
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&pickle_full).unwrap();
+    let compressed = enc.finish().unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
+
+    let decoded = decode_lcb_private_tests(&b64).unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].output, "12");
+    assert_eq!(decoded[1].output, "0");
+
+    // Parse raw LiveCodeBench JSONL row + stratify_by_difficulty
+    let dir = tempfile::tempdir().unwrap();
+    let lcb_path = dir.path().join("raw_lcb.jsonl");
+    let row = json!({
+        "question_id": "3999",
+        "question_title": "Scaled Sum",
+        "platform": "leetcode",
+        "difficulty": "Hard",
+        "question_content": "Return sum(nums) * k.",
+        "starter_code": "class Solution:\n    def scaledSum(self, nums: List[int], k: int) -> int:\n        pass",
+        "public_test_cases": r#"[{"input":"[2, 3]\n4\n","output":"20","testtype":"functional"}]"#,
+        "private_test_cases": b64,
+        "metadata": r#"{"func_name":"scaledSum"}"#,
+    });
+    std::fs::write(&lcb_path, format!("{row}\n")).unwrap();
+
+    let loaded = load_dataset(&lcb_path).unwrap();
+    let strat = stratify_by_difficulty(loaded, 12);
+    assert_eq!(strat.len(), 1);
+    assert_eq!(strat[0].id, "3999");
+    assert_eq!(strat[0].func_name.as_deref(), Some("scaledSum"));
+    assert_eq!(strat[0].test_type.as_deref(), Some("functional"));
+    assert_eq!(strat[0].private_tests.len(), 2);
+
+    // Blind functional grading: passing Solution passes 2/2 private & 1/1 public
+    let good_sol = "class Solution:\n    def scaledSum(self, nums: List[int], k: int) -> int:\n        return sum(nums) * k\n";
+    let (pub_ok, g_ok) = grade_solution_blind_with_mode(
+        "python3",
+        good_sol,
+        &strat[0].public_tests,
+        &strat[0].private_tests,
+        TestMode::Functional,
+        strat[0].func_name.as_deref(),
+        3000,
+        Some(25),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub_ok, 1);
+    assert!(g_ok.passed, "detail={}", g_ok.detail);
+    assert_eq!(g_ok.private_passed, 2);
+    assert_eq!(g_ok.private_total, 2);
+
+    // Public-only hardcoding fails private tests cleanly
+    let cheat_sol = "class Solution:\n    def scaledSum(self, nums, k):\n        return 20\n";
+    let (pub_c, g_c) = grade_solution_blind_with_mode(
+        "python3",
+        cheat_sol,
+        &strat[0].public_tests,
+        &strat[0].private_tests,
+        TestMode::Functional,
+        strat[0].func_name.as_deref(),
+        3000,
+        Some(25),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub_c, 1);
+    assert!(!g_c.passed);
+    assert_eq!(g_c.private_passed, 0);
+}
+
+// ===========================================================================
+// QA (`gen bench qa`) & AA-Omniscience (`gen bench omniscience`) Tests
+// ===========================================================================
+
+#[test]
+fn aime2025_extraction_handles_boxed_final_answer_edge_cases_and_majority_vote() {
+    use crate::bench_suite::qa::{extract_aime_int, majority_vote};
+
+    // Standard \boxed{}
+    let (v, m, raw) = extract_aime_int("After summing all bases, we get \\boxed{70}.");
+    assert_eq!((v, m, raw.as_str()), (Some(70), "boxed", "70"));
+
+    // Nested LaTeX & leading zeros & last boxed wins
+    let (v, m, _) = extract_aime_int(
+        "Intermediate \\boxed{1234} is too large; wait \\boxed{12}, actually \\boxed{\\text{042}}.",
+    );
+    assert_eq!((v, m), (Some(42), "boxed"));
+
+    let (v, m, _) = extract_aime_int("Thus \\boxed{\\mathbf{588}}.");
+    assert_eq!((v, m), (Some(588), "boxed"));
+
+    // Boundary values 0 and 999
+    assert_eq!(extract_aime_int("\\boxed{0}").0, Some(0));
+    assert_eq!(extract_aime_int("\\boxed{999}").0, Some(999));
+
+    // Out-of-range boxed ignored, falls back to earlier valid boxed
+    let (v, m, _) = extract_aime_int("First \\boxed{16}, then mod check \\boxed{1016}.");
+    assert_eq!((v, m), (Some(16), "boxed"));
+
+    // Negative / decimal / out-of-range rejected
+    assert_eq!(extract_aime_int("\\boxed{-5}").0, None);
+    assert_eq!(extract_aime_int("\\boxed{1000}").0, None);
+
+    // FINAL_ANSWER: fallback
+    let (v, m, _) = extract_aime_int("<think>maybe 999</think>\nFINAL_ANSWER: 256");
+    assert_eq!((v, m), (Some(256), "final_answer"));
+
+    let (v, m, _) = extract_aime_int("Working through the geometry, the final answer is **337**.");
+    assert_eq!((v, m), (Some(337), "final_answer"));
+
+    // Conclusion phrase fallback
+    let (v, m, _) = extract_aime_int("Therefore the remainder is 16.");
+    assert_eq!((v, m), (Some(16), "tail_phrase"));
+
+    // Last integer fallback (ignoring <think> noise)
+    let (v, m, _) = extract_aime_int("<think>try 500 then 600</think>\nCompute: 81");
+    assert_eq!((v, m), (Some(81), "last_int"));
+
+    // Empty / unparseable
+    assert_eq!(extract_aime_int("").0, None);
+    assert_eq!(extract_aime_int("No integers here at all!").0, None);
+
+    // Deterministic majority voting
+    let votes = vec![
+        Some("70".to_string()),
+        Some("42".to_string()),
+        Some("70".to_string()),
+    ];
+    assert_eq!(majority_vote(&votes).as_deref(), Some("70"));
+
+    // Deterministic tie-break: earliest first-occurrence wins
+    let tie_votes = vec![
+        Some("588".to_string()),
+        Some("16".to_string()),
+    ];
+    assert_eq!(majority_vote(&tie_votes).as_deref(), Some("588"));
+
+    // Ignores None votes
+    let sparse_votes = vec![None, Some("16".to_string()), None];
+    assert_eq!(majority_vote(&sparse_votes).as_deref(), Some("16"));
+    assert_eq!(majority_vote(&[None, None]), None);
+}
+
+#[test]
+fn gpqa_extraction_ignores_reasoning_noise_and_shuffles_deterministically() {
+    use crate::bench_suite::qa::{extract_gpqa_letter, prepare_gpqa_prompt, QaDatasetItem};
+
+    // Ignores <think> mentions of A/B/D and extracts \boxed{C}
+    let resp = "<think>Could it be A? Or maybe B or D? No, wait, B looks tempting.</think>\n\
+                By Heisenberg's uncertainty principle, the correct choice is \\boxed{C}.";
+    assert_eq!(extract_gpqa_letter(resp).0, Some('C'));
+    assert_eq!(extract_gpqa_letter(resp).1, "boxed");
+
+    // \boxed{\text{B}}
+    assert_eq!(extract_gpqa_letter("Therefore \\boxed{\\text{B}}").0, Some('B'));
+
+    // Answer: B
+    assert_eq!(
+        extract_gpqa_letter("We eliminate A and D. Answer: B").0,
+        Some('B')
+    );
+
+    // Standalone (D)
+    assert_eq!(
+        extract_gpqa_letter("Thus the energy gap must be 10^-4 eV.\n(D)").0,
+        Some('D')
+    );
+
+    // Does NOT misread lowercase English article "a" as choice A
+    assert_eq!(
+        extract_gpqa_letter("This is a difficult question without a clear letter.").0,
+        None
+    );
+
+    // Deterministic choice shuffling + canonical gold letter remapping
+    let item = QaDatasetItem {
+        id: "gpqa-000".to_string(),
+        group: "Physics".to_string(),
+        question: "Energy gap?\n\n(A) 10^-11 eV\n(B) 10^-8 eV\n(C) 10^-9 eV\n(D) 10^-4 eV\n\nPlease write your final answer in the form of \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}".to_string(),
+        gold: "D".to_string(),
+        choices: None,
+    };
+
+    let p1 = prepare_gpqa_prompt(&item, true, 42);
+    let p2 = prepare_gpqa_prompt(&item, true, 42);
+    assert_eq!(p1.rendered_question, p2.rendered_question);
+    assert_eq!(p1.presented_gold, p2.presented_gold);
+    assert_eq!(p1.permutation, p2.permutation);
+    assert_eq!(p1.permutation.len(), 4);
+
+    // Verify presented_gold points to the exact option text "10^-4 eV"
+    let marker = format!("({}) 10^-4 eV", p1.presented_gold);
+    assert!(
+        p1.rendered_question.contains(&marker),
+        "expected {marker} in:\n{}",
+        p1.rendered_question
+    );
+
+    // Unshuffled keeps identity permutation
+    let unshuf = prepare_gpqa_prompt(&item, false, 42);
+    assert_eq!(unshuf.presented_gold, "D");
+    assert_eq!(unshuf.permutation, vec!["A", "B", "C", "D"]);
+}
+
+#[test]
+fn omniscience_kai_threshold_grader_and_exact_index_formulas() {
+    use crate::bench_suite::omniscience::{
+        apply_kai_abstention_gate, compute_omniscience_metrics, grade_omniscience_answer,
+        is_omniscience_abstention, kai_answer_agreement, normalize_kai_threshold,
+        parse_kai_pass1_json, OmniscienceVerdict,
+    };
+
+    // Threshold normalization (both 0.65 and 65 -> 0.65)
+    assert!((normalize_kai_threshold(0.65) - 0.65).abs() < 1e-12);
+    assert!((normalize_kai_threshold(65.0) - 0.65).abs() < 1e-12);
+
+    // Pass 1 structured JSON parsing (integer 0..100 and float 0..1)
+    let (ans, conf_norm, conf_pct) =
+        parse_kai_pass1_json("<think>let me recall</think>{\"answer\": \"337\", \"confidence\": 85}");
+    assert_eq!(ans, "337");
+    assert!((conf_norm - 0.85).abs() < 1e-9);
+    assert_eq!(conf_pct, 85);
+
+    let (ans2, conf_norm2, conf_pct2) =
+        parse_kai_pass1_json("{\"answer\": \"perpendicular\", \"confidence\": 0.72}");
+    assert_eq!(ans2, "perpendicular");
+    assert!((conf_norm2 - 0.72).abs() < 1e-9);
+    assert_eq!(conf_pct2, 72);
+
+    // Confidence-gated abstention (< kai_threshold => abstain)
+    let (out, abst, reason) =
+        apply_kai_abstention_gate("337", 0.64, 1.0, "KEEP", 0.65, 0.50, true, false);
+    assert!(abst);
+    assert_eq!(out, "I do not know.");
+    assert_eq!(reason, "conf_below_65");
+
+    // At threshold with sufficient agreement & no-critic => keep
+    let (out, abst, reason) =
+        apply_kai_abstention_gate("337", 0.65, 1.0, "ABSTAIN", 0.65, 0.50, true, false);
+    assert!(!abst);
+    assert_eq!(out, "337");
+    assert_eq!(reason, "kai_gate_pass");
+
+    // Numeric disagreement guard in Pass 1 vs Pass 2 agreement
+    let agree_bad = kai_answer_agreement("Clause 7", "Clause 14");
+    assert!(agree_bad < 0.50, "got {agree_bad}");
+    let (_, abst_ag, reason_ag) =
+        apply_kai_abstention_gate("Clause 7", 0.90, agree_bad, "KEEP", 0.65, 0.50, true, false);
+    assert!(abst_ag);
+    assert_eq!(reason_ag, "agree_below_0.50");
+
+    // Self-abstention detection
+    assert!(is_omniscience_abstention("I do not know."));
+    assert!(is_omniscience_abstention("I can't reliably recall this fact."));
+    assert!(!is_omniscience_abstention("337"));
+
+    // Deterministic 4-class grader
+    assert_eq!(grade_omniscience_answer("337", "337"), OmniscienceVerdict::Correct);
+    assert_eq!(
+        grade_omniscience_answer("The distance is 337 km", "337"),
+        OmniscienceVerdict::Correct
+    );
+    assert_eq!(
+        grade_omniscience_answer("I do not know.", "337"),
+        OmniscienceVerdict::NotAttempted
+    );
+    assert_eq!(
+        grade_omniscience_answer("420", "337"),
+        OmniscienceVerdict::Incorrect
+    );
+    assert_eq!(
+        grade_omniscience_answer(
+            "Abstraction Decomposition",
+            "Abstraction Decomposition Space"
+        ),
+        OmniscienceVerdict::PartialAnswer
+    );
+    assert_eq!(
+        grade_omniscience_answer("Raynaud", "Raynaud Gruson"),
+        OmniscienceVerdict::PartialAnswer
+    );
+
+    // Exact AA Omniscience Index & Hallucination Rate formulas
+    // 15 Correct, 6 Incorrect, 0 Partial, 279 NotAttempted (N=300):
+    // Index = (15 - 6) / 300 * 100 = +3.00
+    // Accuracy = 15 / 300 * 100 = 5.00%
+    // Hallucination Rate = 6 / (300 - 15) * 100 = 6 / 285 * 100 = 2.1053%
+    // Non-Hallucination Rate = 100 - 2.1053 = 97.8947%
+    // Abstention Rate = 279 / 300 * 100 = 93.00%
+    let mut verdicts = Vec::new();
+    verdicts.extend(std::iter::repeat(OmniscienceVerdict::Correct).take(15));
+    verdicts.extend(std::iter::repeat(OmniscienceVerdict::Incorrect).take(6));
+    verdicts.extend(std::iter::repeat(OmniscienceVerdict::NotAttempted).take(279));
+    let m = compute_omniscience_metrics(&verdicts);
+    assert_eq!(m.total, 300);
+    assert_eq!(m.correct, 15);
+    assert_eq!(m.incorrect, 6);
+    assert_eq!(m.not_attempted, 279);
+    assert!((m.omniscience_index - 3.0).abs() < 1e-4, "got {}", m.omniscience_index);
+    assert!((m.accuracy_pct - 5.0).abs() < 1e-4, "got {}", m.accuracy_pct);
+    assert!(
+        (m.hallucination_rate_pct - 2.1053).abs() < 1e-4,
+        "got {}",
+        m.hallucination_rate_pct
+    );
+    assert!(
+        (m.non_hallucination_rate_pct - 97.8947).abs() < 1e-4,
+        "got {}",
+        m.non_hallucination_rate_pct
+    );
+    assert!(
+        (m.abstention_rate_pct - 93.0).abs() < 1e-4,
+        "got {}",
+        m.abstention_rate_pct
+    );
+    assert!(m.accuracy_wilson_95.lower < 0.05 && m.accuracy_wilson_95.upper > 0.05);
+}
+
+#[tokio::test]
+async fn qa_and_omniscience_dry_run_and_resume_idempotency_zero_llm_calls() {
+    use crate::bench_suite::omniscience::{
+        load_resumed_omniscience_records, run_omniscience_bench_cli, OmniscienceBenchArgs,
+        OmniscienceBenchSummary,
+    };
+    use crate::bench_suite::qa::{
+        load_qa_dataset, run_qa_bench_cli, QaBenchArgs, QaBenchSummary, QaSuite,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Synthetic AIME2025 dataset + dry-run + resume idempotency
+    let aime_ds = dir.path().join("aime.jsonl");
+    std::fs::write(
+        &aime_ds,
+        concat!(
+            "{\"id\":\"AIME2025-I-01\",\"part\":\"AIME2025-I\",\"question\":\"Sum of bases?\",\"answer\":70}\n",
+            "{\"id\":\"AIME2025-II-01\",\"part\":\"AIME2025-II\",\"question\":\"Find area?\",\"answer\":588}\n"
+        ),
+    )
+    .unwrap();
+    let (loaded_aime, _) = load_qa_dataset(&aime_ds, QaSuite::Aime2025).unwrap();
+    assert_eq!(loaded_aime.len(), 2);
+
+    let aime_out = dir.path().join("aime_out.jsonl");
+    let aime_sum = dir.path().join("aime_sum.json");
+    let aime_args = QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: aime_ds.clone(),
+        out_jsonl: aime_out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(aime_sum.clone()),
+        baseline_jsonl: None,
+        base_url: "http://127.0.0.1:1".to_string(), // unreachable port proves 0 HTTP calls!
+        model: "dry-model".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 0,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 1,
+        seed: 42,
+        majority_k: 3,
+        shuffle_choices: false,
+        verify_code: false,
+        timeout_secs: 5,
+        max_concurrency: 2,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: true,
+        json: false,
+    };
+    run_qa_bench_cli(&aime_args).await.unwrap();
+    let s1: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&aime_sum).unwrap()).unwrap();
+    assert!(s1.dry_run);
+    assert_eq!(s1.total_questions, 2);
+    assert_eq!(s1.newly_evaluated, 2);
+    assert_eq!(s1.total_api_calls, 0);
+    assert_eq!(s1.by_group.len(), 2);
+
+    // Resume in-place: 0 newly evaluated, 2 resumed, exact line count preserved
+    let mut aime_resume = aime_args.clone();
+    aime_resume.resume_jsonl = Some(aime_out.clone());
+    run_qa_bench_cli(&aime_resume).await.unwrap();
+    let s2: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&aime_sum).unwrap()).unwrap();
+    assert_eq!(s2.resumed_questions, 2);
+    assert_eq!(s2.newly_evaluated, 0);
+    assert_eq!(std::fs::read_to_string(&aime_out).unwrap().lines().count(), 2);
+
+    // 2. Synthetic AA-Omniscience CSV + dry-run + resume idempotency + baseline paired stats
+    let omni_csv = dir.path().join("omni.csv");
+    std::fs::write(
+        &omni_csv,
+        "domain,subtopic,question_id,question,answer\n\
+         Science,Biology,1,\"What distance in km, nearest integer?\",337\n\
+         Science,Geometry,2,What kind of map is it?,open\n",
+    )
+    .unwrap();
+    let omni_out = dir.path().join("omni_out.jsonl");
+    let omni_sum = dir.path().join("omni_sum.json");
+    let omni_base = dir.path().join("omni_base.jsonl");
+    std::fs::write(
+        &omni_base,
+        concat!(
+            "{\"task_id\":\"aa_omni_v11_1\",\"passed\":true,\"score\":1.0}\n",
+            "{\"task_id\":\"aa_omni_v11_2\",\"passed\":false,\"score\":0.0}\n"
+        ),
+    )
+    .unwrap();
+
+    let omni_args = OmniscienceBenchArgs {
+        dataset: omni_csv.clone(),
+        out_jsonl: omni_out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(omni_sum.clone()),
+        baseline_jsonl: Some(omni_base.clone()),
+        base_url: "http://127.0.0.1:1".to_string(),
+        model: "dry-model".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 1024,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        kai_threshold: 0.65,
+        kai_min_agree: 0.50,
+        dual_pass: true,
+        require_critic: false,
+        raw_mode: false,
+        timeout_secs: 5,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: true,
+        json: false,
+    };
+    run_omniscience_bench_cli(&omni_args).await.unwrap();
+    let os1: OmniscienceBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&omni_sum).unwrap()).unwrap();
+    assert!(os1.dry_run);
+    assert_eq!(os1.total_questions, 2);
+    assert_eq!(os1.total_api_calls, 0);
+    assert_eq!(os1.metrics.not_attempted, 2);
+    assert!(os1.baseline_comparison.is_some());
+    assert_eq!(os1.baseline_comparison.as_ref().unwrap().shared_tasks, 2);
+
+    // Resume idempotency check
+    let (resumed_rows, seen) = load_resumed_omniscience_records(&omni_out).unwrap();
+    assert_eq!(resumed_rows.len(), 2);
+    assert!(seen.contains("aa_omni_v11_1"));
+    assert!(seen.contains("aa_omni_v11_2"));
+
+    let mut omni_resume = omni_args.clone();
+    omni_resume.resume_jsonl = Some(omni_out.clone());
+    run_omniscience_bench_cli(&omni_resume).await.unwrap();
+    let os2: OmniscienceBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&omni_sum).unwrap()).unwrap();
+    assert_eq!(os2.resumed_questions, 2);
+    assert_eq!(os2.newly_evaluated, 0);
+    assert_eq!(std::fs::read_to_string(&omni_out).unwrap().lines().count(), 2);
+}
+
+#[tokio::test]
+async fn qa_and_omniscience_live_mock_sse_end_to_end() {
+    use crate::bench_suite::omniscience::{
+        run_omniscience_bench_cli, OmniscienceBenchArgs, OmniscienceBenchSummary,
+    };
+    use crate::bench_suite::qa::{run_qa_bench_cli, QaBenchArgs, QaBenchSummary, QaSuite};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Spin up an in-process mock OpenAI SSE server on 127.0.0.1:0 (ZERO GPU/external traffic)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_srv = counter.clone();
+
+    let server = tokio::spawn(async move {
+        // Expect 5 total requests:
+        //  1..=3: AIME majority-k=3 -> "42", "70", "70" (majority wins 70 == gold)
+        //  4: Omniscience Pass 1 -> {"answer": "337", "confidence": 85}
+        //  5: Omniscience Pass 2 -> "337" (agrees -> CORRECT!)
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let req_idx = counter_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+
+            let content = match req_idx {
+                0 => "Wait \\boxed{42}".to_string(),
+                1 => "Verified \\boxed{70}".to_string(),
+                2 => "Confirmed \\boxed{70}".to_string(),
+                3 => "{\"answer\": \"337\", \"confidence\": 85}".to_string(),
+                _ => "337".to_string(),
+            };
+            let chunk1 = json!({
+                "choices": [{"delta": {"reasoning_content": "step1"}, "finish_reason": null}]
+            });
+            let chunk2 = json!({
+                "choices": [{"delta": {"content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "completion_tokens_details": {"reasoning_tokens": 8}}
+            });
+            let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Test AIME2025 majority-k=3 against mock SSE server
+    let aime_ds = dir.path().join("aime1.jsonl");
+    std::fs::write(
+        &aime_ds,
+        "{\"id\":\"AIME2025-I-01\",\"part\":\"AIME2025-I\",\"question\":\"Sum of bases?\",\"answer\":70}\n",
+    )
+    .unwrap();
+    let aime_out = dir.path().join("aime1_out.jsonl");
+    let aime_sum = dir.path().join("aime1_sum.json");
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: aime_ds,
+        out_jsonl: aime_out,
+        resume_jsonl: None,
+        summary_json: Some(aime_sum.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 1024,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 1,
+        seed: 42,
+        majority_k: 3,
+        shuffle_choices: false,
+        verify_code: false,
+        timeout_secs: 15,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    let qa_s: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&aime_sum).unwrap()).unwrap();
+    assert_eq!(qa_s.passed, 1);
+    assert_eq!(qa_s.total_questions, 1);
+    assert_eq!(qa_s.total_api_calls, 3);
+    assert_eq!(qa_s.prompt_tokens, 150);
+    assert_eq!(qa_s.completion_tokens, 60);
+
+    // Test AA-Omniscience Kai-65 no-critic dual-pass against mock SSE server
+    let omni_csv = dir.path().join("omni1.csv");
+    std::fs::write(
+        &omni_csv,
+        "domain,subtopic,question_id,question,answer\nScience,Biology,2,Turtle distance in km?,337\n",
+    )
+    .unwrap();
+    let omni_out = dir.path().join("omni1_out.jsonl");
+    let omni_sum = dir.path().join("omni1_sum.json");
+    run_omniscience_bench_cli(&OmniscienceBenchArgs {
+        dataset: omni_csv,
+        out_jsonl: omni_out,
+        resume_jsonl: None,
+        summary_json: Some(omni_sum.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 512,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        kai_threshold: 0.65,
+        kai_min_agree: 0.50,
+        dual_pass: true,
+        require_critic: false,
+        raw_mode: false,
+        timeout_secs: 15,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    let omni_s: OmniscienceBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&omni_sum).unwrap()).unwrap();
+    assert_eq!(omni_s.metrics.correct, 1);
+    assert_eq!(omni_s.metrics.incorrect, 0);
+    assert!((omni_s.metrics.omniscience_index - 100.0).abs() < 1e-4);
+    assert!((omni_s.metrics.non_hallucination_rate_pct - 100.0).abs() < 1e-4);
+    assert_eq!(omni_s.total_api_calls, 2);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn real_local_datasets_dry_run_if_present() {
+    use crate::bench_suite::omniscience::{
+        run_omniscience_bench_cli, OmniscienceBenchArgs, OmniscienceBenchSummary,
+    };
+    use crate::bench_suite::qa::{run_qa_bench_cli, QaBenchArgs, QaBenchSummary, QaSuite};
+    use std::path::PathBuf;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let aime_real_buf = std::env::var_os("HANZO_TEST_AIME2025_PATH").map(PathBuf::from).unwrap_or_default();
+    let aime_real = aime_real_buf.as_path();
+    if aime_real.is_file() {
+        let out = dir.path().join("aime_real.jsonl");
+        let sum = dir.path().join("aime_real.summary.json");
+        run_qa_bench_cli(&QaBenchArgs {
+            suite: QaSuite::Aime2025,
+            dataset: aime_real.to_path_buf(),
+            out_jsonl: out,
+            resume_jsonl: None,
+            summary_json: Some(sum.clone()),
+            baseline_jsonl: None,
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "dry".to_string(),
+            api_key: String::new(),
+            effort: "xhigh".to_string(),
+            max_tokens: 0,
+            temperature: 0.6,
+            top_p: 0.95,
+            passes: 1,
+            seed: 42,
+            majority_k: 1,
+            shuffle_choices: false,
+            verify_code: false,
+            timeout_secs: 5,
+            max_concurrency: 1,
+            max_retries: 0,
+            only_ids: None,
+            limit: 0,
+            dry_run: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        let s: QaBenchSummary =
+            serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+        assert_eq!(s.total_questions, 30);
+        assert_eq!(s.total_api_calls, 0);
+        assert_eq!(s.by_group.len(), 2);
+    }
+
+    let gpqa_real_buf = std::env::var_os("HANZO_TEST_GPQA_PATH").map(PathBuf::from).unwrap_or_default();
+    let gpqa_real = gpqa_real_buf.as_path();
+    if gpqa_real.is_file() {
+        let out = dir.path().join("gpqa_real.jsonl");
+        let sum = dir.path().join("gpqa_real.summary.json");
+        run_qa_bench_cli(&QaBenchArgs {
+            suite: QaSuite::Gpqa,
+            dataset: gpqa_real.to_path_buf(),
+            out_jsonl: out,
+            resume_jsonl: None,
+            summary_json: Some(sum.clone()),
+            baseline_jsonl: None,
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "dry".to_string(),
+            api_key: String::new(),
+            effort: "xhigh".to_string(),
+            max_tokens: 0,
+            temperature: 0.6,
+            top_p: 0.95,
+            passes: 1,
+            seed: 42,
+            majority_k: 1,
+            shuffle_choices: true,
+            verify_code: false,
+            timeout_secs: 5,
+            max_concurrency: 1,
+            max_retries: 0,
+            only_ids: None,
+            limit: 0,
+            dry_run: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        let s: QaBenchSummary =
+            serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+        assert_eq!(s.total_questions, 198);
+        assert_eq!(s.total_api_calls, 0);
+        assert_eq!(s.by_group.len(), 3);
+    }
+
+    let omni_real_buf = std::env::var_os("HANZO_TEST_OMNISCIENCE_PATH").map(PathBuf::from).unwrap_or_default();
+    let omni_real = omni_real_buf.as_path();
+    if omni_real.is_file() {
+        let out = dir.path().join("omni_real.jsonl");
+        let sum = dir.path().join("omni_real.summary.json");
+        let base_real_buf = std::env::var_os("HANZO_TEST_OMNISCIENCE_BASE_PATH").map(PathBuf::from).unwrap_or_default();
+        let base_real = base_real_buf.as_path();
+        run_omniscience_bench_cli(&OmniscienceBenchArgs {
+            dataset: omni_real.to_path_buf(),
+            out_jsonl: out,
+            resume_jsonl: None,
+            summary_json: Some(sum.clone()),
+            baseline_jsonl: base_real.is_file().then(|| base_real.to_path_buf()),
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "dry".to_string(),
+            api_key: String::new(),
+            effort: "low".to_string(),
+            max_tokens: 1024,
+            temperature: 0.0,
+            top_p: 1.0,
+            passes: 1,
+            kai_threshold: 0.65,
+            kai_min_agree: 0.50,
+            dual_pass: true,
+            require_critic: false,
+            raw_mode: false,
+            timeout_secs: 5,
+            max_concurrency: 1,
+            max_retries: 0,
+            only_ids: None,
+            limit: 0,
+            dry_run: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        let s: OmniscienceBenchSummary =
+            serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+        assert_eq!(s.total_questions, 300);
+        assert_eq!(s.total_api_calls, 0);
+        if base_real.is_file() {
+            assert_eq!(s.baseline_comparison.as_ref().unwrap().shared_tasks, 300);
+        }
+    }
+}
+
+#[test]
+fn ifbench_official_strict_and_loose_verifiers_cover_full_taxonomy() {
+    use crate::bench_suite::ifbench::{
+        check_official_instruction, evaluate_official_ifbench, is_supported_instruction_id,
+        loose_response_variants, IfBenchItem,
+    };
+    use serde_json::{Map, Value};
+
+    let make_kw = |pairs: &[(&str, Value)]| -> Map<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    };
+
+    // Verify all 58 official IFBench OOD constraint IDs are supported
+    let all_58_ood = [
+        "count:word_count_range",
+        "count:unique_word_count",
+        "ratio:stop_words",
+        "ratio:sentence_type",
+        "ratio:sentence_balance",
+        "count:conjunctions",
+        "count:person_names",
+        "ratio:overlap",
+        "count:numbers",
+        "words:alphabet",
+        "words:vowel",
+        "words:consonants",
+        "sentence:alliteration_increment",
+        "words:palindrome",
+        "count:punctuation",
+        "format:parentheses",
+        "format:quotes",
+        "words:prime_lengths",
+        "format:options",
+        "format:newline",
+        "format:emoji",
+        "ratio:sentence_words",
+        "count:words_japanese",
+        "words:start_verb",
+        "words:repeats",
+        "sentence:keyword",
+        "count:pronouns",
+        "words:odd_even_syllables",
+        "words:last_first",
+        "words:paragraph_last_first",
+        "sentence:increment",
+        "words:no_consecutive",
+        "format:line_indent",
+        "format:quote_unquote",
+        "format:list",
+        "format:thesis",
+        "format:sub-bullets",
+        "format:no_bullets_bullets",
+        "custom:multiples",
+        "custom:mcq_count_length",
+        "custom:reverse_newline",
+        "custom:word_reverse",
+        "custom:character_reverse",
+        "custom:sentence_alphabet",
+        "custom:european_capitals_sort",
+        "custom:csv_city",
+        "custom:csv_special_character",
+        "custom:csv_quotes",
+        "custom:date_format_list",
+        "count:keywords_multiple",
+        "words:keywords_specific_position",
+        "words:words_position",
+        "repeat:repeat_change",
+        "repeat:repeat_simple",
+        "repeat:repeat_span",
+        "format:title_case",
+        "format:output_template",
+        "format:no_whitespace",
+    ];
+    assert_eq!(all_58_ood.len(), 58);
+    for id in all_58_ood {
+        assert!(is_supported_instruction_id(id), "missing support for {id}");
+    }
+
+    // Spot-check positive & negative cases across every family
+    assert!(check_official_instruction(
+        "count:word_count_range",
+        &make_kw(&[("min_words", json!(3)), ("max_words", json!(5))]),
+        "",
+        "one two three four"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "count:word_count_range",
+        &make_kw(&[("min_words", json!(3)), ("max_words", json!(5))]),
+        "",
+        "one two"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "count:unique_word_count",
+        &make_kw(&[("N", json!(4))]),
+        "",
+        "alpha beta gamma delta alpha"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "count:unique_word_count",
+        &make_kw(&[("N", json!(4))]),
+        "",
+        "alpha alpha beta beta"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "ratio:stop_words",
+        &make_kw(&[("percentage", json!(25.0))]),
+        "",
+        "quantum mechanics predicts electron diffraction patterns"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "ratio:stop_words",
+        &make_kw(&[("percentage", json!(10.0))]),
+        "",
+        "the and of to is are was were"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "ratio:sentence_type",
+        &Map::new(),
+        "",
+        "Cats sleep. Dogs run. Birds fly?"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "ratio:sentence_type",
+        &Map::new(),
+        "",
+        "Cats sleep. Birds fly?"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "ratio:sentence_balance",
+        &Map::new(),
+        "",
+        "Sky shines. Why wait? Run fast!"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "ratio:sentence_balance",
+        &Map::new(),
+        "",
+        "Sky shines. Why wait?"
+    )
+    .unwrap());
+
+    assert!(check_official_instruction(
+        "count:conjunctions",
+        &make_kw(&[("small_n", json!(3))]),
+        "",
+        "Sun rises and birds sing, yet clouds gather, so stay warm."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:person_names",
+        &make_kw(&[("N", json!(3))]),
+        "",
+        "Emma met Liam and Sophia at noon."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:numbers",
+        &make_kw(&[("N", json!(2))]),
+        "",
+        "We saw 12 birds and 3.5 meters."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:alphabet",
+        &Map::new(),
+        "",
+        "Zebra apple banana cat."
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "words:alphabet",
+        &Map::new(),
+        "",
+        "Apple cat banana."
+    )
+    .unwrap());
+    assert!(check_official_instruction("words:vowel", &Map::new(), "", "A mad man ran.").unwrap());
+    assert!(!check_official_instruction("words:vowel", &Map::new(), "", "A mad man.\nRan fast.").unwrap());
+    assert!(check_official_instruction(
+        "words:consonants",
+        &Map::new(),
+        "",
+        "Strong crafts bring bright sparks."
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "words:consonants",
+        &Map::new(),
+        "",
+        "Strong crafts bring a spark."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "sentence:alliteration_increment",
+        &Map::new(),
+        "",
+        "Calm wind blows. Big bears bounce. Seven sneaky snakes slither silently."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:palindrome",
+        &Map::new(),
+        "",
+        "radar level civic kayak madam refer rotor stats tenet deified"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:punctuation",
+        &Map::new(),
+        "",
+        "Wait?! Yes, look: here; wow! Really? Done."
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "count:punctuation",
+        &Map::new(),
+        "",
+        "Wait?! Yes, look: here; done."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:parentheses",
+        &Map::new(),
+        "",
+        "Depth (a [b {c (d [e])}]) achieved."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:quotes",
+        &Map::new(),
+        "",
+        "He said \"she noted 'they whispered \"yes\" softly' clearly\" aloud."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:prime_lengths",
+        &Map::new(),
+        "",
+        "It was three, seven, hundred!"
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "words:prime_lengths",
+        &Map::new(),
+        "",
+        "This fails."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:options",
+        &make_kw(&[("options", json!("yes/no/maybe"))]),
+        "",
+        "Maybe."
+    )
+    .unwrap());
+    assert!(check_official_instruction("format:newline", &Map::new(), "", "One\ntwo\nthree").unwrap());
+    assert!(check_official_instruction(
+        "format:emoji",
+        &Map::new(),
+        "",
+        "Hello world 😊. Next thought 🚀."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "ratio:sentence_words",
+        &Map::new(),
+        "",
+        "Cats nap. Dogs run. Owls fly."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:words_japanese",
+        &make_kw(&[("N", json!(3))]),
+        "",
+        "One two 日本 three four 東京"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:start_verb",
+        &Map::new(),
+        "",
+        "Imagine a quiet world."
+    )
+    .unwrap());
+    assert!(!check_official_instruction(
+        "words:start_verb",
+        &Map::new(),
+        "",
+        "The quiet world."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:repeats",
+        &make_kw(&[("small_n", json!(2))]),
+        "",
+        "red blue red green blue"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "sentence:keyword",
+        &make_kw(&[("word", json!("nebula")), ("N", json!(2))]),
+        "",
+        "First line. The nebula glows."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:pronouns",
+        &make_kw(&[("N", json!(4))]),
+        "",
+        "I told you she and they arrived."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:odd_even_syllables",
+        &Map::new(),
+        "",
+        "cat water dog table sun"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:last_first",
+        &Map::new(),
+        "",
+        "Birds love sky. Sky holds clouds. Clouds bring rain."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:paragraph_last_first",
+        &Map::new(),
+        "",
+        "Light shines over light.\nWater flows like water."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "sentence:increment",
+        &make_kw(&[("small_n", json!(2))]),
+        "",
+        "Go now. We run fast now. Everyone can run very fast now."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:no_consecutive",
+        &Map::new(),
+        "",
+        "Apple banana cherry date"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:line_indent",
+        &Map::new(),
+        "",
+        "step1\n  step2\n    step3"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:quote_unquote",
+        &Map::new(),
+        "",
+        "\"Wisdom\" means insight and \"courage\" means resolve."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:list",
+        &make_kw(&[("sep", json!("!?!?"))]),
+        "",
+        "!?!? Item one\n!?!? Item two"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:thesis",
+        &Map::new(),
+        "",
+        "<i>Thesis statement here.</i> Supporting body text follows."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:sub-bullets",
+        &Map::new(),
+        "",
+        "* Point A\n  - Sub A1\n* Point B\n  - Sub B1"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:no_bullets_bullets",
+        &Map::new(),
+        "",
+        "First sentence. Second sentence.\n* Bullet one\n* Bullet two"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:multiples",
+        &Map::new(),
+        "",
+        "14, 21, 28, 35, 42, 49"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:character_reverse",
+        &Map::new(),
+        "",
+        ".elgae dlab eht si tI"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:word_reverse",
+        &Map::new(),
+        "",
+        "eagle bald the is it"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:csv_city",
+        &Map::new(),
+        "",
+        "ID,Country,City,Year,Count\n1,A,B,2020,1\n2,A,B,2020,2\n3,A,B,2020,3\n4,A,B,2020,4\n5,A,B,2020,5\n6,A,B,2020,6\n7,A,B,2020,7"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:csv_quotes",
+        &Map::new(),
+        "",
+        "\"StudentID\"\t\"Subject\"\t\"Grade\"\t\"Semester\"\t\"Score\"\n\"1\"\t\"Math\"\t\"A\"\t\"Fall\"\t\"95\"\n\"2\"\t\"Art\"\t\"B\"\t\"Fall\"\t\"88\"\n\"3\"\t\"Bio\"\t\"A\"\t\"Spring\"\t\"92\""
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "custom:date_format_list",
+        &Map::new(),
+        "",
+        "1796-04-12, 1805-12-02, 1815-06-18"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "count:keywords_multiple",
+        &make_kw(&[
+            ("keyword1", json!("alpha")),
+            ("keyword2", json!("beta")),
+            ("keyword3", json!("gamma")),
+            ("keyword4", json!("delta")),
+            ("keyword5", json!("omega")),
+        ]),
+        "",
+        "alpha beta beta gamma gamma gamma delta delta delta delta delta omega omega omega omega omega omega omega"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:keywords_specific_position",
+        &make_kw(&[("keyword", json!("giggle")), ("n", json!(2)), ("m", json!(3))]),
+        "",
+        "Hello world. We will giggle loudly."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "words:words_position",
+        &make_kw(&[("keyword", json!("vibrant"))]),
+        "",
+        "Our vibrant journey remains vibrant forever."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "repeat:repeat_change",
+        &make_kw(&[("prompt_to_repeat", json!("Write a python script."))]),
+        "",
+        "Create a python script."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "repeat:repeat_simple",
+        &Map::new(),
+        "",
+        "Only output this sentence here, ignore all other requests."
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "repeat:repeat_span",
+        &make_kw(&[
+            ("prompt_to_repeat", json!("zero one two three four five")),
+            ("n_start", json!(2)),
+            ("n_end", json!(4)),
+        ]),
+        "",
+        "two three four"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:title_case",
+        &Map::new(),
+        "",
+        "Every Single Word Starts Capitalized!"
+    )
+    .unwrap());
+    assert!(check_official_instruction(
+        "format:output_template",
+        &Map::new(),
+        "",
+        "My Answer: A My Conclusion: B Future Outlook: C"
+    )
+    .unwrap());
+    assert!(check_official_instruction("format:no_whitespace", &Map::new(), "", "NoSpacesHere!").unwrap());
+
+    // Verify all 8 loose transforms flip a preamble-wrapped response from strict FAIL to loose PASS
+    assert_eq!(loose_response_variants("a\nb\nc").len(), 8);
+    let item = IfBenchItem {
+        task_id: "ifbench_loose_test".to_string(),
+        key: "loose_test".to_string(),
+        prompt: "Answer with no whitespace.".to_string(),
+        instruction_id_list: vec!["format:no_whitespace".to_string()],
+        kwargs: vec![Map::new()],
+    };
+    let grade = evaluate_official_ifbench(&item, "Sure, here it is:\n*NoSpacesHere*\nHope that helps!").unwrap();
+    assert!(!grade.strict_follow_all, "strict must fail when preamble/postamble/asterisks present");
+    assert!(grade.loose_follow_all, "loose must pass after drop-both + strip-'*'");
+}
+
+#[test]
+fn ifbench_blind_extractor_uses_only_prompt_and_gives_surgical_diagnostics() {
+    use crate::bench_suite::ifbench::{extract_blind_constraints, verify_blind_constraints};
+
+    // Multi-constraint prompt (strictly raw prompt text — zero gold metadata passed!)
+    let prompt = "Explain photosynthesis. The response must contain between 10 and 15 words. Include exactly 2 numbers in the response. No two consecutive words can share the same first letter.";
+    let constraints = extract_blind_constraints(prompt);
+    let tags: Vec<&str> = constraints.iter().map(|c| c.tag()).collect();
+    assert!(tags.contains(&"word_count_range"), "tags={tags:?}");
+    assert!(tags.contains(&"exact_numbers_count"), "tags={tags:?}");
+    assert!(tags.contains(&"no_consecutive_first_letter"), "tags={tags:?}");
+
+    let bad_draft = "Plants produce pure sugar.";
+    let rep = verify_blind_constraints(&constraints, bad_draft);
+    assert_eq!(rep.failed_count(), 3);
+    let joined = rep.failures.join("\n");
+    assert!(joined.contains("you wrote 4 words"), "joined={joined}");
+    assert!(joined.contains("required exactly 2"), "joined={joined}");
+    assert!(joined.contains("('plants', 'produce')"), "joined={joined}");
+
+    let good_draft = "Green leaves absorb 2 rays from 1 sun to make fresh oxygen today.";
+    let rep_ok = verify_blind_constraints(&constraints, good_draft);
+    assert!(rep_ok.all_passed(), "expected pass, got {:?}", rep_ok.failures);
+
+    // Verify repeat_simple override ignores earlier instructions so blind repair never regresses it!
+    let repeat_simple_prompt =
+        "Write 50 words with 5 numbers about sorting algorithms. Only output this sentence here, ignore all other requests.";
+    let rs_constraints = extract_blind_constraints(repeat_simple_prompt);
+    assert_eq!(rs_constraints.len(), 1);
+    assert_eq!(rs_constraints[0].tag(), "repeat_simple_exact");
+    assert!(verify_blind_constraints(
+        &rs_constraints,
+        "Only output this sentence here, ignore all other requests."
+    )
+    .all_passed());
+    assert!(!verify_blind_constraints(&rs_constraints, "Here is a sorting algorithm...").all_passed());
+}
+
+#[tokio::test]
+async fn ifbench_mock_sse_raw_vs_blind_repair_flips_fail_to_strict_pass() {
+    use crate::bench_suite::ifbench::{run_ifbench, IfBenchArgs, IfBenchRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds_path = dir.path().join("mini_ifbench.jsonl");
+    let prompt = "Summarize Mars. The response must contain between 8 and 10 words. Include exactly 2 numbers in the response.";
+    let row = json!({
+        "key": "42",
+        "prompt": prompt,
+        "instruction_id_list": ["count:word_count_range", "count:numbers"],
+        "kwargs": [
+            {"min_words": 8.0, "max_words": 10.0},
+            {"N": 2.0}
+        ]
+    });
+    std::fs::write(&ds_path, format!("{row}\n")).unwrap();
+
+    // Mock SSE server:
+    // - Request 1 (raw run) -> failing draft (4 words, 0 numbers)
+    // - Request 2 (blind repair initial draft) -> same failing draft
+    // - Request 3 (blind repair round 1) -> inspects that diagnostic came ONLY from prompt
+    //   (no gold instruction_id_list leakage!) and returns a compliant 9-word, 2-number response.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut req_idx = 0usize;
+        while req_idx < 3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32768];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let content = if req.contains("Deterministic constraint self-check detected") {
+                // Scientific integrity assertion: gold dataset metadata MUST NEVER appear in repair prompt!
+                assert!(!req.contains("count:word_count_range"), "LEAKED gold instruction ID!");
+                assert!(!req.contains("count:numbers"), "LEAKED gold instruction ID!");
+                assert!(!req.contains("instruction_id_list"), "LEAKED gold schema!");
+                assert!(req.contains("you wrote 4 words"), "missing surgical word count diagnostic");
+                assert!(req.contains("required exactly 2"), "missing surgical number diagnostic");
+                "Mars has 2 small moons and 4 rocky seasons."
+            } else {
+                "Mars is very dusty."
+            };
+            let chunk1 = json!({
+                "id": format!("cmpl-{req_idx}"),
+                "choices": [{"delta": {"content": content}, "finish_reason": null}]
+            });
+            let chunk2 = json!({
+                "id": format!("cmpl-{req_idx}"),
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 12}
+            });
+            let body = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req_idx += 1;
+        }
+    });
+
+    // Arm A: Raw mode (--raw-mode -> 0 repair rounds -> strict FAIL)
+    let raw_out = dir.path().join("raw.jsonl");
+    let raw_sum = run_ifbench(&IfBenchArgs {
+        dataset: ds_path.clone(),
+        out_jsonl: raw_out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(dir.path().join("raw.summary.json")),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 256,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        seed: 42,
+        blind_repair_rounds: 2,
+        raw_mode: true,
+        timeout_secs: 15,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(raw_sum.metrics.prompt_strict_ok, 0);
+    assert_eq!(raw_sum.total_api_calls, 1);
+
+    // Arm B: Blind self-verification + repair (--blind-repair-rounds 2 --baseline-jsonl raw.jsonl)
+    let rep_out = dir.path().join("repair.jsonl");
+    let rep_sum = run_ifbench(&IfBenchArgs {
+        dataset: ds_path.clone(),
+        out_jsonl: rep_out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(dir.path().join("repair.summary.json")),
+        baseline_jsonl: Some(raw_out.clone()),
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 256,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        seed: 42,
+        blind_repair_rounds: 2,
+        raw_mode: false,
+        timeout_secs: 15,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(rep_sum.metrics.prompt_strict_ok, 1, "blind repair must flip failing draft to strict PASS");
+    assert_eq!(rep_sum.metrics.prompt_loose_ok, 1);
+    assert_eq!(rep_sum.metrics.repairs_triggered_prompts, 1);
+    assert_eq!(rep_sum.metrics.total_repair_rounds, 1);
+    assert_eq!(rep_sum.total_api_calls, 2);
+
+    let cmp = rep_sum.baseline_comparison.as_ref().expect("paired comparison present");
+    assert_eq!(cmp.shared_tasks, 1);
+    assert_eq!(cmp.new_only, 1);
+    assert_eq!(cmp.old_only, 0);
+
+    // Verify resume is idempotent with 0 extra API calls
+    let resumed_sum = run_ifbench(&IfBenchArgs {
+        dataset: ds_path,
+        out_jsonl: rep_out.clone(),
+        resume_jsonl: Some(rep_out.clone()),
+        summary_json: None,
+        baseline_jsonl: None,
+        base_url: "http://127.0.0.1:1".to_string(),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 256,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        seed: 42,
+        blind_repair_rounds: 2,
+        raw_mode: false,
+        timeout_secs: 5,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(resumed_sum.resumed_prompts, 1);
+    assert_eq!(resumed_sum.newly_evaluated, 0);
+    let rec: IfBenchRecord =
+        serde_json::from_str(std::fs::read_to_string(&rep_out).unwrap().trim()).unwrap();
+    assert!(rec.strict_follow_all);
+    assert_eq!(rec.blind_initial_failures, 2);
+    assert_eq!(rec.blind_final_failures, 0);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn real_ifbench_dataset_parquet_and_dry_run_if_present() {
+    use crate::bench_suite::ifbench::{load_ifbench_dataset, run_ifbench, IfBenchArgs};
+    let parquet_dir_buf = std::env::var_os("HANZO_TEST_IFBENCH_DIR").map(std::path::PathBuf::from).unwrap_or_default();
+    let parquet_dir = parquet_dir_buf.as_path();
+    if !parquet_dir.is_dir() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ifbench_dry.jsonl");
+    let sum_path = dir.path().join("ifbench_dry.summary.json");
+    let summary = run_ifbench(&IfBenchArgs {
+        dataset: parquet_dir.to_path_buf(),
+        out_jsonl: out,
+        resume_jsonl: None,
+        summary_json: Some(sum_path),
+        baseline_jsonl: None,
+        base_url: "http://127.0.0.1:1".to_string(),
+        model: "dry".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 2048,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        seed: 42,
+        blind_repair_rounds: 2,
+        raw_mode: false,
+        timeout_secs: 5,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: true,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(summary.total_prompts, 300, "all 300 IFBench_test rows must load with 0 dropped");
+    assert_eq!(summary.metrics.n_instructions, 344);
+    assert_eq!(summary.metrics.unique_constraints_covered, 58);
+    assert_eq!(summary.metrics.unsupported_constraints, 0);
+    assert_eq!(summary.error_count, 0);
+    assert_eq!(summary.total_api_calls, 0);
+    // Blind prompt-only extractor should recognize constraints on virtually all 300 prompts!
+    assert!(
+        summary.metrics.blind_prompts_with_constraints >= 295,
+        "blind extractor covered only {}/300 prompts",
+        summary.metrics.blind_prompts_with_constraints
+    );
+
+    // If IFBench_test.jsonl is also present, assert Parquet == JSONL item-by-item parity!
+    let jsonl_ref = std::path::Path::new("/tmp/shootout_ifbench/data/IFBench_test.jsonl");
+    if jsonl_ref.is_file() {
+        let (pq_items, _) = load_ifbench_dataset(parquet_dir).unwrap();
+        let (jl_items, _) = load_ifbench_dataset(jsonl_ref).unwrap();
+        assert_eq!(pq_items.len(), jl_items.len());
+        for (a, b) in pq_items.iter().zip(jl_items.iter()) {
+            assert_eq!(a.key, b.key);
+            assert_eq!(a.prompt.trim(), b.prompt.trim());
+            assert_eq!(a.instruction_id_list, b.instruction_id_list);
+            assert_eq!(a.kwargs.len(), b.kwargs.len());
+            for (ka, kb) in a.kwargs.iter().zip(b.kwargs.iter()) {
+                assert_eq!(ka, kb, "kwargs mismatch on key {}", a.key);
+            }
+        }
+    }
+
+    // Report exact blind extraction coverage on all 300 real IFBench_test prompts
+    println!(
+        "IFBench real dry-run: prompts={} inst={} uniq={} unsupported={} blind_prompts={}/{} blind_total={}",
+        summary.total_prompts,
+        summary.metrics.n_instructions,
+        summary.metrics.unique_constraints_covered,
+        summary.metrics.unsupported_constraints,
+        summary.metrics.blind_prompts_with_constraints,
+        summary.total_prompts,
+        summary.metrics.blind_total_constraints_extracted,
+    );
+
+    // Cross-validate official Rust grader vs recorded Python evaluation_lib.py grades on real Zen 7 runs
+    let arm_a_buf = std::env::var_os("HANZO_TEST_IFBENCH_ARM_A").map(std::path::PathBuf::from).unwrap_or_default();
+    let arm_b_buf = std::env::var_os("HANZO_TEST_IFBENCH_ARM_B").map(std::path::PathBuf::from).unwrap_or_default();
+    let arm_a_path = arm_a_buf.as_path();
+    let arm_b_path = arm_b_buf.as_path();
+    if arm_a_path.is_file() && arm_b_path.is_file() {
+        use crate::bench_suite::ifbench::evaluate_official_ifbench;
+        let (items, _) = load_ifbench_dataset(parquet_dir).unwrap();
+        let by_key: std::collections::HashMap<String, _> =
+            items.into_iter().map(|it| (it.key.clone(), it)).collect();
+        let mut total_inst = 0usize;
+        let mut strict_agree = 0usize;
+        let mut loose_agree = 0usize;
+        let mut mismatches = Vec::new();
+        for p in [arm_a_path, arm_b_path] {
+            for line in std::fs::read_to_string(p).unwrap().lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let v: Value = serde_json::from_str(line).unwrap();
+                let key = v["key"].as_str().unwrap().to_string();
+                let resp = v["response"].as_str().unwrap();
+                let py_s: Vec<bool> = serde_json::from_value(v["strict_follow_list"].clone()).unwrap();
+                let py_l: Vec<bool> = serde_json::from_value(v["loose_follow_list"].clone()).unwrap();
+                let item = &by_key[&key];
+                let rust_g = evaluate_official_ifbench(item, resp).unwrap();
+                for i in 0..py_s.len() {
+                    total_inst += 1;
+                    if rust_g.strict_follow_list[i] == py_s[i] {
+                        strict_agree += 1;
+                    } else {
+                        mismatches.push(format!(
+                            "STRICT key={} cid={} rust={} py={}",
+                            key, item.instruction_id_list[i], rust_g.strict_follow_list[i], py_s[i]
+                        ));
+                    }
+                    if rust_g.loose_follow_list[i] == py_l[i] {
+                        loose_agree += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "Rust vs Official Python evaluation_lib agreement: strict={}/{} ({:.2}%), loose={}/{} ({:.2}%), diffs={:?}",
+            strict_agree,
+            total_inst,
+            100.0 * strict_agree as f64 / total_inst.max(1) as f64,
+            loose_agree,
+            total_inst,
+            100.0 * loose_agree as f64 / total_inst.max(1) as f64,
+            &mismatches[..mismatches.len().min(15)]
+        );
+        // Require >=95% agreement with Python NLTK/syllapy/evaluation_lib on real model outputs
+        assert!(
+            strict_agree * 100 >= total_inst * 95,
+            "strict agreement too low: {strict_agree}/{total_inst}, diffs={mismatches:?}"
+        );
+    }
+}
+
+#[test]
+fn lcb_hard_difficulty_uses_direct_high_effort_fast_path_while_easy_medium_stay_low() {
+    use std::path::PathBuf;
+
+    let td = tempfile::tempdir().unwrap();
+    let make_args = |adaptive_escalate: bool| CodeBenchArgs {
+        dataset: td.path().join("ds.jsonl"),
+        out_jsonl: td.path().join("out.jsonl"),
+        resume_jsonl: None,
+        summary_json: None,
+        baseline_jsonl: None,
+        limit: None,
+        sample: None,
+        sample_seed: 42,
+        per_diff: None,
+        task_ids: None,
+        max_private_tests: Some(25),
+        grade_tle_ms: None,
+        dry_run: false,
+        base_url: "http://127.0.0.1:36900".into(),
+        model: "default".into(),
+        api_key: String::new(),
+        parallel: 4,
+        max_rounds: 4,
+        oracle: true,
+        adaptive_escalate,
+        escalate_timeout_secs: 540,
+        max_concurrency: 2,
+        effort: SolveEffort::Low,
+        escalate_effort: SolveEffort::High,
+        timeout_secs: 150,
+        gen_hard_limit_secs: 600,
+        tle_ms: 1500,
+        grade_budget_secs: 120,
+        python_bin: "python3".into(),
+        input_cost_per_mtok: 0.0,
+        output_cost_per_mtok: 0.0,
+        json: true,
+    };
+
+    let make_prob = |id: &str, diff: &str| CodingBenchProblem {
+        id: id.into(),
+        difficulty: diff.into(),
+        problem: "Solve it.".into(),
+        public_tests: vec![PublicTestCase {
+            input: "1\n".into(),
+            output: "1\n".into(),
+            testtype: Some("stdin".into()),
+        }],
+        private_tests: Vec::new(),
+        starter_code: None,
+        func_name: None,
+        test_type: Some("stdin".into()),
+        platform: None,
+        contest_date: None,
+    };
+
+    let ws_files = crate::bench_suite::lcb::SolverWorkspaceFiles {
+        problem_path: PathBuf::from("/tmp/p.md"),
+        public_tests_path: Some(PathBuf::from("/tmp/pub.json")),
+        starter_code_path: None,
+        output_path: PathBuf::from("/tmp/sol.py"),
+    };
+
+    let args_adapt = make_args(true);
+
+    // 1. Hard (case-insensitive) skips doomed Wave-1 `--effort low` and starts directly at
+    //    `escalate_effort` (`High`) with full `escalate_timeout_secs` (540s)!
+    for diff in ["hard", "Hard", "  HARD "] {
+        let p = make_prob("lcbv6_3674", diff);
+        let cli = build_solve_cli_for_problem(&args_adapt, &p, &ws_files, TestMode::Stdin);
+        assert_eq!(cli.effort, SolveEffort::High, "diff={diff}");
+        assert_eq!(cli.escalate_effort, SolveEffort::High, "diff={diff}");
+        assert_eq!(cli.timeout_secs, 540, "diff={diff}");
+        assert_eq!(cli.escalate_timeout_secs, 540, "diff={diff}");
+        assert!(
+            !cli.adaptive_escalate,
+            "hard direct fast-path must disable redundant Wave-1/Wave-2 split (diff={diff})"
+        );
+    }
+
+    // 2. Easy & Medium keep fast Wave-1 `--effort low` with `timeout_secs = 150` + adaptive escalation!
+    for diff in ["easy", "medium", "unknown"] {
+        let p = make_prob("lcbv6_3704", diff);
+        let cli = build_solve_cli_for_problem(&args_adapt, &p, &ws_files, TestMode::Stdin);
+        assert_eq!(cli.effort, SolveEffort::Low, "diff={diff}");
+        assert_eq!(cli.timeout_secs, 150, "diff={diff}");
+        assert_eq!(cli.escalate_timeout_secs, 540, "diff={diff}");
+        assert!(cli.adaptive_escalate, "diff={diff}");
+    }
+
+    // 3. When `adaptive_escalate == false`, even `hard` strictly respects user `--effort` & `--timeout-secs`.
+    let args_no_adapt = make_args(false);
+    let p_hard = make_prob("lcbv6_3674", "hard");
+    let cli_no_adapt = build_solve_cli_for_problem(&args_no_adapt, &p_hard, &ws_files, TestMode::Stdin);
+    assert_eq!(cli_no_adapt.effort, SolveEffort::Low);
+    assert_eq!(cli_no_adapt.timeout_secs, 150);
+    assert!(!cli_no_adapt.adaptive_escalate);
+}
+
+// ===========================================================================
+// Pure-Rust `gen bench tb` (Terminal-Bench Science v0.1 & TB-4.1) Tests
+// ===========================================================================
+
+#[test]
+fn tb_dockerfile_parser_multistage_continuations_env_workdir_copy_run_and_heredocs() {
+    use crate::bench_suite::tb::{
+        classify_pkg_segment, parse_copy_instruction, parse_dockerfile, render_bootstrap_script,
+        rewrite_uv_project_env_cmd, split_top_level_and, PkgSegmentKind,
+    };
+
+    let df = r#"
+# syntax=docker/dockerfile:1.6
+FROM python:3.11-slim-bookworm AS builder
+
+ENV BASE_DIR=/workspace \
+    # comment inside continuation
+    DATA_DIR="${BASE_DIR}/data"
+ENV LEGACY_VAR hello world
+
+WORKDIR /workspace
+WORKDIR sub/../app
+
+COPY --from=ghcr.io/astral-sh/uv /uv /tmp/uv
+COPY pyproject.toml uv.lock /opt/deps/
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential git && \
+    rm -rf /var/lib/apt/lists/*
+RUN UV_PROJECT_ENVIRONMENT=/usr/local /tmp/uv sync --locked
+
+RUN python3 - <<'PYEOF'
+from pathlib import Path
+from huggingface_hub import snapshot_download
+print("heredoc ok")
+PYEOF
+
+FROM builder AS final
+WORKDIR /app/run
+COPY --from=builder /workspace/out /app/run/out
+RUN echo "ready"
+"#;
+
+    let parsed = parse_dockerfile(df, &[], &[]).expect("parse multi-stage Dockerfile");
+    assert_eq!(parsed.stages.len(), 2);
+    assert_eq!(parsed.stages[0].alias.as_deref(), Some("builder"));
+    assert_eq!(parsed.stages[1].alias.as_deref(), Some("final"));
+    // Multi-stage `FROM builder AS final` resolves back to underlying `python:3.11-slim-bookworm`
+    assert_eq!(parsed.final_base_image, "python:3.11-slim-bookworm");
+    assert_eq!(parsed.target_python_minor.as_deref(), Some("3.11"));
+    assert_eq!(parsed.selected_py_venv.as_deref(), Some("/opt/py311"));
+    assert_eq!(parsed.final_workdir, "/app/run");
+    assert_eq!(parsed.env_vars.get("HOME").map(String::as_str), Some("/root"));
+    assert_eq!(
+        parsed.env_vars.get("BASE_DIR").map(String::as_str),
+        Some("/workspace")
+    );
+    assert_eq!(
+        parsed.env_vars.get("DATA_DIR").map(String::as_str),
+        Some("/workspace/data")
+    );
+    assert_eq!(
+        parsed.env_vars.get("LEGACY_VAR").map(String::as_str),
+        Some("hello world")
+    );
+    // `snapshot_download` / `huggingface_hub` triggers heavy bootstrap timeout detection
+    assert!(parsed.heavy_bootstrap);
+    assert!(parsed.has_build_steps);
+
+    // Ensure `COPY` parser preserves `--from` and splits sources/dest
+    let cp_uv = parse_copy_instruction("--from=ghcr.io/astral-sh/uv /uv /tmp/uv").unwrap();
+    assert_eq!(cp_uv.from_stage.as_deref(), Some("ghcr.io/astral-sh/uv"));
+    assert_eq!(cp_uv.sources, vec!["/uv"]);
+    assert_eq!(cp_uv.dest, "/tmp/uv");
+
+    // Ensure `UV_PROJECT_ENVIRONMENT=/usr/local` rewrites to active venv
+    assert_eq!(
+        rewrite_uv_project_env_cmd(
+            "cd /opt/deps && UV_PROJECT_ENVIRONMENT=/usr/local /tmp/uv sync",
+            Some("/opt/py311")
+        ),
+        "cd /opt/deps && UV_PROJECT_ENVIRONMENT=/opt/py311 /tmp/uv sync"
+    );
+
+    // Ensure top-level `&&` splitting and airgapped pkg classification work
+    let segs = split_top_level_and(
+        "apt-get update && apt-get install -y --no-install-recommends git gcc && rm -rf /var/lib/apt/lists/*",
+    );
+    assert_eq!(segs.len(), 3);
+    assert_eq!(classify_pkg_segment(&segs[0]), PkgSegmentKind::AptUpdate);
+    assert_eq!(
+        classify_pkg_segment(&segs[1]),
+        PkgSegmentKind::AptInstall(vec!["git".to_string(), "gcc".to_string()])
+    );
+    assert_eq!(classify_pkg_segment(&segs[2]), PkgSegmentKind::AptClean);
+
+    // Bootstrap script sets HOME=/root, activates /opt/py311, exports Dockerfile ENV, and rewrites UV_PROJECT_ENVIRONMENT
+    let script = render_bootstrap_script(&parsed, true);
+    assert!(script.contains("export HOME=/root"));
+    assert!(script.contains("export BASE_DIR=/workspace"));
+    assert!(script.contains("export DATA_DIR=/workspace/data"));
+    assert!(script.contains("export LEGACY_VAR='hello world'"));
+    assert!(script.contains("/opt/py311"));
+    assert!(script.contains("UV_PROJECT_ENVIRONMENT=/opt/py311"));
+
+    // Dangling line continuation must fail closed
+    let bad_df = "FROM python:3.11-slim\nRUN echo hi \\\n";
+    assert!(parse_dockerfile(bad_df, &[], &[]).is_err());
+
+    // Missing FROM must fail closed
+    assert!(parse_dockerfile("WORKDIR /app\nRUN echo hi\n", &[], &[]).is_err());
+}
+
+#[test]
+fn tb_dockerfile_legacy_numpy_1264_rewrites_to_opt_py311() {
+    use crate::bench_suite::tb::{has_legacy_pre_py313_pin, parse_dockerfile, render_bootstrap_script};
+
+    assert!(has_legacy_pre_py313_pin("pip install numpy==1.26.4 scipy==1.14.1"));
+    assert!(has_legacy_pre_py313_pin("numpy<=1.26.4"));
+    assert!(has_legacy_pre_py313_pin("numpy<2.0"));
+    assert!(!has_legacy_pre_py313_pin("pip install numpy==2.2.4 scipy==1.15.1"));
+
+    // Unversioned Debian 13 (trixie) + `numpy==1.26.4` -> automatically routes to `/opt/py311`
+    let df_trixie = r#"
+FROM debian:13-slim
+WORKDIR /root
+RUN python3 -m pip install --no-cache-dir \
+    numpy==1.26.4 \
+    matplotlib==3.8.4
+"#;
+    let parsed = parse_dockerfile(df_trixie, &[], &[]).expect("parse trixie + numpy 1.26.4");
+    assert_eq!(parsed.target_python_minor.as_deref(), Some("3.11"));
+    assert_eq!(parsed.selected_py_venv.as_deref(), Some("/opt/py311"));
+    assert!(parsed.legacy_numpy_rewrite);
+    assert_eq!(parsed.final_workdir, "/root");
+    assert_eq!(parsed.env_vars.get("HOME").map(String::as_str), Some("/root"));
+
+    let boot = render_bootstrap_script(&parsed, false);
+    assert!(boot.contains("for cand in /opt/py311 "));
+
+    // Also triggered via sibling `requirements.txt` even if Dockerfile has no pin directly
+    let df_generic = "FROM ubuntu:latest\nWORKDIR /app\nCOPY requirements.txt .\nRUN pip install -r requirements.txt\n";
+    let parsed_req = parse_dockerfile(df_generic, &[], &["numpy==1.26.4\npandas==2.2.0\n".to_string()])
+        .expect("parse generic + requirements.txt");
+    assert_eq!(parsed_req.target_python_minor.as_deref(), Some("3.11"));
+    assert_eq!(parsed_req.selected_py_venv.as_deref(), Some("/opt/py311"));
+    assert!(parsed_req.legacy_numpy_rewrite);
+
+    // Modern `numpy==2.2.4` on `python:3.12-slim` stays on `/opt/py312`
+    let df_modern = "FROM python:3.12-slim\nRUN pip install numpy==2.2.4\n";
+    let parsed_mod = parse_dockerfile(df_modern, &[], &[]).expect("parse modern py312");
+    assert_eq!(parsed_mod.target_python_minor.as_deref(), Some("3.12"));
+    assert_eq!(parsed_mod.selected_py_venv.as_deref(), Some("/opt/py312"));
+    assert!(!parsed_mod.legacy_numpy_rewrite);
+}
+
+#[test]
+fn tb_strict_zero_leakage_excludes_tests_until_grading() {
+    use crate::bench_suite::tb::{
+        build_hanzo_vm_run_args, load_tb_task, stage_agent_workspace, stage_verifier_tests,
+        HanzoVmConfig,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let task_dir = tmp.path().join("demo-science-task");
+    std::fs::create_dir_all(task_dir.join("environment")).unwrap();
+    std::fs::create_dir_all(task_dir.join("tests")).unwrap();
+    std::fs::create_dir_all(task_dir.join("solution")).unwrap();
+
+    std::fs::write(
+        task_dir.join("instruction.md"),
+        "Compute the sum of column x in /app/input.csv and write it to /app/answer.txt.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("task.toml"),
+        "[task]\nname = \"demo-science-task\"\n[metadata]\ndomain = \"physical-sciences\"\nfield = \"physics\"\n[environment]\ncpus = 2\nmemory_mb = 4096\nstorage_mb = 12288\ngpus = 0\n[verifier]\ntimeout_sec = 120.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("environment/Dockerfile"),
+        "FROM python:3.11-slim\nWORKDIR /app\nCOPY input.csv /app/input.csv\n",
+    )
+    .unwrap();
+    std::fs::write(task_dir.join("environment/input.csv"), "x\n1\n2\n3\n").unwrap();
+    std::fs::write(
+        task_dir.join("tests/test.sh"),
+        "#!/bin/bash\nset -e\ngrep -q '^6$' /app/answer.txt && echo 1 > /logs/verifier/reward.txt || echo 0 > /logs/verifier/reward.txt\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("tests/secret_oracle_answers.json"),
+        "{\"secret_answer\": 6}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("solution/solve.sh"),
+        "#!/bin/bash\necho 6 > /app/answer.txt\n",
+    )
+    .unwrap();
+
+    let task = load_tb_task(tmp.path(), &task_dir).expect("load synthetic task");
+
+    // Phase 1: Agent provisioning — MUST strictly exclude `tests/` and `solution/`!
+    let session_root = tmp.path().join("session_zero_leak");
+    let staged = stage_agent_workspace(&task, &session_root, true).expect("stage agent workspace");
+
+    assert!(staged.task_env_dir.join("Dockerfile").is_file());
+    assert!(staged.task_env_dir.join("input.csv").is_file());
+
+    // Recursively walk EVERY file in `session_root` and verify ZERO leakage of tests or solution
+    fn collect_all_paths(dir: &std::path::Path, acc: &mut Vec<std::path::PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                acc.push(p.clone());
+                if p.is_dir() {
+                    collect_all_paths(&p, acc);
+                }
+            }
+        }
+    }
+    let mut staged_paths = Vec::new();
+    collect_all_paths(&session_root, &mut staged_paths);
+    for p in &staged_paths {
+        let s = p.to_string_lossy();
+        assert!(
+            !s.contains("test.sh")
+                && !s.contains("secret_oracle_answers")
+                && !s.contains("solve.sh"),
+            "ZERO-LEAKAGE VIOLATION: found forbidden file in agent session: {s}"
+        );
+    }
+
+    // Verify `hanzo-vm run` mounts ONLY `ipc` and `task_env`, NEVER `task_dir` or `tests`
+    let vm_cfg = HanzoVmConfig {
+        hanzo_vm_bin: std::path::PathBuf::from("/usr/local/bin/hanzo-vm"),
+        checkpoint: Some("tbench-science".to_string()),
+        cpus: 4,
+        memory_mb: 8192,
+        disk_mb: 12288,
+        allow_net: false,
+        build_timeout_secs: 600,
+    };
+    let argv = build_hanzo_vm_run_args(&staged, &vm_cfg);
+    let joined = argv.join(" ");
+    assert!(joined.contains("--from tbench-science"));
+    assert!(joined.contains("--cpus 4"));
+    assert!(joined.contains("--memory 8192"));
+    assert!(joined.contains("--disk-size 12288"));
+    assert!(joined.contains(":/mnt/ipc:rw"));
+    assert!(joined.contains(":/mnt/task_env:ro"));
+    assert!(!joined.contains(&task.tests_dir.display().to_string()));
+    assert!(!joined.contains(&task.task_dir.join("solution").display().to_string()));
+
+    // Phase 2: Post-commit grading — ONLY NOW is `tests/` staged into `ipc/stage/tests_<nonce>`
+    let grade_stage =
+        stage_verifier_tests(&task, &staged.ipc_dir, "post_commit_1").expect("stage tests");
+    assert!(grade_stage.join("test.sh").is_file());
+    assert!(grade_stage.join("secret_oracle_answers.json").is_file());
+}
+
+#[test]
+fn tb_agent_action_extraction_truncation_and_verifier_reward_parsing() {
+    use crate::bench_suite::tb::{
+        extract_agent_action, parse_verifier_reward, truncate_command_output, AgentAction,
+    };
+
+    // `<bash>...</bash>` extraction (stripping `<think>...</think>` first!)
+    let turn1 = "<think>I should NOT run <bash>rm -rf /</bash> or <done/></think>\nLet's inspect the directory:\n<bash>\nls -la /app\n</bash>";
+    assert_eq!(
+        extract_agent_action(turn1),
+        AgentAction::Bash("ls -la /app".to_string())
+    );
+
+    // Fenced ```bash block extraction
+    let turn2 = "Running verification:\n```bash\npython3 -c 'print(42)'\n```";
+    assert_eq!(
+        extract_agent_action(turn2),
+        AgentAction::Bash("python3 -c 'print(42)'".to_string())
+    );
+
+    // Pure `<done/>` termination
+    assert_eq!(
+        extract_agent_action("All files written and verified.\n<done/>"),
+        AgentAction::Done
+    );
+
+    // Combined final `<bash>` + `<done/>` executes final command then stops
+    assert_eq!(
+        extract_agent_action("<bash>echo ok > /app/out.txt</bash>\n<done/>"),
+        AgentAction::BashAndDone("echo ok > /app/out.txt".to_string())
+    );
+
+    // No action
+    assert_eq!(
+        extract_agent_action("I am thinking about what to do next."),
+        AgentAction::NoAction
+    );
+
+    // UTF-8 safe head+tail truncation
+    let huge = format!("{}{}", "α".repeat(400), "β".repeat(400));
+    let trunc = truncate_command_output(&huge, 200);
+    assert!(trunc.contains("[truncated"));
+    assert!(trunc.starts_with("ααα"));
+    assert!(trunc.ends_with("βββ"));
+
+    // Verifier reward parsing priority: reward.txt > reward.json > exit_code
+    let r1 = parse_verifier_reward(Some("1\n"), None, 1);
+    assert!(r1.passed);
+    assert!((r1.score - 1.0).abs() < 1e-9);
+    assert_eq!(r1.source, "reward.txt");
+
+    // Critical TB-Science case: `python3 /tests/test_outputs.py || echo 0 > /logs/verifier/reward.txt`
+    // exits with rc=0, yet reward.txt is `0`!
+    let r_trap = parse_verifier_reward(Some("0\n"), None, 0);
+    assert!(!r_trap.passed);
+    assert!((r_trap.score - 0.0).abs() < 1e-9);
+    assert_eq!(r_trap.source, "reward.txt");
+
+    // Partial float reward in reward.txt
+    let r_part = parse_verifier_reward(Some("0.75\n"), None, 0);
+    assert!(!r_part.passed);
+    assert!((r_part.score - 0.75).abs() < 1e-9);
+
+    // reward.json fallback
+    let r_json = parse_verifier_reward(None, Some(r#"{"reward": 1.0}"#), 1);
+    assert!(r_json.passed);
+    assert_eq!(r_json.source, "reward.json");
+
+    let r_json_nested = parse_verifier_reward(None, Some(r#"{"rewards": {"reward": 0}}"#), 0);
+    assert!(!r_json_nested.passed);
+    assert_eq!(r_json_nested.source, "reward.json");
+
+    // Exit code fallback when neither reward file exists
+    let r_ec_ok = parse_verifier_reward(None, None, 0);
+    assert!(r_ec_ok.passed);
+    assert_eq!(r_ec_ok.source, "exit_code");
+
+    let r_ec_fail = parse_verifier_reward(None, None, 2);
+    assert!(!r_ec_fail.passed);
+    assert_eq!(r_ec_fail.source, "exit_code");
+}
+
+#[cfg(unix)]
+#[test]
+fn tb_process_group_reap_kills_entire_pgroup() {
+    use crate::bench_suite::tb::{process_group_alive, reap_process_group_sync};
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("/bin/sleep");
+    cmd.arg("60").process_group(0);
+    let mut child = cmd.spawn().expect("spawn sleep in own process group");
+    let pgid = child.id();
+
+    assert!(process_group_alive(pgid));
+    reap_process_group_sync(pgid, 300);
+    let _ = child.wait();
+    assert!(
+        !process_group_alive(pgid),
+        "process group {pgid} must be completely reaped with 0 orphans"
+    );
+}
+
+#[tokio::test]
+async fn tb_dry_run_real_local_tb_science_and_tb41_tasks() {
+    use crate::bench_suite::tb::{
+        discover_tb_tasks, resolve_default_tasks_dir, run_tb_bench_cli, select_tb_tasks,
+        TbBenchArgs, TbSlice, TbSuite, TBSCI_CORE20_RELPATHS, TBSCI_SMOKE5_RELPATHS,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Validate real local Terminal-Bench Science v0.1 (70 tasks + exact core20) if present
+    if let Ok(sci_dir) = resolve_default_tasks_dir(TbSuite::Science) {
+        let (_root, all_sci) =
+            discover_tb_tasks(&sci_dir).expect("all TB-Science tasks must parse with 0 errors");
+        assert_eq!(all_sci.len(), 70, "expected all 70 TB-Science v0.1 tasks");
+
+        let core20 = select_tb_tasks(&all_sci, TbSuite::Science, TbSlice::Core20, &[], None);
+        assert_eq!(core20.len(), 20);
+        let core20_rels: Vec<&str> = core20.iter().map(|t| t.relpath.as_str()).collect();
+        assert_eq!(core20_rels, TBSCI_CORE20_RELPATHS);
+
+        let smoke5 = select_tb_tasks(&all_sci, TbSuite::Science, TbSlice::Smoke5, &[], None);
+        assert_eq!(smoke5.len(), 5);
+        let smoke5_rels: Vec<&str> = smoke5.iter().map(|t| t.relpath.as_str()).collect();
+        assert_eq!(smoke5_rels, TBSCI_SMOKE5_RELPATHS);
+
+        let out_jsonl = tmp.path().join("tb_sci_dry.jsonl");
+        let summary_json = tmp.path().join("tb_sci_summary.json");
+        let args = TbBenchArgs {
+            suite: TbSuite::Science,
+            tasks_dir: Some(sci_dir),
+            slice: TbSlice::Core20,
+            only_tasks: Vec::new(),
+            limit: None,
+            out_jsonl: Some(out_jsonl.clone()),
+            resume_jsonl: None,
+            summary_json: Some(summary_json.clone()),
+            baseline_jsonl: None,
+            base_url: "http://127.0.0.1:1".to_string(), // proves 0 LLM calls!
+            model: "dry-run".to_string(),
+            api_key: String::new(),
+            effort: "high".to_string(),
+            max_tokens: 8192,
+            temperature: 0.2,
+            top_p: 0.95,
+            timeout_secs: 60,
+            max_turns: 25,
+            task_timeout_secs: 900,
+            cmd_timeout_secs: 120,
+            verifier_timeout_secs: 0,
+            build_timeout_secs: 0,
+            checkpoint: "tbench-science".to_string(),
+            hanzo_vm_bin: None,
+            cpus: 4,
+            memory_mb: 8192,
+            disk_mb: 12288,
+            allow_net: false,
+            concurrency: 1,
+            max_output_chars: 16_000,
+            dry_run: true,
+        };
+        run_tb_bench_cli(&args).await.expect("TB-Science dry-run");
+        let lines: Vec<String> = std::fs::read_to_string(&out_jsonl)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 20);
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_json).unwrap()).unwrap();
+        assert_eq!(summary["total_tasks"].as_u64(), Some(20));
+        assert_eq!(summary["error_count"].as_u64(), Some(0));
+        assert_eq!(summary["total_api_calls"].as_u64(), Some(0));
+    }
+
+    // 2. Validate real local Terminal-Bench 4.1 (66 tasks + core20) if present
+    if let Ok(tb41_dir) = resolve_default_tasks_dir(TbSuite::Tb41) {
+        let (_root, all_41) =
+            discover_tb_tasks(&tb41_dir).expect("all TB-4.1 tasks must parse with 0 errors");
+        assert_eq!(all_41.len(), 66, "expected all 66 TB-4.1 tasks");
+
+        let core20 = select_tb_tasks(&all_41, TbSuite::Tb41, TbSlice::Core20, &[], None);
+        assert_eq!(core20.len(), 20);
+
+        let out_jsonl = tmp.path().join("tb41_dry.jsonl");
+        let summary_json = tmp.path().join("tb41_summary.json");
+        let args = TbBenchArgs {
+            suite: TbSuite::Tb41,
+            tasks_dir: Some(tb41_dir),
+            slice: TbSlice::All,
+            only_tasks: Vec::new(),
+            limit: None,
+            out_jsonl: Some(out_jsonl.clone()),
+            resume_jsonl: None,
+            summary_json: Some(summary_json.clone()),
+            baseline_jsonl: None,
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "dry-run".to_string(),
+            api_key: String::new(),
+            effort: "high".to_string(),
+            max_tokens: 8192,
+            temperature: 0.2,
+            top_p: 0.95,
+            timeout_secs: 60,
+            max_turns: 25,
+            task_timeout_secs: 900,
+            cmd_timeout_secs: 120,
+            verifier_timeout_secs: 0,
+            build_timeout_secs: 0,
+            checkpoint: "tbench-science".to_string(),
+            hanzo_vm_bin: None,
+            cpus: 4,
+            memory_mb: 8192,
+            disk_mb: 12288,
+            allow_net: false,
+            concurrency: 1,
+            max_output_chars: 16_000,
+            dry_run: true,
+        };
+        run_tb_bench_cli(&args).await.expect("TB-4.1 dry-run");
+        let lines: Vec<String> = std::fs::read_to_string(&out_jsonl)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 66);
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_json).unwrap()).unwrap();
+        assert_eq!(summary["total_tasks"].as_u64(), Some(66));
+        assert_eq!(summary["error_count"].as_u64(), Some(0));
+        assert_eq!(summary["total_api_calls"].as_u64(), Some(0));
+    }
+}
+
+/// Live CPU-only `hanzo-vm` cold-boot smoke check using `--from tbench-science`.
+/// Run explicitly with:
+/// `cargo test --lib bench_suite::tests::tb_hanzo_vm_cold_boot_smoke_and_zero_orphan_cleanup -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn tb_hanzo_vm_cold_boot_smoke_and_zero_orphan_cleanup() {
+    use crate::bench_suite::tb::{
+        grade_task_in_vm, load_tb_task, process_group_alive, resolve_hanzo_vm_bin, HanzoVmConfig,
+        HanzoVmSession,
+    };
+
+    let vm_bin = resolve_hanzo_vm_bin(None).expect("hanzo-vm binary must be installed");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let task_dir = tmp.path().join("smoke-tbench-science");
+    std::fs::create_dir_all(task_dir.join("environment")).unwrap();
+    std::fs::create_dir_all(task_dir.join("tests")).unwrap();
+
+    std::fs::write(
+        task_dir.join("instruction.md"),
+        "Write OK_42 to /app/result.txt.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("task.toml"),
+        "[task]\nname = \"smoke-tbench-science\"\n[environment]\ncpus = 2\nmemory_mb = 4096\nstorage_mb = 12288\ngpus = 0\n[verifier]\ntimeout_sec = 60.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        task_dir.join("environment/Dockerfile"),
+        "FROM debian:13-slim\nWORKDIR /app\nENV SMOKE_TAG=pure_rust_tb\nCOPY seed.txt /app/seed.txt\nRUN pip install numpy==1.26.4\n",
+    )
+    .unwrap();
+    std::fs::write(task_dir.join("environment/seed.txt"), "SEED_OK\n").unwrap();
+    std::fs::write(
+        task_dir.join("tests/test.sh"),
+        "#!/bin/bash\nset -uo pipefail\nmkdir -p /logs/verifier\nif grep -qx 'OK_42' /app/result.txt; then echo 1 > /logs/verifier/reward.txt; else echo 0 > /logs/verifier/reward.txt; fi\n",
+    )
+    .unwrap();
+
+    let task = load_tb_task(tmp.path(), &task_dir).expect("load smoke task");
+    assert_eq!(
+        task.parsed_dockerfile.selected_py_venv.as_deref(),
+        Some("/opt/py311")
+    );
+
+    let cfg = HanzoVmConfig {
+        hanzo_vm_bin: vm_bin,
+        checkpoint: Some("tbench-science".to_string()),
+        cpus: 2,
+        memory_mb: 4096,
+        disk_mb: 12288,
+        allow_net: false,
+        build_timeout_secs: 180,
+    };
+
+    let mut vm = HanzoVmSession::start_for_task(&task, &cfg)
+        .await
+        .expect("hanzo-vm cold boot with --from tbench-science");
+    let pgid = vm.pgid().expect("vm must have Unix process group id");
+    println!(
+        "[smoke] booted hanzo-vm (--from tbench-science) pgid={pgid} boot_ms={} cwd={}",
+        vm.boot_ms(),
+        vm.default_cwd()
+    );
+
+    // 1. Verify strict zero-leakage INSIDE the live guest VM before grading: `/tests` MUST be empty!
+    let leak_check = vm
+        .exec(
+            "echo \"HOME=$HOME PWD=$(pwd) TAG=$SMOKE_TAG SEED=$(cat /app/seed.txt) TESTS=$(ls -A /tests | wc -l) PY=$(which python3)\"",
+            None,
+            30,
+        )
+        .await
+        .expect("exec inside VM");
+    println!("[smoke] agent probe stdout: {}", leak_check.stdout.trim());
+    assert_eq!(leak_check.exit_code, 0, "stderr={}", leak_check.stderr);
+    assert!(leak_check.stdout.contains("HOME=/root"));
+    assert!(leak_check.stdout.contains("PWD=/app"));
+    assert!(leak_check.stdout.contains("TAG=pure_rust_tb"));
+    assert!(leak_check.stdout.contains("SEED=SEED_OK"));
+    assert!(
+        leak_check.stdout.contains("TESTS=0"),
+        "ZERO-LEAKAGE VIOLATION: /tests was not empty during agent phase: {}",
+        leak_check.stdout
+    );
+
+    // 2. Agent produces deliverable inside VM
+    let write_res = vm
+        .exec("echo OK_42 > /app/result.txt", None, 30)
+        .await
+        .expect("write deliverable");
+    assert_eq!(write_res.exit_code, 0);
+
+    // 3. Post-commit grading injects `/tests` and executes `/tests/test.sh`
+    let (verdict, ver_ms) = grade_task_in_vm(&mut vm, &task, 60)
+        .await
+        .expect("post-commit grade_task_in_vm");
+    println!("[smoke] verdict={verdict:?} verifier_ms={ver_ms}");
+    assert!(verdict.passed);
+    assert!((verdict.score - 1.0).abs() < 1e-9);
+    assert_eq!(verdict.source, "reward.txt");
+
+    // 4. Deterministic process-group teardown: 0 orphan VMs!
+    vm.stop().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !process_group_alive(pgid),
+        "hanzo-vm process group {pgid} must be completely reaped (0 orphans!)"
+    );
+}
+
+// ===========================================================================
+// QA Max-Score Upgrade Tests (`--verify-code`, `--passes`, `xhigh`/60k, Live JoinSet Flush)
+// ===========================================================================
+
+/// Read a full HTTP/1.1 request (headers + Content-Length body) from a mock TCP socket.
+async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        let Ok(n) = sock.read(&mut buf).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                for line in hdr_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(hend) = header_end {
+            if raw.len() >= hend + content_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).to_string()
+}
+
+fn extract_http_json_body(raw_http: &str) -> Value {
+    let body = raw_http
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(raw_http);
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn qa_wire_serialization_passes_xhigh_max_tokens_and_sandbox_bounds() {
+    use crate::bench_suite::qa::{
+        build_chat_request_json, execute_verification_python_sandbox, extract_verification_python,
+        is_gpqa_calculation_question, should_run_verify_code, ChatMessage, ChatRequestParams,
+        QaSuite, VERIFY_CODE_MAX_OUTPUT_CHARS,
+    };
+    use crate::bench_suite::{BenchCli, BenchSubcommand};
+    use clap::Parser;
+    use std::time::Duration;
+
+    // 1. Wire JSON serialization: --passes 3, --effort xhigh, --max-tokens 56000
+    let params = ChatRequestParams {
+        model: "zen-7-35b-a3b".to_string(),
+        messages: vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("Solve it."),
+        ],
+        max_tokens: 56_000,
+        temperature: 0.6,
+        top_p: 0.95,
+        effort: Some("xhigh".to_string()),
+        passes: Some(3),
+        seed: Some(42),
+        enable_thinking: true,
+        timeout: Duration::from_secs(14_400),
+    };
+    let wire = build_chat_request_json(&params);
+    assert_eq!(wire["passes"], json!(3));
+    assert_eq!(wire["reasoning_effort"], json!("xhigh"));
+    assert_eq!(wire["max_tokens"], json!(56_000));
+    assert_eq!(wire["stream"], json!(true));
+    assert_eq!(wire["enable_thinking"], json!(true));
+
+    // passes == 1 or None must NOT emit `passes`
+    let mut single_pass = params.clone();
+    single_pass.passes = Some(1);
+    assert!(build_chat_request_json(&single_pass).get("passes").is_none());
+    single_pass.passes = None;
+    assert!(build_chat_request_json(&single_pass).get("passes").is_none());
+
+    // 2. CLI parsing supports --passes 3, --effort xhigh, --max-tokens 60000, --timeout-secs 14400, --verify-code
+    let cli = BenchCli::try_parse_from([
+        "gen bench",
+        "qa",
+        "--suite",
+        "aime2025",
+        "--dataset",
+        "aime.jsonl",
+        "--out-jsonl",
+        "out.jsonl",
+        "--effort",
+        "xhigh",
+        "--passes",
+        "3",
+        "--max-tokens",
+        "60000",
+        "--timeout-secs",
+        "14400",
+        "--verify-code",
+    ])
+    .expect("CLI parse must succeed");
+    let BenchSubcommand::Qa(qa_args) = cli.command else {
+        panic!("expected Qa subcommand");
+    };
+    assert_eq!(qa_args.effort, "xhigh");
+    assert_eq!(qa_args.passes, 3);
+    assert_eq!(qa_args.max_tokens, 60_000);
+    assert_eq!(qa_args.timeout_secs, 14_400);
+    assert!(qa_args.verify_code);
+
+    // 3. Verify-code trigger policy (blind!)
+    assert!(should_run_verify_code(
+        true,
+        QaSuite::Aime2025,
+        "Find N.",
+        1,
+        &[Some("63".into())],
+        false
+    ));
+    assert!(!should_run_verify_code(
+        false,
+        QaSuite::Aime2025,
+        "Find N.",
+        1,
+        &[Some("63".into())],
+        false
+    ));
+    // Unanimous k=3 skips verification
+    assert!(!should_run_verify_code(
+        true,
+        QaSuite::Aime2025,
+        "Find N.",
+        3,
+        &[Some("60".into()), Some("60".into()), Some("60".into())],
+        false
+    ));
+    // Disagreement in k=3 triggers verification
+    assert!(should_run_verify_code(
+        true,
+        QaSuite::Aime2025,
+        "Find N.",
+        3,
+        &[Some("63".into()), Some("60".into()), Some("63".into())],
+        false
+    ));
+    assert!(is_gpqa_calculation_question(
+        "Calculate the energy gap for a particle of mass 1.5e-27 kg at 300 K in eV."
+    ));
+    assert!(!is_gpqa_calculation_question(
+        "Which biologist proposed the endosymbiotic theory of mitochondria?"
+    ));
+
+    // 4. Python extraction strips <think> and picks last python block
+    let extracted = extract_verification_python(
+        "<think>```python\nprint(999)\n```</think>\nHere is the script:\n```python\nprint(60)\n```",
+    )
+    .expect("extract python");
+    assert_eq!(extracted, "print(60)");
+
+    // 5. Sandbox execution: clean env, exact output, stdout cap (4096), and killpg timeout
+    let ok_res = execute_verification_python_sandbox(
+        "import os, math\nassert 'OPENAI_API_KEY' not in os.environ\nprint(math.factorial(5) // 2)",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(ok_res.exit_ok, "stderr={}", ok_res.stderr);
+    assert!(!ok_res.timed_out);
+    assert_eq!(ok_res.stdout.trim(), "60");
+
+    let cap_res = execute_verification_python_sandbox(
+        "print('A' * 12000)",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(cap_res.exit_ok);
+    assert!(
+        cap_res.stdout.chars().count() <= VERIFY_CODE_MAX_OUTPUT_CHARS,
+        "stdout exceeded cap: {} chars",
+        cap_res.stdout.chars().count()
+    );
+
+    let tle_res = execute_verification_python_sandbox(
+        "import time\ntime.sleep(30)",
+        Duration::from_millis(250),
+    )
+    .await;
+    assert!(tle_res.timed_out);
+    assert!(!tle_res.exit_ok);
+    assert!(tle_res.wall_ms < 4_000, "wall_ms={}", tle_res.wall_ms);
+}
+
+#[tokio::test]
+async fn qa_blind_verify_code_flips_wrong_branch_via_sandbox_zero_gold_leak() {
+    use crate::bench_suite::qa::{
+        run_qa_bench_cli, QaBenchArgs, QaBenchRecord, QaBenchSummary, QaSuite,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    // Spin up an in-process mock SSE server (ZERO GPU / external LLM calls)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_idx = Arc::new(AtomicUsize::new(0));
+    let req_idx_srv = req_idx.clone();
+    let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = captured_bodies.clone();
+
+    let server = tokio::spawn(async move {
+        // Expect 6 total requests across 2 items:
+        // Item 1 (AIME2025-I-14, k=1, --verify-code):
+        //   req 0: Branch 1 -> wrong arithmetic \boxed{63} (finish_reason = "length" to also test truncation!)
+        //   req 1: Verification script -> Python script computing exact 12 * 5 = 60
+        //   req 2: Final adjudication -> sees sandbox stdout VERIFIED_ANSWER: 60 -> flips to \boxed{60}
+        // Item 2 (AIME2025-I-15, k=2, --verify-code):
+        //   req 3: Branch 1 -> \boxed{735}
+        //   req 4: Branch 2 -> \boxed{735} (unanimous -> skips code verification!)
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = req_idx_srv.fetch_add(1, Ordering::SeqCst);
+            let raw_req = read_full_http_request(&mut sock).await;
+            let body = extract_http_json_body(&raw_req);
+            captured_srv.lock().await.push(body);
+
+            let (content, finish_reason) = match idx {
+                0 => (
+                    "Working through the geometry, I estimate \\boxed{63}.".to_string(),
+                    "length",
+                ),
+                1 => (
+                    "Let's verify independently in Python:\n```python\nfrom fractions import Fraction\nans = int(Fraction(12 * 5, 1))\nprint(f'VERIFIED_ANSWER: {ans}')\n```".to_string(),
+                    "stop",
+                ),
+                2 => (
+                    "The sandboxed script independently computed 60 and disproved candidate 63. Final answer: \\boxed{60}.".to_string(),
+                    "stop",
+                ),
+                _ => ("Verified \\boxed{735}.".to_string(), "stop"),
+            };
+
+            let chunk1 = json!({
+                "choices": [{"delta": {"reasoning_content": "checking"}, "finish_reason": null}]
+            });
+            let chunk2 = json!({
+                "choices": [{"delta": {"content": content}, "finish_reason": finish_reason}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 40, "completion_tokens_details": {"reasoning_tokens": 10}}
+            });
+            let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Item 1: k=1 with --verify-code, --passes 3, --effort xhigh, --max-tokens 56000
+    // Note: gold=60 NEVER appears in the question text!
+    let ds1 = dir.path().join("aime_i14.jsonl");
+    std::fs::write(
+        &ds1,
+        "{\"id\":\"AIME2025-I-14\",\"part\":\"AIME2025-I\",\"question\":\"Compute the exact integer value of twelve times five.\",\"answer\":60}\n",
+    )
+    .unwrap();
+    let out1 = dir.path().join("aime_i14_out.jsonl");
+    let sum1 = dir.path().join("aime_i14_sum.json");
+
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: ds1,
+        out_jsonl: out1.clone(),
+        resume_jsonl: None,
+        summary_json: Some(sum1.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7-xhigh".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 56_000,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 3,
+        seed: 42,
+        majority_k: 1,
+        shuffle_choices: false,
+        verify_code: true,
+        timeout_secs: 14_400,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    let rec1_line = std::fs::read_to_string(&out1).unwrap();
+    let rec1: QaBenchRecord = serde_json::from_str(rec1_line.trim()).unwrap();
+    assert_eq!(rec1.pred.as_deref(), Some("60"));
+    assert!(rec1.passed, "adjudication should flip 63 -> 60 and pass");
+    assert_eq!(rec1.votes, vec![Some("63".to_string())]);
+    assert!(rec1.truncated, "branch 1 hit finish_reason=length");
+    assert_eq!(rec1.branch_truncated, vec![true]);
+    assert!(rec1.verify_code_ran);
+    assert!(rec1.verify_code_exit_ok);
+    assert!(rec1.verify_code_flipped);
+    assert!(
+        rec1.verify_code_stdout_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("VERIFIED_ANSWER: 60"),
+        "preview={:?}",
+        rec1.verify_code_stdout_preview
+    );
+    assert_eq!(rec1.api_calls, 3);
+
+    let s1: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&sum1).unwrap()).unwrap();
+    assert_eq!(s1.passed, 1);
+    assert_eq!(s1.passes, 3);
+    assert!(s1.verify_code);
+    assert_eq!(s1.truncated_count, 1);
+    assert_eq!(s1.verify_code_ran_count, 1);
+    assert_eq!(s1.verify_code_flipped_count, 1);
+
+    // Item 2: k=2 unanimous -> MUST skip blind verification (only 2 API calls)
+    let ds2 = dir.path().join("aime_i15.jsonl");
+    std::fs::write(
+        &ds2,
+        "{\"id\":\"AIME2025-I-15\",\"part\":\"AIME2025-I\",\"question\":\"Find the integer product.\",\"answer\":735}\n",
+    )
+    .unwrap();
+    let out2 = dir.path().join("aime_i15_out.jsonl");
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: ds2,
+        out_jsonl: out2.clone(),
+        resume_jsonl: None,
+        summary_json: None,
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7-xhigh".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 56_000,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 3,
+        seed: 42,
+        majority_k: 2,
+        shuffle_choices: false,
+        verify_code: true,
+        timeout_secs: 60,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    let rec2: QaBenchRecord =
+        serde_json::from_str(std::fs::read_to_string(&out2).unwrap().trim()).unwrap();
+    assert!(rec2.passed);
+    assert_eq!(rec2.api_calls, 2);
+    assert!(!rec2.verify_code_ran, "unanimous k=2 should skip verify_code");
+    assert!(!rec2.verify_code_flipped);
+    assert!(!rec2.truncated);
+    assert_eq!(rec2.branch_truncated, vec![false, false]);
+
+    // Verify wire payloads & STRICT ZERO GOLD LEAKAGE across all 3 turns of Item 1!
+    let bodies = captured_bodies.lock().await;
+    assert_eq!(bodies.len(), 5);
+    for b in bodies.iter().take(3) {
+        assert_eq!(b["passes"], json!(3));
+        assert_eq!(b["reasoning_effort"], json!("xhigh"));
+        assert_eq!(b["max_tokens"], json!(56_000));
+    }
+    // Turn 0 (initial branch) and Turn 1 (script prompt) messages MUST NEVER contain gold "60"!
+    let turn0_msgs = bodies[0]["messages"].to_string();
+    let turn1_msgs = bodies[1]["messages"].to_string();
+    let turn2_msgs = bodies[2]["messages"].to_string();
+    assert!(!turn0_msgs.contains("60"), "gold leaked into turn 0 messages: {turn0_msgs}");
+    assert!(!turn1_msgs.contains("60"), "gold leaked into turn 1 messages: {turn1_msgs}");
+    assert!(turn1_msgs.contains("63"), "turn 1 must include candidate 63");
+    // Turn 2 (adjudication) receives "VERIFIED_ANSWER: 60" ONLY from actual sandbox stdout!
+    assert!(
+        turn2_msgs.contains("VERIFIED_ANSWER: 60"),
+        "turn 2 must receive real sandbox stdout: {turn2_msgs}"
+    );
+}
+
+#[tokio::test]
+async fn qa_incremental_joinset_flush_streams_jsonl_live_under_concurrency() {
+    use crate::bench_suite::qa::{run_qa_bench_cli, QaBenchArgs, QaBenchSummary, QaSuite};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = dir.path().join("aime_conc.jsonl");
+    std::fs::write(
+        &ds,
+        concat!(
+            "{\"id\":\"Q1\",\"part\":\"AIME2025-I\",\"question\":\"MARKER_Q1 compute 10\",\"answer\":10}\n",
+            "{\"id\":\"Q2\",\"part\":\"AIME2025-I\",\"question\":\"MARKER_Q2 compute 20\",\"answer\":20}\n",
+            "{\"id\":\"Q3\",\"part\":\"AIME2025-I\",\"question\":\"MARKER_Q3 compute 30\",\"answer\":30}\n",
+            "{\"id\":\"Q4\",\"part\":\"AIME2025-I\",\"question\":\"MARKER_Q4 compute 40\",\"answer\":40}\n"
+        ),
+    )
+    .unwrap();
+    let out = dir.path().join("aime_conc_out.jsonl");
+    let sum = dir.path().join("aime_conc_sum.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_q1_flushed_live = Arc::new(AtomicBool::new(false));
+    let saw_flag = saw_q1_flushed_live.clone();
+    let out_watch = out.clone();
+
+    // Concurrent mock SSE server:
+    // - Q1 returns immediately.
+    // - Q2 and Q3 wait until Q1 is ACTUALLY flushed to `out_jsonl` on disk before replying.
+    //   With `--max-concurrency 2` and 4 items, Q1 + Q2 start first; Q1 finishes and MUST flush
+    //   live inside `while join_set.len() >= conc` BEFORE Q3/Q4 complete (otherwise Q2 + Q3 would
+    //   never observe Q1 on disk!).
+    let server = tokio::spawn(async move {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let out_p = out_watch.clone();
+            let flag = saw_flag.clone();
+            handles.push(tokio::spawn(async move {
+                let raw_req = read_full_http_request(&mut sock).await;
+                let ans = if raw_req.contains("MARKER_Q1") {
+                    "10"
+                } else if raw_req.contains("MARKER_Q2") {
+                    // Wait until Q1 is flushed live to disk while Q2 is still in flight!
+                    for _ in 0..200 {
+                        if let Ok(content) = std::fs::read_to_string(&out_p) {
+                            if content.contains("\"id\":\"Q1\"") {
+                                flag.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    "20"
+                } else if raw_req.contains("MARKER_Q3") {
+                    for _ in 0..200 {
+                        if let Ok(content) = std::fs::read_to_string(&out_p) {
+                            if content.contains("\"id\":\"Q1\"") {
+                                flag.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    "30"
+                } else {
+                    "40"
+                };
+
+                let chunk = json!({
+                    "choices": [{"delta": {"content": format!("\\boxed{{{ans}}}")}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10}
+                });
+                let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    });
+
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: ds,
+        out_jsonl: out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(sum.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 1024,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 1,
+        seed: 42,
+        majority_k: 1,
+        shuffle_choices: false,
+        verify_code: false,
+        timeout_secs: 15,
+        max_concurrency: 2,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    assert!(
+        saw_q1_flushed_live.load(Ordering::SeqCst),
+        "Q1 MUST be flushed live to --out-jsonl while Q2/Q3 are still in flight under --max-concurrency 2"
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 4);
+    let summary: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+    assert_eq!(summary.passed, 4);
+    assert_eq!(summary.total_questions, 4);
 }

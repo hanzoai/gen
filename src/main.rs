@@ -18,6 +18,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 ///   gen app-server       native JSON-RPC 2.0 stdio server
 ///   gen solve ...        native K-way parallel coding solver
 ///   gen doc-solve ...    native zero-truncation doc/table/exact-math solver
+///   gen bench ...        native benchmark runner (code, lcr, qa, omniscience, ifbench, tb, reward, stats, sync)
 ///   gen zoo <cmd>        query the Zoo Intelligence Network (/v1/zoo/*)
 ///   gen --claude         gen --codex     gen --cursor     gen --agy
 ///   gen --no-sandbox     (bare metal host with GPU pass-through)
@@ -62,6 +63,10 @@ async fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("distill") {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::learning::distill::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("memory") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::memory::cli::run_argv(&argv[2..], &cwd).await;
     }
     if argv.get(1).map(String::as_str) == Some("wsp") {
         let cwd = std::env::current_dir()?;
