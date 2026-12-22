@@ -25,6 +25,7 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.3",
  "getrandom 0.4.3",
  "once_cell",
  "version_check",
@@ -562,7 +563,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -793,12 +794,13 @@ dependencies = [
  "vm-core",
  "vm-measure",
  "which",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "hanzo-rsi"
 version = "0.1.0"
-source = "git+https://git.hanzo.ai/hanzoai/rsi.git?rev=d9e1e56aad8f5bab157229136e32fdf47c03e80f#d9e1e56aad8f5bab157229136e32fdf47c03e80f"
+source = "git+https://git.hanzo.ai/hanzoai/rsi.git?rev=408d17892e32125dd3b9bbe55ab6bc8215e606d0#408d17892e32125dd3b9bbe55ab6bc8215e606d0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -939,7 +941,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.0",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -1509,7 +1511,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.0",
+ "socket2 0.5.10",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -1547,9 +1549,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.0",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1741,7 +1743,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.11.0",
- "windows-sys 0.61.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2061,7 +2063,7 @@ dependencies = [
  "getrandom 0.3.3",
  "once_cell",
  "rustix 1.1.2",
- "windows-sys 0.61.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

@@ -36,7 +36,7 @@ USAGE:
     [--resume] \\
     [--concurrency <1>] \\
     [--item-timeout-s <180>] \\
-    [--max-turns <12>] \\
+    [--max-turns <0=unlimited>] \\
     [--sandbox-runtime <hanzo-vm>] \\
     [--temperature <0.0>] \\
     [--max-tokens <1024>] \\
@@ -158,11 +158,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<WedgeRunConfig>> {
                     .map_err(|_| anyhow::anyhow!("--item-timeout-s must be a positive integer"))?;
             }
             "--max-turns" => {
-                max_turns = Some(
-                    next(&mut i, flag, inline_val)?
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("--max-turns must be a positive integer"))?,
-                );
+                max_turns = Some(next(&mut i, flag, inline_val)?.parse().map_err(|_| {
+                    anyhow::anyhow!("--max-turns must be a non-negative integer (0 = unlimited)")
+                })?);
             }
             "--sandbox-runtime" => sandbox_runtime = next(&mut i, flag, inline_val)?,
             "--temperature" => {
@@ -191,9 +189,6 @@ pub fn parse_args(args: &[String]) -> Result<Option<WedgeRunConfig>> {
     }
     if item_timeout_s == 0 {
         bail!("--item-timeout-s must be >= 1");
-    }
-    if matches!(max_turns, Some(0)) {
-        bail!("--max-turns must be >= 1");
     }
     if resume && out.is_none() {
         bail!("--resume requires --out <receipt.json> (checkpoint stored at <out>.items.jsonl)");

@@ -237,12 +237,12 @@ pub struct TbBenchArgs {
     #[arg(long, default_value_t = 300)]
     pub timeout_secs: u64,
 
-    /// Maximum agent bash turns per task
-    #[arg(long, default_value_t = 25)]
+    /// Maximum agent bash turns per task (`0` = unlimited, bounded by `--task-timeout-secs`)
+    #[arg(long, default_value_t = 0)]
     pub max_turns: usize,
 
     /// Overall per-task agent wall timeout in seconds
-    #[arg(long, default_value_t = 900)]
+    #[arg(long, default_value_t = 1800)]
     pub task_timeout_secs: u64,
 
     /// Per-bash-command execution timeout inside the VM in seconds
@@ -572,10 +572,7 @@ pub fn parse_dockerfile_statements(raw: &str) -> Result<Vec<DockerfileStatement>
     }
 
     if !pending_heredocs.is_empty() {
-        bail!(
-            "dockerfile_unterminated_heredoc:{}",
-            pending_heredocs[0].0
-        );
+        bail!("dockerfile_unterminated_heredoc:{}", pending_heredocs[0].0);
     }
     if in_continuation && !buf.trim().is_empty() {
         bail!("dockerfile_dangling_line_continuation");
@@ -765,11 +762,7 @@ pub fn apply_env_instruction(arg: &str, env: &mut BTreeMap<String, String>) {
     } else if toks.len() >= 2 && is_valid_env_ident(&toks[0]) {
         // Legacy form: `ENV KEY value with spaces`
         let key = &toks[0];
-        let rest = arg
-            .trim_start()
-            .strip_prefix(key)
-            .unwrap_or("")
-            .trim();
+        let rest = arg.trim_start().strip_prefix(key).unwrap_or("").trim();
         let unquoted = if (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
             || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
         {
@@ -1438,23 +1431,21 @@ pub fn classify_pkg_segment(segment: &str) -> PkgSegmentKind {
         }
     }
 
-    let pip_args: Option<&[String]> = if matches!(head, "pip" | "pip3")
-        && rest.len() >= 2
-        && rest[1] == "install"
-    {
-        Some(&rest[2..])
-    } else if matches!(head, "python" | "python3")
-        && rest.len() >= 4
-        && rest[1] == "-m"
-        && rest[2] == "pip"
-        && rest[3] == "install"
-    {
-        Some(&rest[4..])
-    } else if head == "uv" && rest.len() >= 3 && rest[1] == "pip" && rest[2] == "install" {
-        Some(&rest[3..])
-    } else {
-        None
-    };
+    let pip_args: Option<&[String]> =
+        if matches!(head, "pip" | "pip3") && rest.len() >= 2 && rest[1] == "install" {
+            Some(&rest[2..])
+        } else if matches!(head, "python" | "python3")
+            && rest.len() >= 4
+            && rest[1] == "-m"
+            && rest[2] == "pip"
+            && rest[3] == "install"
+        {
+            Some(&rest[4..])
+        } else if head == "uv" && rest.len() >= 3 && rest[1] == "pip" && rest[2] == "install" {
+            Some(&rest[3..])
+        } else {
+            None
+        };
 
     if let Some(pargs) = pip_args {
         let mut packages = Vec::new();
@@ -1531,8 +1522,10 @@ pub fn classify_pkg_segment(segment: &str) -> PkgSegmentKind {
 /// Shell-escape a string using POSIX single-quote syntax.
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'+' | b','))
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'+' | b',')
+        })
     {
         return s.to_string();
     }
@@ -1717,7 +1710,10 @@ pub fn render_bootstrap_script(parsed: &ParsedDockerfile, airgapped: bool) -> St
                             PkgSegmentKind::Noop
                             | PkgSegmentKind::AptUpdate
                             | PkgSegmentKind::AptClean => {
-                                s.push_str(&format!("# airgapped skip: {}\n", seg.replace('\n', " ")));
+                                s.push_str(&format!(
+                                    "# airgapped skip: {}\n",
+                                    seg.replace('\n', " ")
+                                ));
                             }
                             PkgSegmentKind::AptInstall(pkgs) => {
                                 if pkgs.is_empty() {
@@ -1954,11 +1950,7 @@ pub fn resolve_default_tasks_dir(suite: TbSuite) -> Result<PathBuf> {
     );
 }
 
-fn parse_task_toml(
-    task_dir: &Path,
-    relpath: &str,
-    default_id: &str,
-) -> Result<TbTaskMeta> {
+fn parse_task_toml(task_dir: &Path, relpath: &str, default_id: &str) -> Result<TbTaskMeta> {
     let toml_path = task_dir.join("task.toml");
     let parsed: toml::Value = if toml_path.is_file() {
         let raw = std::fs::read_to_string(&toml_path)
@@ -2311,11 +2303,7 @@ pub struct StagedWorkspace {
     pub daemon_script_path: PathBuf,
 }
 
-fn copy_dir_recursive_excluding(
-    src: &Path,
-    dst: &Path,
-    forbidden_roots: &[PathBuf],
-) -> Result<()> {
+fn copy_dir_recursive_excluding(src: &Path, dst: &Path, forbidden_roots: &[PathBuf]) -> Result<()> {
     let src_canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
     for bad in forbidden_roots {
         if src_canon == *bad || src_canon.starts_with(bad) {
@@ -2384,8 +2372,12 @@ pub fn stage_agent_workspace(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&bootstrap_script_path, std::fs::Permissions::from_mode(0o755));
-        let _ = std::fs::set_permissions(&daemon_script_path, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(
+            &bootstrap_script_path,
+            std::fs::Permissions::from_mode(0o755),
+        );
+        let _ =
+            std::fs::set_permissions(&daemon_script_path, std::fs::Permissions::from_mode(0o755));
     }
 
     let mut forbidden = Vec::new();
@@ -2433,10 +2425,7 @@ pub struct HanzoVmConfig {
 /// Build the exact `hanzo-vm run ...` argv vector (pure & unit-testable).
 ///
 /// Notice ONLY `ipc_dir` (`:rw`) and `task_env_dir` (`:ro`) are mounted — NEVER `tests/`!
-pub fn build_hanzo_vm_run_args(
-    workspace: &StagedWorkspace,
-    cfg: &HanzoVmConfig,
-) -> Vec<String> {
+pub fn build_hanzo_vm_run_args(workspace: &StagedWorkspace, cfg: &HanzoVmConfig) -> Vec<String> {
     let mut args = vec![
         "run".to_string(),
         "--cpus".to_string(),
@@ -2610,10 +2599,8 @@ impl HanzoVmSession {
             })
             .take(36)
             .collect();
-        let session_root = std::env::temp_dir().join(format!(
-            "hanzo_gen_tb_{safe_id}_{}",
-            next_nonce("vm")
-        ));
+        let session_root =
+            std::env::temp_dir().join(format!("hanzo_gen_tb_{safe_id}_{}", next_nonce("vm")));
         let workspace = stage_agent_workspace(task, &session_root, !cfg.allow_net)?;
         Self::start_with_workspace(workspace, task.parsed_dockerfile.final_workdir.clone(), cfg)
             .await
@@ -2654,7 +2641,8 @@ impl HanzoVmSession {
 
         // Wait for guest daemon `ready` sentinel
         let ready_path = session.workspace.ipc_dir.join("ready");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.build_timeout_secs.max(30));
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(cfg.build_timeout_secs.max(30));
 
         loop {
             if ready_path.is_file() {
@@ -2671,8 +2659,9 @@ impl HanzoVmSession {
                     session.boot_ms = t0.elapsed().as_millis() as u64;
                     return Ok(session);
                 }
-                let boot_log = std::fs::read_to_string(session.workspace.ipc_dir.join("bootstrap.log"))
-                    .unwrap_or_default();
+                let boot_log =
+                    std::fs::read_to_string(session.workspace.ipc_dir.join("bootstrap.log"))
+                        .unwrap_or_default();
                 let tail = tail_chars(&boot_log, 600);
                 session.stop().await;
                 bail!(
@@ -2737,8 +2726,16 @@ impl HanzoVmSession {
     }
 
     async fn wait_for_rpc_done(&mut self, req_id: &str, timeout: Duration) -> Result<i32> {
-        let done_path = self.workspace.ipc_dir.join("resp").join(format!("{req_id}.done"));
-        let rc_path = self.workspace.ipc_dir.join("resp").join(format!("{req_id}.rc"));
+        let done_path = self
+            .workspace
+            .ipc_dir
+            .join("resp")
+            .join(format!("{req_id}.done"));
+        let rc_path = self
+            .workspace
+            .ipc_dir
+            .join("resp")
+            .join(format!("{req_id}.rc"));
         let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
@@ -2815,7 +2812,11 @@ impl HanzoVmSession {
 
     /// Copy a host directory into the guest VM (used strictly during post-commit grading to
     /// inject `<task_dir>/tests/` -> `/tests`).
-    pub async fn upload_dir(&mut self, staged_host_dir: &Path, guest_target_dir: &str) -> Result<()> {
+    pub async fn upload_dir(
+        &mut self,
+        staged_host_dir: &Path,
+        guest_target_dir: &str,
+    ) -> Result<()> {
         let rel_name = staged_host_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -3308,10 +3309,15 @@ pub struct TbBenchSummary {
 }
 
 pub fn tb_agent_system_prompt(workdir: &str, max_turns: usize) -> String {
+    let budget = if max_turns == 0 {
+        "unlimited (bounded only by task wall time) — take as many turns as needed to verify thoroughly".to_string()
+    } else {
+        format!("up to {max_turns} bash turns")
+    };
     format!(
         "You are an autonomous expert software & scientific computing engineer solving a Linux terminal task inside an isolated microVM.\n\
          Working directory: {workdir}\n\
-         Turn budget: up to {max_turns} bash turns.\n\n\
+         Turn budget: {budget}.\n\n\
          Protocol:\n\
          1. To execute a bash command, emit a single <bash>...</bash> block (or a ```bash ... ``` fenced block).\n\
          2. Each command runs in a fresh /bin/bash shell starting in {workdir}; all files you create or edit persist across turns.\n\
@@ -3439,7 +3445,10 @@ pub async fn run_single_tb_task(
     let agent_deadline = tokio::time::Instant::now() + Duration::from_secs(args.task_timeout_secs);
     let mut consecutive_no_action = 0usize;
 
-    for turn in 1..=args.max_turns {
+    for turn in 1usize.. {
+        if args.max_turns > 0 && turn > args.max_turns {
+            break;
+        }
         if tokio::time::Instant::now() >= agent_deadline {
             rec.timed_out = true;
             break;
@@ -3537,9 +3546,14 @@ pub async fn run_single_tb_task(
                             combined.push_str("(no output)\n");
                         }
                         let truncated = truncate_command_output(&combined, args.max_output_chars);
+                        let turn_label = if args.max_turns == 0 {
+                            format!("turn {turn}")
+                        } else {
+                            format!("turn {turn}/{}", args.max_turns)
+                        };
                         messages.push(ChatMessage::user(format!(
-                            "Exit code: {} (turn {}/{})\n{}",
-                            res.exit_code, turn, args.max_turns, truncated
+                            "Exit code: {} ({turn_label})\n{}",
+                            res.exit_code, truncated
                         )));
                     }
                     Err(err) => {
@@ -3899,7 +3913,10 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
 /// Helper to check whether a relative path stays strictly inside a root directory (no `..` escape).
 pub fn is_safe_relative_path(path: &Path) -> bool {
     !path.is_absolute()
-        && path
-            .components()
-            .all(|c| !matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        && path.components().all(|c| {
+            !matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
 }

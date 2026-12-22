@@ -56,6 +56,12 @@ impl Sandbox {
                 return Self::Kernel;
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            if super::win_sandbox::supported() {
+                return Self::Kernel;
+            }
+        }
         Self::Absent
     }
 
@@ -63,14 +69,14 @@ impl Sandbox {
         self == Self::Kernel
     }
 
-    /// Refuse unless native `hanzo-vm` microVM isolation is in force: a run that
-    /// measures an engine, or could feed training, does not proceed without it.
+    /// Refuse unless native kernel isolation is in force (`hanzo-vm` microVM on
+    /// Linux/macOS or AppContainer + Job Object on Windows).
     pub(crate) fn require_kernel(self) -> Result<()> {
         if self.is_kernel() {
             return Ok(());
         }
         bail!(
-            "this host has no native hanzo-vm microVM sandbox (requires /dev/kvm and /dev/vhost-vsock on Linux arm64, /dev/kvm on Linux x86_64, or Virtualization.framework on macOS, plus ~/.hanzo/vm guest assets from `hanzo-vm init`); a run against an engine does not go on without one"
+            "this host has no native hanzo-vm microVM sandbox or Windows AppContainer sandbox (requires /dev/kvm and /dev/vhost-vsock on Linux arm64, /dev/kvm on Linux x86_64, Virtualization.framework on macOS with ~/.hanzo/vm assets from `hanzo-vm init`, or Windows AppContainer); a run against an engine does not go on without one"
         )
     }
 }
@@ -85,6 +91,49 @@ impl Sandbox {
     )
 ))]
 pub(crate) use microvm::TaskVm;
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+)))]
+pub(crate) struct TaskVm {
+    pub measurement_sha384: String,
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+)))]
+impl TaskVm {
+    pub(crate) async fn boot_default() -> Result<Self> {
+        let _ = &Self::stop_now;
+        bail!("CONFINEMENT_REQUIRED: POSIX /app terminal-bench microVM tasks require a Linux or macOS hanzo-vm host")
+    }
+
+    pub(crate) async fn write_file(&self, _guest_path: &str, _content: &[u8]) -> Result<()> {
+        bail!("hanzo-vm microVM unavailable on this target")
+    }
+
+    pub(crate) async fn exec(
+        &self,
+        _script: &str,
+        _cwd: &str,
+        _timeout: Duration,
+        _stdin: Option<&str>,
+    ) -> Result<(i32, String, String)> {
+        bail!("hanzo-vm microVM unavailable on this target")
+    }
+
+    pub(crate) fn stop_now(&self) {
+        let _ = &self.measurement_sha384;
+    }
+}
 
 #[cfg(any(
     target_os = "macos",
@@ -629,16 +678,50 @@ pub(crate) async fn run_confined(
                 vm.stop_now();
                 Ok(res)
             }
-            #[cfg(not(any(
-                target_os = "macos",
-                all(
-                    target_os = "linux",
-                    any(target_arch = "aarch64", target_arch = "x86_64")
+            #[cfg(target_os = "windows")]
+            {
+                let mut env = std::collections::BTreeMap::new();
+                env.insert("HOME".to_string(), cwd.to_string_lossy().into_owned());
+                env.insert(
+                    "USERPROFILE".to_string(),
+                    cwd.to_string_lossy().into_owned(),
+                );
+                env.insert("LANG".to_string(), "C.UTF-8".to_string());
+                env.insert(
+                    "PATH".to_string(),
+                    crate::exe::search_path().to_string_lossy().into_owned(),
+                );
+                for sys_var in ["SYSTEMROOT", "COMSPEC"] {
+                    if let Ok(v) = std::env::var(sys_var) {
+                        env.insert(sys_var.to_string(), v);
+                    }
+                }
+                env.insert("TEMP".to_string(), cwd.to_string_lossy().into_owned());
+                env.insert("TMP".to_string(), cwd.to_string_lossy().into_owned());
+                super::win_sandbox::run_in_appcontainer(
+                    cwd.to_path_buf(),
+                    vec![cwd.to_path_buf()],
+                    env,
+                    script.to_string(),
+                    timeout,
+                    stdin.map(str::to_string),
+                    LIMIT as usize,
                 )
-            )))]
+                .await
+            }
+            #[cfg(all(
+                not(target_os = "windows"),
+                not(any(
+                    target_os = "macos",
+                    all(
+                        target_os = "linux",
+                        any(target_arch = "aarch64", target_arch = "x86_64")
+                    )
+                ))
+            ))]
             {
                 let _ = (cwd, script, timeout, stdin);
-                bail!("native hanzo-vm microVM backend is unavailable on this target")
+                bail!("native sandbox backend is unavailable on this target")
             }
         }
         Sandbox::Absent => run_host_cmd(unconfined(cwd, script), stdin, timeout).await,

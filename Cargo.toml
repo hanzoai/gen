@@ -15,7 +15,7 @@ path = "src/main.rs"
 # The platform client the session, target and kit calls ride on: the same wire
 # the Hanzo CLI uses, consumed by pinned commit as that crate intends.
 hanzo-client = { git = "https://github.com/hanzoai/cli", rev = "6c3be2bd5a076684b82c926664822a501f6b4142" }
-hanzo-rsi = { git = "https://git.hanzo.ai/hanzoai/rsi.git", rev = "d9e1e56aad8f5bab157229136e32fdf47c03e80f" }
+hanzo-rsi = { git = "https://git.hanzo.ai/hanzoai/rsi.git", rev = "408d17892e32125dd3b9bbe55ab6bc8215e606d0" }
 anyhow = "1.0"
 arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
@@ -41,6 +41,18 @@ which = "6.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))'.dependencies]
 vm-core = { git = "https://factory.hanzo.ai/hanzoai/vm.git", rev = "22feeae83ca573fa73032b2065b6b03adf3623fb", package = "vm-core" }

@@ -28,18 +28,22 @@ use super::{
 };
 
 pub const TERMINAL_BENCH_SUITE_KIND: &str = "confined_terminal";
-pub const DEFAULT_TERMINAL_BENCH_MAX_TURNS: usize = 12;
+/// `0` means unlimited turns (bounded by `task_timeout_s`, not an artificial turn cap).
+pub const DEFAULT_TERMINAL_BENCH_MAX_TURNS: usize = 0;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_TASK_TIMEOUT_SECS: u64 = 1800;
+const MAX_STUCK_REPEAT_FAILS: usize = 3;
 const MAX_TURN_OUTPUT_CHARS: usize = 4000;
-const MAX_HISTORY_CHARS: usize = 32_000;
-const COMPACT_OLD_TURN_CHARS: usize = 600;
+const MAX_HISTORY_CHARS: usize = 64_000;
+const COMPACT_OLD_TURN_CHARS: usize = 800;
 
 const TERMINAL_SINGLE_SHOT_SYSTEM_PROMPT: &str = "You are solving a confined Linux terminal engineering task inside an isolated microVM with working directory /app, writable /tmp, and zero network access. \
 Output a single POSIX shell script inside a ```sh ... ``` code fence that completes the task cleanly.";
 
 const TERMINAL_MULTITURN_SYSTEM_PROMPT: &str = "You are solving a Linux terminal engineering task inside an isolated microVM with zero network access.\n\
 Your working directory is /app, and /tmp is writable and persists across turns.\n\
-Each turn, output one shell script inside a ```sh ... ``` code fence to inspect files, write code, build, and test.\n\
+Take as many turns as necessary to inspect, implement, test, and verify thoroughly.\n\
+Each turn, output one shell script inside a ```sh ... ``` code fence.\n\
 You will receive exit_code, stdout, and stderr on the next turn.\n\
 When the task is complete and verified, reply with DONE and no shell code fence.";
 
@@ -350,6 +354,7 @@ async fn eval_single_task(
     ];
 
     let started = Instant::now();
+    let task_deadline = started + Duration::from_secs(DEFAULT_TASK_TIMEOUT_SECS);
     let mut total_tokens = 0u64;
     let mut first_ttft_ms = 0.0;
     let mut itls = Vec::new();
@@ -357,8 +362,17 @@ async fn eval_single_task(
     let mut last_evidence = None;
     let mut turns_used = 0usize;
     let mut vm_tainted = false;
+    let mut last_failed_script: Option<String> = None;
+    let mut repeat_fail_count = 0usize;
 
-    for turn_idx in 0..max_turns {
+    let mut turn_idx = 0usize;
+    loop {
+        if max_turns > 0 && turn_idx >= max_turns {
+            break;
+        }
+        if Instant::now() >= task_deadline {
+            break;
+        }
         compact_conversation(&mut messages, MAX_HISTORY_CHARS);
         let out = client
             .chat_completion_messages(
@@ -430,15 +444,35 @@ async fn eval_single_task(
             )));
             break;
         }
-        if max_turns == 1 || turn_idx + 1 >= max_turns {
+        if max_turns == 1 || (max_turns > 0 && turn_idx + 1 >= max_turns) {
             break;
         }
-        messages.push(ChatMessage::assistant(out.content));
-        messages.push(ChatMessage::user(format!(
+        let mut feedback = format!(
             "exit_code: {code}\nstdout:\n{}\nstderr:\n{}",
             truncate_output(&stdout, MAX_TURN_OUTPUT_CHARS),
             truncate_output(&stderr, MAX_TURN_OUTPUT_CHARS),
-        )));
+        );
+        if code != 0 {
+            let norm = script.trim().to_string();
+            if last_failed_script.as_deref() == Some(norm.as_str()) {
+                repeat_fail_count += 1;
+            } else {
+                last_failed_script = Some(norm);
+                repeat_fail_count = 1;
+            }
+            if repeat_fail_count >= MAX_STUCK_REPEAT_FAILS {
+                feedback.push_str(
+                    "\n\nNote: This exact command has failed multiple times in a row. \
+                     Diagnose the root cause and try a different approach, or reply DONE if blocked.",
+                );
+            }
+        } else {
+            last_failed_script = None;
+            repeat_fail_count = 0;
+        }
+        messages.push(ChatMessage::assistant(out.content));
+        messages.push(ChatMessage::user(feedback));
+        turn_idx += 1;
     }
 
     let (passed, detail) = if vm_tainted {
@@ -541,10 +575,14 @@ pub(crate) async fn run_terminal_bench_in(
     enforce_confinement(cfg.no_sandbox, &cfg.sandbox_runtime, sandbox)?;
     let (tasks, suite_sha256) = load_suite(&cfg.suite)?;
     let controller_sha256 = resolve_controller_sha256(cfg.controller_sha256.as_deref())?;
-    let max_turns = cfg
-        .max_turns
-        .unwrap_or(DEFAULT_TERMINAL_BENCH_MAX_TURNS)
-        .max(1);
+    let max_turns = cfg.max_turns.unwrap_or(DEFAULT_TERMINAL_BENCH_MAX_TURNS);
+    let mut runner_cfg = cfg.clone();
+    // Give multi-turn terminal-bench tasks a full wall-time budget instead of
+    // aborting mid-solve at the single-call 180s default (unless explicitly raised).
+    if max_turns != 1 && runner_cfg.item_timeout_s < DEFAULT_TASK_TIMEOUT_SECS {
+        runner_cfg.item_timeout_s = DEFAULT_TASK_TIMEOUT_SECS;
+    }
+    let per_call_timeout = Duration::from_secs(cfg.item_timeout_s.max(1));
     let client = DirectEngineClient::connect_verified(
         &cfg.engine_url,
         &cfg.checkpoint_sha256,
@@ -559,7 +597,7 @@ pub(crate) async fn run_terminal_bench_in(
         &tasks,
         |t| t.id.clone(),
         |t| Some(t.group.as_str().to_string()),
-        cfg,
+        &runner_cfg,
         {
             let client = client.clone();
             let controller_sha256 = controller_sha256.clone();
@@ -567,7 +605,7 @@ pub(crate) async fn run_terminal_bench_in(
             let hmem_mode = cfg.hmem_mode;
             let temperature = cfg.temperature;
             let max_tokens = cfg.max_tokens;
-            move |task, item_timeout| {
+            move |task, _wall_budget| {
                 let client = client.clone();
                 let controller_sha256 = controller_sha256.clone();
                 let measurement_slot = measurement_slot.clone();
@@ -579,7 +617,7 @@ pub(crate) async fn run_terminal_bench_in(
                         controller_sha256.as_deref(),
                         temperature,
                         max_tokens,
-                        item_timeout,
+                        per_call_timeout,
                         max_turns,
                     )
                     .await?;

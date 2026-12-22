@@ -728,7 +728,7 @@ async fn gdp_mirror_verify_py_runs_in_confined_repl_without_workspace_escape() {
 }
 
 #[test]
-fn cli_parses_max_turns_and_rejects_zero() {
+fn cli_parses_max_turns_and_zero_means_unlimited() {
     let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let default_cfg = parse_args(&args(&[
         "terminal-bench",
@@ -758,7 +758,7 @@ fn cli_parses_max_turns_and_rejects_zero() {
     .unwrap();
     assert_eq!(explicit_cfg.max_turns, Some(1));
 
-    assert!(parse_args(&args(&[
+    let unlimited_cfg = parse_args(&args(&[
         "terminal-bench",
         "--suite",
         "tb.jsonl",
@@ -768,7 +768,9 @@ fn cli_parses_max_turns_and_rejects_zero() {
         TEST_SHA,
         "--max-turns=0",
     ]))
-    .is_err());
+    .unwrap()
+    .unwrap();
+    assert_eq!(unlimited_cfg.max_turns, Some(0));
 
     assert_eq!(extract_shell_script_fence("DONE"), None);
     assert_eq!(
@@ -776,7 +778,7 @@ fn cli_parses_max_turns_and_rejects_zero() {
         Some("ls /app".to_string())
     );
     assert_eq!(extract_shell_script_fence("```python\nprint(1)\n```"), None);
-    assert_eq!(DEFAULT_TERMINAL_BENCH_MAX_TURNS, 12);
+    assert_eq!(DEFAULT_TERMINAL_BENCH_MAX_TURNS, 0);
 }
 
 #[tokio::test]
