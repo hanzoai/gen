@@ -12,10 +12,13 @@
 pub mod cli;
 pub mod gdp_mirror;
 pub mod omniscience;
+pub mod runner;
 pub mod terminal_bench;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_booster;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::embedded::minimal::eval::manifest::grader::extract_logprob_stats;
+pub use crate::embedded::minimal::eval::manifest::AbstentionPolicy;
 use crate::embedded::minimal::eval::{check_cloud_egress_env, resolve_cloud_auth};
 use crate::learning::engine_identity::{self, ensure_response_model, VerifiedEngine};
 use crate::learning::format::is_valid_sha256_hex;
@@ -131,6 +136,11 @@ pub struct WedgeRunConfig {
     pub sandbox_runtime: String,
     pub temperature: f64,
     pub max_tokens: u32,
+    pub abstention: AbstentionPolicy,
+    pub verify_py: bool,
+    pub resume: bool,
+    pub concurrency: usize,
+    pub item_timeout_s: u64,
 }
 
 /// Wire payload matching `hanzo_engine::memory::session::SessionRequest`.
@@ -174,6 +184,14 @@ pub struct WedgeItemRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub citation_matched: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstained_by_policy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub py_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_memory_evidence: Option<Value>,
 }
 
@@ -183,6 +201,8 @@ pub struct BaselineComparison {
     pub baseline_run_id: String,
     pub paired_items: usize,
     pub mcnemar: McNemarResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_hallucination_mcnemar: Option<McNemarResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontier_mcnemar: Option<McNemarResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +249,8 @@ pub struct ChatTurnOutput {
     pub ttft_ms: f64,
     pub itl_ms: f64,
     pub wall_ms: u64,
+    pub token_confidence: Option<f64>,
+    pub token_margin: Option<f64>,
     pub session_memory_evidence: Option<Value>,
 }
 
@@ -270,7 +292,6 @@ impl DirectEngineClient {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(300))
             .build()
             .context("building direct engine HTTP client")?;
         Ok(Self {
@@ -308,6 +329,35 @@ impl DirectEngineClient {
         temperature: f64,
         max_tokens: u32,
     ) -> Result<ChatTurnOutput> {
+        self.chat_completion_with_options(
+            system_prompt,
+            history_prefix,
+            user_question,
+            hmem_mode,
+            controller_sha256,
+            temperature,
+            max_tokens,
+            false,
+            Duration::from_secs(runner::DEFAULT_ITEM_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    /// Execute one non-streaming `/v1/chat/completions` turn with optional logprob
+    /// extraction (for calibrated abstention) and an explicit per-call timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_completion_with_options(
+        &self,
+        system_prompt: &str,
+        history_prefix: Option<&str>,
+        user_question: &str,
+        hmem_mode: HmemMode,
+        controller_sha256: Option<&str>,
+        temperature: f64,
+        max_tokens: u32,
+        request_logprobs: bool,
+        timeout: Duration,
+    ) -> Result<ChatTurnOutput> {
         let (user_content, session_memory) = build_user_and_session_memory(
             history_prefix,
             user_question,
@@ -324,6 +374,10 @@ impl DirectEngineClient {
             "max_tokens": max_tokens,
             "stream": false
         });
+        if request_logprobs {
+            body["logprobs"] = json!(true);
+            body["top_logprobs"] = json!(2);
+        }
         if let Some(sm) = session_memory {
             body["session_memory"] = serde_json::to_value(sm)?;
         }
@@ -335,16 +389,26 @@ impl DirectEngineClient {
         }
 
         let started = Instant::now();
-        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
-        let status = resp.status();
-        let header_req_id = resp
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let raw_text = resp.text().await.unwrap_or_default();
+        let fut = async {
+            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+            let status = resp.status();
+            let header_req_id = resp
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let raw_text = resp.text().await.unwrap_or_default();
+            Ok::<_, anyhow::Error>((status, header_req_id, raw_text))
+        };
+        let (status, header_req_id, raw_text) =
+            tokio::time::timeout(timeout, fut).await.map_err(|_| {
+                anyhow::anyhow!(
+                    "ITEM_TIMEOUT: engine call exceeded {}s hard per-item timeout",
+                    timeout.as_secs()
+                )
+            })??;
         let wall_ms = started.elapsed().as_millis() as u64;
 
         if !status.is_success() {
@@ -410,6 +474,9 @@ impl DirectEngineClient {
                 }
             });
 
+        let (token_confidence, token_margin) =
+            extract_logprob_stats(payload.pointer("/choices/0/logprobs"));
+
         let session_memory_evidence = payload
             .pointer("/timings/run/session_memory")
             .cloned()
@@ -423,6 +490,8 @@ impl DirectEngineClient {
             ttft_ms,
             itl_ms,
             wall_ms,
+            token_confidence,
+            token_margin,
             session_memory_evidence,
         })
     }
@@ -610,14 +679,22 @@ pub fn pair_with_baseline_receipt(
         .collect();
 
     let mut all_pairs = Vec::new();
+    let mut non_halluc_pairs = Vec::new();
     let mut frontier_pairs = Vec::new();
     let mut grid_pairs = Vec::new();
+    let is_omniscience = baseline.wedge == WedgeKind::Omniscience.as_str();
 
     for cand in candidate_items.iter().filter(|it| it.infra_error.is_none()) {
         let Some(base) = base_map.get(cand.id.as_str()) else {
             continue;
         };
         all_pairs.push((base.passed, cand.passed));
+        if is_omniscience {
+            non_halluc_pairs.push((
+                base.verdict != "hallucinated",
+                cand.verdict != "hallucinated",
+            ));
+        }
         match cand.group.as_deref() {
             Some("frontier") => frontier_pairs.push((base.passed, cand.passed)),
             Some("grid") => grid_pairs.push((base.passed, cand.passed)),
@@ -626,6 +703,8 @@ pub fn pair_with_baseline_receipt(
     }
 
     let mcnemar = paired_mcnemar(&all_pairs);
+    let non_hallucination_mcnemar =
+        (!non_halluc_pairs.is_empty()).then(|| paired_mcnemar(&non_halluc_pairs));
     let frontier_mcnemar = (!frontier_pairs.is_empty()).then(|| paired_mcnemar(&frontier_pairs));
     let (grid_mcnemar, grid_delta_pp, grid_stop_rule_passed) = if !grid_pairs.is_empty() {
         let gm = paired_mcnemar(&grid_pairs);
@@ -640,6 +719,7 @@ pub fn pair_with_baseline_receipt(
         baseline_run_id: baseline.run_id.clone(),
         paired_items: all_pairs.len(),
         mcnemar,
+        non_hallucination_mcnemar,
         frontier_mcnemar,
         grid_mcnemar,
         grid_delta_pp,

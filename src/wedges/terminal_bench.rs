@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -19,6 +20,7 @@ use crate::embedded::minimal::confined::{run_confined, Sandbox};
 use crate::rsi::spec::SandboxIsolationPolicy;
 use crate::rsi::stats::{wilson_ci_95, WilsonCi95};
 
+use super::runner::run_items_bounded;
 use super::{
     check_dropped_sample_cap, median_f64, new_wedge_run_id, pair_with_baseline, percentile_f64,
     resolve_controller_sha256, sha256_hex, strip_think_blocks, DirectEngineClient, WedgeItemRecord,
@@ -277,41 +279,51 @@ pub(crate) async fn run_terminal_bench_in(
     enforce_confinement(cfg.no_sandbox, &cfg.sandbox_runtime, sandbox)?;
     let (tasks, suite_sha256) = load_suite(&cfg.suite)?;
     let controller_sha256 = resolve_controller_sha256(cfg.controller_sha256.as_deref())?;
-    let client = DirectEngineClient::connect_verified(
-        &cfg.engine_url,
-        &cfg.checkpoint_sha256,
-        cfg.model.as_deref(),
-        cfg.token.clone(),
-    )
-    .await?;
+    let client = Arc::new(
+        DirectEngineClient::connect_verified(
+            &cfg.engine_url,
+            &cfg.checkpoint_sha256,
+            cfg.model.as_deref(),
+            cfg.token.clone(),
+        )
+        .await?,
+    );
 
     let started = Instant::now();
-    let mut records = Vec::with_capacity(tasks.len());
-    let mut itls = Vec::with_capacity(tasks.len());
-    let mut n_infra_error = 0usize;
+    let client_bg = Arc::clone(&client);
+    let ctrl_bg = controller_sha256.clone();
+    let hmem_mode = cfg.hmem_mode;
+    let temperature = cfg.temperature;
+    let max_tokens = cfg.max_tokens;
 
-    for task in &tasks {
-        let turn = client
-            .chat_completion(
-                TERMINAL_SYSTEM_PROMPT,
-                task.history.as_deref(),
-                &task.prompt,
-                cfg.hmem_mode,
-                controller_sha256.as_deref(),
-                cfg.temperature,
-                cfg.max_tokens,
-            )
-            .await;
+    let records = run_items_bounded(
+        &tasks,
+        |t| t.id.clone(),
+        |t| Some(t.group.as_str().to_string()),
+        cfg,
+        move |task, item_timeout| {
+            let client = Arc::clone(&client_bg);
+            let ctrl = ctrl_bg.clone();
+            async move {
+                let out = client
+                    .chat_completion_with_options(
+                        TERMINAL_SYSTEM_PROMPT,
+                        task.history.as_deref(),
+                        &task.prompt,
+                        hmem_mode,
+                        ctrl.as_deref(),
+                        temperature,
+                        max_tokens,
+                        false,
+                        item_timeout,
+                    )
+                    .await?;
 
-        match turn {
-            Ok(out) => {
-                itls.push(out.itl_ms);
                 let (passed, detail) =
-                    match execute_and_grade_task(task, &out.content, sandbox).await {
+                    match execute_and_grade_task(&task, &out.content, sandbox).await {
                         Ok(res) => res,
                         Err(err) => {
-                            n_infra_error += 1;
-                            records.push(WedgeItemRecord {
+                            return Ok(WedgeItemRecord {
                                 id: task.id.clone(),
                                 group: Some(task.group.as_str().to_string()),
                                 passed: false,
@@ -324,12 +336,16 @@ pub(crate) async fn run_terminal_bench_in(
                                 output_tokens: out.completion_tokens,
                                 detail: err.to_string(),
                                 citation_matched: None,
+                                abstained_by_policy: None,
+                                confidence: None,
+                                margin: None,
+                                py_verified: None,
                                 session_memory_evidence: out.session_memory_evidence,
                             });
-                            continue;
                         }
                     };
-                records.push(WedgeItemRecord {
+
+                Ok(WedgeItemRecord {
                     id: task.id.clone(),
                     group: Some(task.group.as_str().to_string()),
                     passed,
@@ -342,37 +358,24 @@ pub(crate) async fn run_terminal_bench_in(
                     output_tokens: out.completion_tokens,
                     detail,
                     citation_matched: None,
+                    abstained_by_policy: None,
+                    confidence: None,
+                    margin: None,
+                    py_verified: None,
                     session_memory_evidence: out.session_memory_evidence,
-                });
+                })
             }
-            Err(err) => {
-                if err
-                    .downcast_ref::<crate::learning::engine_identity::Drift>()
-                    .is_some()
-                {
-                    return Err(err);
-                }
-                n_infra_error += 1;
-                records.push(WedgeItemRecord {
-                    id: task.id.clone(),
-                    group: Some(task.group.as_str().to_string()),
-                    passed: false,
-                    verdict: "infra_error".to_string(),
-                    infra_error: Some(err.to_string()),
-                    request_id: None,
-                    ttft_ms: 0.0,
-                    itl_ms: 0.0,
-                    wall_ms: 0,
-                    output_tokens: 0,
-                    detail: err.to_string(),
-                    citation_matched: None,
-                    session_memory_evidence: None,
-                });
-            }
-        }
-    }
+        },
+    )
+    .await?;
 
     client.recheck().await?;
+    let n_infra_error = records.iter().filter(|r| r.infra_error.is_some()).count();
+    let itls: Vec<f64> = records
+        .iter()
+        .filter(|r| r.infra_error.is_none())
+        .map(|r| r.itl_ms)
+        .collect();
     check_dropped_sample_cap(n_infra_error, tasks.len())?;
 
     let wall_time_ms = started.elapsed().as_millis() as u64;

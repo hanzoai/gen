@@ -4,15 +4,20 @@
 //! never misrepresented as official private AA GDP.pdf scores.
 //! Uses a 100% pure-Rust decimal/rational parser and citation verifier (zero Python/numpy).
 
-use std::path::Path;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use crate::embedded::minimal::repl::{ReplExecRequest, ReplLang, ReplPool};
+use crate::embedded::minimal::MinimalPolicy;
+use crate::root::Root;
 use crate::rsi::stats::{wilson_ci_95, WilsonCi95};
 
+use super::runner::run_items_bounded;
 use super::{
     check_dropped_sample_cap, median_f64, new_wedge_run_id, pair_with_baseline,
     resolve_controller_sha256, sha256_hex, strip_think_blocks, DirectEngineClient, WedgeItemRecord,
@@ -25,6 +30,12 @@ pub const GDP_MIRROR_SUITE_KIND: &str = "cleanroom_mirror";
 const GDP_SYSTEM_PROMPT: &str = "You are analyzing a document extract to answer a quantitative or factual question. \
 Provide the exact value requested and, when a source section/table/page is present, cite it clearly. \
 Format your final line as: Value: <exact value> | Citation: <source citation>";
+
+const GDP_VERIFY_PY_SYSTEM_PROMPT: &str = "You are analyzing a document extract to answer a quantitative or factual question. \
+Include a concise ```python ... ``` verification snippet (standard library only) that computes and prints the exact numerical result, \
+and format your final line as: Value: <exact value> | Citation: <source citation>";
+
+const PY_VERIFY_MAX_TIMEOUT_SECS: u64 = 15;
 
 /// One JSONL item in a `gdp-pdf-mirror` suite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +359,8 @@ pub struct GdpMirrorMetrics {
     pub n_scored: usize,
     pub n_passed: usize,
     pub n_value_matched: usize,
+    #[serde(default)]
+    pub n_py_verified: usize,
     pub n_citation_total: usize,
     pub n_citation_matched: usize,
     pub n_infra_error: usize,
@@ -415,74 +428,271 @@ fn resolve_document_text(spec: &str, suite_dir: Option<&Path>) -> Result<String>
     Ok(spec.to_string())
 }
 
+/// Result of confined `repl(lang="py")` numerical verification for one response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PyVerificationOutcome {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub verified_value: Option<String>,
+}
+
+/// Extract a Python verification snippet (` ```python|py ... ``` `) or explicit arithmetic
+/// expression (`Verify:` / `Calc:` / `Formula:` / `Expr:`) from a model response.
+pub fn extract_py_verification_snippet(response: &str) -> Option<String> {
+    let cleaned = strip_think_blocks(response);
+    for fence in ["```python", "```py"] {
+        if let Some(start) = cleaned.find(fence) {
+            let after = &cleaned[start + fence.len()..];
+            let body = after
+                .strip_prefix('\n')
+                .or_else(|| after.strip_prefix("\r\n"))
+                .unwrap_or(after);
+            if let Some(end) = body.find("```") {
+                let code = body[..end].trim();
+                if !code.is_empty() {
+                    return Some(code.to_string());
+                }
+            }
+        }
+    }
+
+    for line in cleaned.lines().rev() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for prefix in ["verify:", "calc:", "formula:", "expr:"] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                let expr = trimmed[trimmed.len() - rest.len()..].trim();
+                if is_safe_arithmetic_expr(expr) {
+                    return Some(format!("print({expr})"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_arithmetic_expr(expr: &str) -> bool {
+    if expr.is_empty() || expr.len() > 256 {
+        return false;
+    }
+    let has_op = expr.chars().any(|c| matches!(c, '+' | '-' | '*' | '/'));
+    let has_digit = expr.chars().any(|c| c.is_ascii_digit());
+    let valid_chars = expr.chars().all(|c| {
+        c.is_ascii_digit()
+            || c.is_ascii_whitespace()
+            || matches!(
+                c,
+                '.' | '+' | '-' | '*' | '/' | '(' | ')' | '%' | '_' | 'e' | 'E'
+            )
+    });
+    has_op && has_digit && valid_chars
+}
+
+/// Execute an extracted Python/arithmetic verification snippet inside our confined
+/// `repl(lang="py")` sandbox with an isolated scratch workspace and bounded timeout.
+pub async fn verify_python_in_confined_repl(
+    code: &str,
+    timeout: Duration,
+) -> Result<PyVerificationOutcome> {
+    let ws = tempfile::tempdir().context("creating isolated repl workspace for --verify-py")?;
+    let root_dir = tempfile::tempdir().context("creating isolated repl root for --verify-py")?;
+    let spill_dir = tempfile::tempdir().context("creating isolated repl spill for --verify-py")?;
+    let root = Root::at(root_dir.path());
+    let policy = MinimalPolicy {
+        max_output_bytes: 16 * 1024,
+        ..MinimalPolicy::default()
+    };
+    let effective_timeout = timeout
+        .min(Duration::from_secs(PY_VERIFY_MAX_TIMEOUT_SECS))
+        .max(Duration::from_secs(1));
+
+    let mut pool = ReplPool::new();
+    let res = pool
+        .execute(ReplExecRequest {
+            root: &root,
+            workspace: ws.path(),
+            lang: ReplLang::Py,
+            code,
+            reset: false,
+            timeout: effective_timeout,
+            policy: &policy,
+            spill_path: &spill_dir.path().join("gdp_verify_py.log"),
+            history_file: None,
+            session_tmp: None,
+        })
+        .await;
+    pool.shutdown_all();
+    let out = res?;
+
+    let verified_value = if out.exit_code == 0 && !out.timed_out {
+        out.output
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !extract_candidate_numbers(line).is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    Ok(PyVerificationOutcome {
+        exit_code: out.exit_code,
+        timed_out: out.timed_out,
+        stdout: out.output,
+        verified_value,
+    })
+}
+
+/// Grade a `gdp-pdf-mirror` response using a confined `repl(lang="py")` verified value
+/// (when available) for numerical accuracy and the model response for citations.
+pub fn grade_with_py_verification(
+    response: &str,
+    verified_value: Option<&str>,
+    expected_value: &str,
+    tolerance: Option<f64>,
+    expected_citation: Option<&str>,
+) -> GdpGrade {
+    let Some(py_val) = verified_value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return grade_response(response, expected_value, tolerance, expected_citation);
+    };
+    let Some(exp_num) = parse_exact_number(expected_value) else {
+        return grade_response(response, expected_value, tolerance, expected_citation);
+    };
+
+    let cleaned = strip_think_blocks(response);
+    let tol = tolerance.unwrap_or(0.0).max(0.0);
+    let value_matched = extract_candidate_numbers(py_val)
+        .iter()
+        .any(|cand| numbers_match(cand, &exp_num, tol));
+
+    let citation_matched = expected_citation
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|exp_cit| {
+            let exp_norm = normalize_citation(exp_cit);
+            let got_norm = normalize_citation(&cleaned);
+            !exp_norm.is_empty() && got_norm.contains(&exp_norm)
+        });
+
+    let passed = value_matched && citation_matched.unwrap_or(true);
+    let base_detail = match (value_matched, citation_matched) {
+        (true, Some(true)) => "value+citation_matched",
+        (true, Some(false)) => "value_matched_citation_missed",
+        (true, None) => "value_matched",
+        (false, Some(true)) => "value_missed_citation_matched",
+        (false, _) => "value_missed",
+    };
+    GdpGrade {
+        value_matched,
+        citation_matched,
+        passed,
+        detail: format!(
+            "{base_detail} [py_verified={}]",
+            crate::stream::cut(py_val, 40)
+        ),
+    }
+}
+
 /// Run the full `gdp-pdf-mirror` clean-room evaluation directly against the verified engine.
 pub async fn run_gdp_mirror(cfg: &WedgeRunConfig) -> Result<WedgeReceipt> {
     if cfg.no_sandbox {
         bail!("--no-sandbox is forbidden on Frontier Wedge evaluators");
     }
     let (suite_items, suite_sha256) = load_suite(&cfg.suite)?;
-    let suite_dir = cfg.suite.parent();
+    let suite_dir: Option<PathBuf> = cfg.suite.parent().map(Path::to_path_buf);
     let controller_sha256 = resolve_controller_sha256(cfg.controller_sha256.as_deref())?;
-    let client = DirectEngineClient::connect_verified(
-        &cfg.engine_url,
-        &cfg.checkpoint_sha256,
-        cfg.model.as_deref(),
-        cfg.token.clone(),
-    )
-    .await?;
+    let client = Arc::new(
+        DirectEngineClient::connect_verified(
+            &cfg.engine_url,
+            &cfg.checkpoint_sha256,
+            cfg.model.as_deref(),
+            cfg.token.clone(),
+        )
+        .await?,
+    );
 
     let started = Instant::now();
-    let mut records = Vec::with_capacity(suite_items.len());
-    let mut ttfts = Vec::with_capacity(suite_items.len());
-    let mut total_output_tokens = 0u64;
-    let mut n_value_matched = 0usize;
-    let mut n_passed = 0usize;
-    let mut n_citation_total = 0usize;
-    let mut n_citation_matched = 0usize;
-    let mut n_infra_error = 0usize;
+    let client_bg = Arc::clone(&client);
+    let ctrl_bg = controller_sha256.clone();
+    let hmem_mode = cfg.hmem_mode;
+    let temperature = cfg.temperature;
+    let max_tokens = cfg.max_tokens;
+    let verify_py = cfg.verify_py;
 
-    for item in &suite_items {
-        let doc_text = resolve_document_text(&item.document_text_or_path, suite_dir)?;
-        let history = match item.history.as_deref() {
-            Some(h) if !h.trim().is_empty() => format!("{h}\n\nDocument:\n{doc_text}"),
-            _ => format!("Document:\n{doc_text}"),
-        };
+    let records = run_items_bounded(
+        &suite_items,
+        |it| it.id.clone(),
+        |_| Some(GDP_MIRROR_SUITE_KIND.to_string()),
+        cfg,
+        move |item, item_timeout| {
+            let client = Arc::clone(&client_bg);
+            let ctrl = ctrl_bg.clone();
+            let suite_dir = suite_dir.clone();
+            async move {
+                let doc_text =
+                    resolve_document_text(&item.document_text_or_path, suite_dir.as_deref())?;
+                let history = match item.history.as_deref() {
+                    Some(h) if !h.trim().is_empty() => format!("{h}\n\nDocument:\n{doc_text}"),
+                    _ => format!("Document:\n{doc_text}"),
+                };
+                let sys_prompt = if verify_py {
+                    GDP_VERIFY_PY_SYSTEM_PROMPT
+                } else {
+                    GDP_SYSTEM_PROMPT
+                };
+                let deadline = Instant::now() + item_timeout;
+                let out = client
+                    .chat_completion_with_options(
+                        sys_prompt,
+                        Some(&history),
+                        &item.question,
+                        hmem_mode,
+                        ctrl.as_deref(),
+                        temperature,
+                        max_tokens,
+                        false,
+                        item_timeout,
+                    )
+                    .await?;
 
-        let turn = client
-            .chat_completion(
-                GDP_SYSTEM_PROMPT,
-                Some(&history),
-                &item.question,
-                cfg.hmem_mode,
-                controller_sha256.as_deref(),
-                cfg.temperature,
-                cfg.max_tokens,
-            )
-            .await;
+                let (g, py_verified) = if verify_py {
+                    let verified_val = match extract_py_verification_snippet(&out.content) {
+                        Some(code) => {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                None
+                            } else {
+                                verify_python_in_confined_repl(&code, rem)
+                                    .await
+                                    .ok()
+                                    .and_then(|v| v.verified_value)
+                            }
+                        }
+                        None => None,
+                    };
+                    let used = verified_val.is_some();
+                    let grade = grade_with_py_verification(
+                        &out.content,
+                        verified_val.as_deref(),
+                        &item.expected_value,
+                        item.tolerance,
+                        item.expected_citation.as_deref(),
+                    );
+                    (grade, Some(used))
+                } else {
+                    (
+                        grade_response(
+                            &out.content,
+                            &item.expected_value,
+                            item.tolerance,
+                            item.expected_citation.as_deref(),
+                        ),
+                        None,
+                    )
+                };
 
-        match turn {
-            Ok(out) => {
-                let g = grade_response(
-                    &out.content,
-                    &item.expected_value,
-                    item.tolerance,
-                    item.expected_citation.as_deref(),
-                );
-                if g.value_matched {
-                    n_value_matched += 1;
-                }
-                if g.passed {
-                    n_passed += 1;
-                }
-                if let Some(cm) = g.citation_matched {
-                    n_citation_total += 1;
-                    if cm {
-                        n_citation_matched += 1;
-                    }
-                }
-                ttfts.push(out.ttft_ms);
-                total_output_tokens = total_output_tokens.saturating_add(out.completion_tokens);
-                records.push(WedgeItemRecord {
+                Ok(WedgeItemRecord {
                     id: item.id.clone(),
                     group: Some(GDP_MIRROR_SUITE_KIND.to_string()),
                     passed: g.passed,
@@ -495,37 +705,52 @@ pub async fn run_gdp_mirror(cfg: &WedgeRunConfig) -> Result<WedgeReceipt> {
                     output_tokens: out.completion_tokens,
                     detail: g.detail,
                     citation_matched: g.citation_matched,
+                    abstained_by_policy: None,
+                    confidence: None,
+                    margin: None,
+                    py_verified,
                     session_memory_evidence: out.session_memory_evidence,
-                });
+                })
             }
-            Err(err) => {
-                if err
-                    .downcast_ref::<crate::learning::engine_identity::Drift>()
-                    .is_some()
-                {
-                    return Err(err);
-                }
-                n_infra_error += 1;
-                records.push(WedgeItemRecord {
-                    id: item.id.clone(),
-                    group: Some(GDP_MIRROR_SUITE_KIND.to_string()),
-                    passed: false,
-                    verdict: "infra_error".to_string(),
-                    infra_error: Some(err.to_string()),
-                    request_id: None,
-                    ttft_ms: 0.0,
-                    itl_ms: 0.0,
-                    wall_ms: 0,
-                    output_tokens: 0,
-                    detail: err.to_string(),
-                    citation_matched: None,
-                    session_memory_evidence: None,
-                });
-            }
-        }
-    }
+        },
+    )
+    .await?;
 
     client.recheck().await?;
+
+    let mut ttfts = Vec::with_capacity(records.len());
+    let mut total_output_tokens = 0u64;
+    let mut n_value_matched = 0usize;
+    let mut n_py_verified = 0usize;
+    let mut n_passed = 0usize;
+    let mut n_citation_total = 0usize;
+    let mut n_citation_matched = 0usize;
+    let mut n_infra_error = 0usize;
+
+    for r in &records {
+        if r.infra_error.is_some() {
+            n_infra_error += 1;
+            continue;
+        }
+        if r.detail.starts_with("value_matched") || r.detail.starts_with("value+citation_matched") {
+            n_value_matched += 1;
+        }
+        if r.py_verified == Some(true) {
+            n_py_verified += 1;
+        }
+        if r.passed {
+            n_passed += 1;
+        }
+        if let Some(cm) = r.citation_matched {
+            n_citation_total += 1;
+            if cm {
+                n_citation_matched += 1;
+            }
+        }
+        ttfts.push(r.ttft_ms);
+        total_output_tokens = total_output_tokens.saturating_add(r.output_tokens);
+    }
+
     check_dropped_sample_cap(n_infra_error, suite_items.len())?;
 
     let wall_time_ms = started.elapsed().as_millis() as u64;
@@ -561,6 +786,7 @@ pub async fn run_gdp_mirror(cfg: &WedgeRunConfig) -> Result<WedgeReceipt> {
         n_scored,
         n_passed,
         n_value_matched,
+        n_py_verified,
         n_citation_total,
         n_citation_matched,
         n_infra_error,

@@ -8,18 +8,22 @@
 //! `abstention_rate`, Wilson 95% CI, and exact two-sided McNemar p-value.
 
 use std::path::Path;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use crate::embedded::minimal::eval::manifest::grader::{decide_calibrated_answer, SampledReply};
 use crate::rsi::stats::{wilson_ci_95, WilsonCi95};
 
+use super::runner::run_items_bounded;
 use super::{
     check_dropped_sample_cap, median_f64, new_wedge_run_id, pair_with_baseline,
-    resolve_controller_sha256, sha256_hex, strip_think_blocks, DirectEngineClient, WedgeItemRecord,
-    WedgeKind, WedgeReceipt, WedgeRunConfig, WEDGE_RECEIPT_SCHEMA,
+    resolve_controller_sha256, sha256_hex, strip_think_blocks, AbstentionPolicy,
+    DirectEngineClient, WedgeItemRecord, WedgeKind, WedgeReceipt, WedgeRunConfig,
+    WEDGE_RECEIPT_SCHEMA,
 };
 
 pub const OMNISCIENCE_SUITE_KIND: &str = "closed_book_qa";
@@ -71,6 +75,8 @@ pub struct OmniscienceMetrics {
     pub n_scored: usize,
     pub n_correct: usize,
     pub n_abstain: usize,
+    #[serde(default)]
+    pub n_abstained_by_policy: usize,
     pub n_hallucinated: usize,
     pub n_infra_error: usize,
     pub infra_error_rate: f64,
@@ -333,6 +339,7 @@ pub fn aggregate_metrics(
         n_scored,
         n_correct,
         n_abstain,
+        n_abstained_by_policy: 0,
         n_hallucinated,
         n_infra_error,
         infra_error_rate,
@@ -353,6 +360,139 @@ pub fn aggregate_metrics(
     })
 }
 
+/// Run one Omniscience item under the configured [`AbstentionPolicy`] (`none` or `calibrated`).
+#[allow(clippy::too_many_arguments)]
+async fn eval_omniscience_item(
+    client: &DirectEngineClient,
+    item: &OmniscienceItem,
+    hmem_mode: super::HmemMode,
+    controller_sha256: Option<&str>,
+    temperature: f64,
+    max_tokens: u32,
+    abstention: &AbstentionPolicy,
+    item_timeout: Duration,
+) -> Result<WedgeItemRecord> {
+    match abstention {
+        AbstentionPolicy::None => {
+            let out = client
+                .chat_completion_with_options(
+                    OMNISCIENCE_SYSTEM_PROMPT,
+                    item.history.as_deref(),
+                    &item.question,
+                    hmem_mode,
+                    controller_sha256,
+                    temperature,
+                    max_tokens,
+                    false,
+                    item_timeout,
+                )
+                .await?;
+            let (verdict, detail) =
+                grade_response(&out.content, &item.expected_answer, &item.aliases);
+            Ok(WedgeItemRecord {
+                id: item.id.clone(),
+                group: item.domain.clone(),
+                passed: verdict == OmniscienceVerdict::Correct,
+                verdict: verdict.as_str().to_string(),
+                infra_error: None,
+                request_id: Some(out.request_id),
+                ttft_ms: out.ttft_ms,
+                itl_ms: out.itl_ms,
+                wall_ms: out.wall_ms,
+                output_tokens: out.completion_tokens,
+                detail,
+                citation_matched: None,
+                abstained_by_policy: Some(false),
+                confidence: out.token_confidence,
+                margin: out.token_margin,
+                py_verified: None,
+                session_memory_evidence: out.session_memory_evidence,
+            })
+        }
+        AbstentionPolicy::CalibratedUnknown {
+            min_confidence,
+            min_margin,
+            sc_k,
+        } => {
+            let k = (*sc_k).max(1);
+            let deadline = Instant::now() + item_timeout;
+            let mut turns = Vec::with_capacity(k);
+            for _ in 0..k {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!(
+                        "ITEM_TIMEOUT: calibrated abstention sampling exceeded {}s hard per-item timeout",
+                        item_timeout.as_secs()
+                    );
+                }
+                let turn = client
+                    .chat_completion_with_options(
+                        OMNISCIENCE_SYSTEM_PROMPT,
+                        item.history.as_deref(),
+                        &item.question,
+                        hmem_mode,
+                        controller_sha256,
+                        temperature,
+                        max_tokens,
+                        true,
+                        remaining,
+                    )
+                    .await?;
+                turns.push(turn);
+            }
+
+            let samples: Vec<SampledReply> = turns
+                .iter()
+                .map(|t| SampledReply {
+                    content: t.content.clone(),
+                    token_confidence: t.token_confidence,
+                    token_margin: t.token_margin,
+                })
+                .collect();
+            let decision = decide_calibrated_answer(&samples, *min_confidence, *min_margin);
+            let (verdict, detail) =
+                grade_response(&decision.answer, &item.expected_answer, &item.aliases);
+            let first = &turns[0];
+            let total_tokens: u64 = turns.iter().map(|t| t.completion_tokens).sum();
+            let total_wall: u64 = turns.iter().map(|t| t.wall_ms).sum();
+            let ttfts: Vec<f64> = turns.iter().map(|t| t.ttft_ms).collect();
+            let itls: Vec<f64> = turns.iter().map(|t| t.itl_ms).collect();
+
+            Ok(WedgeItemRecord {
+                id: item.id.clone(),
+                group: item.domain.clone(),
+                passed: verdict == OmniscienceVerdict::Correct,
+                verdict: verdict.as_str().to_string(),
+                infra_error: None,
+                request_id: Some(first.request_id.clone()),
+                ttft_ms: median_f64(&ttfts),
+                itl_ms: median_f64(&itls),
+                wall_ms: total_wall,
+                output_tokens: total_tokens,
+                detail,
+                citation_matched: None,
+                abstained_by_policy: Some(decision.abstained_by_policy),
+                confidence: Some(decision.confidence),
+                margin: Some(decision.margin),
+                py_verified: None,
+                session_memory_evidence: first.session_memory_evidence.clone(),
+            })
+        }
+    }
+}
+
+fn parse_record_verdict(rec: &WedgeItemRecord) -> OmniscienceVerdict {
+    if rec.infra_error.is_some() {
+        return OmniscienceVerdict::InfraError;
+    }
+    match rec.verdict.as_str() {
+        "correct" => OmniscienceVerdict::Correct,
+        "abstain" => OmniscienceVerdict::Abstain,
+        "hallucinated" => OmniscienceVerdict::Hallucinated,
+        _ => OmniscienceVerdict::InfraError,
+    }
+}
+
 /// Run the full AA-Omniscience evaluation directly against the verified engine.
 pub async fn run_omniscience(cfg: &WedgeRunConfig) -> Result<WedgeReceipt> {
     if cfg.no_sandbox {
@@ -360,86 +500,69 @@ pub async fn run_omniscience(cfg: &WedgeRunConfig) -> Result<WedgeReceipt> {
     }
     let (suite_items, suite_sha256) = load_suite(&cfg.suite)?;
     let controller_sha256 = resolve_controller_sha256(cfg.controller_sha256.as_deref())?;
-    let client = DirectEngineClient::connect_verified(
-        &cfg.engine_url,
-        &cfg.checkpoint_sha256,
-        cfg.model.as_deref(),
-        cfg.token.clone(),
+    let client = Arc::new(
+        DirectEngineClient::connect_verified(
+            &cfg.engine_url,
+            &cfg.checkpoint_sha256,
+            cfg.model.as_deref(),
+            cfg.token.clone(),
+        )
+        .await?,
+    );
+
+    let started = Instant::now();
+    let client_bg = Arc::clone(&client);
+    let ctrl_bg = controller_sha256.clone();
+    let hmem_mode = cfg.hmem_mode;
+    let temperature = cfg.temperature;
+    let max_tokens = cfg.max_tokens;
+    let abstention = cfg.abstention.clone();
+
+    let records = run_items_bounded(
+        &suite_items,
+        |it| it.id.clone(),
+        |it| it.domain.clone(),
+        cfg,
+        move |item, item_timeout| {
+            let client = Arc::clone(&client_bg);
+            let ctrl = ctrl_bg.clone();
+            let abst = abstention.clone();
+            async move {
+                eval_omniscience_item(
+                    &client,
+                    &item,
+                    hmem_mode,
+                    ctrl.as_deref(),
+                    temperature,
+                    max_tokens,
+                    &abst,
+                    item_timeout,
+                )
+                .await
+            }
+        },
     )
     .await?;
 
-    let started = Instant::now();
-    let mut records = Vec::with_capacity(suite_items.len());
-    let mut verdicts = Vec::with_capacity(suite_items.len());
-    let mut ttfts = Vec::with_capacity(suite_items.len());
-    let mut itls = Vec::with_capacity(suite_items.len());
-
-    for item in &suite_items {
-        let turn = client
-            .chat_completion(
-                OMNISCIENCE_SYSTEM_PROMPT,
-                item.history.as_deref(),
-                &item.question,
-                cfg.hmem_mode,
-                controller_sha256.as_deref(),
-                cfg.temperature,
-                cfg.max_tokens,
-            )
-            .await;
-
-        match turn {
-            Ok(out) => {
-                let (verdict, detail) =
-                    grade_response(&out.content, &item.expected_answer, &item.aliases);
-                verdicts.push(verdict);
-                ttfts.push(out.ttft_ms);
-                itls.push(out.itl_ms);
-                records.push(WedgeItemRecord {
-                    id: item.id.clone(),
-                    group: item.domain.clone(),
-                    passed: verdict == OmniscienceVerdict::Correct,
-                    verdict: verdict.as_str().to_string(),
-                    infra_error: None,
-                    request_id: Some(out.request_id),
-                    ttft_ms: out.ttft_ms,
-                    itl_ms: out.itl_ms,
-                    wall_ms: out.wall_ms,
-                    output_tokens: out.completion_tokens,
-                    detail,
-                    citation_matched: None,
-                    session_memory_evidence: out.session_memory_evidence,
-                });
-            }
-            Err(err) => {
-                if err
-                    .downcast_ref::<crate::learning::engine_identity::Drift>()
-                    .is_some()
-                {
-                    return Err(err);
-                }
-                verdicts.push(OmniscienceVerdict::InfraError);
-                records.push(WedgeItemRecord {
-                    id: item.id.clone(),
-                    group: item.domain.clone(),
-                    passed: false,
-                    verdict: OmniscienceVerdict::InfraError.as_str().to_string(),
-                    infra_error: Some(err.to_string()),
-                    request_id: None,
-                    ttft_ms: 0.0,
-                    itl_ms: 0.0,
-                    wall_ms: 0,
-                    output_tokens: 0,
-                    detail: err.to_string(),
-                    citation_matched: None,
-                    session_memory_evidence: None,
-                });
-            }
-        }
-    }
-
     client.recheck().await?;
     let wall_time_ms = started.elapsed().as_millis() as u64;
-    let metrics = aggregate_metrics(&verdicts, &ttfts, &itls, wall_time_ms)?;
+    let verdicts: Vec<OmniscienceVerdict> = records.iter().map(parse_record_verdict).collect();
+    let ttfts: Vec<f64> = records
+        .iter()
+        .filter(|r| r.infra_error.is_none())
+        .map(|r| r.ttft_ms)
+        .collect();
+    let itls: Vec<f64> = records
+        .iter()
+        .filter(|r| r.infra_error.is_none())
+        .map(|r| r.itl_ms)
+        .collect();
+    let mut metrics = aggregate_metrics(&verdicts, &ttfts, &itls, wall_time_ms)?;
+    metrics.n_abstained_by_policy = records
+        .iter()
+        .filter(|r| r.infra_error.is_none() && r.abstained_by_policy == Some(true))
+        .count();
+
     let run_id = new_wedge_run_id(WedgeKind::Omniscience);
     let paired_vs_baseline = match cfg.baseline_receipt.as_deref() {
         Some(path) => Some(pair_with_baseline(&run_id, &records, path)?),

@@ -18,14 +18,15 @@ use super::omniscience::{
     aggregate_metrics as aggregate_omniscience, grade_response as grade_omniscience,
     run_omniscience, OmniscienceMetrics, OmniscienceVerdict,
 };
+use super::runner::DEFAULT_ITEM_TIMEOUT_SECS;
 use super::terminal_bench::{
     enforce_confinement, evaluate_grid_stop_rule, extract_shell_script, grade_verifier_output,
     run_terminal_bench_in, TerminalBenchMetrics,
 };
 use super::{
     build_user_and_session_memory, check_dropped_sample_cap, pair_with_baseline_receipt,
-    reject_gateway_endpoint, DirectEngineClient, HmemMode, WedgeEngineStamp, WedgeItemRecord,
-    WedgeKind, WedgeReceipt, WedgeRunConfig, WEDGE_RECEIPT_SCHEMA,
+    reject_gateway_endpoint, AbstentionPolicy, DirectEngineClient, HmemMode, WedgeEngineStamp,
+    WedgeItemRecord, WedgeKind, WedgeReceipt, WedgeRunConfig, WEDGE_RECEIPT_SCHEMA,
 };
 
 const TEST_SHA: &str = "7cc6be2eefdb7c97a1e9ecf474979dad81c4e154637e065bff5a9308d650153c";
@@ -469,6 +470,10 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
                 output_tokens: 4,
                 detail: "ok".into(),
                 citation_matched: None,
+                abstained_by_policy: None,
+                confidence: None,
+                margin: None,
+                py_verified: None,
                 session_memory_evidence: None,
             },
             WedgeItemRecord {
@@ -484,6 +489,10 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
                 output_tokens: 4,
                 detail: "miss".into(),
                 citation_matched: None,
+                abstained_by_policy: None,
+                confidence: None,
+                margin: None,
+                py_verified: None,
                 session_memory_evidence: None,
             },
             WedgeItemRecord {
@@ -499,6 +508,10 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
                 output_tokens: 4,
                 detail: "miss".into(),
                 citation_matched: None,
+                abstained_by_policy: None,
+                confidence: None,
+                margin: None,
+                py_verified: None,
                 session_memory_evidence: None,
             },
         ],
@@ -559,6 +572,11 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
         sandbox_runtime: "hanzo-vm".to_string(),
         temperature: 0.0,
         max_tokens: 128,
+        abstention: AbstentionPolicy::None,
+        verify_py: false,
+        resume: false,
+        concurrency: 1,
+        item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
     })
     .await
     .unwrap();
@@ -619,6 +637,11 @@ async fn end_to_end_omniscience_and_gdp_mirror_and_baseline_pairing() {
         sandbox_runtime: "hanzo-vm".to_string(),
         temperature: 0.0,
         max_tokens: 128,
+        abstention: AbstentionPolicy::None,
+        verify_py: false,
+        resume: false,
+        concurrency: 1,
+        item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
     })
     .await
     .unwrap();
@@ -689,6 +712,11 @@ async fn end_to_end_terminal_bench_confined_and_infra_fail_closed() {
             sandbox_runtime: "hanzo-vm".to_string(),
             temperature: 0.0,
             max_tokens: 256,
+            abstention: AbstentionPolicy::None,
+            verify_py: false,
+            resume: false,
+            concurrency: 1,
+            item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
         },
         Sandbox::Kernel,
     )
@@ -752,6 +780,11 @@ async fn end_to_end_terminal_bench_confined_and_infra_fail_closed() {
             sandbox_runtime: "hanzo-vm".to_string(),
             temperature: 0.0,
             max_tokens: 256,
+            abstention: AbstentionPolicy::None,
+            verify_py: false,
+            resume: false,
+            concurrency: 1,
+            item_timeout_s: DEFAULT_ITEM_TIMEOUT_SECS,
         },
         Sandbox::Kernel,
     )
