@@ -354,11 +354,17 @@ pub async fn execute_science_sync(
         "application/octet-stream"
     };
 
+    let api_kind = match args.kind.as_str() {
+        "snapshot" | "report" | "artifact" | "evidence" | "harness" | "manifest" | "result" => {
+            args.kind.as_str()
+        }
+        _ => "result",
+    };
     let artifact_payload = json!({
         "schema": "hanzo.research.artifact.v1",
         "run_id": args.run_id,
         "title": title,
-        "kind": args.kind,
+        "kind": api_kind,
         "visibility": "private",
         "publishable": false,
         "media_type": media_type,
@@ -438,6 +444,16 @@ pub async fn execute_science_sync(
         .as_deref()
         .map(|id| format!("/v1/research/artifacts/{id}"))
         .unwrap_or_else(|| format!("/v1/research/artifacts/sha256:{artifact_sha256}"));
+    let op_summary = match summary_sha256.as_deref() {
+        Some(sum_sha) => format!(
+            "{title} (run_id={}, artifact_sha256={}, summary_sha256={sum_sha})",
+            args.run_id, artifact_sha256
+        ),
+        None => format!(
+            "{title} (run_id={}, artifact_sha256={})",
+            args.run_id, artifact_sha256
+        ),
+    };
     let operation_payload = json!({
         "schema": "hanzo.science.operation.v1",
         "kind": op_kind,
@@ -449,7 +465,7 @@ pub async fn execute_science_sync(
         "runRef": {
             "runId": args.run_id,
             "studyId": args.study_id,
-            "benchmarkId": args.kind,
+            "benchmarkId": api_kind,
         },
         "title": title,
         "artifact_id": remote_artifact_id,
@@ -457,7 +473,10 @@ pub async fn execute_science_sync(
         "summary_sha256": summary_sha256,
         "receipt_sha256": receipt_sha256,
         "tags": args.tags,
-        "summary": summary_val,
+        "summary": op_summary,
+        "metadata": {
+            "summary_json": summary_val,
+        },
     });
 
     let (op_resp, attempts_operation) = post_json_with_retry(
