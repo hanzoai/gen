@@ -258,6 +258,14 @@ pub struct OracleStageReport {
     pub gen_attempts: usize,
     pub oracle_attempts: usize,
     pub oracle_repaired: bool,
+    #[serde(default)]
+    pub oracle_dual_checked: bool,
+    #[serde(default)]
+    pub oracle_dual_verified: bool,
+    #[serde(default)]
+    pub oracle_dual_replaced: bool,
+    #[serde(default)]
+    pub oracle_dual_disagreements: usize,
     pub api_calls: usize,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -332,6 +340,8 @@ pub struct AdjudicatorReport {
     pub minimal_input_preview: String,
     pub branch_a_output: String,
     pub branch_b_output: String,
+    #[serde(default)]
+    pub picked_side: String,
     pub api_calls: usize,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -376,6 +386,8 @@ pub struct BranchReport {
     pub tle_passed: bool,
     pub max_wall_ms: u64,
     pub verified_all: bool,
+    #[serde(default)]
+    pub saw_oracle_mismatch: bool,
     pub last_feedback: String,
 }
 
@@ -408,6 +420,10 @@ pub struct SolveReport {
     pub api_calls: usize,
     pub wall_ms: u64,
     pub oracle_valid: bool,
+    #[serde(default)]
+    pub oracle_dual_verified: bool,
+    #[serde(default)]
+    pub oracle_dual_replaced: bool,
     pub early_cancelled: bool,
     pub consensus_won: bool,
     pub wave2_escalated: bool,
@@ -476,6 +492,10 @@ struct BranchInternalResult {
     report: BranchReport,
     best_code: String,
     best_eval: VerificationOutcome,
+    /// First public-passing code from this branch that disagreed with `brute_a` on `oracle_pairs`,
+    /// preserved so if `brute_a` is later proven poisoned and replaced by `brute_b`, the branch's
+    /// un-poisoned pre-repair solution can be re-verified immediately.
+    first_oracle_mismatch_code: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +507,8 @@ const SOLVER_SYSTEM_PROMPT_LEAN: &str = "You are an expert competitive programme
 const SOLVER_SYSTEM_PROMPT_STANDARD: &str = "You are a senior algorithms engineer writing clean, fast, self-contained Python 3 solutions. Carefully analyze constraints, prove correctness on edge cases (empty/min/max/duplicates/ties/modulo), verify worst-case time and space complexity, and output a SINGLE complete ```python ... ``` code block with no trailing commentary.";
 
 const ORACLE_SYSTEM_PROMPT: &str = "You are an expert competitive programming brute-force oracle engineer. Output ONLY ONE concise (<75 lines) ```python ... ``` module.";
+
+const ORACLE_B_SYSTEM_PROMPT: &str = "You are an independent competitive programming specification verifier writing a completely literal, paradigm-diverse brute-force oracle `brute_b`. Output ONLY ONE concise (<80 lines) ```python ... ``` module.";
 
 const GEN_CASES_SYSTEM_PROMPT: &str = "You are an expert competitive programming stress, edge-case & adversarial max-constraint test-case generator. Output ONLY ONE concise (<110 lines) ```python ... ``` module.";
 
@@ -808,6 +830,30 @@ pub fn should_escalate_to_wave2(
     } else {
         (true, "wave1_not_verified")
     }
+}
+
+/// Pure decision function for whether Dual Independent Oracle Cross-Check (v2.4) should fire
+/// after Wave 1. Guarantees ZERO extra LLM calls on clean Easy problems where Wave 1 achieves
+/// unanimous fast consensus without any branch disagreeing with `brute_a`.
+pub fn should_trigger_dual_oracle_crosscheck(
+    oracle_valid: bool,
+    chosen_ev: &VerificationOutcome,
+    wave2_would_escalate: bool,
+    any_public_passing_oracle_disagreement: bool,
+) -> (bool, &'static str) {
+    if !oracle_valid {
+        return (false, "oracle_not_valid");
+    }
+    if wave2_would_escalate {
+        return (true, "wave2_escalation_contentious");
+    }
+    if !chosen_ev.verified_all {
+        return (true, "wave1_not_verified");
+    }
+    if any_public_passing_oracle_disagreement {
+        return (true, "branch_disagreed_with_brute_a");
+    }
+    (false, "wave1_unanimous_fast_consensus")
 }
 
 // ---------------------------------------------------------------------------
@@ -2495,6 +2541,41 @@ fn build_oracle_only_prompt(
     }
 }
 
+/// Build a completely independent second brute-force oracle prompt (`brute_b`) using ONLY the
+/// raw problem statement and public examples (NEVER showing `brute_a` or any branch output!).
+/// Explicitly requests a different naive paradigm (iterative / BFS / exhaustive state-enumeration /
+/// literal direct simulation) with heightened scrutiny of negative values, boundary conditions,
+/// exact inequalities (`<` vs `<=`), and modulo rules to catch shared-misreading oracle poisoning.
+pub fn build_second_independent_oracle_prompt(
+    problem_text: &str,
+    public_tests: &[PublicTestCase],
+    is_functional: bool,
+    func_name: &str,
+) -> String {
+    let pub_preview = truncate_chars(
+        &serde_json::to_string_pretty(&public_tests.iter().take(5).collect::<Vec<_>>())
+            .unwrap_or_default(),
+        1500,
+    );
+    let spec_audit = "\nINDEPENDENT LITERAL SPECIFICATION AUDIT (check EVERY detail from scratch):\n\
+1. PARADIGM DIVERSITY: Write a completely literal, independent brute-force reference using a DIFFERENT naive paradigm from top-down DP/memoized recursion — e.g., explicit iterative state enumeration, BFS/shortest-path over reachable states, exhaustive subset/permutation/pair enumeration, or literal step-by-step simulation of the problem rules.\n\
+2. EXACT INEQUALITIES & INDEXING: Verify every strict `<` vs non-strict `<=` (and `>` vs `>=`), inclusive vs exclusive interval endpoints, and 0-based vs 1-based indexing.\n\
+3. NEGATIVE VALUES & SENTINELS: Handle negative weights/elements/sums cleanly (never initialize a maximum to `0` when answers can be negative; handle negative modulo carefully).\n\
+4. BOUNDARY CONDITIONS: Double-check `N=0/1/2`, empty/zero-operation cases, ties, duplicates, unreachable/impossible sentinels, and already-satisfied inputs.\n\
+5. MODULO RULES: Apply modulo (`10^9+7` / `998244353`) ONLY where the specification defines it — e.g., optimize (max/min) BEFORE taking modulo, never compare post-modulo values unless explicitly specified.\n";
+
+    if is_functional {
+        let (n_args, sig_hint) = infer_functional_arity(public_tests);
+        format!(
+            "Write an INDEPENDENT, completely literal Python 3 brute-force reference oracle module (<= 80 lines) for cross-checking small inputs (`N <= 8`).\n\nPROBLEM:\n{problem_text}\n{spec_audit}\nPUBLIC EXAMPLES:\n{pub_preview}\n\nEXACT ARITY ({n_args} args): {sig_hint}\n\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True`\n2. `def brute_b(*args):` (exact {n_args} positional args matching `{func_name}`): a completely literal, paradigm-diverse naive/iterative/BFS/state-enumeration reference that passes 100% of the public examples, stays `<0.35s` per small input even when values are huge (`10^8..10^9`), and faithfully obeys every inequality, negative-value, boundary, and modulo rule.\nDo NOT define test generators — ONLY `UNIQUE_OUTPUT` and `brute_b`."
+        )
+    } else {
+        format!(
+            "Write an INDEPENDENT, completely literal Python 3 brute-force reference oracle module (<= 80 lines) for cross-checking small inputs (`N <= 8`) of the stdin/stdout problem below.\n\nPROBLEM:\n{problem_text}\n{spec_audit}\nPUBLIC EXAMPLES:\n{pub_preview}\n\nOutput ONLY ONE ```python ... ``` block defining:\n1. `UNIQUE_OUTPUT = True`\n2. `def brute_b(inp: str) -> str:` a completely literal, paradigm-diverse naive/iterative/BFS/state-enumeration reference that passes 100% of the public examples, stays `<0.35s` per small input even when values are huge (`10^8..10^9`), and faithfully obeys every inequality, negative-value, boundary, and modulo rule.\nDo NOT define test generators — ONLY `UNIQUE_OUTPUT` and `brute_b`."
+        )
+    }
+}
+
 #[derive(Debug, Default, Clone, Deserialize)]
 struct GenCasesValidationJson {
     n_boundary_cases: usize,
@@ -3740,6 +3821,10 @@ async fn run_stage0_decoupled(
         gen_attempts: gen_res.attempts,
         oracle_attempts: or_res.attempts,
         oracle_repaired: or_res.repaired,
+        oracle_dual_checked: false,
+        oracle_dual_verified: false,
+        oracle_dual_replaced: false,
+        oracle_dual_disagreements: 0,
         api_calls: gen_res.api_calls + or_res.api_calls,
         prompt_tokens: gen_res.pt + or_res.pt,
         completion_tokens: gen_res.ct + or_res.ct,
@@ -4034,6 +4119,8 @@ async fn run_branch_wave(
             let mut rounds_done = 0usize;
             let mut repair_improved = false;
             let mut b_cancelled = false;
+            let mut saw_oracle_mismatch = false;
+            let mut first_oracle_mismatch_code: Option<String> = None;
 
             for rnd in 1..=max_rounds {
                 if rnd == 2 && round1_first {
@@ -4229,6 +4316,13 @@ async fn run_branch_wave(
                     r1_guard.finish_r1();
                 }
 
+                if oracle_valid && ev.public_all && !ev.oracle_all && !code.trim().is_empty() {
+                    saw_oracle_mismatch = true;
+                    if first_oracle_mismatch_code.is_none() {
+                        first_oracle_mismatch_code = Some(code.clone());
+                    }
+                }
+
                 if candidate_rank_key(&ev, &code, 0) > candidate_rank_key(&best_ev, &best_code, 0) {
                     if rnd > 1 && !best_code.trim().is_empty() {
                         repair_improved = true;
@@ -4309,12 +4403,14 @@ async fn run_branch_wave(
                 tle_passed: best_ev.tle_passed,
                 max_wall_ms: best_ev.max_wall_ms,
                 verified_all: best_ev.verified_all,
+                saw_oracle_mismatch,
                 last_feedback: truncate_chars(&best_ev.feedback, 220),
             };
             BranchInternalResult {
                 report,
                 best_code,
                 best_eval: best_ev,
+                first_oracle_mismatch_code,
             }
         });
     }
@@ -5021,10 +5117,216 @@ async fn resolve_cross_branch_verdict_with_probe(
     verdict
 }
 
-/// Mathematical Disagreement Adjudicator (`--effort xhigh`, `max_tokens = 8192`).
-/// Invoked when `oracle_valid == false` and two public-passing branches disagree on a
-/// small/boundary/perturbed/max input `x*` (smallest by byte length). Hand-traces `x*`, proves the
-/// true output, identifies the bug, and emits/verifies a corrected `solution.py`.
+/// Parse an explicit dual-oracle adjudicator verdict (`VERDICT: BRUTE_A` / `VERDICT: BRUTE_B` /
+/// `VERDICT: A` / `VERDICT: B`) by scanning non-thinking lines from bottom to top so the final
+/// verdict line wins over any quoted instructions in the analysis body.
+fn parse_oracle_adjudicator_verdict(raw_response: &str) -> Option<&'static str> {
+    let clean = strip_think_tags(raw_response);
+    for raw_line in clean.lines().rev() {
+        let up = raw_line
+            .trim()
+            .trim_matches(|c: char| matches!(c, '*' | '`' | '_' | '>' | '-'))
+            .trim()
+            .to_ascii_uppercase();
+        if let Some(pos) = up.rfind("VERDICT:") {
+            let rhs = up[pos + "VERDICT:".len()..]
+                .trim()
+                .trim_matches(|c: char| matches!(c, '*' | '`' | '_' | '"' | '\'' | '.' | '!'))
+                .trim();
+            if rhs.starts_with("NEITHER") || rhs.starts_with("BOTH") {
+                return None;
+            }
+            if rhs == "B"
+                || rhs.starts_with("BRUTE_B")
+                || rhs.starts_with("BRUTE B")
+                || rhs.starts_with("ORACLE_B")
+                || rhs.starts_with("ORACLE B")
+                || rhs.starts_with("CANDIDATE B")
+                || rhs.starts_with("CANDIDATE_B")
+                || rhs.starts_with("B ")
+                || rhs.starts_with("B(")
+                || rhs.starts_with("B:")
+            {
+                return Some("B");
+            }
+            if rhs == "A"
+                || rhs.starts_with("BRUTE_A")
+                || rhs.starts_with("BRUTE A")
+                || rhs.starts_with("ORACLE_A")
+                || rhs.starts_with("ORACLE A")
+                || rhs.starts_with("CANDIDATE A")
+                || rhs.starts_with("CANDIDATE_A")
+                || rhs.starts_with("A ")
+                || rhs.starts_with("A(")
+                || rhs.starts_with("A:")
+            {
+                return Some("A");
+            }
+        }
+    }
+    None
+}
+
+/// Fallback evaluator when an oracle adjudicator returns Python code instead of an explicit
+/// `VERDICT:` line: runs the adjudicator's code on `minimal_x_star` inside `cross_dir` and checks
+/// whether its output matches `brute_b` (`"B"`) or `brute_a` (`"A"`).
+async fn evaluate_adjudicator_code_on_x_star(
+    python_bin: &str,
+    cross_dir: &Path,
+    code: &str,
+    is_functional: bool,
+    func_name: &str,
+) -> Option<&'static str> {
+    if code.trim().is_empty() {
+        return None;
+    }
+    let x_path = if is_functional {
+        cross_dir.join("minimal_x_star.pkl")
+    } else {
+        cross_dir.join("minimal_x_star.json")
+    };
+    if !x_path.is_file() {
+        return None;
+    }
+    let cand_path = cross_dir.join("_adj_oracle_cand.py");
+    if std::fs::write(&cand_path, format!("{PY_STAGE0_PREAMBLE}{code}\n")).is_err() {
+        return None;
+    }
+    let mode_str = if is_functional { "functional" } else { "stdin" };
+    let fn_json = serde_json::to_string(func_name).unwrap_or_else(|_| "\"solve\"".into());
+    let eval_script = format!(
+        r#"import copy, io, json, math, pickle, signal, sys, types
+from pathlib import Path
+
+TESTTYPE = {mode_str:?}
+FUNC_NAME = {fn_json}
+
+class _CaseTimeout(Exception):
+    pass
+
+HAS_ITIMER = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
+if HAS_ITIMER:
+    def _alarm_handler(_s, _f):
+        raise _CaseTimeout()
+    signal.signal(signal.SIGALRM, _alarm_handler)
+
+def eq(a, b):
+    if a == b: return True
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return math.isclose(float(a), float(b), rel_tol=1e-5, abs_tol=1e-5)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b):
+        return all(eq(x, y) for x, y in zip(a, b))
+    return False
+
+def norm_s(s):
+    lines = [ln.rstrip() for ln in str(s).strip().splitlines()]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+src = Path("_adj_oracle_cand.py").read_text(encoding="utf-8", errors="replace")
+ns = {{}}
+picked = ""
+try:
+    if HAS_ITIMER:
+        signal.setitimer(signal.ITIMER_REAL, 1.5)
+    if TESTTYPE == "functional":
+        inp, exp_a, exp_b = pickle.load(open("minimal_x_star.pkl", "rb"))
+        exec(compile(src, "_adj_oracle_cand.py", "exec"), ns)
+        fn = ns.get("brute_b") or ns.get("brute")
+        if not callable(fn):
+            if "Solution" in ns and hasattr(ns["Solution"](), FUNC_NAME):
+                fn = getattr(ns["Solution"](), FUNC_NAME)
+            elif callable(ns.get(FUNC_NAME)):
+                fn = ns[FUNC_NAME]
+        if callable(fn):
+            got = fn(*copy.deepcopy(inp))
+            ma = eq(got, exp_a)
+            mb = eq(got, exp_b)
+            if mb and not ma:
+                picked = "B"
+            elif ma and not mb:
+                picked = "A"
+    else:
+        inp, exp_a, exp_b = json.load(open("minimal_x_star.json", encoding="utf-8"))
+        exec(compile(src, "_adj_oracle_cand.py", "exec"), ns)
+        fn = ns.get("brute_b") or ns.get("brute")
+        if callable(fn):
+            got = norm_s(fn(str(inp)))
+        else:
+            raw_bytes = str(inp).encode("utf-8")
+            fake_in = io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8")
+            raw_out_buf = io.BytesIO()
+            fake_out = io.TextIOWrapper(raw_out_buf, encoding="utf-8")
+            old_in, old_out = sys.stdin, sys.stdout
+            sys.stdin, sys.stdout = fake_in, fake_out
+            try:
+                exec(compile(src, "_adj_oracle_cand.py", "exec"), {{"__name__": "__main__"}})
+            except SystemExit:
+                pass
+            finally:
+                try:
+                    fake_out.flush()
+                except Exception:
+                    pass
+                sys.stdin, sys.stdout = old_in, old_out
+            got = norm_s(raw_out_buf.getvalue().decode("utf-8", errors="replace"))
+        ma = (got == norm_s(exp_a))
+        mb = (got == norm_s(exp_b))
+        if mb and not ma:
+            picked = "B"
+        elif ma and not mb:
+            picked = "A"
+except Exception:
+    picked = ""
+finally:
+    if HAS_ITIMER:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+
+print(json.dumps({{"picked": picked}}))
+"#
+    );
+    let eval_path = cross_dir.join("_eval_adj_x_star.py");
+    if std::fs::write(&eval_path, eval_script).is_err() {
+        return None;
+    }
+    let resolved_bin = exe::find(python_bin).unwrap_or_else(|| PathBuf::from(python_bin));
+    let mut cmd = exe::tokio_command(&resolved_bin);
+    cmd.arg(&eval_path)
+        .current_dir(cross_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let v: Value = serde_json::from_str(last).ok()?;
+    match v.get("picked").and_then(Value::as_str) {
+        Some("B") => Some("B"),
+        Some("A") => Some("A"),
+        _ => None,
+    }
+}
+
+/// Mathematical Disagreement Adjudicator (`--effort high/xhigh`, `max_tokens = 8192`).
+/// Invoked in two modes:
+/// 1. Fast-branch mode (`oracle_cross_dir == None`): when `oracle_valid == false` and two
+///    public-passing branches disagree on a small/boundary/perturbed/max input `x*`. Hand-traces
+///    `x*`, proves the true output, identifies the bug, and emits/verifies a corrected `solution.py`.
+/// 2. Dual-oracle mode (`oracle_cross_dir == Some(dir)`): when two independent Stage-0 brute-force
+///    oracles (`brute_a` vs `brute_b`) pass 100% of public examples yet disagree on `x*`. Hand-traces
+///    `x*` against the exact problem specification and sets `rep.picked_side` to `"A"` or `"B"`.
 #[allow(clippy::too_many_arguments)]
 async fn run_mathematical_adjudicator(
     client: &reqwest::Client,
@@ -5044,8 +5346,10 @@ async fn run_mathematical_adjudicator(
     extra: &[DisagreementCase],
     budget: Duration,
     semaphore: Option<&Arc<tokio::sync::Semaphore>>,
+    oracle_cross_dir: Option<&Path>,
 ) -> Result<(AdjudicatorReport, Option<(String, VerificationOutcome)>)> {
     let t0 = Instant::now();
+    let is_oracle_mode = oracle_cross_dir.is_some();
     let mut rep = AdjudicatorReport {
         ran: true,
         branch_a: branch_a.report.branch_id.clone(),
@@ -5081,31 +5385,64 @@ async fn run_mathematical_adjudicator(
         format!("\nAdditional small distinguishing inputs:\n{}\n", lines.join("\n"))
     };
 
-    let branch_qual = if branch_a.best_eval.tle_passed && branch_b.best_eval.tle_passed {
+    let branch_qual = if is_oracle_mode {
+        "are independent brute-force reference oracles that BOTH passed 100% of public examples"
+    } else if branch_a.best_eval.tle_passed && branch_b.best_eval.tle_passed {
         "passed ALL public tests and max-constraint TLE checks"
     } else {
         "passed ALL public tests"
     };
-    let mut prompt = format!(
-        "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nMATHEMATICAL DISAGREEMENT ADJUDICATION:\nTwo candidate solutions {branch_qual}, but DISAGREE on the smallest distinguishing input `x*` (by byte length):\n\nMINIMAL DISTINGUISHING INPUT x* (case #{}, {} bytes):\n{}\n\n- Candidate A ({}) output on x*: {}\n- Candidate B ({}) output on x*: {}\n{extra_block}\nCandidate A ({}):\n```python\n{}\n```\n\nCandidate B ({}):\n```python\n{}\n```\n\nINSTRUCTIONS:\n1. Carefully hand-trace `x*` strictly from the formal problem specification step by step to PROVE the exact true mathematical output of `x*`.\n2. Identify the exact bug in the wrong candidate (or in BOTH candidates if both contain flaws).\n3. Output ONLY a single complete, provably optimal, corrected ```python ... ``` solution passing `x*`, all boundary cases, and max constraints under {:.1}s.",
-        minimal.case_idx,
-        minimal.input_bytes,
-        truncate_chars(&minimal.input_repr, 360),
-        branch_a.report.branch_id,
-        truncate_chars(&minimal.output_a, 200),
-        branch_b.report.branch_id,
-        truncate_chars(&minimal.output_b, 200),
-        branch_a.report.branch_id,
-        truncate_chars(&branch_a.best_code, 3800),
-        branch_b.report.branch_id,
-        truncate_chars(&branch_b.best_code, 3800),
-        (cli.tle_ms as f64) / 1000.0
-    );
+    let mut prompt = if is_oracle_mode {
+        format!(
+            "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nMATHEMATICAL DISAGREEMENT ADJUDICATION (DUAL INDEPENDENT ORACLES):\nTwo independent brute-force reference oracles {branch_qual}, but DISAGREE on the smallest distinguishing input `x*` (by byte length):\n\nMINIMAL DISTINGUISHING INPUT x* (case #{}, {} bytes):\n{}\n\n- Candidate A ({}) output on x*: {}\n- Candidate B ({}) output on x*: {}\n{extra_block}\nCandidate A ({}):\n```python\n{}\n```\n\nCandidate B ({}):\n```python\n{}\n```\n\nINSTRUCTIONS:\n1. Carefully hand-trace `x*` (and any additional distinguishing inputs) strictly from the exact formal problem specification step by step — check strict `<` vs `<=`, negative values, 0-vs-1 indexing, off-by-one boundaries, tie-breaking, and modulo rules — to PROVE the exact true mathematical output of `x*`.\n2. Identify the exact specification misreading in the wrong oracle.\n3. End your response with an exact verdict line:\n   - `VERDICT: BRUTE_A` if Candidate A (`{}`) is mathematically faithful to the specification, OR\n   - `VERDICT: BRUTE_B` if Candidate B (`{}`) is mathematically faithful to the specification.",
+            minimal.case_idx,
+            minimal.input_bytes,
+            truncate_chars(&minimal.input_repr, 360),
+            branch_a.report.branch_id,
+            truncate_chars(&minimal.output_a, 200),
+            branch_b.report.branch_id,
+            truncate_chars(&minimal.output_b, 200),
+            branch_a.report.branch_id,
+            truncate_chars(&branch_a.best_code, 3800),
+            branch_b.report.branch_id,
+            truncate_chars(&branch_b.best_code, 3800),
+            branch_a.report.branch_id,
+            branch_b.report.branch_id,
+        )
+    } else {
+        format!(
+            "{shared_prefix}{FORMAL_SPEC_CHECKLIST}\nMATHEMATICAL DISAGREEMENT ADJUDICATION:\nTwo candidate solutions {branch_qual}, but DISAGREE on the smallest distinguishing input `x*` (by byte length):\n\nMINIMAL DISTINGUISHING INPUT x* (case #{}, {} bytes):\n{}\n\n- Candidate A ({}) output on x*: {}\n- Candidate B ({}) output on x*: {}\n{extra_block}\nCandidate A ({}):\n```python\n{}\n```\n\nCandidate B ({}):\n```python\n{}\n```\n\nINSTRUCTIONS:\n1. Carefully hand-trace `x*` strictly from the formal problem specification step by step to PROVE the exact true mathematical output of `x*`.\n2. Identify the exact bug in the wrong candidate (or in BOTH candidates if both contain flaws).\n3. Output ONLY a single complete, provably optimal, corrected ```python ... ``` solution passing `x*`, all boundary cases, and max constraints under {:.1}s.",
+            minimal.case_idx,
+            minimal.input_bytes,
+            truncate_chars(&minimal.input_repr, 360),
+            branch_a.report.branch_id,
+            truncate_chars(&minimal.output_a, 200),
+            branch_b.report.branch_id,
+            truncate_chars(&minimal.output_b, 200),
+            branch_a.report.branch_id,
+            truncate_chars(&branch_a.best_code, 3800),
+            branch_b.report.branch_id,
+            truncate_chars(&branch_b.best_code, 3800),
+            (cli.tle_ms as f64) / 1000.0
+        )
+    };
+
+    let sys_msg = if is_oracle_mode {
+        "You are a formal competitive programming specification referee adjudicating two independent brute-force reference oracles. Hand-trace `x*` strictly from the problem statement and end with `VERDICT: BRUTE_A` or `VERDICT: BRUTE_B`."
+    } else {
+        system_prompt
+    };
+    let max_attempts = if is_oracle_mode { 1 } else { 2 };
+    let min_attempt_budget = if is_oracle_mode {
+        Duration::from_secs(12)
+    } else {
+        Duration::from_secs(35)
+    };
 
     let mut best_cand: Option<(String, VerificationOutcome)> = None;
-    for attempt in 0..2 {
+    for attempt in 0..max_attempts {
         let elapsed = t0.elapsed();
-        if elapsed + Duration::from_secs(35) >= budget {
+        if elapsed + min_attempt_budget >= budget {
             break;
         }
         let call_timeout = budget.saturating_sub(elapsed).min(Duration::from_secs(175));
@@ -5116,11 +5453,11 @@ async fn run_mathematical_adjudicator(
                 api_key: &cli.api_key,
                 model: &cli.model,
                 messages: vec![
-                    json!({"role": "system", "content": system_prompt}),
+                    json!({"role": "system", "content": sys_msg}),
                     json!({"role": "user", "content": prompt}),
                 ],
                 temperature: if attempt == 0 { 0.0 } else { 0.15 },
-                max_tokens: 8192,
+                max_tokens: if is_oracle_mode { 4096 } else { 8192 },
                 reasoning_effort: cli.escalate_effort.as_str(),
                 max_thinking_tokens: Some(if attempt == 0 { 1400 } else { 1000 }),
                 timeout: call_timeout,
@@ -5135,6 +5472,29 @@ async fn run_mathematical_adjudicator(
             rep.prompt_tokens += res.prompt_tokens;
             rep.completion_tokens += res.completion_tokens;
             rep.reasoning_tokens += res.reasoning_tokens;
+        }
+
+        if let Some(cross_dir) = oracle_cross_dir {
+            let mut picked = parse_oracle_adjudicator_verdict(&res.content);
+            if picked.is_none() {
+                let code = extract_code_block(&res.content);
+                if !code.trim().is_empty() {
+                    picked = evaluate_adjudicator_code_on_x_star(
+                        &cli.python_bin,
+                        cross_dir,
+                        &code,
+                        is_functional,
+                        func_name,
+                    )
+                    .await;
+                }
+            }
+            if let Some(side) = picked {
+                rep.picked_side = side.to_string();
+                rep.resolved = true;
+                rep.improved = side == "B";
+            }
+            break;
         }
 
         let code = extract_code_block(&res.content);
@@ -5192,6 +5552,609 @@ async fn run_mathematical_adjudicator(
 
     rep.wall_ms = t0.elapsed().as_millis() as u64;
     Ok((rep, best_cand))
+}
+
+/// Outcome of the Dual Independent Oracle Cross-Check & Poisoning Guard (v2.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualOracleCrossCheckOutcome {
+    pub checked: bool,
+    pub oracle_dual_verified: bool,
+    pub replaced_with_brute_b: bool,
+    pub brute_b_discarded: bool,
+    pub compared_cases: usize,
+    pub disagreement_count: usize,
+    pub n_oracle_pairs: usize,
+    pub minimal_disagreement: Option<DisagreementCase>,
+    pub adjudicator_verdict: String,
+    pub api_calls: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub wall_ms: u64,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+struct DualOracleLocalCheckJson {
+    pub_all: bool,
+    pub_ok: usize,
+    pub_total: usize,
+    compared: usize,
+    #[serde(default)]
+    skipped_slow: usize,
+    #[serde(default)]
+    b_errors: usize,
+    #[serde(default)]
+    prev_pairs: usize,
+    #[serde(default)]
+    disagreements: Vec<DisagreementCase>,
+    #[serde(default)]
+    syntax_err: String,
+    #[serde(default)]
+    pub_err: String,
+}
+
+/// Dual Independent Oracle Cross-Check & Poisoning Guard (v2.4):
+/// 1. Independently synthesizes `brute_b()` from ONLY the raw problem statement + public examples
+///    (NEVER showing `brute_a`).
+/// 2. Validates `brute_b()` against 100% of public examples in an isolated subprocess (if it fails
+///    or crashes, discards `brute_b` and keeps `brute_a` unchanged — zero regression!).
+/// 3. Runs `brute_b()` against the existing Stage-0 `oracle_cases` / `small_inputs` with tight
+///    `0.35s` `SIGALRM` per-case timeout and compares `brute_b(x)` vs `brute_a(x)`:
+///    - 100% agreement -> certifies `oracle_dual_verified = true`.
+///    - Any disagreement on a valid input `x*` -> extracts smallest `x*` + up to 2 diverse
+///      disagreements and invokes `run_mathematical_adjudicator(...)` comparing `brute_a` vs
+///      `brute_b` against the exact problem specification.
+///    - If Adjudicator picks `brute_b` -> replaces `oracle_mod.py` and rebuilds
+///      `oracle_cases.{pkl,json}` using `brute_b`'s ground truth!
+///    - If Adjudicator picks `brute_a` -> keeps `brute_a` (now adjudicated & verified).
+#[allow(clippy::too_many_arguments)]
+pub async fn cross_check_dual_oracles(
+    client: &reqwest::Client,
+    chat_url: &str,
+    cli: &SolveCli,
+    shared_prefix: &str,
+    raw_problem_text: &str,
+    public_tests: &[PublicTestCase],
+    is_functional: bool,
+    func_name: &str,
+    stage0_dir: &Path,
+    temp_root: &Path,
+    budget: Duration,
+    semaphore: Option<&Arc<tokio::sync::Semaphore>>,
+) -> Result<DualOracleCrossCheckOutcome> {
+    let t0 = Instant::now();
+    let mut out = DualOracleCrossCheckOutcome::default();
+
+    if public_tests.is_empty() || budget < Duration::from_secs(15) {
+        out.wall_ms = t0.elapsed().as_millis() as u64;
+        return Ok(out);
+    }
+
+    let oracle_a_path = stage0_dir.join("oracle_mod.py");
+    let oracle_cases_file = if is_functional {
+        "oracle_cases.pkl"
+    } else {
+        "oracle_cases.json"
+    };
+    if !oracle_a_path.is_file() || !stage0_dir.join(oracle_cases_file).is_file() {
+        out.note = Some("missing_stage0_oracle_artifacts".into());
+        out.wall_ms = t0.elapsed().as_millis() as u64;
+        return Ok(out);
+    }
+
+    // 1. Synthesize an independent, paradigm-diverse `brute_b` using ONLY raw problem + public examples.
+    let prompt_b = build_second_independent_oracle_prompt(
+        raw_problem_text,
+        public_tests,
+        is_functional,
+        func_name,
+    );
+    let call_timeout = budget.min(Duration::from_secs(75)).max(Duration::from_secs(15));
+    let res_b = stream_chat_completion(
+        client,
+        ChatRequestOpts {
+            url: chat_url,
+            api_key: &cli.api_key,
+            model: &cli.model,
+            messages: vec![
+                json!({"role": "system", "content": ORACLE_B_SYSTEM_PROMPT}),
+                json!({"role": "user", "content": prompt_b}),
+            ],
+            temperature: 0.25,
+            max_tokens: 4096,
+            reasoning_effort: cli.escalate_effort.as_str(),
+            max_thinking_tokens: Some(900),
+            timeout: call_timeout,
+        },
+        None,
+        semaphore,
+    )
+    .await;
+
+    if res_b.api_called {
+        out.api_calls += 1;
+        out.prompt_tokens += res_b.prompt_tokens;
+        out.completion_tokens += res_b.completion_tokens;
+        out.reasoning_tokens += res_b.reasoning_tokens;
+    }
+
+    out.checked = true;
+    let brute_b_code = extract_code_block(&res_b.content);
+    if brute_b_code.trim().is_empty() {
+        out.brute_b_discarded = true;
+        out.note = Some(
+            res_b
+                .error
+                .unwrap_or_else(|| "empty_brute_b_code_discarded".into()),
+        );
+        out.wall_ms = t0.elapsed().as_millis() as u64;
+        return Ok(out);
+    }
+
+    // 2. Run `brute_b` in an isolated subprocess: verify 100% public tests + compare against `brute_a`
+    //    over Stage-0 `oracle_cases` / `small_inputs` with tight 0.35s `SIGALRM` per-case timeout.
+    static DUAL_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = DUAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cross_dir = temp_root.join(format!("dual_oracle_check_{seq}"));
+    std::fs::create_dir_all(&cross_dir)?;
+    copy_stage0_artifacts(stage0_dir, &cross_dir);
+    let _ = std::fs::copy(&oracle_a_path, cross_dir.join("oracle_mod.py"));
+    std::fs::write(
+        cross_dir.join("public_tests.json"),
+        serde_json::to_string(public_tests).unwrap_or_else(|_| "[]".into()),
+    )?;
+    std::fs::write(
+        cross_dir.join("oracle_b_mod.py"),
+        format!("{PY_STAGE0_PREAMBLE}{brute_b_code}\n"),
+    )?;
+
+    let mode_str = if is_functional { "functional" } else { "stdin" };
+    let compare_script = format!(
+        r#"import ast, copy, json, math, pickle, signal, sys, time, traceback, types
+from pathlib import Path
+
+sys.setrecursionlimit(200000)
+TESTTYPE = {mode_str:?}
+
+class _CaseTimeout(Exception):
+    pass
+
+HAS_ITIMER = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
+if HAS_ITIMER:
+    def _alarm_handler(_signum, _frame):
+        raise _CaseTimeout()
+    signal.signal(signal.SIGALRM, _alarm_handler)
+
+def pv(s):
+    s = s.strip()
+    try: return json.loads(s)
+    except Exception:
+        try: return ast.literal_eval(s)
+        except Exception: return s
+
+def eq(a, b):
+    if a == b: return True
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return math.isclose(float(a), float(b), rel_tol=1e-5, abs_tol=1e-5)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b):
+        return all(eq(x, y) for x, y in zip(a, b))
+    return False
+
+def norm_s(s):
+    lines = [ln.rstrip() for ln in str(s).strip().splitlines()]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+def load_module_with_salvage(path, mod_name):
+    src = Path(path).read_text(encoding="utf-8", errors="replace")
+    mod = types.ModuleType(mod_name)
+    syntax_err = ""
+    try:
+        exec(compile(src, path, "exec"), mod.__dict__)
+        return mod, syntax_err
+    except SyntaxError as e:
+        syntax_err = f"SyntaxError line {{e.lineno}}: {{e.msg}}"[:220]
+    except Exception as e:
+        syntax_err = f"ImportError: {{type(e).__name__}}: {{e}}"[:220]
+        return mod, syntax_err
+    lines = src.splitlines()
+    for cut in range(len(lines) - 1, 0, -1):
+        prefix = "\n".join(lines[:cut])
+        try:
+            ast.parse(prefix)
+            exec(compile(prefix, path, "exec"), mod.__dict__)
+            break
+        except SyntaxError:
+            continue
+        except Exception as e:
+            syntax_err = f"{{syntax_err}}; salvage exec: {{type(e).__name__}}: {{e}}"[:220]
+            break
+    return mod, syntax_err
+
+pub_tests = json.load(open("public_tests.json", encoding="utf-8"))
+if TESTTYPE == "functional":
+    pairs = pickle.load(open("oracle_cases.pkl", "rb")) if Path("oracle_cases.pkl").is_file() else []
+else:
+    pairs = json.load(open("oracle_cases.json", encoding="utf-8")) if Path("oracle_cases.json").is_file() else []
+
+bmod, syntax_err = load_module_with_salvage("oracle_b_mod.py", "oracle_b_mod")
+fn_b = getattr(bmod, "brute_b", None)
+if not callable(fn_b):
+    fn_b = getattr(bmod, "brute", None)
+
+pub_ok = 0
+pub_diffs = []
+t_pub = time.monotonic()
+if not callable(fn_b):
+    pub_diffs.append("missing brute_b() function")
+else:
+    for idx, t in enumerate(pub_tests):
+        if time.monotonic() - t_pub > 3.5:
+            pub_diffs.append(f"public test {{idx}}: brute_b TIMEOUT (>3.5s)")
+            break
+        try:
+            if HAS_ITIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0.75)
+            if TESTTYPE == "functional":
+                arg_lines = [ln for ln in str(t["input"]).splitlines() if ln.strip() != ""]
+                args = tuple(pv(ln) for ln in arg_lines)
+                exp = pv(str(t["output"]))
+                got = fn_b(*copy.deepcopy(args))
+                ok = eq(got, exp)
+            else:
+                got = norm_s(fn_b(str(t["input"])))
+                exp = norm_s(str(t["output"]))
+                ok = (got == exp)
+            if HAS_ITIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+            if ok:
+                pub_ok += 1
+            else:
+                pub_diffs.append(f"public test {{idx}}: expected={{exp!r}} got={{got!r}}"[:220])
+        except _CaseTimeout:
+            if HAS_ITIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+            pub_diffs.append(f"public test {{idx}}: brute_b per-case TIMEOUT")
+        except Exception as e:
+            if HAS_ITIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+            tb = traceback.format_exc(limit=2)
+            pub_diffs.append(f"public test {{idx}} EXCEPTION ({{type(e).__name__}}: {{e}}): {{tb[-140:]}}"[:240])
+
+pub_all = (pub_ok == len(pub_tests) and len(pub_tests) > 0)
+compared = 0
+skipped_slow = 0
+b_errors = 0
+raw_diffs = []
+
+if pub_all and pairs:
+    t_cmp = time.monotonic()
+    for idx, (inp, exp_a) in enumerate(pairs[:350]):
+        if time.monotonic() - t_cmp > 7.5:
+            break
+        try:
+            if HAS_ITIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0.35)
+            if TESTTYPE == "functional":
+                got_b = fn_b(*copy.deepcopy(inp))
+                same = eq(got_b, exp_a)
+                inp_repr = repr(inp)
+                out_a_s = repr(exp_a)
+                out_b_s = repr(got_b)
+            else:
+                got_b = norm_s(fn_b(str(inp)))
+                exp_a_n = norm_s(exp_a)
+                same = (got_b == exp_a_n)
+                inp_repr = str(inp)
+                out_a_s = exp_a_n
+                out_b_s = got_b
+            if HAS_ITIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+            compared += 1
+            if not same:
+                raw_diffs.append((
+                    len(inp_repr),
+                    idx,
+                    {{
+                        "case_idx": idx,
+                        "input_repr": inp_repr[:360],
+                        "output_a": out_a_s[:200],
+                        "output_b": out_b_s[:200],
+                        "input_bytes": len(inp_repr),
+                    }},
+                    inp,
+                    exp_a if TESTTYPE == "functional" else out_a_s,
+                    got_b,
+                ))
+        except _CaseTimeout:
+            if HAS_ITIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+            skipped_slow += 1
+            continue
+        except Exception:
+            if HAS_ITIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+            b_errors += 1
+            continue
+
+raw_diffs.sort(key=lambda item: (item[0], item[1]))
+if raw_diffs:
+    _, _, _, min_inp, min_a, min_b = raw_diffs[0]
+    if TESTTYPE == "functional":
+        with open("minimal_x_star.pkl", "wb") as fh:
+            pickle.dump((min_inp, min_a, min_b), fh)
+    else:
+        with open("minimal_x_star.json", "w", encoding="utf-8") as fh:
+            json.dump([str(min_inp), str(min_a), str(min_b)], fh)
+
+print(json.dumps({{
+    "pub_all": pub_all,
+    "pub_ok": pub_ok,
+    "pub_total": len(pub_tests),
+    "compared": compared,
+    "skipped_slow": skipped_slow,
+    "b_errors": b_errors,
+    "prev_pairs": len(pairs),
+    "disagreements": [item[2] for item in raw_diffs[:32]],
+    "syntax_err": syntax_err,
+    "pub_err": "\n".join(pub_diffs[:3]),
+}}))
+"#
+    );
+
+    let cmp_path = cross_dir.join("_dual_oracle_crosscheck.py");
+    std::fs::write(&cmp_path, compare_script)?;
+    let resolved_bin = exe::find(&cli.python_bin).unwrap_or_else(|| PathBuf::from(&cli.python_bin));
+    let mut cmd = exe::tokio_command(&resolved_bin);
+    cmd.arg(&cmp_path)
+        .current_dir(&cross_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .context("spawning dual-oracle cross-check subprocess")?;
+    let local: DualOracleLocalCheckJson =
+        match tokio::time::timeout(Duration::from_secs(14), child.wait_with_output()).await {
+            Ok(Ok(proc_out)) if proc_out.status.success() => {
+                let stdout = String::from_utf8_lossy(&proc_out.stdout);
+                let last_line = stdout
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("");
+                match serde_json::from_str::<DualOracleLocalCheckJson>(last_line) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        out.brute_b_discarded = true;
+                        out.note = Some(format!("dual_oracle_json_parse_error: {e}"));
+                        out.wall_ms = t0.elapsed().as_millis() as u64;
+                        return Ok(out);
+                    }
+                }
+            }
+            Ok(Ok(proc_out)) => {
+                let stderr = String::from_utf8_lossy(&proc_out.stderr);
+                out.brute_b_discarded = true;
+                out.note = Some(format!(
+                    "dual_oracle_subprocess_failed: {}",
+                    tail_chars(stderr.trim(), 200)
+                ));
+                out.wall_ms = t0.elapsed().as_millis() as u64;
+                return Ok(out);
+            }
+            Ok(Err(e)) => {
+                out.brute_b_discarded = true;
+                out.note = Some(format!("dual_oracle_wait_error: {e}"));
+                out.wall_ms = t0.elapsed().as_millis() as u64;
+                return Ok(out);
+            }
+            Err(_) => {
+                out.brute_b_discarded = true;
+                out.note = Some("dual_oracle_subprocess_timeout(14s)".into());
+                out.wall_ms = t0.elapsed().as_millis() as u64;
+                return Ok(out);
+            }
+        };
+
+    out.n_oracle_pairs = local.prev_pairs;
+    out.compared_cases = local.compared;
+
+    // Gate 1: `brute_b` MUST pass 100% of public examples, otherwise discard with zero regression.
+    if !local.pub_all {
+        let err_detail = [local.syntax_err, local.pub_err]
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        out.brute_b_discarded = true;
+        out.note = Some(format!(
+            "brute_b_failed_public({}/{}; {})",
+            local.pub_ok, local.pub_total, err_detail
+        ));
+        out.wall_ms = t0.elapsed().as_millis() as u64;
+        return Ok(out);
+    }
+
+    // Gate 2: discard `brute_b` if it crashed/timed out on too many valid inputs without running cleanly.
+    if local.compared == 0
+        || (local.disagreements.is_empty()
+            && local.b_errors > 0
+            && local.b_errors * 4 > local.compared)
+    {
+        out.brute_b_discarded = true;
+        out.note = Some(format!(
+            "brute_b_unreliable(compared={}, errors={}, skipped={})",
+            local.compared, local.b_errors, local.skipped_slow
+        ));
+        out.wall_ms = t0.elapsed().as_millis() as u64;
+        return Ok(out);
+    }
+
+    // Case A: 100% agreement across all tested inputs -> high-confidence dual-verified oracle!
+    if local.disagreements.is_empty() {
+        out.oracle_dual_verified = true;
+        out.disagreement_count = 0;
+        out.note = Some(format!(
+            "dual_oracle_agreed({}/{})",
+            local.compared, local.prev_pairs
+        ));
+        out.wall_ms = t0.elapsed().as_millis() as u64;
+        return Ok(out);
+    }
+
+    // Case B: `brute_a` and `brute_b` disagree on >= 1 valid input `x*` -> invoke Mathematical Adjudicator!
+    let mut diffs = local.disagreements;
+    diffs.sort_by_key(|d| (d.input_bytes, d.case_idx));
+    out.disagreement_count = diffs.len();
+    let minimal = diffs[0].clone();
+    let extra = select_diverse_extra_disagreements(&diffs);
+    out.minimal_disagreement = Some(minimal.clone());
+
+    let raw_a_src = std::fs::read_to_string(&oracle_a_path).unwrap_or_default();
+    let brute_a_clean = raw_a_src
+        .strip_prefix(PY_STAGE0_PREAMBLE)
+        .unwrap_or(&raw_a_src)
+        .trim()
+        .to_string();
+
+    let branch_a = BranchInternalResult {
+        report: BranchReport {
+            branch_idx: 0,
+            branch_id: "oracle_brute_a".into(),
+            label: "Stage-0 Oracle A (brute_a)".into(),
+            public_passed: public_tests.len(),
+            public_total: public_tests.len(),
+            public_all: true,
+            ..Default::default()
+        },
+        best_code: brute_a_clean,
+        best_eval: VerificationOutcome {
+            public_passed: public_tests.len(),
+            public_total: public_tests.len(),
+            public_all: true,
+            ..Default::default()
+        },
+        first_oracle_mismatch_code: None,
+    };
+    let branch_b = BranchInternalResult {
+        report: BranchReport {
+            branch_idx: 1,
+            branch_id: "oracle_brute_b".into(),
+            label: "Independent Oracle B (brute_b)".into(),
+            public_passed: public_tests.len(),
+            public_total: public_tests.len(),
+            public_all: true,
+            ..Default::default()
+        },
+        best_code: brute_b_code.clone(),
+        best_eval: VerificationOutcome {
+            public_passed: public_tests.len(),
+            public_total: public_tests.len(),
+            public_all: true,
+            ..Default::default()
+        },
+        first_oracle_mismatch_code: None,
+    };
+
+    let adj_budget = budget.saturating_sub(t0.elapsed());
+    if adj_budget < Duration::from_secs(14) {
+        out.adjudicator_verdict = "budget_exhausted".into();
+        out.note = Some("dual_oracle_adjudicator_skipped_budget".into());
+        out.wall_ms = t0.elapsed().as_millis() as u64;
+        return Ok(out);
+    }
+
+    let (adj_rep, _adj_cand) = run_mathematical_adjudicator(
+        client,
+        chat_url,
+        cli,
+        ORACLE_B_SYSTEM_PROMPT,
+        shared_prefix,
+        public_tests,
+        is_functional,
+        func_name,
+        stage0_dir,
+        temp_root,
+        false,
+        &branch_a,
+        &branch_b,
+        &minimal,
+        &extra,
+        adj_budget,
+        semaphore,
+        Some(&cross_dir),
+    )
+    .await?;
+
+    out.api_calls += adj_rep.api_calls;
+    out.prompt_tokens += adj_rep.prompt_tokens;
+    out.completion_tokens += adj_rep.completion_tokens;
+    out.reasoning_tokens += adj_rep.reasoning_tokens;
+
+    match adj_rep.picked_side.as_str() {
+        "B" => {
+            // Adjudicator confirmed `brute_a` was poisoned and picked `brute_b`!
+            // Back up original Stage-0 oracle files before rebuilding `oracle_cases.{pkl,json}` with `brute_b`.
+            let backup_mod = std::fs::read(&oracle_a_path).ok();
+            let cases_path = stage0_dir.join(oracle_cases_file);
+            let backup_cases = std::fs::read(&cases_path).ok();
+
+            let replacement_src = format!(
+                "{PY_STAGE0_PREAMBLE}{brute_b_code}\n\nif not callable(globals().get(\"brute\")) and callable(globals().get(\"brute_b\")):\n    brute = brute_b\n"
+            );
+            std::fs::write(&oracle_a_path, &replacement_src)?;
+
+            let (new_pairs, pair_err) =
+                build_oracle_pairs(&cli.python_bin, stage0_dir, is_functional).await;
+            let min_needed = local.prev_pairs.min(15).max(1);
+            if new_pairs >= min_needed {
+                out.oracle_dual_verified = true;
+                out.replaced_with_brute_b = true;
+                out.n_oracle_pairs = new_pairs;
+                out.adjudicator_verdict = "brute_b".into();
+                out.note = Some(format!(
+                    "oracle_a_poisoned_replaced_with_brute_b(pairs={new_pairs}, diffs={})",
+                    out.disagreement_count
+                ));
+            } else {
+                // Roll back atomically if `brute_b` failed to produce enough oracle pairs.
+                if let Some(orig) = backup_mod {
+                    let _ = std::fs::write(&oracle_a_path, orig);
+                }
+                if let Some(orig_cases) = backup_cases {
+                    let _ = std::fs::write(&cases_path, orig_cases);
+                }
+                out.adjudicator_verdict = "brute_b_rebuild_failed".into();
+                out.note = Some(format!(
+                    "brute_b_rebuild_insufficient(new_pairs={new_pairs}, min={min_needed}, err={pair_err:?})"
+                ));
+            }
+        }
+        "A" => {
+            out.oracle_dual_verified = true;
+            out.replaced_with_brute_b = false;
+            out.adjudicator_verdict = "brute_a".into();
+            out.note = Some(format!(
+                "oracle_a_confirmed_by_adjudicator(diffs={})",
+                out.disagreement_count
+            ));
+        }
+        _ => {
+            out.oracle_dual_verified = false;
+            out.replaced_with_brute_b = false;
+            out.adjudicator_verdict = "unresolved".into();
+            out.note = Some(format!(
+                "dual_oracle_adjudicator_unresolved(diffs={})",
+                out.disagreement_count
+            ));
+        }
+    }
+
+    out.wall_ms = t0.elapsed().as_millis() as u64;
+    Ok(out)
 }
 
 /// Build a Counterexample-Guided Paradigm Switch block from Wave 1's exact minimal failing
@@ -5513,11 +6476,145 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         all_branches[chosen_idx].report.rounds_done.max(1)
     };
 
+    // ---- Stage 1.5 (v2.4): Dual Independent Oracle Cross-Check & Poisoning Guard ----
+    // Zero overhead on Easy problems: triggers ONLY when `oracle_valid == true` AND Wave 1 did NOT
+    // achieve unanimous fast consensus (i.e. Wave-2 escalation would fire OR >= 1 public-passing
+    // branch disagreed with `brute_a` on `oracle_pairs`, including before a repair round).
+    let (w2_preview_escalate, _) = should_escalate_to_wave2(
+        cli.adaptive_escalate,
+        oracle_requested,
+        oracle_valid,
+        k_branches,
+        &chosen_ev,
+        consensus_won,
+        false,
+    );
+    let any_pub_oracle_disagreement = all_branches.iter().any(|b| {
+        b.report.saw_oracle_mismatch
+            || (b.best_eval.public_all
+                && b.best_eval.oracle_valid
+                && !b.best_eval.oracle_all
+                && !b.best_code.trim().is_empty())
+    });
+    let (run_dual_check, _dual_reason) = should_trigger_dual_oracle_crosscheck(
+        oracle_valid,
+        &chosen_ev,
+        w2_preview_escalate,
+        any_pub_oracle_disagreement,
+    );
+    if run_dual_check {
+        let dual_rem = total_wall_cap
+            .saturating_sub(t_start.elapsed())
+            .min(Duration::from_secs(140));
+        if dual_rem >= Duration::from_secs(20) {
+            if let Ok(dual_out) = cross_check_dual_oracles(
+                &client,
+                &chat_url,
+                cli,
+                &shared_prefix,
+                &problem_text,
+                &public_tests,
+                is_functional,
+                &func_name,
+                &stage0_dir,
+                temp_root.path(),
+                dual_rem,
+                semaphore.as_ref(),
+            )
+            .await
+            {
+                stage0_report.api_calls += dual_out.api_calls;
+                stage0_report.prompt_tokens += dual_out.prompt_tokens;
+                stage0_report.completion_tokens += dual_out.completion_tokens;
+                stage0_report.reasoning_tokens += dual_out.reasoning_tokens;
+                stage0_report.wall_ms += dual_out.wall_ms;
+                stage0_report.oracle_dual_checked = dual_out.checked;
+                stage0_report.oracle_dual_verified = dual_out.oracle_dual_verified;
+                stage0_report.oracle_dual_replaced = dual_out.replaced_with_brute_b;
+                stage0_report.oracle_dual_disagreements = dual_out.disagreement_count;
+                if dual_out.replaced_with_brute_b {
+                    stage0_report.n_oracle_pairs = dual_out.n_oracle_pairs;
+                    // `brute_a` was poisoned and replaced by adjudicated `brute_b`:
+                    // refresh all Wave-1 branch workspaces with the rebuilt `oracle_cases.{pkl,json}`
+                    // and re-verify both `best_code` and any pre-repair `first_oracle_mismatch_code`
+                    // so poisoned branches lose `verified_all` and clean branches immediately recover.
+                    early_cancelled = false;
+                    for br in &mut all_branches {
+                        let b_dir = temp_root.path().join(&br.report.branch_id);
+                        copy_stage0_artifacts(&stage0_dir, &b_dir);
+                        let mut candidates_to_check: Vec<String> = Vec::new();
+                        if !br.best_code.trim().is_empty() {
+                            candidates_to_check.push(br.best_code.clone());
+                        }
+                        if let Some(ref pre) = br.first_oracle_mismatch_code {
+                            if !pre.trim().is_empty() && pre != &br.best_code {
+                                candidates_to_check.push(pre.clone());
+                            }
+                        }
+                        let mut best_recheck: Option<(String, VerificationOutcome)> = None;
+                        for cand_code in candidates_to_check {
+                            let rev = if is_functional {
+                                verify_functional_candidate(
+                                    &cli.python_bin,
+                                    &b_dir,
+                                    &cand_code,
+                                    &func_name,
+                                    oracle_valid,
+                                    max_valid,
+                                    cli.tle_ms,
+                                    cli.verify_cmd.as_deref(),
+                                )
+                                .await
+                            } else {
+                                verify_stdin_candidate(
+                                    &cli.python_bin,
+                                    &b_dir,
+                                    &cand_code,
+                                    &public_tests,
+                                    oracle_valid,
+                                    cli.tle_ms,
+                                    cli.verify_cmd.as_deref(),
+                                )
+                                .await
+                            };
+                            let better = match &best_recheck {
+                                None => true,
+                                Some((bc, bev)) => {
+                                    candidate_rank_key(&rev, &cand_code, 0)
+                                        > candidate_rank_key(bev, bc, 0)
+                                }
+                            };
+                            if better {
+                                best_recheck = Some((cand_code, rev));
+                            }
+                        }
+                        if let Some((new_code, new_ev)) = best_recheck {
+                            br.report.oracle_passed = new_ev.oracle_passed;
+                            br.report.oracle_total = new_ev.oracle_total;
+                            br.report.oracle_all = new_ev.oracle_all;
+                            br.report.tle_passed = new_ev.tle_passed;
+                            br.report.max_wall_ms = new_ev.max_wall_ms;
+                            br.report.verified_all = new_ev.verified_all;
+                            br.report.last_feedback = truncate_chars(&new_ev.feedback, 220);
+                            br.best_code = new_code;
+                            br.best_eval = new_ev;
+                        }
+                    }
+                    chosen_idx = select_best_branch_idx(&all_branches, None);
+                    chosen_code = all_branches[chosen_idx].best_code.clone();
+                    chosen_ev = all_branches[chosen_idx].best_eval.clone();
+                    winning_branch = all_branches[chosen_idx].report.branch_id.clone();
+                    winning_round = all_branches[chosen_idx].report.rounds_done.max(1);
+                }
+            }
+        }
+    }
+
     // ---- Oracle Poison-Pill Guard: Unanimous Multi-Branch Veto Audit ----
     // If Stage 0 oracle failed 100% of Wave-1 branches yet >= 3 (or 2/2) independent public-passing
     // branches unanimously disagree with the oracle on the exact same smallest counterexample `x*`,
     // audit `x*` against the formal spec so a buggy oracle NEVER poisons Wave 2 / Stage 2!
-    if oracle_valid && !chosen_ev.verified_all {
+    if oracle_valid && !chosen_ev.verified_all && !stage0_report.oracle_dual_replaced {
         let audit_inputs: Vec<(&VerificationOutcome, &str)> = all_branches
             .iter()
             .map(|b| (&b.best_eval, b.best_code.as_str()))
@@ -5655,6 +6752,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                         &extra,
                         adj_budget,
                         semaphore.as_ref(),
+                        None,
                     )
                     .await?;
                     adjudicator_report = adj_rep;
@@ -5711,6 +6809,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                                     },
                                     best_code: adj_code,
                                     best_eval: adj_ev,
+                                    first_oracle_mismatch_code: None,
                                 });
                                 chosen_idx = adj_idx;
                             }
@@ -5891,6 +6990,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
                         &extra,
                         adj2_budget,
                         semaphore.as_ref(),
+                        None,
                     )
                     .await?;
                     // Accumulate honest telemetry if Adjudicator also ran in Wave 1.
@@ -6199,6 +7299,8 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
         api_calls,
         wall_ms: t_start.elapsed().as_millis() as u64,
         oracle_valid,
+        oracle_dual_verified: stage0_report.oracle_dual_verified,
+        oracle_dual_replaced: stage0_report.oracle_dual_replaced,
         early_cancelled,
         consensus_won,
         wave2_escalated: wave2_report.escalated,
@@ -6264,7 +7366,7 @@ pub async fn run_argv(argv: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         eprintln!(
-            "[hanzo-gen solve v2] winner={} (R{}) verified={} pub={}/{} oracle={}/{} (valid={}) tle={} ec={} cons={} w2={} adj={}/{} calls={} tok={}/{} (rtok={}) wall={}ms -> {}",
+            "[hanzo-gen solve v2] winner={} (R{}) verified={} pub={}/{} oracle={}/{} (valid={} dual={}/{}) tle={} ec={} cons={} w2={} adj={}/{} calls={} tok={}/{} (rtok={}) wall={}ms -> {}",
             report.winning_branch,
             report.winning_round,
             report.verified_all,
@@ -6273,6 +7375,8 @@ pub async fn run_argv(argv: &[String]) -> Result<()> {
             report.oracle_passed,
             report.oracle_total,
             report.oracle_valid,
+            report.oracle_dual_verified,
+            report.oracle_dual_replaced,
             report.tle_passed,
             report.early_cancelled,
             report.consensus_won,
@@ -7491,6 +8595,7 @@ def gen_max_cases():
                 feedback: "Public tests ALL PASSED (2/2), but differential oracle passed only 10/350.\nSmallest failing counterexamples:\n- Counterexample 0: input=([1,2],) expected=3 got=2".into(),
                 ..Default::default()
             },
+            first_oracle_mismatch_code: None,
         };
         let hint = build_wave2_paradigm_switch_hint(&[br], 0).unwrap();
         assert!(hint.contains("COUNTEREXAMPLE-GUIDED PARADIGM SWITCH"));
@@ -7805,5 +8910,652 @@ def brute(nums):
         assert!(rep.winning_branch.starts_with("adjudicator("));
         let final_code = std::fs::read_to_string(&out_path).unwrap();
         assert!(!final_code.contains("38846"), "buggy branch_a must be replaced by adjudicated solution");
+    }
+
+    #[tokio::test]
+    async fn dual_oracle_cross_check_agrees_and_certifies_clean_oracle() {
+        let prob = "Given an integer array nums and integer k, return the sum of all elements x in nums with x <= k.\n";
+        let tests = vec![
+            PublicTestCase {
+                input: "[1, 2, 3]\n5\n".into(),
+                output: "6\n".into(),
+                testtype: Some("functional".into()),
+            },
+            PublicTestCase {
+                input: "[10, 20]\n15\n".into(),
+                output: "10\n".into(),
+                testtype: Some("functional".into()),
+            },
+        ];
+
+        // 1. Prompt builder takes ONLY raw problem + public examples (never brute_a) and requests
+        //    a paradigm-diverse literal `brute_b` scrutinizing inequalities, negatives, boundaries, and modulo.
+        for is_func in [true, false] {
+            let prompt = build_second_independent_oracle_prompt(prob, &tests, is_func, "sumLeq");
+            assert!(prompt.contains("def brute_b("), "is_func={is_func}");
+            assert!(prompt.contains("DIFFERENT naive paradigm"), "is_func={is_func}");
+            assert!(prompt.contains("<` vs non-strict `<=`"), "is_func={is_func}");
+            assert!(prompt.contains("NEGATIVE VALUES"), "is_func={is_func}");
+            assert!(prompt.contains("BOUNDARY CONDITIONS"), "is_func={is_func}");
+            assert!(prompt.contains("MODULO RULES"), "is_func={is_func}");
+            assert!(prompt.contains(prob.trim()), "is_func={is_func}");
+        }
+
+        // 2. Zero-Easy-overhead trigger logic
+        let verified_ev = VerificationOutcome {
+            public_all: true,
+            oracle_valid: true,
+            oracle_all: true,
+            tle_passed: true,
+            verified_all: true,
+            ..Default::default()
+        };
+        let failed_ev = VerificationOutcome {
+            public_all: true,
+            oracle_valid: true,
+            oracle_all: false,
+            tle_passed: true,
+            verified_all: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            should_trigger_dual_oracle_crosscheck(true, &verified_ev, false, false),
+            (false, "wave1_unanimous_fast_consensus")
+        );
+        assert_eq!(
+            should_trigger_dual_oracle_crosscheck(false, &failed_ev, true, true),
+            (false, "oracle_not_valid")
+        );
+        assert_eq!(
+            should_trigger_dual_oracle_crosscheck(true, &failed_ev, true, false),
+            (true, "wave2_escalation_contentious")
+        );
+        assert_eq!(
+            should_trigger_dual_oracle_crosscheck(true, &verified_ev, false, true),
+            (true, "branch_disagreed_with_brute_a")
+        );
+
+        // 3. Verdict parser checks bottom-up and ignores <think> blocks
+        assert_eq!(
+            parse_oracle_adjudicator_verdict("<think>VERDICT: BRUTE_A</think>\nProof...\nVERDICT: BRUTE_B\n"),
+            Some("B")
+        );
+        assert_eq!(
+            parse_oracle_adjudicator_verdict("Compare VERDICT: BRUTE_B vs VERDICT: BRUTE_A.\nFinal:\nVERDICT: BRUTE_A"),
+            Some("A")
+        );
+
+        // 4. Local Stage-0 clean `brute_a` + mock HTTP returning agreeing iterative `brute_b`
+        let td = tempfile::tempdir().unwrap();
+        let stage0 = td.path().join("stage0");
+        std::fs::create_dir_all(&stage0).unwrap();
+        let gen_code = r#"
+def gen_boundary_cases():
+    return [([5], 5), ([-5, 0, 5], 5), ([0], 0), ([5, 5, 5], 5), ([-10, -2], -2)]
+def gen_small_cases(seed=42):
+    rng = random.Random(seed)
+    return [([rng.randint(-8, 8) for _ in range(rng.randint(1, 5))], rng.randint(-8, 8)) for _ in range(25)]
+def gen_max_cases():
+    return [([1] * 200, 1)]
+"#;
+        let brute_a = r#"
+UNIQUE_OUTPUT = True
+def brute(nums, k):
+    # Recursive reference (clean)
+    def rec(i):
+        if i == len(nums):
+            return 0
+        return (nums[i] if nums[i] <= k else 0) + rec(i + 1)
+    return rec(0)
+"#;
+        let (_b, _s, _m, gen_err) =
+            validate_gen_cases_code("python3", &stage0, gen_code, &tests, true).await;
+        assert!(gen_err.is_none(), "gen_err={gen_err:?}");
+        let pv = validate_oracle_pub_code("python3", &stage0, brute_a, &tests, true).await;
+        assert!(pv.pub_all);
+        std::fs::write(
+            stage0.join("oracle_mod.py"),
+            format!("{PY_STAGE0_PREAMBLE}{brute_a}\n"),
+        )
+        .unwrap();
+        let (n_pairs, p_err) = build_oracle_pairs("python3", &stage0, true).await;
+        assert!(p_err.is_none(), "p_err={p_err:?}");
+        assert!(n_pairs >= 20);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let _ = socket.read(&mut buf).await;
+                    let brute_b = "```python\nUNIQUE_OUTPUT = True\ndef brute_b(nums, k):\n    total = 0\n    for x in nums:\n        if x <= k:\n            total += x\n    return total\n```";
+                    let resp_json = serde_json::json!({
+                        "choices": [{"message": {"content": brute_b}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 90, "completion_tokens": 35}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = build_http_client(false, Duration::from_secs(15)).unwrap();
+        let cli = SolveCli {
+            problem: td.path().join("p.md"),
+            public_tests: None,
+            verify_cmd: None,
+            starter_code: None,
+            func_name: Some("sumLeq".into()),
+            test_type: TestMode::Functional,
+            output: td.path().join("out.py"),
+            report_json: None,
+            parallel: 2,
+            max_rounds: 1,
+            oracle: true,
+            lean: true,
+            stage2: false,
+            adaptive_escalate: true,
+            escalate_timeout_secs: 60,
+            max_concurrency: 0,
+            base_url: format!("http://{addr}"),
+            model: "mock".into(),
+            api_key: String::new(),
+            effort: SolveEffort::Low,
+            escalate_effort: SolveEffort::High,
+            timeout_secs: 20,
+            tle_ms: 1500,
+            python_bin: "python3".into(),
+            json: false,
+        };
+
+        let out = cross_check_dual_oracles(
+            &client,
+            &resolve_chat_url(&cli.base_url),
+            &cli,
+            prob,
+            prob,
+            &tests,
+            true,
+            "sumLeq",
+            &stage0,
+            td.path(),
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert!(out.checked);
+        assert!(out.oracle_dual_verified, "note={:?}", out.note);
+        assert!(!out.replaced_with_brute_b);
+        assert!(!out.brute_b_discarded);
+        assert_eq!(out.disagreement_count, 0);
+        assert!(out.compared_cases >= 20);
+        assert_eq!(out.api_calls, 1, "agreeing oracles must NOT invoke Adjudicator");
+    }
+
+    #[tokio::test]
+    async fn dual_oracle_cross_check_catches_poisoned_brute_a_and_replaces_with_adjudicated_brute_b()
+    {
+        let prob = "Given an integer array nums and integer k, return the sum of all elements x in nums with x <= k (inclusive).\n";
+        // Public examples deliberately have no element equal to k so poisoned `<` passes 100% of public tests!
+        let tests = vec![
+            PublicTestCase {
+                input: "[1, 2, 3]\n5\n".into(),
+                output: "6\n".into(),
+                testtype: Some("functional".into()),
+            },
+            PublicTestCase {
+                input: "[10, 20]\n15\n".into(),
+                output: "10\n".into(),
+                testtype: Some("functional".into()),
+            },
+        ];
+
+        // 1. Direct `cross_check_dual_oracles` test verifying `oracle_cases.pkl` rebuild using `brute_b`
+        let td = tempfile::tempdir().unwrap();
+        let stage0 = td.path().join("stage0");
+        std::fs::create_dir_all(&stage0).unwrap();
+        let gen_code = r#"
+def gen_boundary_cases():
+    return [([5], 5), ([-3, 0, 5], 5), ([5, 5], 5), ([0], 0), ([1, 2, 3], 3)]
+def gen_small_cases(seed=42):
+    rng = random.Random(seed)
+    return [([rng.randint(-5, 5) for _ in range(rng.randint(1, 5))], rng.randint(-5, 5)) for _ in range(25)]
+def gen_max_cases():
+    return [([5] * 200, 5)]
+"#;
+        let poisoned_brute_a = r#"
+# POISONED_BRUTE_A_SECRET_MARKER
+UNIQUE_OUTPUT = True
+def brute(nums, k):
+    # Bug: strict `<` instead of inclusive `<=`!
+    return sum(x for x in nums if x < k)
+"#;
+        let (_b, _s, _m, gen_err) =
+            validate_gen_cases_code("python3", &stage0, gen_code, &tests, true).await;
+        assert!(gen_err.is_none(), "gen_err={gen_err:?}");
+        let pv = validate_oracle_pub_code("python3", &stage0, poisoned_brute_a, &tests, true).await;
+        assert!(pv.pub_all, "poisoned brute_a must pass public examples");
+        std::fs::write(
+            stage0.join("oracle_mod.py"),
+            format!("{PY_STAGE0_PREAMBLE}{poisoned_brute_a}\n"),
+        )
+        .unwrap();
+        let (n_pairs_before, p_err) = build_oracle_pairs("python3", &stage0, true).await;
+        assert!(p_err.is_none());
+        assert!(n_pairs_before >= 20);
+
+        let true_sol = "class Solution:\n    def sumLeq(self, nums, k):\n        return sum(x for x in nums if x <= k)\n";
+        let poisoned_sol = "class Solution:\n    def sumLeq(self, nums, k):\n        return sum(x for x in nums if x < k)\n";
+
+        // BEFORE cross-check: poisoned oracle accepts poisoned_sol and rejects true_sol!
+        let ev_true_before = verify_functional_candidate(
+            "python3", &stage0, true_sol, "sumLeq", true, true, 1500, None,
+        )
+        .await;
+        assert!(ev_true_before.public_all);
+        assert!(!ev_true_before.oracle_all, "poisoned brute_a must initially reject true_sol");
+
+        let ev_poison_before = verify_functional_candidate(
+            "python3", &stage0, poisoned_sol, "sumLeq", true, true, 1500, None,
+        )
+        .await;
+        assert!(ev_poison_before.verified_all, "poisoned brute_a initially certifies poisoned_sol");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let leaked_brute_a = Arc::new(AtomicBool::new(false));
+        let saw_adjudicator_call = Arc::new(AtomicBool::new(false));
+        let leaked_srv = Arc::clone(&leaked_brute_a);
+        let adj_srv = Arc::clone(&saw_adjudicator_call);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let leak_f = Arc::clone(&leaked_srv);
+                let adj_f = Arc::clone(&adj_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+
+                    let content = if req.contains("MATHEMATICAL DISAGREEMENT ADJUDICATION") {
+                        if req.contains("oracle_brute_a") && req.contains("oracle_brute_b") {
+                            adj_f.store(true, Ordering::SeqCst);
+                        }
+                        "Hand-tracing x* = ([5], 5): the spec states x <= k (inclusive), so 5 <= 5 is True and the true sum is 5 (Candidate B), while Candidate A wrongly used strict `<`.\nVERDICT: BRUTE_B"
+                    } else {
+                        // Independent `brute_b` prompt MUST NEVER contain `brute_a`!
+                        if req.contains("POISONED_BRUTE_A_SECRET_MARKER") {
+                            leak_f.store(true, Ordering::SeqCst);
+                        }
+                        "```python\nUNIQUE_OUTPUT = True\ndef brute_b(nums, k):\n    ans = 0\n    for idx in range(len(nums)):\n        if nums[idx] <= k:\n            ans += nums[idx]\n    return ans\n```"
+                    };
+
+                    let resp_json = serde_json::json!({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 110, "completion_tokens": 45}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = build_http_client(false, Duration::from_secs(15)).unwrap();
+        let cli = SolveCli {
+            problem: td.path().join("p.md"),
+            public_tests: None,
+            verify_cmd: None,
+            starter_code: None,
+            func_name: Some("sumLeq".into()),
+            test_type: TestMode::Functional,
+            output: td.path().join("out.py"),
+            report_json: None,
+            parallel: 2,
+            max_rounds: 2,
+            oracle: true,
+            lean: true,
+            stage2: false,
+            adaptive_escalate: true,
+            escalate_timeout_secs: 60,
+            max_concurrency: 0,
+            base_url: format!("http://{addr}"),
+            model: "mock".into(),
+            api_key: String::new(),
+            effort: SolveEffort::Low,
+            escalate_effort: SolveEffort::High,
+            timeout_secs: 20,
+            tle_ms: 1500,
+            python_bin: "python3".into(),
+            json: false,
+        };
+
+        let out = cross_check_dual_oracles(
+            &client,
+            &resolve_chat_url(&cli.base_url),
+            &cli,
+            prob,
+            prob,
+            &tests,
+            true,
+            "sumLeq",
+            &stage0,
+            td.path(),
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert!(
+            !leaked_brute_a.load(Ordering::SeqCst),
+            "brute_b prompt MUST NEVER expose brute_a!"
+        );
+        assert!(
+            saw_adjudicator_call.load(Ordering::SeqCst),
+            "disagreement must invoke run_mathematical_adjudicator comparing oracle_brute_a vs oracle_brute_b"
+        );
+        assert!(out.checked);
+        assert!(out.oracle_dual_verified);
+        assert!(out.replaced_with_brute_b, "note={:?}", out.note);
+        assert!(!out.brute_b_discarded);
+        assert!(out.disagreement_count >= 1);
+        assert!(out.minimal_disagreement.is_some());
+        assert_eq!(out.adjudicator_verdict, "brute_b");
+        assert_eq!(out.api_calls, 2);
+        assert!(out.n_oracle_pairs >= 20);
+
+        // AFTER cross-check: rebuilt `oracle_cases.pkl` MUST use `brute_b`'s ground truth!
+        let ev_true_after = verify_functional_candidate(
+            "python3", &stage0, true_sol, "sumLeq", true, true, 1500, None,
+        )
+        .await;
+        assert!(
+            ev_true_after.verified_all,
+            "rebuilt oracle_pairs from brute_b MUST verify true_sol: {}",
+            ev_true_after.feedback
+        );
+        assert!(ev_true_after.oracle_passed >= 20);
+
+        let ev_poison_after = verify_functional_candidate(
+            "python3", &stage0, poisoned_sol, "sumLeq", true, true, 1500, None,
+        )
+        .await;
+        assert!(ev_poison_after.public_all);
+        assert!(
+            !ev_poison_after.oracle_all,
+            "rebuilt oracle_pairs from brute_b MUST reject poisoned_sol!"
+        );
+
+        // 2. End-to-end `execute_solve` poisoning-recovery test:
+        //    Stage 0 produces poisoned `brute_a` (`<`). Wave-1 Round 1 writes TRUE solution (`<=`)
+        //    which fails `brute_a`; Round 2 gets "repaired" INTO poisoned `<` and passes `brute_a`!
+        //    Stage 1.5 Dual Oracle Cross-Check triggers (since Round 1 disagreed with `brute_a`),
+        //    replaces `brute_a` with adjudicated `brute_b`, re-verifies Wave-1's pre-repair code,
+        //    rejects poisoned `<`, and writes the TRUE `<=` solution to `--output`!
+        let e2e_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let e2e_addr = e2e_listener.local_addr().unwrap();
+        let e2e_server = tokio::spawn(async move {
+            for _ in 0..24 {
+                let Ok((mut socket, _)) = e2e_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+
+                    let content = if req.contains("MATHEMATICAL DISAGREEMENT ADJUDICATION") {
+                        "x* = ([5], 5) requires x <= k, so output is 5 (Candidate B).\nVERDICT: BRUTE_B"
+                    } else if req.contains("def brute_b(") {
+                        "```python\nUNIQUE_OUTPUT = True\ndef brute_b(nums, k):\n    return sum(x for x in nums if x <= k)\n```"
+                    } else if req.contains("gen_boundary_cases") {
+                        "```python\ndef gen_boundary_cases():\n    return [([5], 5), ([0], 0), ([-3, 5], 5), ([5, 5], 5)]\ndef gen_small_cases(seed=42):\n    rng = random.Random(seed)\n    return [([rng.randint(-5, 5) for _ in range(rng.randint(1, 5))], rng.randint(-5, 5)) for _ in range(25)]\ndef gen_max_cases():\n    return [([5] * 200, 5)]\n```"
+                    } else if req.contains("UNIQUE_OUTPUT") {
+                        "```python\nUNIQUE_OUTPUT = True\ndef brute(nums, k):\n    return sum(x for x in nums if x < k)\n```"
+                    } else if req.contains("Previous code (Round 1)") {
+                        // Round 2 gets brainwashed/repaired INTO poisoned `<`!
+                        "```python\nclass Solution:\n    def sumLeq(self, nums, k):\n        return sum(x for x in nums if x < k)\n```"
+                    } else {
+                        // Round 1 writes the TRUE `<=` solution!
+                        "```python\nclass Solution:\n    def sumLeq(self, nums, k):\n        return sum(x for x in nums if x <= k)\n```"
+                    };
+
+                    let resp_json = serde_json::json!({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 60, "completion_tokens": 30}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let td_e2e = tempfile::tempdir().unwrap();
+        let prob_path = td_e2e.path().join("p.md");
+        let tests_path = td_e2e.path().join("pub.json");
+        let out_path = td_e2e.path().join("sol.py");
+        std::fs::write(&prob_path, prob).unwrap();
+        std::fs::write(&tests_path, serde_json::to_string(&tests).unwrap()).unwrap();
+
+        let e2e_cli = SolveCli {
+            problem: prob_path,
+            public_tests: Some(tests_path),
+            verify_cmd: None,
+            starter_code: None,
+            func_name: Some("sumLeq".into()),
+            test_type: TestMode::Functional,
+            output: out_path.clone(),
+            report_json: None,
+            parallel: 2,
+            max_rounds: 2,
+            oracle: true,
+            lean: true,
+            stage2: false,
+            adaptive_escalate: false,
+            escalate_timeout_secs: 60,
+            max_concurrency: 0,
+            base_url: format!("http://{e2e_addr}"),
+            model: "mock".into(),
+            api_key: String::new(),
+            effort: SolveEffort::Low,
+            escalate_effort: SolveEffort::High,
+            timeout_secs: 25,
+            tle_ms: 1500,
+            python_bin: "python3".into(),
+            json: false,
+        };
+
+        let rep = execute_solve(&e2e_cli).await.unwrap();
+        e2e_server.abort();
+
+        assert!(rep.oracle_valid);
+        assert!(rep.oracle_dual_verified);
+        assert!(rep.oracle_dual_replaced);
+        assert!(rep.stage0_report.oracle_dual_checked);
+        assert!(rep.stage0_report.oracle_dual_replaced);
+        assert!(rep.verified_all);
+        let final_code = std::fs::read_to_string(&out_path).unwrap();
+        assert!(
+            final_code.contains("x <= k"),
+            "end-to-end solver MUST rescue true `<=` solution instead of poisoned `<`: {final_code}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_oracle_cross_check_ignores_broken_brute_b_without_regression() {
+        let prob = "Given an integer array nums, return sum(nums).\n";
+        let tests = vec![
+            PublicTestCase {
+                input: "[1, 2, 3]\n".into(),
+                output: "6\n".into(),
+                testtype: Some("functional".into()),
+            },
+            PublicTestCase {
+                input: "[10, -2]\n".into(),
+                output: "8\n".into(),
+                testtype: Some("functional".into()),
+            },
+        ];
+
+        let td = tempfile::tempdir().unwrap();
+        let stage0 = td.path().join("stage0");
+        std::fs::create_dir_all(&stage0).unwrap();
+        let gen_code = r#"
+def gen_boundary_cases():
+    return [([0],), ([1],), ([-5, 5],), ([7, 7, 7],)]
+def gen_small_cases(seed=42):
+    rng = random.Random(seed)
+    return [([rng.randint(-10, 10) for _ in range(rng.randint(1, 5))],) for _ in range(25)]
+def gen_max_cases():
+    return [([1] * 200,)]
+"#;
+        let clean_brute_a = r#"
+UNIQUE_OUTPUT = True
+def brute(nums):
+    return sum(nums)
+"#;
+        let (_b, _s, _m, gen_err) =
+            validate_gen_cases_code("python3", &stage0, gen_code, &tests, true).await;
+        assert!(gen_err.is_none());
+        let pv = validate_oracle_pub_code("python3", &stage0, clean_brute_a, &tests, true).await;
+        assert!(pv.pub_all);
+        std::fs::write(
+            stage0.join("oracle_mod.py"),
+            format!("{PY_STAGE0_PREAMBLE}{clean_brute_a}\n"),
+        )
+        .unwrap();
+        let (n_pairs, p_err) = build_oracle_pairs("python3", &stage0, true).await;
+        assert!(p_err.is_none());
+        assert!(n_pairs >= 20);
+
+        let orig_mod_bytes = std::fs::read(stage0.join("oracle_mod.py")).unwrap();
+        let orig_cases_bytes = std::fs::read(stage0.join("oracle_cases.pkl")).unwrap();
+
+        // Test BOTH broken `brute_b` failure modes:
+        // (1) fails public tests (wrong answer), (2) crashes / raises RuntimeError on public tests
+        for broken_code in [
+            "```python\nUNIQUE_OUTPUT = True\ndef brute_b(nums):\n    return sum(nums) + 1\n```",
+            "```python\nUNIQUE_OUTPUT = True\ndef brute_b(nums):\n    raise RuntimeError('broken brute_b')\n```",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_str = broken_code.to_string();
+            let server = tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let b = body_str.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        let _ = socket.read(&mut buf).await;
+                        let resp_json = serde_json::json!({
+                            "choices": [{"message": {"content": b}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 70, "completion_tokens": 25}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                            resp_json.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let client = build_http_client(false, Duration::from_secs(15)).unwrap();
+            let cli = SolveCli {
+                problem: td.path().join("p.md"),
+                public_tests: None,
+                verify_cmd: None,
+                starter_code: None,
+                func_name: Some("totalSum".into()),
+                test_type: TestMode::Functional,
+                output: td.path().join("out.py"),
+                report_json: None,
+                parallel: 2,
+                max_rounds: 1,
+                oracle: true,
+                lean: true,
+                stage2: false,
+                adaptive_escalate: true,
+                escalate_timeout_secs: 60,
+                max_concurrency: 0,
+                base_url: format!("http://{addr}"),
+                model: "mock".into(),
+                api_key: String::new(),
+                effort: SolveEffort::Low,
+                escalate_effort: SolveEffort::High,
+                timeout_secs: 20,
+                tle_ms: 1500,
+                python_bin: "python3".into(),
+                json: false,
+            };
+
+            let out = cross_check_dual_oracles(
+                &client,
+                &resolve_chat_url(&cli.base_url),
+                &cli,
+                prob,
+                prob,
+                &tests,
+                true,
+                "totalSum",
+                &stage0,
+                td.path(),
+                Duration::from_secs(30),
+                None,
+            )
+            .await
+            .unwrap();
+            server.abort();
+
+            assert!(out.checked);
+            assert!(out.brute_b_discarded, "broken brute_b must be discarded: {out:?}");
+            assert!(!out.oracle_dual_verified);
+            assert!(!out.replaced_with_brute_b);
+            assert_eq!(out.api_calls, 1, "broken brute_b must NOT invoke Adjudicator");
+            assert_eq!(
+                std::fs::read(stage0.join("oracle_mod.py")).unwrap(),
+                orig_mod_bytes,
+                "stage0 oracle_mod.py must remain byte-for-byte unchanged"
+            );
+            assert_eq!(
+                std::fs::read(stage0.join("oracle_cases.pkl")).unwrap(),
+                orig_cases_bytes,
+                "stage0 oracle_cases.pkl must remain byte-for-byte unchanged"
+            );
+
+            // Clean candidate still passes 100% of original brute_a oracle_cases with zero regression!
+            let good_sol = "class Solution:\n    def totalSum(self, nums):\n        return sum(nums)\n";
+            let ev = verify_functional_candidate(
+                "python3", &stage0, good_sol, "totalSum", true, true, 1500, None,
+            )
+            .await;
+            assert!(ev.verified_all, "zero regression check failed: {}", ev.feedback);
+        }
     }
 }
