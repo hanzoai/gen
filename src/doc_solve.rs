@@ -1243,10 +1243,34 @@ pub fn strip_xml_tag_blocks(text: &str, tag: &str) -> String {
     out.trim().to_string()
 }
 
-/// Strip stray `<tool_call>...</tool_call>` and `<search>...</search>` blocks from final answers.
+/// Remove dangling `<function=...` blocks (including unclosed trailing ones).
+fn strip_function_tag_blocks(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("<function=") {
+        let tag_start = cursor + rel_start;
+        out.push_str(&text[cursor..tag_start]);
+        let after_open = tag_start + "<function=".len();
+        if let Some(rel_end) = lower[after_open..].find("</function>") {
+            cursor = after_open + rel_end + "</function>".len();
+        } else {
+            cursor = text.len();
+            break;
+        }
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out.trim().to_string()
+}
+
+/// Strip stray `<tool_call>`, `<search>`, `<calc>`, and `<function=...>` blocks from final answers.
 pub fn strip_stray_tool_blocks(text: &str) -> String {
     let s1 = strip_xml_tag_blocks(text, "tool_call");
-    strip_xml_tag_blocks(&s1, "search")
+    let s2 = strip_xml_tag_blocks(&s1, "search");
+    let s3 = strip_xml_tag_blocks(&s2, "calc");
+    strip_function_tag_blocks(&s3)
 }
 
 /// Returns true if `text` still contains `<search>`, `<calc>`, `<tool_call`, or `<function=` tool-call tags.
@@ -1738,6 +1762,14 @@ fn is_rare_code_token(tok: &str) -> bool {
             return true;
         }
     }
+    // Pattern C: Statutory/regulatory section codes like `133BXF`, `28HAD` (>=2 digits + >=3 uppercase letters)
+    let lead_digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    if lead_digits >= 2 && lead_digits < b.len() {
+        let rest = &b[lead_digits..];
+        if rest.len() >= 3 && rest.iter().all(|c| c.is_ascii_uppercase()) {
+            return true;
+        }
+    }
     false
 }
 
@@ -1823,10 +1855,13 @@ fn extract_identifiers_from_lines(lines: &[&str], base_line_no: usize) -> Vec<Ex
                         });
                     }
                     // Also record base legal ref without subclause parens (e.g. `Article 2` for `Article 2(4)`)
+                    // AND bare alphanumeric statutory code suffix (e.g. `133BXF` from `section 133BXF(4)`)
+                    // so `s133BXF`, `sections 133BXF`, and `subsection 133BXF(4)` all match cleanly!
+                    let base_num = nxt.split('(').next().unwrap_or(nxt);
                     if let Some(p) = nxt.find('(') {
-                        let base_num = &nxt[..p];
-                        if !base_num.is_empty() {
-                            let base_val = format!("{clean_w} {base_num}");
+                        let base_ref_num = &nxt[..p];
+                        if !base_ref_num.is_empty() {
+                            let base_val = format!("{clean_w} {base_ref_num}");
                             let bkey = (base_val.to_ascii_lowercase(), ln_no);
                             if seen.insert(bkey) {
                                 out.push(ExtractedIdentifier {
@@ -1835,6 +1870,21 @@ fn extract_identifiers_from_lines(lines: &[&str], base_line_no: usize) -> Vec<Ex
                                     line_no: ln_no,
                                 });
                             }
+                        }
+                    }
+                    if base_num.len() >= 4
+                        && base_num.bytes().any(|b| b.is_ascii_digit())
+                        && base_num.bytes().any(|b| b.is_ascii_alphabetic())
+                        && !is_fy_token(base_num)
+                        && !is_quarter_token(base_num)
+                    {
+                        let ckey = (base_num.to_ascii_lowercase(), ln_no);
+                        if seen.insert(ckey) {
+                            out.push(ExtractedIdentifier {
+                                raw: base_num.to_string(),
+                                kind: "code".to_string(),
+                                line_no: ln_no,
+                            });
                         }
                     }
                 }
@@ -2940,8 +2990,31 @@ pub struct IndexedDocument {
     pub sha256: String,
     pub pdf_backend: Option<String>,
     pub headings: Vec<String>,
+    #[serde(default)]
+    pub header_preview: String,
     pub chunk_count: usize,
     pub table_count: usize,
+}
+
+fn extract_document_header_preview(full_text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars.min(320));
+    let mut prev_space = true;
+    for ch in full_text.chars() {
+        let mapped = if ch.is_whitespace() { ' ' } else { ch };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3249,6 +3322,7 @@ impl DocumentIndex {
             running_line_offset += n_lines;
         }
 
+        let header_preview = extract_document_header_preview(&full_text, 260);
         let indexed = IndexedDocument {
             doc_id: doc_id.clone(),
             source_name: source_name.to_string(),
@@ -3260,6 +3334,7 @@ impl DocumentIndex {
             sha256,
             pdf_backend,
             headings,
+            header_preview,
             chunk_count: doc_chunk_idx_list.len(),
             table_count: doc_table_count,
         };
@@ -3785,18 +3860,25 @@ impl<'a> HybridRetriever<'a> {
 
         for nd in needles {
             let nd_low = nd.to_ascii_lowercase();
+            let mut matched_for_nd: HashSet<usize> = HashSet::new();
             if let Some(hits) = self.index.id_to_chunks.get(&nd_low) {
                 for &c_idx in hits {
-                    *scores.entry(c_idx).or_insert(0.0) += 12.0;
-                    reasons
-                        .entry(c_idx)
-                        .or_default()
-                        .push(format!("exact_id:{nd}"));
+                    if matched_for_nd.insert(c_idx) {
+                        *scores.entry(c_idx).or_insert(0.0) += 12.0;
+                        reasons
+                            .entry(c_idx)
+                            .or_default()
+                            .push(format!("exact_id:{nd}"));
+                    }
                 }
-                continue;
             }
+            // Always also scan substring occurrences so prefixed/suffixed forms like `s133BXF`,
+            // `sections 133BXF`, or `subsection 133BXF(4)` are never missed across documents.
             for (c_idx, ch) in self.index.chunks.iter().enumerate() {
-                if ch.text.to_ascii_lowercase().contains(&nd_low) {
+                if !matched_for_nd.contains(&c_idx)
+                    && ch.text.to_ascii_lowercase().contains(&nd_low)
+                {
+                    matched_for_nd.insert(c_idx);
                     *scores.entry(c_idx).or_insert(0.0) += 10.0;
                     reasons
                         .entry(c_idx)
@@ -4129,6 +4211,85 @@ impl<'a> HybridRetriever<'a> {
             selected.push((c_idx, sc, 1, reasons));
         }
 
+        // Exact-needle per-document diversity guarantee: if a rare exact code/legal-ref/quoted-phrase
+        // appears in multiple documents (e.g. a statutory section mentioned across 10 submissions),
+        // guarantee at least 1 matching chunk from every matching document (up to 32 docs) so dense
+        // hits in 2-3 documents never crowd out other documents containing the exact needle.
+        if !needles.is_empty() && self.index.documents.len() > 1 {
+            let mut exact_docs_already_covered: HashSet<&str> = HashSet::new();
+            for &(ci, _, _, ref rs) in &selected {
+                if rs
+                    .iter()
+                    .any(|r| r.starts_with("exact_id:") || r.starts_with("exact_phrase:"))
+                {
+                    exact_docs_already_covered.insert(self.index.chunks[ci].doc_id.as_str());
+                }
+            }
+            let mut added_exact_docs = 0usize;
+            for &(sc, c_idx) in &combined {
+                if seen_cidx.contains(&c_idx) {
+                    continue;
+                }
+                let Some(rs) = exact_reasons.get(&c_idx) else {
+                    continue;
+                };
+                if !rs
+                    .iter()
+                    .any(|r| r.starts_with("exact_id:") || r.starts_with("exact_phrase:"))
+                {
+                    continue;
+                }
+                let did = self.index.chunks[c_idx].doc_id.as_str();
+                if exact_docs_already_covered.insert(did) {
+                    seen_cidx.insert(c_idx);
+                    let mut reasons = rs.clone();
+                    reasons.push("exact_doc_diversity".to_string());
+                    selected.push((c_idx, sc, 1, reasons));
+                    added_exact_docs += 1;
+                    if added_exact_docs >= 32 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Multi-document Hop-1 seed diversity: if a bundle has multiple documents and some
+        // documents had genuine Hop-1 query hits (`sc > 0`) that were crowded out by a larger
+        // document's chunks in `combined.take(hop1_limit)`, include the top matching chunk of
+        // each positively-matching document (up to 8 docs) BEFORE Hop-2 so every relevant
+        // document can seed cross-document entity bridges (while leaving zero-match docs for Hop-2).
+        if multihop && self.index.documents.len() > 1 {
+            let mut covered_hop1_docs: HashSet<&str> = selected
+                .iter()
+                .map(|(ci, _, _, _)| self.index.chunks[*ci].doc_id.as_str())
+                .collect();
+            let mut added_seed_docs = 0usize;
+            for &(sc, c_idx) in &combined {
+                if sc <= 0.0 || seen_cidx.contains(&c_idx) {
+                    continue;
+                }
+                let has_query_match = bm25_map.get(&c_idx).copied().unwrap_or(0.0) > 0.0
+                    || exact_map.get(&c_idx).copied().unwrap_or(0.0) > 0.0;
+                if !has_query_match {
+                    continue;
+                }
+                let did = self.index.chunks[c_idx].doc_id.as_str();
+                if covered_hop1_docs.insert(did) {
+                    seen_cidx.insert(c_idx);
+                    let mut reasons = exact_reasons.get(&c_idx).cloned().unwrap_or_default();
+                    if bm25_map.get(&c_idx).copied().unwrap_or(0.0) > 0.0 {
+                        reasons.push("bm25".to_string());
+                    }
+                    reasons.push("hop1_doc_seed".to_string());
+                    selected.push((c_idx, sc, 1, reasons));
+                    added_seed_docs += 1;
+                    if added_seed_docs >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+
         // Hop 2: Cross-document multi-hop entity & rare-code bridging
         let mut hop2_terms: Vec<String> = Vec::new();
         if multihop && !selected.is_empty() && self.index.documents.len() > 1 {
@@ -4138,35 +4299,54 @@ impl<'a> HybridRetriever<'a> {
                 .map(|(ci, _, _, _)| self.index.chunks[*ci].doc_id.as_str())
                 .collect();
             let mut bridge_candidates: Vec<String> = Vec::new();
+            let mut seed_doc_for_term: HashMap<String, String> = HashMap::new();
 
-            for (c_idx, _, _, _) in selected.iter().take(4) {
+            // Scan top Hop-1 chunks AND any per-doc seed chunks so smaller docs in a bundle
+            // always get to bridge their entities across to larger docs.
+            for (c_idx, _, _, _rs) in selected
+                .iter()
+                .enumerate()
+                .filter(|(i, (_, _, _, rs))| *i < 6 || rs.iter().any(|r| r == "hop1_doc_seed"))
+                .map(|(_, item)| item)
+            {
                 let ch = &self.index.chunks[*c_idx];
                 // 1. Rare codes / legal refs inside top Hop-1 chunks
                 for ident in &ch.extracted_identifiers {
                     if (ident.kind == "code" || ident.kind == "legal_ref")
                         && !q_low.contains(&ident.raw.to_ascii_lowercase())
                     {
+                        seed_doc_for_term
+                            .entry(ident.raw.to_ascii_lowercase())
+                            .or_insert_with(|| ch.doc_id.clone());
                         bridge_candidates.push(ident.raw.clone());
                     }
                 }
                 // 2. Explicit cross-doc references (`see Exhibit B`, `refer to ...`)
                 for cref in extract_crossref_targets(&ch.text) {
                     if !q_low.contains(&cref.to_ascii_lowercase()) {
+                        seed_doc_for_term
+                            .entry(cref.to_ascii_lowercase())
+                            .or_insert_with(|| ch.doc_id.clone());
                         bridge_candidates.push(cref);
                     }
                 }
-                // 3. Entities present in Hop-1 that also appear in OTHER documents
-                let max_df = (self.index.chunks.len() / 4).max(6);
+                // 3. Entities present in Hop-1 that also appear in unseen chunks of OTHER documents
+                //    (compare against `ch.doc_id`, NOT `hop1_docs`, so 2-8 doc bundles where Hop-1
+                //    already touched every doc still bridge cross-document entities like cities/codes!)
+                let max_df = (self.index.chunks.len() / 4).max(8);
                 for ent in &ch.extracted_entities {
                     let el = ent.to_ascii_lowercase();
                     if q_low.contains(&el) || q_tok_set.contains(el.as_str()) {
                         continue;
                     }
                     if let Some(ent_chunks) = self.index.entity_to_chunks.get(&el) {
-                        let has_other_doc = ent_chunks
-                            .iter()
-                            .any(|&ci| !hop1_docs.contains(self.index.chunks[ci].doc_id.as_str()));
+                        let has_other_doc = ent_chunks.iter().any(|&ci| {
+                            self.index.chunks[ci].doc_id != ch.doc_id && !seen_cidx.contains(&ci)
+                        });
                         if has_other_doc && ent_chunks.len() <= max_df {
+                            seed_doc_for_term
+                                .entry(el)
+                                .or_insert_with(|| ch.doc_id.clone());
                             bridge_candidates.push(ent.clone());
                         }
                     }
@@ -4177,7 +4357,7 @@ impl<'a> HybridRetriever<'a> {
             for bc in bridge_candidates {
                 if seen_b.insert(bc.to_ascii_lowercase()) {
                     hop2_terms.push(bc);
-                    if hop2_terms.len() >= 8 {
+                    if hop2_terms.len() >= 12 {
                         break;
                     }
                 }
@@ -4198,20 +4378,39 @@ impl<'a> HybridRetriever<'a> {
                     .filter(|ci| !seen_cidx.contains(ci))
                     .filter_map(|ci| {
                         let ch = &self.index.chunks[ci];
+                        let cross_doc_from_seed = h2_reasons.get(&ci).is_some_and(|rs| {
+                            rs.iter().any(|r| {
+                                let term = r
+                                    .split_once(':')
+                                    .map(|(_, t)| t.to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                seed_doc_for_term
+                                    .get(&term)
+                                    .is_some_and(|sdoc| sdoc != &ch.doc_id)
+                            })
+                        });
                         let cross_bonus = if !hop1_docs.contains(ch.doc_id.as_str()) {
                             8.0
+                        } else if cross_doc_from_seed {
+                            5.0
+                        } else {
+                            0.0
+                        };
+                        let quant_bonus = if is_quant && (!ch.table_ids.is_empty() || !ch.extracted_numbers.is_empty()) {
+                            2.5
                         } else {
                             0.0
                         };
                         let sc = h2_bm25.get(&ci).copied().unwrap_or(0.0) * 0.7
                             + h2_exact.get(&ci).copied().unwrap_or(0.0) * 1.5
-                            + cross_bonus;
+                            + cross_bonus
+                            + quant_bonus;
                         (sc > 0.0).then_some((sc, ci))
                     })
                     .collect();
                 h2_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-                let rem = top_k.saturating_sub(selected.len()).max(2);
+                let rem = top_k.saturating_sub(selected.len()).max(4);
                 for &(sc, ci) in h2_scored.iter().take(rem) {
                     seen_cidx.insert(ci);
                     let mut reasons = vec!["multihop_bridge".to_string()];
@@ -4223,9 +4422,10 @@ impl<'a> HybridRetriever<'a> {
             }
         }
 
-        // Guaranteed per-document coverage floor so NO document in a multi-doc bundle is dropped!
+        // Guaranteed per-document coverage floor so NO document in a multi-doc bundle (up to 32 docs)
+        // is silently dropped, even when `top_k < n_docs`!
         let n_docs = self.index.doc_chunk_indices.len();
-        if n_docs > 1 && top_k >= n_docs {
+        if n_docs > 1 && n_docs <= 32 {
             let min_per_doc = if top_k >= n_docs * 3 { 2 } else { 1 };
             let mut per_doc_counts: HashMap<&str, usize> = HashMap::new();
             for &(ci, _, _, _) in &selected {
@@ -4702,6 +4902,15 @@ fn resolve_chat_url(base_url: &str) -> String {
     }
 }
 
+pub const CLEAN_SYNTHESIS_MAX_CHARS: usize = 88_000;
+pub const CLEAN_SYNTHESIS_COMPACT_MAX_CHARS: usize = 48_000;
+pub const DISALLOW_TOOL_TAG_STOPS: &[&str] = &[
+    "<search>",
+    "<tool_call>",
+    "<function=",
+    "<calc>",
+];
+
 #[derive(Debug, Clone, Default)]
 struct LlmCallOutcome {
     content: String,
@@ -4709,9 +4918,46 @@ struct LlmCallOutcome {
     completion_tokens: u64,
     reasoning_tokens: u64,
     wall_ms: u64,
+    hit_tool_tag_stop: bool,
     error: Option<String>,
 }
 
+fn is_tool_tag_stop_reason(stop_reason: Option<&str>) -> bool {
+    let Some(sr) = stop_reason else {
+        return false;
+    };
+    let low = sr.to_ascii_lowercase();
+    DISALLOW_TOOL_TAG_STOPS
+        .iter()
+        .any(|&tag| low.contains(tag) || low.contains("<search") || low.contains("<tool_call") || low.contains("<function=") || low.contains("<calc"))
+}
+
+/// Build the OpenAI-compatible `/v1/chat/completions` JSON request body for `doc-solve`.
+/// When `disallow_tool_tags == true` (used on the clean final synthesis pass), attaches
+/// explicit `"stop"` sequences so the server terminates generation before any tool tag can emit.
+pub fn build_chat_request_body(
+    model: &str,
+    messages: Vec<Value>,
+    effort: DocSolveEffort,
+    max_tokens: u32,
+    disallow_tool_tags: bool,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "reasoning_effort": effort.as_str(),
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if disallow_tool_tags {
+        body["stop"] = json!(DISALLOW_TOOL_TAG_STOPS);
+    }
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn call_chat_streaming(
     client: &reqwest::Client,
     url: &str,
@@ -4721,6 +4967,7 @@ async fn call_chat_streaming(
     max_tokens: u32,
     timeout: Duration,
     messages: Vec<Value>,
+    disallow_tool_tags: bool,
 ) -> LlmCallOutcome {
     let prompt_chars: usize = messages
         .iter()
@@ -4729,15 +4976,7 @@ async fn call_chat_streaming(
         .sum();
     let est_pt = ((prompt_chars / 4) as u64 + 24).max(1);
 
-    let body = json!({
-        "model": model,
-        "messages": messages,
-        "temperature": 0.0,
-        "max_tokens": max_tokens,
-        "reasoning_effort": effort.as_str(),
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
+    let body = build_chat_request_body(model, messages, effort, max_tokens, disallow_tool_tags);
 
     let mut req = client
         .post(url)
@@ -4799,6 +5038,7 @@ async fn call_chat_streaming(
     let mut rt = 0u64;
     let mut content_chunks = 0u64;
     let mut reasoning_chunks = 0u64;
+    let mut stop_reason: Option<String> = None;
     let mut buf = String::new();
     let mut saw_done = false;
     let mut err_msg = None;
@@ -4828,6 +5068,7 @@ async fn call_chat_streaming(
                 &mut rt,
                 &mut content_chunks,
                 &mut reasoning_chunks,
+                &mut stop_reason,
             ) {
                 saw_done = true;
                 break;
@@ -4846,6 +5087,7 @@ async fn call_chat_streaming(
             &mut rt,
             &mut content_chunks,
             &mut reasoning_chunks,
+            &mut stop_reason,
         );
     }
 
@@ -4858,6 +5100,7 @@ async fn call_chat_streaming(
     if rt == 0 && reasoning_chunks > 0 {
         rt = reasoning_chunks;
     }
+    let hit_tool_tag_stop = is_tool_tag_stop_reason(stop_reason.as_deref());
 
     LlmCallOutcome {
         content,
@@ -4865,10 +5108,12 @@ async fn call_chat_streaming(
         completion_tokens: ct,
         reasoning_tokens: rt,
         wall_ms: t0.elapsed().as_millis() as u64,
+        hit_tool_tag_stop,
         error: err_msg,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_sse_line(
     line: &str,
     content: &mut String,
@@ -4877,6 +5122,7 @@ fn process_sse_line(
     rt: &mut u64,
     content_chunks: &mut u64,
     reasoning_chunks: &mut u64,
+    stop_reason: &mut Option<String>,
 ) -> bool {
     let Some(payload) = line.strip_prefix("data:") else {
         return false;
@@ -4912,26 +5158,35 @@ fn process_sse_line(
             *rt = r_tok;
         }
     }
-    if let Some(delta) = ev
+    if let Some(choice) = ev
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|a| a.first())
-        .and_then(|c| c.get("delta"))
-        .and_then(Value::as_object)
     {
-        if let Some(c) = delta.get("content").and_then(Value::as_str) {
-            if !c.is_empty() {
-                content.push_str(c);
-                *content_chunks += 1;
-            }
-        }
-        if let Some(rc) = delta
-            .get("reasoning_content")
-            .or_else(|| delta.get("reasoning"))
+        if let Some(sr) = choice
+            .get("stop_reason")
+            .or_else(|| choice.get("matched_stop"))
             .and_then(Value::as_str)
         {
-            if !rc.is_empty() {
-                *reasoning_chunks += 1;
+            if !sr.is_empty() {
+                *stop_reason = Some(sr.to_string());
+            }
+        }
+        if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                if !c.is_empty() {
+                    content.push_str(c);
+                    *content_chunks += 1;
+                }
+            }
+            if let Some(rc) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+            {
+                if !rc.is_empty() {
+                    *reasoning_chunks += 1;
+                }
             }
         }
     }
@@ -4947,15 +5202,20 @@ fn parse_non_streaming_json(raw: &str, est_pt: u64, elapsed: Duration) -> LlmCal
             ..Default::default()
         };
     };
-    let content = v
+    let first_choice = v
         .get("choices")
         .and_then(Value::as_array)
-        .and_then(|a| a.first())
+        .and_then(|a| a.first());
+    let content = first_choice
         .and_then(|c| c.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let stop_reason = first_choice
+        .and_then(|c| c.get("stop_reason").or_else(|| c.get("matched_stop")))
+        .and_then(Value::as_str);
+    let hit_tool_tag_stop = is_tool_tag_stop_reason(stop_reason);
     let pt = v
         .get("usage")
         .and_then(|u| u.get("prompt_tokens"))
@@ -4982,6 +5242,7 @@ fn parse_non_streaming_json(raw: &str, est_pt: u64, elapsed: Duration) -> LlmCal
         completion_tokens: ct,
         reasoning_tokens: rt,
         wall_ms: elapsed.as_millis() as u64,
+        hit_tool_tag_stop,
         error: None,
     }
 }
@@ -5023,18 +5284,238 @@ pub struct DocSolveReport {
 const DOC_SOLVE_SYSTEM_PROMPT: &str = "\
 You are a precision document analyst paired with a pure-Rust zero-truncation document index and exact rational arithmetic sandbox.\n\
 Rules:\n\
-1. Answer ONLY from the verbatim spans, structured table cells, legal carveout clauses, and exact sandbox results provided.\n\
-2. Check ALL legal/policy carveout and exception clauses before stating whether a rule applies.\n\
-3. If any required table, financial statement, company, quarter, or passage is NOT yet shown in the initial packet, emit one or more `<search>exact keywords or table/company/quarter name</search>` tags — our pure-Rust index searches 100% of ALL documents in <2ms and returns the missing verbatim spans and table rows. NEVER reply `NOT_ATTEMPTED` without searching first!\n\
-4. NEVER perform mental arithmetic for ratios, differences, percentages, totals, or rounding — emit `<calc>expression</calc>` blocks using exact numbers from the evidence (supported functions: `sum`, `mean`, `min`, `max`, `abs`, `yoy(new, old)`, `ratio(n, d)`, `ratio_diff(n1, d1, n2, d2)`, `pct_share(part, whole)`, `round_nearest(val, unit)`, `round(val, decimals)`, `weighted_avg`, `bps`).\n\
-5. Cite exact document/page/line tags from the evidence.\n\
-6. Only reply `NOT_ATTEMPTED` if the required facts are genuinely absent even after searching the full document set.";
+1. Answer ONLY from the verbatim spans, structured table cells, legal carveout clauses, document headers, and exact sandbox results provided.\n\
+2. Entity, Period & Speaker Attribution Check: Before answering, explicitly verify (a) the exact target entity/company/customer/organization (never confuse a reporting company with a mentioned customer, peer, or subsidiary), (b) exact exchange/ticker, (c) exact date, fiscal/calendar quarter, or hearing/version date (check document headers; if a full-year total and three quarters are disclosed, derive the fourth quarter via subtraction rather than assuming it is undisclosed), and (d) exact speaker/author attribution and whether a referenced rule is currently enacted law versus a proposed review or draft.\n\
+3. Check ALL legal/policy carveout and exception clauses before stating whether a rule applies.\n\
+4. If any required table, financial statement, city/regional breakdown, company, quarter, attendee/speaker list, or passage is NOT yet shown in the initial packet, emit one or more `<search>exact keywords or table/company/quarter name</search>` tags — our pure-Rust index searches 100% of ALL documents in <2ms and returns the missing verbatim spans and table rows. NEVER reply `NOT_ATTEMPTED` without searching first!\n\
+5. Mandatory Exact Arithmetic (`<calc>`): NEVER perform mental arithmetic for ANY ratio, percentage change, per-unit/per-employee division, multi-quarter sum/difference, or rounding — emit `<calc>expression</calc>` blocks using exact numbers from the evidence (supported functions: `sum`, `mean`, `min`, `max`, `abs`, `yoy(new, old)`, `ratio(n, d)`, `ratio_diff(n1, d1, n2, d2)`, `pct_share(part, whole)`, `round_nearest(val, unit)`, `round(val, decimals)`, `weighted_avg`, `bps`). Follow every intermediate or final rounding instruction stated in the question; when computing a difference of ratios without explicit intermediate rounding, compute `ratio_diff` exactly first and round at the end.\n\
+6. Full-Name & Output Format Rule: Always write the full official organization, agency, court, or legal-case name alongside any acronym when both appear in the documents (e.g., `Full Official Name (ACRONYM)`). Follow the question's exact requested output format (numbered list `1. ...` for rankings, comma-separated names when requested), state period labels unambiguously (e.g. `Q3 2023`, `H1 2024`), state direction explicitly (`increased by` / `decreased by`) with standard ASCII `-` signs, and present requested units clearly.\n\
+7. Cite exact document/page/line tags from the evidence. Only reply `NOT_ATTEMPTED` if the required facts are genuinely absent even after searching the full document set.";
 
-const DOC_SOLVE_CLEAN_FINAL_SYSTEM_PROMPT: &str = "You are a precise financial, legal, and scientific document analyst. Answer the question concisely and directly using ONLY the provided evidence and verified calculations. Output plain text/markdown only.";
+const DOC_SOLVE_CLEAN_FINAL_SYSTEM_PROMPT: &str = "\
+You are a precise financial, legal, and scientific document analyst. Answer the question concisely and directly using ONLY the provided evidence and verified calculations. Output plain text/markdown only.\n\
+Before writing your final answer:\n\
+- Explicitly verify the exact target entity (distinguishing primary reporting entity vs. mentioned customer/peer), exchange/ticker, date/quarter/hearing date, and speaker/author attribution.\n\
+- Always write the full official organization, regulatory body, court, or legal-case name alongside any acronym when both appear in the documents.\n\
+- Follow the question's exact requested output format (numbered list `1. ...` for rankings, comma-separated full names when requested, unambiguous period labels like `Q3 2023`/`H1 2024`, explicit `increased by`/`decreased by` phrasing with ASCII `-`, and requested unit scale).\n\
+- Use the verified exact rational calculation results above whenever provided, respecting all rounding instructions in the question.";
+
+/// Detect short stub outputs where the model started expressing a search/lookup intent
+/// (e.g. `"I need ..."`, `"I still need ..."`, `"Let me search ..."`) right before hitting
+/// a tool-tag stop sequence or after stray `<search>` blocks were stripped.
+pub fn is_incomplete_tool_preamble(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.chars().count() > 320 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    let starts_like_intent = [
+        "i need ",
+        "i still need ",
+        "let me search",
+        "let me look ",
+        "let me check ",
+        "let me find ",
+        "let me verify ",
+        "let me retrieve ",
+        "i will search",
+        "i'll search",
+        "first, i need",
+        "next, i need",
+        "to answer this, i need",
+        "we need to check",
+        "we need to find",
+        "we need to verify",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p));
+    let has_answer_marker = low.contains("final answer")
+        || low.contains("answer:")
+        || low.contains("not_attempted");
+    starts_like_intent && !has_answer_marker
+}
+
+/// Deduplicate repeated verbatim span blocks across multi-round evidence logs while
+/// preserving structured tables, carveouts, and exact rational results.
+fn compact_dedup_evidence_blocks(blocks: &[String], budget_chars: usize) -> String {
+    if budget_chars == 0 || blocks.is_empty() {
+        return String::new();
+    }
+    let mut seen_span_headers: HashSet<String> = HashSet::new();
+    let mut out = String::new();
+    let mut used = 0usize;
+
+    // Prioritize most recent search rounds first, then earlier rounds, while emitting in clean order
+    let mut selected_parts: Vec<String> = Vec::new();
+    for blk in blocks.iter().rev() {
+        let sanitized = strip_stray_tool_blocks(blk);
+        let mut kept_lines: Vec<&str> = Vec::new();
+        let mut skipping_dup_span = false;
+        for line in sanitized.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("--- Span #") {
+                // Extract the citation tag `[doc_id | p.N | Lstart-Lend]` as the dedup key
+                let key = if let Some(lb) = trimmed.find('[') {
+                    trimmed[lb..].trim_end_matches(" ---").to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                if seen_span_headers.insert(key) {
+                    skipping_dup_span = false;
+                    kept_lines.push(line);
+                } else {
+                    skipping_dup_span = true;
+                }
+            } else if trimmed.starts_with("===") || trimmed.starts_with("-- Retrieved Excerpts") {
+                skipping_dup_span = false;
+                kept_lines.push(line);
+            } else if !skipping_dup_span {
+                kept_lines.push(line);
+            }
+        }
+        let cleaned = kept_lines.join("\n").trim().to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let c_len = cleaned.chars().count();
+        if used + c_len + 2 <= budget_chars {
+            used += c_len + 2;
+            selected_parts.push(cleaned);
+        } else {
+            let rem = budget_chars.saturating_sub(used + 32);
+            if rem >= 200 {
+                selected_parts.push(format!(
+                    "{}\n...[evidence capped]",
+                    truncate_str(&cleaned, rem)
+                ));
+            }
+            break;
+        }
+    }
+    selected_parts.reverse();
+    for (i, p) in selected_parts.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&p);
+    }
+    out
+}
+
+/// Build a clean no-tools final synthesis message list with ZERO tool-tag instructions,
+/// ZERO prior assistant tool-call turns, and a strict character cap (`max_chars`) so
+/// multi-round search logs NEVER overflow context windows or trigger degenerate `<search>` loops.
+pub fn build_clean_final_synthesis_messages_with_budget(
+    doc_catalog: &str,
+    doc_count: usize,
+    initial_evidence: &str,
+    search_feedback_history: &[String],
+    calc_feedback_history: &[String],
+    question: &str,
+    max_chars: usize,
+    compact_mode: bool,
+) -> Vec<Value> {
+    let budget = max_chars.max(2_000);
+    let clean_catalog_raw = strip_stray_tool_blocks(doc_catalog);
+    let catalog_cap = (budget / 6).max(1_000);
+    let clean_catalog = if clean_catalog_raw.chars().count() > catalog_cap {
+        format!("{}...", truncate_str(&clean_catalog_raw, catalog_cap.saturating_sub(3)))
+    } else {
+        clean_catalog_raw
+    };
+    let header_block = format!(
+        "ALL INDEXED DOCUMENTS ({doc_count} total, 0 dropped):\n{clean_catalog}\n\n"
+    );
+
+    let mut calc_block = String::new();
+    if !calc_feedback_history.is_empty() {
+        calc_block.push_str("\n\n=== VERIFIED EXACT RATIONAL CALCULATIONS ===\n");
+        for entry in calc_feedback_history {
+            let clean_e = strip_stray_tool_blocks(entry);
+            if !clean_e.is_empty() {
+                calc_block.push_str(&clean_e);
+                calc_block.push('\n');
+            }
+        }
+    }
+
+    let closing_instruction = if compact_mode {
+        format!(
+            "\n\nQUESTION:\n{question}\n\nIMPORTANT: Begin your reply immediately with 'Final Answer:' in plain prose or markdown. Do NOT output any XML tags, search queries, or tool blocks. Provide the exact, grounded final answer using ONLY the evidence and verified calculations above."
+        )
+    } else {
+        format!(
+            "\n\nQUESTION:\n{question}\n\nProvide a concise, exact, grounded final answer using ONLY the evidence and verified calculations above. Cite exact document/page/line references where available."
+        )
+    };
+
+    let fixed_chars = header_block.chars().count()
+        + calc_block.chars().count()
+        + closing_instruction.chars().count()
+        + 64;
+    let ev_budget = budget.saturating_sub(fixed_chars);
+
+    let clean_initial = strip_stray_tool_blocks(initial_evidence);
+    let mut middle = String::new();
+    if search_feedback_history.is_empty() {
+        let init_len = clean_initial.chars().count();
+        if init_len <= ev_budget {
+            middle.push_str(&clean_initial);
+        } else if ev_budget > 64 {
+            middle.push_str(&truncate_str(&clean_initial, ev_budget - 32));
+            middle.push_str("\n...[evidence capped]");
+        }
+    } else {
+        // Reserve up to 55% of evidence budget for targeted search results (deduplicated!),
+        // giving any unused search budget back to the initial evidence packet.
+        let search_cap = (ev_budget * 55) / 100;
+        let search_body = compact_dedup_evidence_blocks(search_feedback_history, search_cap);
+        let search_used = search_body.chars().count();
+        let init_cap = ev_budget.saturating_sub(search_used + 48);
+
+        let init_part = if compact_mode {
+            compact_dedup_evidence_blocks(&[clean_initial], init_cap)
+        } else if clean_initial.chars().count() <= init_cap {
+            clean_initial
+        } else if init_cap > 64 {
+            format!(
+                "{}\n...[evidence capped]",
+                truncate_str(&clean_initial, init_cap - 32)
+            )
+        } else {
+            String::new()
+        };
+
+        middle.push_str(&init_part);
+        if !search_body.is_empty() {
+            middle.push_str("\n\n=== ADDITIONAL RETRIEVED EVIDENCE ===\n");
+            middle.push_str(&search_body);
+        }
+    }
+
+    let mut user_body = format!("{header_block}{middle}{calc_block}{closing_instruction}");
+    if user_body.chars().count() > budget {
+        // Hard safety cap: keep closing question/instruction intact at the tail
+        let tail_len = closing_instruction.chars().count();
+        let head_cap = budget.saturating_sub(tail_len + 32);
+        let prefix = format!("{header_block}{middle}{calc_block}");
+        user_body = format!(
+            "{}\n...[capped]{closing_instruction}",
+            truncate_str(&prefix, head_cap)
+        );
+    }
+
+    vec![
+        json!({"role": "system", "content": DOC_SOLVE_CLEAN_FINAL_SYSTEM_PROMPT}),
+        json!({"role": "user", "content": user_body}),
+    ]
+}
 
 /// Build a clean no-tools final synthesis message list with ZERO tool-tag instructions
-/// and ZERO prior assistant tool-call turns, combining initial evidence, all accumulated
-/// retrieved search snippets, all verified Rust rational calculation results, and the question.
+/// and ZERO prior assistant tool-call turns, capped cleanly at `CLEAN_SYNTHESIS_MAX_CHARS` (88,000).
 pub fn build_clean_final_synthesis_messages(
     doc_catalog: &str,
     doc_count: usize,
@@ -5043,36 +5524,16 @@ pub fn build_clean_final_synthesis_messages(
     calc_feedback_history: &[String],
     question: &str,
 ) -> Vec<Value> {
-    let mut user_body = String::new();
-    user_body.push_str(&format!(
-        "ALL INDEXED DOCUMENTS ({doc_count} total, 0 dropped):\n{doc_catalog}\n\n"
-    ));
-    user_body.push_str(initial_evidence);
-    if !search_feedback_history.is_empty() {
-        user_body.push_str("\n\n=== ADDITIONAL RETRIEVED EVIDENCE ===\n");
-        for snippet in search_feedback_history {
-            user_body.push_str(snippet);
-            if !snippet.ends_with('\n') {
-                user_body.push('\n');
-            }
-        }
-    }
-    if !calc_feedback_history.is_empty() {
-        user_body.push_str("\n\n=== VERIFIED EXACT RATIONAL CALCULATIONS ===\n");
-        for entry in calc_feedback_history {
-            user_body.push_str(entry);
-            if !entry.ends_with('\n') {
-                user_body.push('\n');
-            }
-        }
-    }
-    user_body.push_str(&format!(
-        "\n\nQUESTION:\n{question}\n\nProvide a concise, exact, grounded final answer using ONLY the evidence and verified calculations above. Cite exact document/page/line references where available."
-    ));
-    vec![
-        json!({"role": "system", "content": DOC_SOLVE_CLEAN_FINAL_SYSTEM_PROMPT}),
-        json!({"role": "user", "content": user_body}),
-    ]
+    build_clean_final_synthesis_messages_with_budget(
+        doc_catalog,
+        doc_count,
+        initial_evidence,
+        search_feedback_history,
+        calc_feedback_history,
+        question,
+        CLEAN_SYNTHESIS_MAX_CHARS,
+        false,
+    )
 }
 
 /// Compute the effective completion token budget for a `doc-solve` LLM pass.
@@ -5179,7 +5640,19 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
         let doc_catalog: String = index
             .documents
             .values()
-            .map(|d| format!("- {} ({} pages, {} tables, {} chars)", d.source_name, d.page_count, d.table_count, d.char_count))
+            .map(|d| {
+                if d.header_preview.is_empty() {
+                    format!(
+                        "- {} ({} pages, {} tables, {} chars)",
+                        d.source_name, d.page_count, d.table_count, d.char_count
+                    )
+                } else {
+                    format!(
+                        "- {} ({} pages, {} tables, {} chars) | Header: \"{}\"",
+                        d.source_name, d.page_count, d.table_count, d.char_count, d.header_preview
+                    )
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -5221,6 +5694,7 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 max_tok_this,
                 timeout,
                 messages.clone(),
+                false,
             )
             .await;
             api_calls += 1;
@@ -5240,12 +5714,17 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
             let mut search_queries = extract_search_blocks(&txt);
             let calc_exprs = extract_calc_blocks(&txt);
             let raw_has_tags = has_tool_tags(&txt);
+            let preamble_stub = !raw_has_tags
+                && search_queries.is_empty()
+                && calc_exprs.is_empty()
+                && is_incomplete_tool_preamble(&txt);
 
-            // Auto-rescue: if the model replied NOT_ATTEMPTED without using `<search>` yet,
-            // automatically query the full zero-truncation Rust index using its own missing-evidence terms!
+            // Auto-rescue: if the model replied NOT_ATTEMPTED or emitted an incomplete search-intent
+            // stub ("I still need ...") without emitting `<search>`, automatically query the full
+            // zero-truncation Rust index using its own missing-evidence terms!
             if search_queries.is_empty()
                 && calc_exprs.is_empty()
-                && txt.contains("NOT_ATTEMPTED")
+                && (txt.contains("NOT_ATTEMPTED") || preamble_stub)
                 && search_rounds_used < cli.max_search_rounds
             {
                 let cleaned: String = txt
@@ -5256,6 +5735,9 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                     .collect();
                 let rescue_q = format!("{question} {cleaned}");
                 search_queries.push(rescue_q);
+            } else if preamble_stub {
+                needs_final_pass = true;
+                break;
             }
 
             if search_queries.is_empty() && calc_exprs.is_empty() && !raw_has_tags {
@@ -5348,32 +5830,37 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
         }
 
         // Mandatory CLEAN NO-TOOLS final synthesis pass whenever search budget was exhausted,
-        // the final round emitted tool tags, OR the current `final_text` would become empty after
-        // stripping raw tool tags. Uses a fresh system/user prompt with ZERO tool instructions or
-        // prior assistant tool-call turns so the model cannot loop back into `<search>`/`<tool_call>`.
+        // the final round emitted tool tags, OR the current `final_text` would become empty or
+        // an incomplete search-intent preamble after stripping raw tool tags.
+        // Uses a strictly capped prompt (<= 88K chars) + server-side `"stop"` sequences on tool tags;
+        // if attempt 0 hits a tool-tag stop at char 0 (empty) or emits an incomplete stub, retries
+        // once with a stripped compact evidence summary (<= 48K chars) + `effort = None` + `temp = 0.0`.
+        let stripped_current = strip_stray_tool_blocks(&final_text);
         let needs_clean_recovery = needs_final_pass
-            || (has_tool_tags(&final_text) && strip_stray_tool_blocks(&final_text).trim().is_empty());
+            || (has_tool_tags(&final_text)
+                && (stripped_current.trim().is_empty()
+                    || is_incomplete_tool_preamble(&stripped_current)))
+            || is_incomplete_tool_preamble(&final_text);
         if needs_clean_recovery && err_out.is_none() {
             let final_max_tokens = effective_doc_solve_max_tokens(cli.max_tokens, true);
             for clean_attempt in 0..2 {
-                let mut clean_messages = build_clean_final_synthesis_messages(
+                let compact_mode = clean_attempt == 1;
+                let char_cap = if compact_mode {
+                    CLEAN_SYNTHESIS_COMPACT_MAX_CHARS
+                } else {
+                    CLEAN_SYNTHESIS_MAX_CHARS
+                };
+                let clean_messages = build_clean_final_synthesis_messages_with_budget(
                     &doc_catalog,
                     index.documents.len(),
                     &evidence,
                     &search_feedback_history,
                     &calc_feedback_history,
                     &question,
+                    char_cap,
+                    compact_mode,
                 );
-                if clean_attempt == 1 {
-                    if let Some(u) = clean_messages.last_mut() {
-                        if let Some(prev) = u.get("content").and_then(Value::as_str) {
-                            u["content"] = json!(format!(
-                                "{prev}\n\nIMPORTANT: Begin your reply immediately with 'Final Answer:' in plain prose or markdown. Do NOT output any XML tags or markup blocks."
-                            ));
-                        }
-                    }
-                }
-                let attempt_effort = if clean_attempt == 1 {
+                let attempt_effort = if compact_mode {
                     DocSolveEffort::None
                 } else {
                     cli.effort
@@ -5387,6 +5874,7 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                     final_max_tokens,
                     timeout,
                     clean_messages,
+                    true,
                 )
                 .await;
                 api_calls += 1;
@@ -5404,21 +5892,36 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 } else {
                     txt.clone()
                 };
-                if !stripped.trim().is_empty() {
+                let hit_empty_or_stub = stripped.trim().is_empty()
+                    || is_incomplete_tool_preamble(&stripped)
+                    || (pass.hit_tool_tag_stop && stripped.chars().count() < 120);
+                if !hit_empty_or_stub {
                     final_text = stripped;
                     break;
                 }
-                if !txt.is_empty() {
-                    final_text = txt;
+                // On attempt 1 (final compact fallback), accept any non-empty non-tag prose if present;
+                // never overwrite with raw tool tags.
+                if compact_mode && !stripped.trim().is_empty() {
+                    final_text = stripped;
+                    break;
                 }
             }
         }
 
-        // Final defensive cleanup: strip any stray `<tool_call>` or `<search>` blocks if the model still emitted them.
+        // Mathematically zero tool-tag leak guarantee: NEVER emit raw `<search>`, `<tool_call>`,
+        // `<function=`, or `<calc>` tags in `final_text`.
         if has_tool_tags(&final_text) {
             let stripped = strip_stray_tool_blocks(&final_text);
-            if !stripped.is_empty() {
+            if !stripped.trim().is_empty() {
                 final_text = stripped;
+            } else if let Some(last_ok) = calc_results.iter().rev().find(|c| c.ok) {
+                final_text = format!(
+                    "Final Answer: {} (exact rational: {}).",
+                    last_ok.decimal_value.as_deref().unwrap_or(""),
+                    last_ok.exact_fraction.as_deref().unwrap_or("")
+                );
+            } else {
+                final_text = "NOT_ATTEMPTED: Unable to synthesize a grounded answer from the retrieved evidence.".to_string();
             }
         }
 
@@ -6005,10 +6508,23 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
                     let idx = cnum.fetch_add(1, Ordering::SeqCst);
 
                     let content = if req.contains("Output plain text/markdown only.") {
+                        let body_json: serde_json::Value = req
+                            .find("\r\n\r\n")
+                            .and_then(|p| serde_json::from_str(&req[p + 4..]).ok())
+                            .unwrap_or(json!({}));
+                        let msgs_ser = serde_json::to_string(&body_json["messages"]).unwrap();
                         assert!(
-                            !req.contains("<search>") && !req.contains("<tool_call>") && !req.contains("<calc>"),
-                            "clean final synthesis request must contain ZERO tool tags: {req}"
+                            !msgs_ser.contains("<search>")
+                                && !msgs_ser.contains("<tool_call>")
+                                && !msgs_ser.contains("<calc>"),
+                            "clean final synthesis messages must contain ZERO tool tags: {msgs_ser}"
                         );
+                        let stops = body_json["stop"]
+                            .as_array()
+                            .expect("clean final synthesis request must include tool-tag stop sequences");
+                        assert!(stops.iter().any(|v| v == "<search>"));
+                        assert!(stops.iter().any(|v| v == "<tool_call>"));
+                        assert!(stops.iter().any(|v| v == "<function="));
                         sflag.store(true, Ordering::SeqCst);
                         // Also include a stray `<tool_call>` in the reply to verify defensive stripping!
                         "The approved budget for Project Kestrel is $14,750,000. <tool_call><function=search>stray</search></tool_call>"
@@ -6234,5 +6750,426 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         assert!(serialized.contains("120 - 100"));
         assert!(serialized.contains("exact decimal: `20`"));
         assert!(serialized.contains("What did the General Court hold in Crocs Inc v EUIPO?"));
+    }
+
+    #[test]
+    fn test_disallow_tool_tags_sends_stop_sequences_and_caps_clean_synthesis_prompt() {
+        let dummy_msgs = vec![
+            json!({"role": "system", "content": DOC_SOLVE_CLEAN_FINAL_SYSTEM_PROMPT}),
+            json!({"role": "user", "content": "Question?"}),
+        ];
+
+        // 1. disallow_tool_tags = true -> includes exact stop sequences + temperature 0.0
+        let body_disallowed = build_chat_request_body(
+            "test-model",
+            dummy_msgs.clone(),
+            DocSolveEffort::Medium,
+            2048,
+            true,
+        );
+        let stops: Vec<&str> = body_disallowed["stop"]
+            .as_array()
+            .expect("stop array must be present when disallow_tool_tags=true")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(stops.contains(&"<search>"), "missing <search> stop: {stops:?}");
+        assert!(stops.contains(&"<tool_call>"), "missing <tool_call> stop: {stops:?}");
+        assert!(stops.contains(&"<function="), "missing <function= stop: {stops:?}");
+        assert!(stops.contains(&"<calc>"), "missing <calc> stop: {stops:?}");
+        assert_eq!(body_disallowed["temperature"], json!(0.0));
+
+        // 2. disallow_tool_tags = false -> omits stop
+        let body_allowed = build_chat_request_body(
+            "test-model",
+            dummy_msgs,
+            DocSolveEffort::Medium,
+            2048,
+            false,
+        );
+        assert!(
+            body_allowed.get("stop").is_none(),
+            "normal tool-enabled rounds must not attach tool-tag stop sequences"
+        );
+
+        // 3. Oversized multi-round evidence (>250K chars with duplicates) is cleanly capped <= 88_000
+        let big_initial = format!(
+            "=== VERBATIM RETRIEVED SPANS ===\n--- Span #1 [doc_a | p.1 | L1-50] ---\n{}\n",
+            "Alpha financial record line with exact figures.\n".repeat(2500)
+        );
+        let dup_span = format!(
+            "-- Retrieved Excerpts (query: `revenue`) --\n--- Span #1 [doc_b | p.1 | L1-40] ---\n{}\n",
+            "Beta earnings line item detail.\n".repeat(1200)
+        );
+        let search_history = vec![
+            dup_span.clone(),
+            dup_span.clone(),
+            format!(
+                "-- Retrieved Excerpts (query: `latest`) --\n--- Span #2 [doc_c | p.2 | L10-40] ---\n{}\n",
+                "Gamma latest searched evidence line.\n".repeat(1200)
+            ),
+        ];
+        let calcs = vec!["- `944 - 936` => exact decimal: `8`, exact fraction: `8`".to_string()];
+        let q = "What is the exact verified difference between Alpha and Gamma?";
+
+        let msgs_std = build_clean_final_synthesis_messages(
+            "- doc_a.txt (10 pages, 2 tables, 90000 chars)",
+            3,
+            &big_initial,
+            &search_history,
+            &calcs,
+            q,
+        );
+        let user_std = msgs_std[1]["content"].as_str().unwrap();
+        assert!(
+            user_std.chars().count() <= CLEAN_SYNTHESIS_MAX_CHARS,
+            "clean synthesis prompt exceeded 88K cap: {} chars",
+            user_std.chars().count()
+        );
+        assert!(user_std.contains(q), "question must always be preserved");
+        assert!(user_std.contains("exact decimal: `8`"), "verified calc must always be preserved");
+        assert!(!has_tool_tags(user_std), "clean synthesis prompt must contain zero tool tags");
+
+        // 4. Compact fallback mode caps cleanly <= 48_000 chars with 'Final Answer:' instruction
+        let msgs_compact = build_clean_final_synthesis_messages_with_budget(
+            "- doc_a.txt (10 pages, 2 tables, 90000 chars)",
+            3,
+            &big_initial,
+            &search_history,
+            &calcs,
+            q,
+            CLEAN_SYNTHESIS_COMPACT_MAX_CHARS,
+            true,
+        );
+        let user_compact = msgs_compact[1]["content"].as_str().unwrap();
+        assert!(
+            user_compact.chars().count() <= CLEAN_SYNTHESIS_COMPACT_MAX_CHARS,
+            "compact fallback prompt exceeded 48K cap: {} chars",
+            user_compact.chars().count()
+        );
+        assert!(user_compact.contains("Begin your reply immediately with 'Final Answer:'"));
+        assert!(user_compact.contains(q));
+        assert!(user_compact.contains("exact decimal: `8`"));
+        assert!(!has_tool_tags(user_compact));
+    }
+
+    #[tokio::test]
+    async fn test_clean_pass_stop_at_char0_triggers_compact_fallback_with_effort_none() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let clean_reqs = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let call_num_srv = Arc::clone(&call_num);
+        let clean_reqs_srv = Arc::clone(&clean_reqs);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cnum = Arc::clone(&call_num_srv);
+                let creqs = Arc::clone(&clean_reqs_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                let cl = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + cl);
+                            }
+                        }
+                        if let Some(tot) = expected_total {
+                            if raw.len() >= tot {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).to_string();
+                    let body_json: serde_json::Value = req
+                        .find("\r\n\r\n")
+                        .and_then(|p| serde_json::from_str(&req[p + 4..]).ok())
+                        .unwrap_or(json!({}));
+                    let idx = cnum.fetch_add(1, Ordering::SeqCst);
+
+                    let is_clean = body_json["messages"][0]["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Output plain text/markdown only."));
+
+                    let resp_body = if !is_clean {
+                        let content = if idx == 0 {
+                            "<search>KST-904 budget</search>"
+                        } else {
+                            "<search>KST-904 second query</search>"
+                        };
+                        json!({
+                            "choices": [{
+                                "message": {"content": content},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 50, "completion_tokens": 12}
+                        })
+                    } else {
+                        let mut guard = creqs.lock().unwrap();
+                        let clean_idx = guard.len();
+                        guard.push(body_json);
+                        drop(guard);
+
+                        if clean_idx == 0 {
+                            // Simulate server hitting `"stop": ["<search>", ...]` immediately at char 0!
+                            json!({
+                                "choices": [{
+                                    "message": {"content": ""},
+                                    "finish_reason": "stop",
+                                    "stop_reason": "<search>"
+                                }],
+                                "usage": {"prompt_tokens": 60, "completion_tokens": 1}
+                            })
+                        } else {
+                            // Compact fallback succeeds cleanly with grounded answer
+                            json!({
+                                "choices": [{
+                                    "message": {"content": "Final Answer: Project Kestrel (KST-904) approved budget is $14,750,000."},
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {"prompt_tokens": 45, "completion_tokens": 18}
+                            })
+                        }
+                    }
+                    .to_string();
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let doc_path = tmp.path().join("doc.txt");
+        let mut big_doc = String::from(
+            "Project Kestrel (code KST-904) has an approved budget of $14,750,000.\n",
+        );
+        for i in 0..1400 {
+            big_doc.push_str(&format!(
+                "Supplemental operational schedule row #{i:04}: regional infrastructure baseline details.\n"
+            ));
+        }
+        std::fs::write(&doc_path, &big_doc).unwrap();
+
+        let cli = DocSolveCli {
+            docs: vec![doc_path],
+            question: Some("What is the approved budget for Project Kestrel?".to_string()),
+            question_file: None,
+            base_url: format!("http://{addr}"),
+            model: "mock-model".to_string(),
+            api_key: String::new(),
+            effort: DocSolveEffort::Medium,
+            max_tokens: 1024,
+            timeout_secs: 15,
+            top_k: 32,
+            context_chars: 120_000,
+            max_search_rounds: 1,
+            offline_retrieve_only: false,
+            strict_abstain: false,
+            calc: Vec::new(),
+            output: None,
+            report_json: None,
+            json: true,
+        };
+
+        let rep = execute_doc_solve(&cli).await.unwrap();
+        server.abort();
+
+        let observed_clean = clean_reqs.lock().unwrap().clone();
+        assert_eq!(
+            observed_clean.len(),
+            2,
+            "expected 2 clean synthesis calls (initial + compact fallback after char-0 stop)"
+        );
+        assert_eq!(rep.api_calls, 4);
+        assert!(!rep.abstained);
+        assert_eq!(rep.verdict, "ANSWERED");
+        assert!(rep.answer.contains("$14,750,000"));
+        assert!(!has_tool_tags(&rep.answer));
+
+        // Verify attempt 0 sent stop sequences and capped prompt <= 88K
+        let stops0 = observed_clean[0]["stop"].as_array().expect("attempt 0 must include stop");
+        assert!(stops0.iter().any(|v| v == "<search>"));
+        assert!(stops0.iter().any(|v| v == "<tool_call>"));
+        assert!(stops0.iter().any(|v| v == "<function="));
+        assert_eq!(observed_clean[0]["reasoning_effort"], json!("medium"));
+        let u0 = observed_clean[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(u0.chars().count() <= CLEAN_SYNTHESIS_MAX_CHARS);
+
+        // Verify attempt 1 used compact <= 48K prompt + effort=none + temperature=0.0 + stop
+        let stops1 = observed_clean[1]["stop"].as_array().expect("attempt 1 must include stop");
+        assert!(stops1.iter().any(|v| v == "<search>"));
+        assert_eq!(observed_clean[1]["reasoning_effort"], json!("none"));
+        assert_eq!(observed_clean[1]["temperature"], json!(0.0));
+        let u1 = observed_clean[1]["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            u1.chars().count() <= CLEAN_SYNTHESIS_COMPACT_MAX_CHARS,
+            "compact fallback prompt exceeded 48K chars: {}",
+            u1.chars().count()
+        );
+        assert!(u1.contains("Begin your reply immediately with 'Final Answer:'"));
+    }
+
+    #[test]
+    fn test_incomplete_search_preamble_detection_and_stray_calc_strip() {
+        assert!(is_incomplete_tool_preamble(""));
+        assert!(is_incomplete_tool_preamble(
+            "I still need the verbatim Atlassian Cloud revenue growth figures for each quarter."
+        ));
+        assert!(is_incomplete_tool_preamble(
+            "I need DLR's 2Q23 Adjusted EBITDA and Equinix's exact reconciliation figure."
+        ));
+        assert!(is_incomplete_tool_preamble("Let me search for the balance sheet."));
+        assert!(!is_incomplete_tool_preamble(
+            "Final Answer: Equinix earned $91,366 thousand more than Digital Realty."
+        ));
+        assert!(!is_incomplete_tool_preamble(
+            "NOT_ATTEMPTED: Missing required period."
+        ));
+        assert_eq!(
+            strip_stray_tool_blocks("Result is 60.8 acres. <calc>2.7 + 27 + 19</calc>"),
+            "Result is 60.8 acres."
+        );
+        assert_eq!(strip_stray_tool_blocks("<calc>2.7 + 27</calc>"), "");
+    }
+
+    #[test]
+    fn test_multidoc_statutory_code_diversity_header_preview_and_hop2_same_bundle() {
+        // 1. Multi-doc statutory code variants (`section 133BXF`, `s133BXF`, `subsection 133BXF(4)`)
+        //    across 16 documents with top_k=6 must surface ALL 6 matching documents AND cover all 16 docs!
+        let mut idx = DocumentIndex::default();
+        let variants = [
+            ("sub_afca", "Australian Financial Complaints Authority (AFCA)\nWe note subsection 133BXF(4) extends the period to 2 years.\n"),
+            ("sub_asic", "Australian Securities and Investments Commission (ASIC)\nUnder proposed s133BXF, contracts under $2,000 are presumed suitable.\n"),
+            ("sub_earg", "Economic Abuse Reference Group\nRemove the rebuttable presumption under s133BXF of the Bill. Also s133BXF creates risk. Further s133BXF harms victims.\n"),
+            ("sub_fbaa", "Finance Brokers Association of Australia Limited\nWe support the presumption in s133BXF for low cost credit.\n"),
+            ("sub_hl", "Hamilton Locke\nFootnote 7: s 133BXF Treasury Laws Amendment Bill 2024.\n"),
+            ("sub_zip", "Zip Co.\nIn relation to sections 133BXF and 133BXG, amend the threshold.\n"),
+        ];
+        for (did, body) in &variants {
+            idx.add_text_document(did, &format!("{did}.txt"), Some("text"), body, None);
+        }
+        for i in 1..=10 {
+            idx.add_text_document(
+                &format!("other_{i:02}"),
+                &format!("other_{i:02}.txt"),
+                Some("text"),
+                &format!("General Submission #{i:02}\nHearing Date: April 2, 2024\nNo mention of that clause.\n"),
+                None,
+            );
+        }
+        idx.verify_zero_truncation().unwrap();
+
+        // Header preview must capture opening title/date metadata
+        assert!(
+            idx.documents["other_01"]
+                .header_preview
+                .contains("Hearing Date: April 2, 2024"),
+            "header_preview should capture document opening metadata: {:?}",
+            idx.documents["other_01"].header_preview
+        );
+
+        let retriever = HybridRetriever::new(&idx);
+        let res = retriever.retrieve(
+            "Which submissions explicitly mention section 133BXF by name?",
+            6,
+            true,
+            false,
+        );
+        let covered: HashSet<&str> = res.spans.iter().map(|s| s.doc_id.as_str()).collect();
+        for (did, _) in &variants {
+            assert!(
+                res.spans
+                    .iter()
+                    .any(|s| s.doc_id == *did && idx.chunks[s.chunk_idx].text.contains("133BXF")),
+                "multi-doc exact statutory code diversity must surface {did}; covered={covered:?}"
+            );
+        }
+        assert_eq!(
+            covered.len(),
+            16,
+            "per-doc coverage floor must cover all 16 docs even when top_k=6 < n_docs=16"
+        );
+
+        // 2. Same-bundle Hop-2 bridging: even when Hop-1 already touches BOTH docs in a 2-doc bundle,
+        //    an entity discovered in Doc A's Hop-1 chunk (e.g. `Melbourne`) must still bridge to an
+        //    unseen table chunk in Doc B!
+        let mut idx2 = DocumentIndex::new(500, 60);
+        idx2.add_text_document(
+            "doc_alpha",
+            "alpha_report.txt",
+            Some("text"),
+            "Development Update 2023:\nNew built capacity added at M2 Melbourne (3MW) and S3 Sydney (4MW) during 2023.\n",
+            None,
+        );
+        let mut doc_beta = String::from(
+            "Beta Corp Overview:\nBeta Corp operates 310 global data centers across North America, EMEA, and Asia Pacific.\n",
+        );
+        for i in 0..25 {
+            doc_beta.push_str(&format!(
+                "Beta Corp data centers operational paragraph #{i:02} describing power efficiency and network peering metrics.\n"
+            ));
+        }
+        for i in 0..15 {
+            doc_beta.push_str(&format!(
+                "Appendix footnote #{i:02}: regional currency translation and lease accounting boilerplate text.\n"
+            ));
+        }
+        doc_beta.push_str(
+            "\nAsia Pacific Regional Portfolio\n| Market | Sites |\n| --- | --- |\n| Sydney | 4 |\n| Melbourne | 2 |\n",
+        );
+        idx2.add_text_document("doc_beta", "beta_supp.md", Some("markdown"), &doc_beta, None);
+        idx2.verify_zero_truncation().unwrap();
+
+        let r2 = HybridRetriever::new(&idx2);
+        let res2 = r2.retrieve(
+            "For the cities where built capacity was added in 2023, how many data centers does Beta Corp operate?",
+            6,
+            true,
+            false,
+        );
+        assert!(
+            res2.hop2_terms
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("Melbourne") || t.eq_ignore_ascii_case("Sydney")),
+            "Hop-2 must extract cross-doc city bridges even when Hop-1 touches all docs: {:?}",
+            res2.hop2_terms
+        );
+        assert!(
+            res2.spans
+                .iter()
+                .any(|s| s.doc_id == "doc_beta" && idx2.chunks[s.chunk_idx].text.contains("Melbourne | 2")),
+            "Hop-2 must bridge Melbourne/Sydney to Beta Corp's unseen city table chunk!"
+        );
     }
 }
