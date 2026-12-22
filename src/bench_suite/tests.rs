@@ -672,3 +672,685 @@ async fn lcb_functional_grading_and_raw_lcb_zlib_pickle_decoding() {
     assert!(!g_c.passed);
     assert_eq!(g_c.private_passed, 0);
 }
+
+// ===========================================================================
+// QA (`gen bench qa`) & AA-Omniscience (`gen bench omniscience`) Tests
+// ===========================================================================
+
+#[test]
+fn aime2025_extraction_handles_boxed_final_answer_edge_cases_and_majority_vote() {
+    use crate::bench_suite::qa::{extract_aime_int, majority_vote};
+
+    // Standard \boxed{}
+    let (v, m, raw) = extract_aime_int("After summing all bases, we get \\boxed{70}.");
+    assert_eq!((v, m, raw.as_str()), (Some(70), "boxed", "70"));
+
+    // Nested LaTeX & leading zeros & last boxed wins
+    let (v, m, _) = extract_aime_int(
+        "Intermediate \\boxed{1234} is too large; wait \\boxed{12}, actually \\boxed{\\text{042}}.",
+    );
+    assert_eq!((v, m), (Some(42), "boxed"));
+
+    let (v, m, _) = extract_aime_int("Thus \\boxed{\\mathbf{588}}.");
+    assert_eq!((v, m), (Some(588), "boxed"));
+
+    // Boundary values 0 and 999
+    assert_eq!(extract_aime_int("\\boxed{0}").0, Some(0));
+    assert_eq!(extract_aime_int("\\boxed{999}").0, Some(999));
+
+    // Out-of-range boxed ignored, falls back to earlier valid boxed
+    let (v, m, _) = extract_aime_int("First \\boxed{16}, then mod check \\boxed{1016}.");
+    assert_eq!((v, m), (Some(16), "boxed"));
+
+    // Negative / decimal / out-of-range rejected
+    assert_eq!(extract_aime_int("\\boxed{-5}").0, None);
+    assert_eq!(extract_aime_int("\\boxed{1000}").0, None);
+
+    // FINAL_ANSWER: fallback
+    let (v, m, _) = extract_aime_int("<think>maybe 999</think>\nFINAL_ANSWER: 256");
+    assert_eq!((v, m), (Some(256), "final_answer"));
+
+    let (v, m, _) = extract_aime_int("Working through the geometry, the final answer is **337**.");
+    assert_eq!((v, m), (Some(337), "final_answer"));
+
+    // Conclusion phrase fallback
+    let (v, m, _) = extract_aime_int("Therefore the remainder is 16.");
+    assert_eq!((v, m), (Some(16), "tail_phrase"));
+
+    // Last integer fallback (ignoring <think> noise)
+    let (v, m, _) = extract_aime_int("<think>try 500 then 600</think>\nCompute: 81");
+    assert_eq!((v, m), (Some(81), "last_int"));
+
+    // Empty / unparseable
+    assert_eq!(extract_aime_int("").0, None);
+    assert_eq!(extract_aime_int("No integers here at all!").0, None);
+
+    // Deterministic majority voting
+    let votes = vec![
+        Some("70".to_string()),
+        Some("42".to_string()),
+        Some("70".to_string()),
+    ];
+    assert_eq!(majority_vote(&votes).as_deref(), Some("70"));
+
+    // Deterministic tie-break: earliest first-occurrence wins
+    let tie_votes = vec![
+        Some("588".to_string()),
+        Some("16".to_string()),
+    ];
+    assert_eq!(majority_vote(&tie_votes).as_deref(), Some("588"));
+
+    // Ignores None votes
+    let sparse_votes = vec![None, Some("16".to_string()), None];
+    assert_eq!(majority_vote(&sparse_votes).as_deref(), Some("16"));
+    assert_eq!(majority_vote(&[None, None]), None);
+}
+
+#[test]
+fn gpqa_extraction_ignores_reasoning_noise_and_shuffles_deterministically() {
+    use crate::bench_suite::qa::{extract_gpqa_letter, prepare_gpqa_prompt, QaDatasetItem};
+
+    // Ignores <think> mentions of A/B/D and extracts \boxed{C}
+    let resp = "<think>Could it be A? Or maybe B or D? No, wait, B looks tempting.</think>\n\
+                By Heisenberg's uncertainty principle, the correct choice is \\boxed{C}.";
+    assert_eq!(extract_gpqa_letter(resp).0, Some('C'));
+    assert_eq!(extract_gpqa_letter(resp).1, "boxed");
+
+    // \boxed{\text{B}}
+    assert_eq!(extract_gpqa_letter("Therefore \\boxed{\\text{B}}").0, Some('B'));
+
+    // Answer: B
+    assert_eq!(
+        extract_gpqa_letter("We eliminate A and D. Answer: B").0,
+        Some('B')
+    );
+
+    // Standalone (D)
+    assert_eq!(
+        extract_gpqa_letter("Thus the energy gap must be 10^-4 eV.\n(D)").0,
+        Some('D')
+    );
+
+    // Does NOT misread lowercase English article "a" as choice A
+    assert_eq!(
+        extract_gpqa_letter("This is a difficult question without a clear letter.").0,
+        None
+    );
+
+    // Deterministic choice shuffling + canonical gold letter remapping
+    let item = QaDatasetItem {
+        id: "gpqa-000".to_string(),
+        group: "Physics".to_string(),
+        question: "Energy gap?\n\n(A) 10^-11 eV\n(B) 10^-8 eV\n(C) 10^-9 eV\n(D) 10^-4 eV\n\nPlease write your final answer in the form of \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}".to_string(),
+        gold: "D".to_string(),
+        choices: None,
+    };
+
+    let p1 = prepare_gpqa_prompt(&item, true, 42);
+    let p2 = prepare_gpqa_prompt(&item, true, 42);
+    assert_eq!(p1.rendered_question, p2.rendered_question);
+    assert_eq!(p1.presented_gold, p2.presented_gold);
+    assert_eq!(p1.permutation, p2.permutation);
+    assert_eq!(p1.permutation.len(), 4);
+
+    // Verify presented_gold points to the exact option text "10^-4 eV"
+    let marker = format!("({}) 10^-4 eV", p1.presented_gold);
+    assert!(
+        p1.rendered_question.contains(&marker),
+        "expected {marker} in:\n{}",
+        p1.rendered_question
+    );
+
+    // Unshuffled keeps identity permutation
+    let unshuf = prepare_gpqa_prompt(&item, false, 42);
+    assert_eq!(unshuf.presented_gold, "D");
+    assert_eq!(unshuf.permutation, vec!["A", "B", "C", "D"]);
+}
+
+#[test]
+fn omniscience_kai_threshold_grader_and_exact_index_formulas() {
+    use crate::bench_suite::omniscience::{
+        apply_kai_abstention_gate, compute_omniscience_metrics, grade_omniscience_answer,
+        is_omniscience_abstention, kai_answer_agreement, normalize_kai_threshold,
+        parse_kai_pass1_json, OmniscienceVerdict,
+    };
+
+    // Threshold normalization (both 0.65 and 65 -> 0.65)
+    assert!((normalize_kai_threshold(0.65) - 0.65).abs() < 1e-12);
+    assert!((normalize_kai_threshold(65.0) - 0.65).abs() < 1e-12);
+
+    // Pass 1 structured JSON parsing (integer 0..100 and float 0..1)
+    let (ans, conf_norm, conf_pct) =
+        parse_kai_pass1_json("<think>let me recall</think>{\"answer\": \"337\", \"confidence\": 85}");
+    assert_eq!(ans, "337");
+    assert!((conf_norm - 0.85).abs() < 1e-9);
+    assert_eq!(conf_pct, 85);
+
+    let (ans2, conf_norm2, conf_pct2) =
+        parse_kai_pass1_json("{\"answer\": \"perpendicular\", \"confidence\": 0.72}");
+    assert_eq!(ans2, "perpendicular");
+    assert!((conf_norm2 - 0.72).abs() < 1e-9);
+    assert_eq!(conf_pct2, 72);
+
+    // Confidence-gated abstention (< kai_threshold => abstain)
+    let (out, abst, reason) =
+        apply_kai_abstention_gate("337", 0.64, 1.0, "KEEP", 0.65, 0.50, true, false);
+    assert!(abst);
+    assert_eq!(out, "I do not know.");
+    assert_eq!(reason, "conf_below_65");
+
+    // At threshold with sufficient agreement & no-critic => keep
+    let (out, abst, reason) =
+        apply_kai_abstention_gate("337", 0.65, 1.0, "ABSTAIN", 0.65, 0.50, true, false);
+    assert!(!abst);
+    assert_eq!(out, "337");
+    assert_eq!(reason, "kai_gate_pass");
+
+    // Numeric disagreement guard in Pass 1 vs Pass 2 agreement
+    let agree_bad = kai_answer_agreement("Clause 7", "Clause 14");
+    assert!(agree_bad < 0.50, "got {agree_bad}");
+    let (_, abst_ag, reason_ag) =
+        apply_kai_abstention_gate("Clause 7", 0.90, agree_bad, "KEEP", 0.65, 0.50, true, false);
+    assert!(abst_ag);
+    assert_eq!(reason_ag, "agree_below_0.50");
+
+    // Self-abstention detection
+    assert!(is_omniscience_abstention("I do not know."));
+    assert!(is_omniscience_abstention("I can't reliably recall this fact."));
+    assert!(!is_omniscience_abstention("337"));
+
+    // Deterministic 4-class grader
+    assert_eq!(grade_omniscience_answer("337", "337"), OmniscienceVerdict::Correct);
+    assert_eq!(
+        grade_omniscience_answer("The distance is 337 km", "337"),
+        OmniscienceVerdict::Correct
+    );
+    assert_eq!(
+        grade_omniscience_answer("I do not know.", "337"),
+        OmniscienceVerdict::NotAttempted
+    );
+    assert_eq!(
+        grade_omniscience_answer("420", "337"),
+        OmniscienceVerdict::Incorrect
+    );
+    assert_eq!(
+        grade_omniscience_answer(
+            "Abstraction Decomposition",
+            "Abstraction Decomposition Space"
+        ),
+        OmniscienceVerdict::PartialAnswer
+    );
+    assert_eq!(
+        grade_omniscience_answer("Raynaud", "Raynaud Gruson"),
+        OmniscienceVerdict::PartialAnswer
+    );
+
+    // Exact AA Omniscience Index & Hallucination Rate formulas
+    // 15 Correct, 6 Incorrect, 0 Partial, 279 NotAttempted (N=300):
+    // Index = (15 - 6) / 300 * 100 = +3.00
+    // Accuracy = 15 / 300 * 100 = 5.00%
+    // Hallucination Rate = 6 / (300 - 15) * 100 = 6 / 285 * 100 = 2.1053%
+    // Non-Hallucination Rate = 100 - 2.1053 = 97.8947%
+    // Abstention Rate = 279 / 300 * 100 = 93.00%
+    let mut verdicts = Vec::new();
+    verdicts.extend(std::iter::repeat(OmniscienceVerdict::Correct).take(15));
+    verdicts.extend(std::iter::repeat(OmniscienceVerdict::Incorrect).take(6));
+    verdicts.extend(std::iter::repeat(OmniscienceVerdict::NotAttempted).take(279));
+    let m = compute_omniscience_metrics(&verdicts);
+    assert_eq!(m.total, 300);
+    assert_eq!(m.correct, 15);
+    assert_eq!(m.incorrect, 6);
+    assert_eq!(m.not_attempted, 279);
+    assert!((m.omniscience_index - 3.0).abs() < 1e-4, "got {}", m.omniscience_index);
+    assert!((m.accuracy_pct - 5.0).abs() < 1e-4, "got {}", m.accuracy_pct);
+    assert!(
+        (m.hallucination_rate_pct - 2.1053).abs() < 1e-4,
+        "got {}",
+        m.hallucination_rate_pct
+    );
+    assert!(
+        (m.non_hallucination_rate_pct - 97.8947).abs() < 1e-4,
+        "got {}",
+        m.non_hallucination_rate_pct
+    );
+    assert!(
+        (m.abstention_rate_pct - 93.0).abs() < 1e-4,
+        "got {}",
+        m.abstention_rate_pct
+    );
+    assert!(m.accuracy_wilson_95.lower < 0.05 && m.accuracy_wilson_95.upper > 0.05);
+}
+
+#[tokio::test]
+async fn qa_and_omniscience_dry_run_and_resume_idempotency_zero_llm_calls() {
+    use crate::bench_suite::omniscience::{
+        load_resumed_omniscience_records, run_omniscience_bench_cli, OmniscienceBenchArgs,
+        OmniscienceBenchSummary,
+    };
+    use crate::bench_suite::qa::{
+        load_qa_dataset, run_qa_bench_cli, QaBenchArgs, QaBenchSummary, QaSuite,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Synthetic AIME2025 dataset + dry-run + resume idempotency
+    let aime_ds = dir.path().join("aime.jsonl");
+    std::fs::write(
+        &aime_ds,
+        concat!(
+            "{\"id\":\"AIME2025-I-01\",\"part\":\"AIME2025-I\",\"question\":\"Sum of bases?\",\"answer\":70}\n",
+            "{\"id\":\"AIME2025-II-01\",\"part\":\"AIME2025-II\",\"question\":\"Find area?\",\"answer\":588}\n"
+        ),
+    )
+    .unwrap();
+    let (loaded_aime, _) = load_qa_dataset(&aime_ds, QaSuite::Aime2025).unwrap();
+    assert_eq!(loaded_aime.len(), 2);
+
+    let aime_out = dir.path().join("aime_out.jsonl");
+    let aime_sum = dir.path().join("aime_sum.json");
+    let aime_args = QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: aime_ds.clone(),
+        out_jsonl: aime_out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(aime_sum.clone()),
+        baseline_jsonl: None,
+        base_url: "http://127.0.0.1:1".to_string(), // unreachable port proves 0 HTTP calls!
+        model: "dry-model".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 0,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 1,
+        seed: 42,
+        majority_k: 3,
+        shuffle_choices: false,
+        timeout_secs: 5,
+        max_concurrency: 2,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: true,
+        json: false,
+    };
+    run_qa_bench_cli(&aime_args).await.unwrap();
+    let s1: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&aime_sum).unwrap()).unwrap();
+    assert!(s1.dry_run);
+    assert_eq!(s1.total_questions, 2);
+    assert_eq!(s1.newly_evaluated, 2);
+    assert_eq!(s1.total_api_calls, 0);
+    assert_eq!(s1.by_group.len(), 2);
+
+    // Resume in-place: 0 newly evaluated, 2 resumed, exact line count preserved
+    let mut aime_resume = aime_args.clone();
+    aime_resume.resume_jsonl = Some(aime_out.clone());
+    run_qa_bench_cli(&aime_resume).await.unwrap();
+    let s2: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&aime_sum).unwrap()).unwrap();
+    assert_eq!(s2.resumed_questions, 2);
+    assert_eq!(s2.newly_evaluated, 0);
+    assert_eq!(std::fs::read_to_string(&aime_out).unwrap().lines().count(), 2);
+
+    // 2. Synthetic AA-Omniscience CSV + dry-run + resume idempotency + baseline paired stats
+    let omni_csv = dir.path().join("omni.csv");
+    std::fs::write(
+        &omni_csv,
+        "domain,subtopic,question_id,question,answer\n\
+         Science,Biology,1,\"What distance in km, nearest integer?\",337\n\
+         Science,Geometry,2,What kind of map is it?,open\n",
+    )
+    .unwrap();
+    let omni_out = dir.path().join("omni_out.jsonl");
+    let omni_sum = dir.path().join("omni_sum.json");
+    let omni_base = dir.path().join("omni_base.jsonl");
+    std::fs::write(
+        &omni_base,
+        concat!(
+            "{\"task_id\":\"aa_omni_v11_1\",\"passed\":true,\"score\":1.0}\n",
+            "{\"task_id\":\"aa_omni_v11_2\",\"passed\":false,\"score\":0.0}\n"
+        ),
+    )
+    .unwrap();
+
+    let omni_args = OmniscienceBenchArgs {
+        dataset: omni_csv.clone(),
+        out_jsonl: omni_out.clone(),
+        resume_jsonl: None,
+        summary_json: Some(omni_sum.clone()),
+        baseline_jsonl: Some(omni_base.clone()),
+        base_url: "http://127.0.0.1:1".to_string(),
+        model: "dry-model".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 1024,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        kai_threshold: 0.65,
+        kai_min_agree: 0.50,
+        dual_pass: true,
+        require_critic: false,
+        raw_mode: false,
+        timeout_secs: 5,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: true,
+        json: false,
+    };
+    run_omniscience_bench_cli(&omni_args).await.unwrap();
+    let os1: OmniscienceBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&omni_sum).unwrap()).unwrap();
+    assert!(os1.dry_run);
+    assert_eq!(os1.total_questions, 2);
+    assert_eq!(os1.total_api_calls, 0);
+    assert_eq!(os1.metrics.not_attempted, 2);
+    assert!(os1.baseline_comparison.is_some());
+    assert_eq!(os1.baseline_comparison.as_ref().unwrap().shared_tasks, 2);
+
+    // Resume idempotency check
+    let (resumed_rows, seen) = load_resumed_omniscience_records(&omni_out).unwrap();
+    assert_eq!(resumed_rows.len(), 2);
+    assert!(seen.contains("aa_omni_v11_1"));
+    assert!(seen.contains("aa_omni_v11_2"));
+
+    let mut omni_resume = omni_args.clone();
+    omni_resume.resume_jsonl = Some(omni_out.clone());
+    run_omniscience_bench_cli(&omni_resume).await.unwrap();
+    let os2: OmniscienceBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&omni_sum).unwrap()).unwrap();
+    assert_eq!(os2.resumed_questions, 2);
+    assert_eq!(os2.newly_evaluated, 0);
+    assert_eq!(std::fs::read_to_string(&omni_out).unwrap().lines().count(), 2);
+}
+
+#[tokio::test]
+async fn qa_and_omniscience_live_mock_sse_end_to_end() {
+    use crate::bench_suite::omniscience::{
+        run_omniscience_bench_cli, OmniscienceBenchArgs, OmniscienceBenchSummary,
+    };
+    use crate::bench_suite::qa::{run_qa_bench_cli, QaBenchArgs, QaBenchSummary, QaSuite};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Spin up an in-process mock OpenAI SSE server on 127.0.0.1:0 (ZERO GPU/external traffic)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_srv = counter.clone();
+
+    let server = tokio::spawn(async move {
+        // Expect 5 total requests:
+        //  1..=3: AIME majority-k=3 -> "42", "70", "70" (majority wins 70 == gold)
+        //  4: Omniscience Pass 1 -> {"answer": "337", "confidence": 85}
+        //  5: Omniscience Pass 2 -> "337" (agrees -> CORRECT!)
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let req_idx = counter_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+
+            let content = match req_idx {
+                0 => "Wait \\boxed{42}".to_string(),
+                1 => "Verified \\boxed{70}".to_string(),
+                2 => "Confirmed \\boxed{70}".to_string(),
+                3 => "{\"answer\": \"337\", \"confidence\": 85}".to_string(),
+                _ => "337".to_string(),
+            };
+            let chunk1 = json!({
+                "choices": [{"delta": {"reasoning_content": "step1"}, "finish_reason": null}]
+            });
+            let chunk2 = json!({
+                "choices": [{"delta": {"content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "completion_tokens_details": {"reasoning_tokens": 8}}
+            });
+            let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Test AIME2025 majority-k=3 against mock SSE server
+    let aime_ds = dir.path().join("aime1.jsonl");
+    std::fs::write(
+        &aime_ds,
+        "{\"id\":\"AIME2025-I-01\",\"part\":\"AIME2025-I\",\"question\":\"Sum of bases?\",\"answer\":70}\n",
+    )
+    .unwrap();
+    let aime_out = dir.path().join("aime1_out.jsonl");
+    let aime_sum = dir.path().join("aime1_sum.json");
+    run_qa_bench_cli(&QaBenchArgs {
+        suite: QaSuite::Aime2025,
+        dataset: aime_ds,
+        out_jsonl: aime_out,
+        resume_jsonl: None,
+        summary_json: Some(aime_sum.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "xhigh".to_string(),
+        max_tokens: 1024,
+        temperature: 0.6,
+        top_p: 0.95,
+        passes: 1,
+        seed: 42,
+        majority_k: 3,
+        shuffle_choices: false,
+        timeout_secs: 15,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    let qa_s: QaBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&aime_sum).unwrap()).unwrap();
+    assert_eq!(qa_s.passed, 1);
+    assert_eq!(qa_s.total_questions, 1);
+    assert_eq!(qa_s.total_api_calls, 3);
+    assert_eq!(qa_s.prompt_tokens, 150);
+    assert_eq!(qa_s.completion_tokens, 60);
+
+    // Test AA-Omniscience Kai-65 no-critic dual-pass against mock SSE server
+    let omni_csv = dir.path().join("omni1.csv");
+    std::fs::write(
+        &omni_csv,
+        "domain,subtopic,question_id,question,answer\nScience,Biology,2,Turtle distance in km?,337\n",
+    )
+    .unwrap();
+    let omni_out = dir.path().join("omni1_out.jsonl");
+    let omni_sum = dir.path().join("omni1_sum.json");
+    run_omniscience_bench_cli(&OmniscienceBenchArgs {
+        dataset: omni_csv,
+        out_jsonl: omni_out,
+        resume_jsonl: None,
+        summary_json: Some(omni_sum.clone()),
+        baseline_jsonl: None,
+        base_url: format!("http://{addr}"),
+        model: "mock-zen7".to_string(),
+        api_key: String::new(),
+        effort: "low".to_string(),
+        max_tokens: 512,
+        temperature: 0.0,
+        top_p: 1.0,
+        passes: 1,
+        kai_threshold: 0.65,
+        kai_min_agree: 0.50,
+        dual_pass: true,
+        require_critic: false,
+        raw_mode: false,
+        timeout_secs: 15,
+        max_concurrency: 1,
+        max_retries: 0,
+        only_ids: None,
+        limit: 0,
+        dry_run: false,
+        json: false,
+    })
+    .await
+    .unwrap();
+
+    let omni_s: OmniscienceBenchSummary =
+        serde_json::from_str(&std::fs::read_to_string(&omni_sum).unwrap()).unwrap();
+    assert_eq!(omni_s.metrics.correct, 1);
+    assert_eq!(omni_s.metrics.incorrect, 0);
+    assert!((omni_s.metrics.omniscience_index - 100.0).abs() < 1e-4);
+    assert!((omni_s.metrics.non_hallucination_rate_pct - 100.0).abs() < 1e-4);
+    assert_eq!(omni_s.total_api_calls, 2);
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn real_local_datasets_dry_run_if_present() {
+    use crate::bench_suite::omniscience::{
+        run_omniscience_bench_cli, OmniscienceBenchArgs, OmniscienceBenchSummary,
+    };
+    use crate::bench_suite::qa::{run_qa_bench_cli, QaBenchArgs, QaBenchSummary, QaSuite};
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let aime_real = Path::new("/Users/a/work/hanzo-inc/zen/lab/frontier_bench/data/aime2025_30.jsonl");
+    if aime_real.is_file() {
+        let out = dir.path().join("aime_real.jsonl");
+        let sum = dir.path().join("aime_real.summary.json");
+        run_qa_bench_cli(&QaBenchArgs {
+            suite: QaSuite::Aime2025,
+            dataset: aime_real.to_path_buf(),
+            out_jsonl: out,
+            resume_jsonl: None,
+            summary_json: Some(sum.clone()),
+            baseline_jsonl: None,
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "dry".to_string(),
+            api_key: String::new(),
+            effort: "xhigh".to_string(),
+            max_tokens: 0,
+            temperature: 0.6,
+            top_p: 0.95,
+            passes: 1,
+            seed: 42,
+            majority_k: 1,
+            shuffle_choices: false,
+            timeout_secs: 5,
+            max_concurrency: 1,
+            max_retries: 0,
+            only_ids: None,
+            limit: 0,
+            dry_run: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        let s: QaBenchSummary =
+            serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+        assert_eq!(s.total_questions, 30);
+        assert_eq!(s.total_api_calls, 0);
+        assert_eq!(s.by_group.len(), 2);
+    }
+
+    let gpqa_real =
+        Path::new("/Users/a/work/hanzo-inc/benchmarks/data/Idavidrein/gpqa/gpqa_diamond_questions.jsonl");
+    if gpqa_real.is_file() {
+        let out = dir.path().join("gpqa_real.jsonl");
+        let sum = dir.path().join("gpqa_real.summary.json");
+        run_qa_bench_cli(&QaBenchArgs {
+            suite: QaSuite::Gpqa,
+            dataset: gpqa_real.to_path_buf(),
+            out_jsonl: out,
+            resume_jsonl: None,
+            summary_json: Some(sum.clone()),
+            baseline_jsonl: None,
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "dry".to_string(),
+            api_key: String::new(),
+            effort: "xhigh".to_string(),
+            max_tokens: 0,
+            temperature: 0.6,
+            top_p: 0.95,
+            passes: 1,
+            seed: 42,
+            majority_k: 1,
+            shuffle_choices: true,
+            timeout_secs: 5,
+            max_concurrency: 1,
+            max_retries: 0,
+            only_ids: None,
+            limit: 0,
+            dry_run: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        let s: QaBenchSummary =
+            serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+        assert_eq!(s.total_questions, 198);
+        assert_eq!(s.total_api_calls, 0);
+        assert_eq!(s.by_group.len(), 3);
+    }
+
+    let omni_real = Path::new(
+        "/Users/a/work/hanzo-inc/benchmarks/data/ArtificialAnalysis/AA-Omniscience-Public-v1.1/AA-Omniscience_dataset_public.csv",
+    );
+    if omni_real.is_file() {
+        let out = dir.path().join("omni_real.jsonl");
+        let sum = dir.path().join("omni_real.summary.json");
+        let base_real = Path::new(
+            "/Users/a/work/hanzo-inc/zen/lab/aa_suite/results/aa_omniscience/zen7-20261221-aa-omniscience-v11-kai65-nocritic-isis-r5.jsonl",
+        );
+        run_omniscience_bench_cli(&OmniscienceBenchArgs {
+            dataset: omni_real.to_path_buf(),
+            out_jsonl: out,
+            resume_jsonl: None,
+            summary_json: Some(sum.clone()),
+            baseline_jsonl: base_real.is_file().then(|| base_real.to_path_buf()),
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: "dry".to_string(),
+            api_key: String::new(),
+            effort: "low".to_string(),
+            max_tokens: 1024,
+            temperature: 0.0,
+            top_p: 1.0,
+            passes: 1,
+            kai_threshold: 0.65,
+            kai_min_agree: 0.50,
+            dual_pass: true,
+            require_critic: false,
+            raw_mode: false,
+            timeout_secs: 5,
+            max_concurrency: 1,
+            max_retries: 0,
+            only_ids: None,
+            limit: 0,
+            dry_run: true,
+            json: false,
+        })
+        .await
+        .unwrap();
+        let s: OmniscienceBenchSummary =
+            serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
+        assert_eq!(s.total_questions, 300);
+        assert_eq!(s.total_api_calls, 0);
+        if base_real.is_file() {
+            assert_eq!(s.baseline_comparison.as_ref().unwrap().shared_tasks, 300);
+        }
+    }
+}

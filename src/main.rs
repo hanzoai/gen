@@ -18,7 +18,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 ///   gen app-server       native JSON-RPC 2.0 stdio server
 ///   gen solve ...        native K-way parallel coding solver
 ///   gen doc-solve ...    native zero-truncation doc/table/exact-math solver
-///   gen bench ...        native benchmark runner (code, lcr, reward, stats, sync)
+///   gen bench ...        native benchmark runner (code, lcr, qa, omniscience, reward, stats, sync)
 ///   gen zoo <cmd>        query the Zoo Intelligence Network (/v1/zoo/*)
 ///   gen --claude         gen --codex     gen --cursor     gen --agy
 ///   gen --no-sandbox     (bare metal host with GPU pass-through)

@@ -72,7 +72,7 @@ struct BenchOutcomeRowRaw {
     task_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_id")]
     question_id: Option<String>,
-    #[serde(default, alias = "pass", alias = "solved")]
+    #[serde(default, alias = "pass", alias = "solved", alias = "correct")]
     passed: bool,
     #[serde(default)]
     total_tokens: Option<f64>,

@@ -6,6 +6,10 @@
 //!   `hanzo-gen`'s native Rust `solve` engine directly in-process
 //! - `gen bench lcr` — resumable pure-Rust AA-LCR long-context document reasoning
 //!   benchmark runner invoking `hanzo-gen`'s native `doc-solve` engine in-process
+//! - `gen bench qa` — resumable pure-Rust AIME 2025 & GPQA Diamond evaluator with
+//!   self-consistency majority voting and blind choice shuffling
+//! - `gen bench omniscience` — resumable pure-Rust AA-Omniscience calibrated abstention
+//!   evaluator (Kai-65 no-critic protocol)
 //! - `gen bench reward` — parallel multi-core GRPO/RLVR executable reward scorer
 //!   with group-relative advantage normalization
 //! - `gen bench stats` — exact Wilson 95% CI, exact paired McNemar test, and
@@ -14,6 +18,8 @@
 
 pub mod lcb;
 pub mod lcr;
+pub mod omniscience;
+pub mod qa;
 pub mod reward;
 pub mod science_sync;
 pub mod stats;
@@ -81,6 +87,10 @@ pub enum BenchSubcommand {
     Code(lcb::CodeBenchArgs),
     /// Run a resumable pure-Rust AA-LCR benchmark using the native in-process `doc-solve` engine
     Lcr(lcr::LcrBenchArgs),
+    /// Run a resumable pure-Rust AIME 2025 or GPQA Diamond QA benchmark
+    Qa(qa::QaBenchArgs),
+    /// Run a resumable pure-Rust AA-Omniscience calibrated abstention benchmark (Kai-65 no-critic)
+    Omniscience(omniscience::OmniscienceBenchArgs),
     /// Score GRPO/RLVR coding rollouts concurrently across CPU cores with group-relative advantages
     Reward(reward::RewardArgs),
     /// Compute exact Wilson 95% CIs, exact paired McNemar p-values, and paired bootstrap CIs
@@ -112,6 +122,8 @@ pub async fn run_argv(argv: &[String], root: Option<Root>) -> Result<()> {
     match cli.command {
         BenchSubcommand::Code(args) => lcb::run_code_bench_cli(&args).await,
         BenchSubcommand::Lcr(args) => lcr::run_lcr_bench_cli(&args).await,
+        BenchSubcommand::Qa(args) => qa::run_qa_bench_cli(&args).await,
+        BenchSubcommand::Omniscience(args) => omniscience::run_omniscience_bench_cli(&args).await,
         BenchSubcommand::Reward(args) => reward::run_reward_cli(&args).await,
         BenchSubcommand::Stats(args) => stats::run_stats_cli(&args),
         BenchSubcommand::Sync(args) => science_sync::run_science_sync_cli(&args, root.as_ref()).await,
