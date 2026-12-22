@@ -6723,6 +6723,33 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
     } else {
         let mut join_set = JoinSet::new();
         for item in pending {
+            while join_set.len() >= conc {
+                if let Some(res) = join_set.join_next().await {
+                    let rec = res?;
+                    {
+                        let mut f = out_lock.lock().await;
+                        writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+                        f.flush()?;
+                    }
+                    all_records.push(rec);
+                    newly_evaluated += 1;
+                    if all_records.len() % 25 == 0 || all_records.len() == total_selected {
+                        let strict_ok = all_records.iter().filter(|r| r.strict_follow_all).count();
+                        let loose_ok = all_records.iter().filter(|r| r.loose_follow_all).count();
+                        eprintln!(
+                            "  [gen bench ifbench {:3}/{:3}] strict={:.1}% ({}/{}) loose={:.1}% ({}/{})",
+                            all_records.len(),
+                            total_selected,
+                            100.0 * strict_ok as f64 / all_records.len().max(1) as f64,
+                            strict_ok,
+                            all_records.len(),
+                            100.0 * loose_ok as f64 / all_records.len().max(1) as f64,
+                            loose_ok,
+                            all_records.len(),
+                        );
+                    }
+                }
+            }
             let permit = sem.clone().acquire_owned().await?;
             let c = client.clone();
             let u = url.clone();
