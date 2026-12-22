@@ -1101,10 +1101,16 @@ pub fn evaluate_calc_expression(expr: &str) -> CalcResult {
 }
 
 /// Extract all `<calc>...</calc>` expressions (case-insensitive) from text,
-/// including native `<tool_call><function=calc>...</function></tool_call>` variants.
+/// including native `<tool_call><function=calc>...</function></tool_call>` variants
+/// and uppercase function-call syntax `CALC(...)`.
 pub fn extract_calc_blocks(text: &str) -> Vec<String> {
     let mut out = extract_xml_tag_blocks(text, "calc");
     for extra in extract_tool_call_function_blocks(text, "calc") {
+        if !out.contains(&extra) {
+            out.push(extra);
+        }
+    }
+    for extra in extract_func_call_args(text, "CALC", false, false) {
         if !out.contains(&extra) {
             out.push(extra);
         }
@@ -1113,8 +1119,9 @@ pub fn extract_calc_blocks(text: &str) -> Vec<String> {
 }
 
 /// Extract all `<search>...</search>` queries (case-insensitive) from text,
-/// including native `<tool_call><function=search>...</search></tool_call>` and
-/// `<tool_call><function=search>...</function></tool_call>` XML variants.
+/// including native `<tool_call><function=search>...</search></tool_call>`,
+/// `<tool_call><function=search>...</function></tool_call>` XML variants,
+/// and uppercase `SEARCH("...")` function-call syntax.
 pub fn extract_search_blocks(text: &str) -> Vec<String> {
     let mut out = extract_xml_tag_blocks(text, "search");
     for extra in extract_tool_call_function_blocks(text, "search") {
@@ -1122,7 +1129,232 @@ pub fn extract_search_blocks(text: &str) -> Vec<String> {
             out.push(extra);
         }
     }
+    for extra in extract_func_call_args(text, "SEARCH", true, false) {
+        if !out.contains(&extra) {
+            out.push(extra);
+        }
+    }
     out
+}
+
+/// Extract all whole-corpus exact scan calls from text:
+/// - `<scan_docs>...</scan_docs>` (case-insensitive)
+/// - `<tool_call><function=scan_docs>...</function></tool_call>` / JSON tool calls
+/// - `SCAN_DOCS("literal_or_term")` / `SCAN_DOCS('literal_or_term')` / `SCAN_DOCS(term)`
+pub fn extract_scan_docs_blocks(text: &str) -> Vec<String> {
+    let mut out = extract_xml_tag_blocks(text, "scan_docs");
+    for extra in extract_tool_call_function_blocks(text, "scan_docs") {
+        if !out.contains(&extra) {
+            out.push(extra);
+        }
+    }
+    for extra in extract_func_call_args(text, "SCAN_DOCS", false, true) {
+        if !out.contains(&extra) {
+            out.push(extra);
+        }
+    }
+    out
+}
+
+/// Find the byte span `(start_of_name, end_after_rparen)` and extracted argument of a
+/// function-style tool call such as `SCAN_DOCS("133BXF")`, `CALC(120 - 100)`, or `SEARCH("Q3")`.
+fn find_next_func_call(
+    text: &str,
+    from: usize,
+    name: &str,
+    require_quoted: bool,
+    case_insensitive: bool,
+) -> Option<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let name_bytes = name.as_bytes();
+    let n_len = name_bytes.len();
+    if n_len == 0 || from >= bytes.len() {
+        return None;
+    }
+
+    let mut i = from;
+    while i + n_len < bytes.len() {
+        // Boundary check: must not be preceded by ASCII alphanumeric or `_`
+        if i > 0 {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                i += 1;
+                continue;
+            }
+        }
+        let matched = if case_insensitive {
+            bytes[i..i + n_len].eq_ignore_ascii_case(name_bytes)
+        } else {
+            &bytes[i..i + n_len] == name_bytes
+        };
+        if !matched {
+            i += 1;
+            continue;
+        }
+        // Optional horizontal spaces before `(`
+        let mut lp = i + n_len;
+        while lp < bytes.len() && (bytes[lp] == b' ' || bytes[lp] == b'\t') {
+            lp += 1;
+        }
+        if lp >= bytes.len() || bytes[lp] != b'(' {
+            i += n_len;
+            continue;
+        }
+
+        // Parse argument inside `(...)`
+        let mut p = lp + 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= bytes.len() {
+            return None;
+        }
+
+        let first = bytes[p];
+        if first == b'"' || first == b'\'' {
+            let quote = first;
+            p += 1;
+            let mut arg = String::new();
+            let mut closed_quote = false;
+            while p < bytes.len() {
+                if bytes[p] == b'\\' && p + 1 < bytes.len() {
+                    let esc = bytes[p + 1] as char;
+                    arg.push(esc);
+                    p += 2;
+                    continue;
+                }
+                if bytes[p] == quote {
+                    closed_quote = true;
+                    p += 1;
+                    break;
+                }
+                let ch = text[p..].chars().next().unwrap();
+                arg.push(ch);
+                p += ch.len_utf8();
+            }
+            if !closed_quote {
+                i += n_len;
+                continue;
+            }
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < bytes.len() && bytes[p] == b')' {
+                let cleaned = arg.trim().to_string();
+                if !cleaned.is_empty() {
+                    return Some((i, p + 1, cleaned));
+                }
+            }
+            i += n_len;
+            continue;
+        }
+
+        if require_quoted {
+            i += n_len;
+            continue;
+        }
+
+        // Unquoted balanced-parenthesis argument (e.g. `CALC(round_nearest(a / b, 1000))`)
+        let arg_start = p;
+        let mut depth = 1usize;
+        let mut in_q: Option<u8> = None;
+        let mut end_pos: Option<usize> = None;
+        while p < bytes.len() {
+            let b = bytes[p];
+            if let Some(q) = in_q {
+                if b == b'\\' && p + 1 < bytes.len() {
+                    p += 2;
+                    continue;
+                }
+                if b == q {
+                    in_q = None;
+                }
+                p += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => {
+                    in_q = Some(b);
+                    p += 1;
+                }
+                b'(' => {
+                    depth += 1;
+                    p += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_pos = Some(p);
+                        break;
+                    }
+                    p += 1;
+                }
+                b'\n' if depth == 1 => {
+                    // Reject runaway unclosed multiline spans
+                    break;
+                }
+                _ => {
+                    p += 1;
+                }
+            }
+        }
+        if let Some(rp) = end_pos {
+            let cleaned = text[arg_start..rp].trim().to_string();
+            if !cleaned.is_empty() {
+                return Some((i, rp + 1, cleaned));
+            }
+        }
+        i += n_len;
+    }
+    None
+}
+
+fn extract_func_call_args(
+    text: &str,
+    name: &str,
+    require_quoted: bool,
+    case_insensitive: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some((_, end, arg)) =
+        find_next_func_call(text, cursor, name, require_quoted, case_insensitive)
+    {
+        if !out.contains(&arg) {
+            out.push(arg);
+        }
+        cursor = end;
+    }
+    out
+}
+
+fn strip_func_call_blocks(
+    text: &str,
+    name: &str,
+    require_quoted: bool,
+    case_insensitive: bool,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some((start, end, _)) =
+        find_next_func_call(text, cursor, name, require_quoted, case_insensitive)
+    {
+        out.push_str(&text[cursor..start]);
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out.trim().to_string()
+}
+
+fn has_func_call_syntax(
+    text: &str,
+    name: &str,
+    require_quoted: bool,
+    case_insensitive: bool,
+) -> bool {
+    find_next_func_call(text, 0, name, require_quoted, case_insensitive).is_some()
 }
 
 /// Extract queries/expressions from native `<function=TAG>...</TAG>`, `<function=TAG>...</function>`,
@@ -1265,21 +1497,31 @@ fn strip_function_tag_blocks(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// Strip stray `<tool_call>`, `<search>`, `<calc>`, and `<function=...>` blocks from final answers.
+/// Strip stray `<tool_call>`, `<search>`, `<scan_docs>`, `<calc>`, `<function=...>` tags,
+/// and raw `SCAN_DOCS(...)` / `CALC(...)` / `SEARCH("...")` function-call tool syntax from final answers.
 pub fn strip_stray_tool_blocks(text: &str) -> String {
     let s1 = strip_xml_tag_blocks(text, "tool_call");
     let s2 = strip_xml_tag_blocks(&s1, "search");
-    let s3 = strip_xml_tag_blocks(&s2, "calc");
-    strip_function_tag_blocks(&s3)
+    let s3 = strip_xml_tag_blocks(&s2, "scan_docs");
+    let s4 = strip_xml_tag_blocks(&s3, "calc");
+    let s5 = strip_function_tag_blocks(&s4);
+    let s6 = strip_func_call_blocks(&s5, "SCAN_DOCS", false, true);
+    let s7 = strip_func_call_blocks(&s6, "CALC", false, false);
+    strip_func_call_blocks(&s7, "SEARCH", true, false)
 }
 
-/// Returns true if `text` still contains `<search>`, `<calc>`, `<tool_call`, or `<function=` tool-call tags.
+/// Returns true if `text` still contains `<search>`, `<scan_docs>`, `<calc>`, `<tool_call`,
+/// `<function=`, or raw `SCAN_DOCS(...)` / `CALC(...)` / `SEARCH("...")` tool-call syntax.
 pub fn has_tool_tags(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("<search>")
+        || lower.contains("<scan_docs>")
         || lower.contains("<calc>")
         || lower.contains("<tool_call")
         || lower.contains("<function=")
+        || has_func_call_syntax(text, "SCAN_DOCS", false, true)
+        || has_func_call_syntax(text, "CALC", false, false)
+        || has_func_call_syntax(text, "SEARCH", true, false)
 }
 
 fn extract_xml_tag_blocks(text: &str, tag: &str) -> Vec<String> {
@@ -3697,12 +3939,668 @@ pub struct RetrievedSpan {
     pub chunk_idx: usize,
 }
 
+const QUANT_ARITHMETIC_PHRASES: &[&str] = &[
+    "how much more",
+    "how much less",
+    "how much higher",
+    "how much lower",
+    "how much",
+    "how many",
+    "year-over-year",
+    "quarter-over-quarter",
+    "per employee",
+    "per share",
+    "per unit",
+    "basis points",
+    "trailing 12",
+    "trailing twelve",
+    "percentage change",
+    "percent change",
+];
+
+const QUANT_ARITHMETIC_WORDS: &[&str] = &[
+    "difference",
+    "percentage",
+    "percent",
+    "ratio",
+    "growth",
+    "increase",
+    "increased",
+    "decrease",
+    "decreased",
+    "trailing",
+    "ttm",
+    "sum",
+    "total",
+    "rank",
+    "ranking",
+    "ranked",
+    "proportion",
+    "estimate",
+    "estimated",
+    "margin",
+    "margins",
+    "spread",
+    "yoy",
+    "qoq",
+    "cagr",
+    "average",
+    "mean",
+    "weighted",
+    "bps",
+    "calculate",
+    "compute",
+    "convert",
+    "delta",
+    "exceed",
+    "exceeds",
+    "exceeded",
+];
+
+const EXHAUSTIVE_LISTING_PHRASES: &[&str] = &[
+    "which submissions",
+    "which documents",
+    "which organizations",
+    "which organisations",
+    "which companies",
+    "which reports",
+    "which papers",
+    "which filings",
+    "which entities",
+    "which respondents",
+    "list all",
+    "identify all",
+    "name all",
+    "all submissions",
+    "all documents",
+    "all organizations",
+    "all organisations",
+    "explicitly mention",
+    "mention by name",
+    "by name",
+    "how many submissions",
+    "how many documents",
+    "how many reports",
+    "how many organizations",
+    "how many organisations",
+    "every document",
+    "every submission",
+    "across all documents",
+    "across all submissions",
+];
+
+fn contains_ascii_word(haystack_low: &str, word: &str) -> bool {
+    let hb = haystack_low.as_bytes();
+    let wb = word.as_bytes();
+    let wlen = wb.len();
+    if wlen == 0 || wlen > hb.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = haystack_low[pos..].find(word) {
+        let start = pos + rel;
+        let end = start + wlen;
+        let left_ok = start == 0 || !hb[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Returns `true` when `question` asks for quantitative comparison, difference, ratio,
+/// percentage change, trailing-12-month sum, estimate, margin, spread, or ranking where
+/// exact Rust rational verification (`CALC`) prevents mental-arithmetic drift.
+pub fn is_quantitative_query(question: &str) -> bool {
+    let low = question.to_ascii_lowercase();
+    if QUANT_ARITHMETIC_PHRASES.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    QUANT_ARITHMETIC_WORDS
+        .iter()
+        .any(|w| contains_ascii_word(&low, w))
+}
+
+/// Returns `true` when `question` asks for an exhaustive cross-document listing or count
+/// (e.g., "which submissions/documents/organizations mention X").
+pub fn is_exhaustive_listing_query(question: &str) -> bool {
+    let low = question.to_ascii_lowercase();
+    EXHAUSTIVE_LISTING_PHRASES.iter().any(|p| low.contains(p))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocAnchorMatch {
+    pub doc_id: String,
+    pub source_name: String,
+    pub hit_count: usize,
+    pub snippets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnchorScanEntry {
+    pub anchor: String,
+    pub anchor_kind: String, // "code" | "number" | "quoted" | "legal_ref" | "entity" | "tool_scan"
+    pub total_docs_scanned: usize,
+    pub matched_docs: Vec<DocAnchorMatch>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CorpusAnchorScanResult {
+    pub total_docs_scanned: usize,
+    pub is_exhaustive_query: bool,
+    pub entries: Vec<AnchorScanEntry>,
+}
+
+/// Returns `true` if `tok` is a high-specificity alphanumeric code/section token matching
+/// `[A-Za-z0-9]{2,}[-]?[0-9]+[A-Za-z]*` (or digits+letters like `133BXF`, `KST-904`, `ISO-27001`),
+/// excluding generic fiscal/quarter boilerplate (`FY2023`, `Q1`, `2Q23`, `H1`).
+fn is_scan_anchor_code(tok: &str) -> bool {
+    let base = tok.split('(').next().unwrap_or(tok);
+    let b = base.as_bytes();
+    if b.len() < 3 || b.len() > 28 {
+        return false;
+    }
+    if !b
+        .iter()
+        .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'/')
+    {
+        return false;
+    }
+    let has_alpha = b.iter().any(u8::is_ascii_alphabetic);
+    let has_digit = b.iter().any(u8::is_ascii_digit);
+    if !(has_alpha && has_digit) {
+        return false;
+    }
+    if is_fy_token(base) || is_quarter_token(base) {
+        return false;
+    }
+    // Exclude compact quarter/half tags like `1Q23`, `2Q2023`, `4Q24`, `H1`, `H2`, `Q123`, `1H24`
+    let low = base.to_ascii_lowercase();
+    let lb = low.as_bytes();
+    if lb.len() == 2 && (lb[0] == b'h' || lb[0] == b'q') && lb[1].is_ascii_digit() {
+        return false;
+    }
+    if (lb.len() == 4 || lb.len() == 6)
+        && matches!(lb[0], b'1'..=b'4')
+        && (lb[1] == b'q' || lb[1] == b'h')
+        && lb[2..].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    if (lb.len() == 4 || lb.len() == 6)
+        && (lb[0] == b'q' || lb[0] == b'h')
+        && matches!(lb[1], b'1'..=b'4')
+        && lb[2..].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    // Exclude ordinals like `1st`, `2nd`, `3rd`, `4th`, `12th`, `2024s`
+    if low.ends_with("st") || low.ends_with("nd") || low.ends_with("rd") || low.ends_with("th") {
+        let prefix = &low[..low.len() - 2];
+        if !prefix.is_empty() && prefix.bytes().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if low.ends_with('s') && low.len() == 5 && is_year_token(&low[..4]) {
+        return false;
+    }
+    // Exclude plain numeric+unit suffixes like `5m`, `10k`, `3mw`, `24h`, `12mo` unless >= 4 chars with 2+ letters & 2+ digits or `-`
+    let alpha_cnt = b.iter().filter(|c| c.is_ascii_alphabetic()).count();
+    let digit_cnt = b.iter().filter(|c| c.is_ascii_digit()).count();
+    let has_dash_or_slash = b.contains(&b'-') || b.contains(&b'/');
+    if has_dash_or_slash {
+        return true;
+    }
+    (digit_cnt >= 2 && alpha_cnt >= 2) || (digit_cnt >= 3 && alpha_cnt >= 1)
+}
+
+/// Extract currency, decimal, or percentage figure anchor from a single token
+/// (e.g. `$886.96` -> `886.96`, `13.5%` -> `13.5%`, `1.2%` -> `1.2%`, `$2,000` -> `2,000`).
+fn extract_numeric_anchor_token(raw_tok: &str) -> Option<String> {
+    let mut s = raw_tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | ':' | '?' | '!' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'
+        )
+    });
+    s = s.trim_end_matches('.');
+    if s.is_empty() || !s.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut had_currency = false;
+    for cur in ["US$", "A$", "C$", "HK$", "NZ$", "S$", "$", "€", "£", "¥"] {
+        if let Some(rest) = s.strip_prefix(cur) {
+            had_currency = true;
+            s = rest;
+            break;
+        }
+    }
+    let is_pct = s.ends_with('%');
+    let body = if is_pct { &s[..s.len() - 1] } else { s };
+    if body.is_empty() {
+        return None;
+    }
+    // Strip optional trailing scale letter (`M`, `B`, `K`) only if currency was present
+    let num_core = if had_currency && !is_pct && body.len() >= 2 {
+        let last = body.as_bytes()[body.len() - 1];
+        if matches!(last, b'M' | b'm' | b'B' | b'b' | b'K' | b'k' | b'T' | b't')
+            && body.as_bytes()[body.len() - 2].is_ascii_digit()
+        {
+            &body[..body.len() - 1]
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+    if !num_core
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.' || b == b',')
+        || !num_core.bytes().any(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let dot_count = num_core.bytes().filter(|&b| b == b'.').count();
+    if dot_count > 1 {
+        return None;
+    }
+    let has_decimal = dot_count == 1
+        && num_core
+            .split_once('.')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty());
+    let has_comma = num_core.contains(',');
+    // Skip plain bare integers (including calendar years 1900..=2099) unless currency or percentage
+    if !had_currency && !is_pct && !has_decimal && !has_comma {
+        return None;
+    }
+    if !is_pct && !has_decimal && is_year_token(num_core) {
+        return None;
+    }
+    if is_pct {
+        Some(format!("{num_core}%"))
+    } else {
+        Some(num_core.to_string())
+    }
+}
+
+/// Extract high-specificity query anchors for whole-corpus exact scanning:
+/// quoted phrases, alphanumeric codes/sections (`133BXF`, `KST-904`), currency/decimal/percent
+/// figures (`886.96`, `13.5%`, `1.2%`), legal refs, and capitalized proper-noun targets.
+pub fn extract_corpus_scan_anchors(query: &str) -> Vec<(String, &'static str)> {
+    let mut anchors: Vec<(String, &'static str)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    fn push_anchor(
+        anchors: &mut Vec<(String, &'static str)>,
+        seen: &mut HashSet<String>,
+        val: String,
+        kind: &'static str,
+    ) {
+        let trimmed = val.trim();
+        if trimmed.len() < 2 {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            anchors.push((trimmed.to_string(), kind));
+        }
+    }
+
+    // 1. Quoted phrases `"..."` or `'...'`
+    for quote_ch in ['"', '\''] {
+        let mut rest = query;
+        while let Some(s) = rest.find(quote_ch) {
+            let after = &rest[s + 1..];
+            if let Some(e) = after.find(quote_ch) {
+                let inner = after[..e].trim();
+                if inner.len() >= 2 && inner.len() <= 80 {
+                    push_anchor(&mut anchors, &mut seen, inner.to_string(), "quoted");
+                }
+                rest = &after[e + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 2. High-specificity alphanumeric codes / section IDs AND currency/decimal/percent numbers
+    for raw_w in query.split_whitespace() {
+        let clean = clean_edge_punct(raw_w);
+        if is_scan_anchor_code(clean) {
+            let base = clean.split('(').next().unwrap_or(clean);
+            // If statutory `s133BXF` prefix (single 's'/'S' + digits + letters), also anchor bare `133BXF`
+            let b = base.as_bytes();
+            if b.len() >= 5
+                && (b[0] == b's' || b[0] == b'S')
+                && b[1].is_ascii_digit()
+                && b[1..].iter().any(u8::is_ascii_alphabetic)
+            {
+                push_anchor(&mut anchors, &mut seen, base[1..].to_string(), "code");
+            }
+            push_anchor(&mut anchors, &mut seen, base.to_string(), "code");
+            continue;
+        }
+        if let Some(num_anchor) = extract_numeric_anchor_token(raw_w) {
+            push_anchor(&mut anchors, &mut seen, num_anchor, "number");
+        }
+    }
+
+    // 3. Legal references (e.g. `Article 2(4)`, `§101`) — skip if a contained code anchor already covers it
+    for ident in extract_identifiers_from_lines(&[query], 1) {
+        if ident.kind == "legal_ref" {
+            let low = ident.raw.to_ascii_lowercase();
+            let covered_by_code = anchors
+                .iter()
+                .any(|(a, k)| *k == "code" && low.contains(&a.to_ascii_lowercase()));
+            if !covered_by_code {
+                push_anchor(&mut anchors, &mut seen, ident.raw, "legal_ref");
+            }
+        } else if ident.kind == "code" {
+            push_anchor(&mut anchors, &mut seen, ident.raw, "code");
+        }
+    }
+
+    // 4. Capitalized proper-noun targets (e.g. organizations, companies, projects, laws)
+    for ent in extract_entities(query) {
+        if ent.len() >= 3 {
+            push_anchor(&mut anchors, &mut seen, ent, "entity");
+        }
+    }
+
+    anchors.truncate(10);
+    anchors
+}
+
+fn is_numeric_anchor_str(s: &str) -> bool {
+    let core = s.strip_suffix('%').unwrap_or(s);
+    !core.is_empty()
+        && core.bytes().any(|b| b.is_ascii_digit())
+        && core
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b',')
+}
+
+/// Count exact occurrences of `needle` inside `haystack` with optional numeric-boundary
+/// enforcement so `"1.2"` never falsely matches `"21.25"` or `"1.25"`.
+fn find_term_matches_in_line(
+    line_low: &str,
+    needle_low: &str,
+    numeric_boundary: bool,
+) -> Vec<usize> {
+    let mut hits = Vec::new();
+    if needle_low.is_empty() || needle_low.len() > line_low.len() {
+        return hits;
+    }
+    let hb = line_low.as_bytes();
+    let nlen = needle_low.len();
+    let mut pos = 0usize;
+    while let Some(rel) = line_low[pos..].find(needle_low) {
+        let start = pos + rel;
+        let end = start + nlen;
+        let ok = if numeric_boundary {
+            let left_ok = start == 0
+                || !(hb[start - 1].is_ascii_digit()
+                    || hb[start - 1] == b'.'
+                    || hb[start - 1] == b',');
+            let right_ok = end == hb.len()
+                || !(hb[end].is_ascii_digit() || hb[end] == b'.' || hb[end] == b',');
+            left_ok && right_ok
+        } else {
+            true
+        };
+        if ok {
+            hits.push(start);
+            pos = end;
+        } else {
+            pos = start + 1;
+        }
+    }
+    hits
+}
+
+fn match_positions_for_scan_term(line_low: &str, term_low: &str) -> Vec<usize> {
+    if term_low.is_empty() {
+        return Vec::new();
+    }
+    if let Some(pct_num) = term_low.strip_suffix('%') {
+        if is_numeric_anchor_str(pct_num) {
+            let mut hits = find_term_matches_in_line(line_low, term_low, false);
+            if hits.is_empty() {
+                let spaced = format!("{pct_num} %");
+                hits = find_term_matches_in_line(line_low, &spaced, false);
+            }
+            if hits.is_empty() {
+                let word = format!("{pct_num} percent");
+                hits = find_term_matches_in_line(line_low, &word, false);
+            }
+            // For decimal percentages like `13.5%`, also match boundary-checked `13.5` (e.g. table cell under `%` header)
+            if hits.is_empty() && pct_num.contains('.') {
+                hits = find_term_matches_in_line(line_low, pct_num, true);
+            }
+            return hits;
+        }
+    }
+    if is_numeric_anchor_str(term_low) {
+        let mut hits = find_term_matches_in_line(line_low, term_low, true);
+        if hits.is_empty() && term_low.contains(',') {
+            let no_comma = term_low.replace(',', "");
+            hits = find_term_matches_in_line(line_low, &no_comma, true);
+        }
+        return hits;
+    }
+    find_term_matches_in_line(line_low, term_low, false)
+}
+
+fn extract_centered_line_snippet(line: &str, match_byte_pos: usize, max_chars: usize) -> String {
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let half = max_chars / 2;
+    let raw_start = match_byte_pos.saturating_sub(half);
+    let start = floor_char_boundary(line, raw_start);
+    let raw_end = (start + max_chars).min(line.len());
+    let end = floor_char_boundary(line, raw_end);
+    let slice = line[start..end].trim();
+    let prefix = if start > 0 { "..." } else { "" };
+    let suffix = if end < line.len() { "..." } else { "" };
+    format!("{prefix}{slice}{suffix}")
+}
+
+/// Deterministic 100%-recall pure-Rust scan of EVERY document in `index` (zero dropped docs!)
+/// for an exact literal, alphanumeric code, number, or phrase.
+pub fn scan_corpus_for_term(
+    index: &DocumentIndex,
+    term: &str,
+    anchor_kind: &str,
+    max_snippets_per_doc: usize,
+) -> AnchorScanEntry {
+    let clean_term = term.trim();
+    let term_low = clean_term.to_ascii_lowercase();
+    let total_docs_scanned = index.documents.len();
+    let mut matched_docs = Vec::new();
+
+    if term_low.is_empty() {
+        return AnchorScanEntry {
+            anchor: clean_term.to_string(),
+            anchor_kind: anchor_kind.to_string(),
+            total_docs_scanned,
+            matched_docs,
+        };
+    }
+
+    for (doc_id, doc) in &index.documents {
+        let Some(c_indices) = index.doc_chunk_indices.get(doc_id) else {
+            continue;
+        };
+        let mut seen_lines: HashSet<(usize, usize)> = HashSet::new();
+        let mut hit_count = 0usize;
+        let mut snippets: Vec<String> = Vec::new();
+
+        for &ci in c_indices {
+            let ch = &index.chunks[ci];
+            for (offset, line) in ch.text.split('\n').enumerate() {
+                let line_no = ch.line_start + offset;
+                if !seen_lines.insert((ch.page, line_no)) {
+                    continue;
+                }
+                let line_low = line.to_ascii_lowercase();
+                let positions = match_positions_for_scan_term(&line_low, &term_low);
+                if positions.is_empty() {
+                    continue;
+                }
+                hit_count += positions.len();
+                if snippets.len() < max_snippets_per_doc {
+                    let snip = extract_centered_line_snippet(line, positions[0], 150);
+                    snippets.push(format!(
+                        "[{} | p.{} | L{}] \"{}\"",
+                        ch.doc_id, ch.page, line_no, snip
+                    ));
+                }
+            }
+        }
+
+        if hit_count > 0 {
+            matched_docs.push(DocAnchorMatch {
+                doc_id: doc.doc_id.clone(),
+                source_name: doc.source_name.clone(),
+                hit_count,
+                snippets,
+            });
+        }
+    }
+
+    AnchorScanEntry {
+        anchor: clean_term.to_string(),
+        anchor_kind: anchor_kind.to_string(),
+        total_docs_scanned,
+        matched_docs,
+    }
+}
+
+/// Automatically extract high-specificity query anchors and scan 100% of indexed documents
+/// (zero dropped docs) to build an Exhaustive Document-Match Table.
+pub fn corpus_anchor_scan(index: &DocumentIndex, query: &str) -> CorpusAnchorScanResult {
+    let total_docs_scanned = index.documents.len();
+    let is_exhaustive = is_exhaustive_listing_query(query);
+    if total_docs_scanned == 0 {
+        return CorpusAnchorScanResult {
+            total_docs_scanned: 0,
+            is_exhaustive_query: is_exhaustive,
+            entries: Vec::new(),
+        };
+    }
+
+    let extracted = extract_corpus_scan_anchors(query);
+    let mut entries = Vec::new();
+    let max_snips = if total_docs_scanned > 12 { 1 } else { 2 };
+
+    for (anchor, kind) in extracted {
+        let entry = scan_corpus_for_term(index, &anchor, kind, max_snips);
+        let keep = match kind {
+            "code" | "quoted" | "number" | "legal_ref" => {
+                !entry.matched_docs.is_empty() || is_exhaustive
+            }
+            "entity" => {
+                !entry.matched_docs.is_empty()
+                    && (is_exhaustive
+                        || entry.matched_docs.len() < total_docs_scanned
+                        || total_docs_scanned <= 6)
+            }
+            _ => !entry.matched_docs.is_empty(),
+        };
+        if keep {
+            entries.push(entry);
+        }
+    }
+
+    CorpusAnchorScanResult {
+        total_docs_scanned,
+        is_exhaustive_query: is_exhaustive,
+        entries,
+    }
+}
+
+/// Format a single `AnchorScanEntry` or full `CorpusAnchorScanResult` into a compact,
+/// strictly budget-bounded Exhaustive Document-Match Table that preserves 100% of
+/// matching document filenames even when snippets must be trimmed.
+pub fn format_anchor_scan_entry(entry: &AnchorScanEntry, max_chars: usize) -> String {
+    let non_matching = entry
+        .total_docs_scanned
+        .saturating_sub(entry.matched_docs.len());
+    let mut out = format!(
+        "Anchor {:?} ({}) — matched {}/{} docs ({} docs had 0 matches):",
+        entry.anchor,
+        entry.anchor_kind,
+        entry.matched_docs.len(),
+        entry.total_docs_scanned,
+        non_matching
+    );
+    if entry.matched_docs.is_empty() {
+        return out;
+    }
+
+    // Reserve minimal compact budget for every remaining matched doc filename so 0 matching docs are dropped
+    let total_m = entry.matched_docs.len();
+    for (idx, dm) in entry.matched_docs.iter().enumerate() {
+        let remaining_docs = total_m.saturating_sub(idx + 1);
+        let reserve_for_rest = remaining_docs * 52;
+        let compact_line = format!("\n  - {} (hits={})", dm.source_name, dm.hit_count);
+        let full_line = if dm.snippets.is_empty() {
+            compact_line.clone()
+        } else {
+            format!("{} | {}", compact_line, dm.snippets.join(" ; "))
+        };
+        if out.len() + full_line.len() + reserve_for_rest <= max_chars {
+            out.push_str(&full_line);
+        } else if out.len() + compact_line.len() <= max_chars {
+            out.push_str(&compact_line);
+        } else {
+            // Even in extreme tiny budgets, emit terse doc_id so recall stays maximal
+            let terse = format!("\n  - {} ({})", dm.doc_id, dm.hit_count);
+            if out.len() + terse.len() <= max_chars {
+                out.push_str(&terse);
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn format_corpus_anchor_scan_table(scan: &CorpusAnchorScanResult, max_chars: usize) -> String {
+    if scan.entries.is_empty() || max_chars < 120 {
+        return String::new();
+    }
+    let mut out = format!(
+        "=== EXHAUSTIVE WHOLE-CORPUS ANCHOR SCAN ({}/{} docs scanned, 0 dropped) ===",
+        scan.total_docs_scanned, scan.total_docs_scanned
+    );
+    let n_entries = scan.entries.len().max(1);
+    for (idx, entry) in scan.entries.iter().enumerate() {
+        let rem_budget = max_chars.saturating_sub(out.len() + 2);
+        if rem_budget < 80 {
+            break;
+        }
+        let entries_left = n_entries - idx;
+        let per_entry_cap = (rem_budget / entries_left).max(400).min(rem_budget);
+        let block = format_anchor_scan_entry(entry, per_entry_cap);
+        out.push('\n');
+        out.push_str(&block);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalResult {
     pub query: String,
     pub spans: Vec<RetrievedSpan>,
     pub table_hits: Vec<TableLookupHit>,
     pub carveout_spans: Vec<RetrievedSpan>,
+    #[serde(default)]
+    pub anchor_scan: CorpusAnchorScanResult,
     pub hop2_terms: Vec<String>,
     pub docs_covered: Vec<String>,
     pub total_docs_indexed: usize,
@@ -4531,6 +5429,8 @@ impl<'a> HybridRetriever<'a> {
             Vec::new()
         };
 
+        let anchor_scan = corpus_anchor_scan(self.index, query);
+
         let mut docs_cov: BTreeSet<String> = BTreeSet::new();
         for sp in &spans {
             docs_cov.insert(sp.doc_id.clone());
@@ -4538,12 +5438,18 @@ impl<'a> HybridRetriever<'a> {
         for sp in &carveout_spans {
             docs_cov.insert(sp.doc_id.clone());
         }
+        for entry in &anchor_scan.entries {
+            for dm in &entry.matched_docs {
+                docs_cov.insert(dm.doc_id.clone());
+            }
+        }
 
         RetrievalResult {
             query: query.to_string(),
             spans,
             table_hits,
             carveout_spans,
+            anchor_scan,
             hop2_terms,
             docs_covered: docs_cov.into_iter().collect(),
             total_docs_indexed: self.index.documents.len(),
@@ -4829,6 +5735,14 @@ pub fn build_evidence_context(
                     cr.error.as_deref().unwrap_or("invalid")
                 ));
             }
+        }
+    }
+
+    if !retrieval.anchor_scan.entries.is_empty() {
+        let anchor_budget = (max_chars / 4).clamp(1_200, 22_000).min(max_chars / 2);
+        let scan_table = format_corpus_anchor_scan_table(&retrieval.anchor_scan, anchor_budget);
+        if !scan_table.is_empty() {
+            parts.push(format!("\n{scan_table}"));
         }
     }
 
@@ -5282,22 +6196,27 @@ pub struct DocSolveReport {
 }
 
 const DOC_SOLVE_SYSTEM_PROMPT: &str = "\
-You are a precision document analyst paired with a pure-Rust zero-truncation document index and exact rational arithmetic sandbox.\n\
+You are a precision document analyst paired with a pure-Rust zero-truncation document index, a 100%-recall whole-corpus document scanner, and an exact rational arithmetic sandbox.\n\
 Rules:\n\
-1. Answer ONLY from the verbatim spans, structured table cells, legal carveout clauses, document headers, and exact sandbox results provided.\n\
+1. Answer ONLY from the verbatim spans, exhaustive whole-corpus anchor scan table, structured table cells, legal carveout clauses, document headers, and exact sandbox results provided.\n\
 2. Entity, Period & Speaker Attribution Check: Before answering, explicitly verify (a) the exact target entity/company/customer/organization (never confuse a reporting company with a mentioned customer, peer, or subsidiary), (b) exact exchange/ticker, (c) exact date, fiscal/calendar quarter, or hearing/version date (check document headers; if a full-year total and three quarters are disclosed, derive the fourth quarter via subtraction rather than assuming it is undisclosed), and (d) exact speaker/author attribution and whether a referenced rule is currently enacted law versus a proposed review or draft.\n\
 3. Check ALL legal/policy carveout and exception clauses before stating whether a rule applies.\n\
-4. If any required table, financial statement, city/regional breakdown, company, quarter, attendee/speaker list, or passage is NOT yet shown in the initial packet, emit one or more `<search>exact keywords or table/company/quarter name</search>` tags — our pure-Rust index searches 100% of ALL documents in <2ms and returns the missing verbatim spans and table rows. NEVER reply `NOT_ATTEMPTED` without searching first!\n\
-5. Mandatory Exact Arithmetic (`<calc>`): NEVER perform mental arithmetic for ANY ratio, percentage change, per-unit/per-employee division, multi-quarter sum/difference, or rounding — emit `<calc>expression</calc>` blocks using exact numbers from the evidence (supported functions: `sum`, `mean`, `min`, `max`, `abs`, `yoy(new, old)`, `ratio(n, d)`, `ratio_diff(n1, d1, n2, d2)`, `pct_share(part, whole)`, `round_nearest(val, unit)`, `round(val, decimals)`, `weighted_avg`, `bps`). Follow every intermediate or final rounding instruction stated in the question; when computing a difference of ratios without explicit intermediate rounding, compute `ratio_diff` exactly first and round at the end.\n\
-6. Full-Name & Output Format Rule: Always write the full official organization, agency, court, or legal-case name alongside any acronym when both appear in the documents (e.g., `Full Official Name (ACRONYM)`). Follow the question's exact requested output format (numbered list `1. ...` for rankings, comma-separated names when requested), state period labels unambiguously (e.g. `Q3 2023`, `H1 2024`), state direction explicitly (`increased by` / `decreased by`) with standard ASCII `-` signs, and present requested units clearly.\n\
+4. Retrieval & 100%-Recall Corpus Scan Tools:\n\
+   - If any required table, financial statement, city/regional breakdown, company, quarter, attendee/speaker list, or passage is NOT yet shown in the initial packet, emit one or more `<search>exact keywords or table/company/quarter name</search>` tags — our pure-Rust index searches 100% of ALL documents in <2ms and returns the missing verbatim spans and table rows.\n\
+   - For exhaustive cross-document queries ('which submissions/documents/organizations mention X') or exact literal/code/figure checks (e.g. a section code, dollar figure, percentage, or quoted phrase), inspect the Exhaustive Whole-Corpus Anchor Scan Table AND emit `SCAN_DOCS(\"exact_term\")` (or `<scan_docs>exact_term</scan_docs>`) to scan 100% of every document filename in the corpus with zero dropped documents.\n\
+   - NEVER reply `NOT_ATTEMPTED` without searching or scanning first!\n\
+5. Mandatory Exact Arithmetic (`<calc>` / `CALC(...)`) & Table Unit Alignment: NEVER perform mental arithmetic for ANY comparison, difference, ratio, percentage change, YoY/QoQ growth, trailing-12-month (TTM) sum, margin, spread, estimate, per-unit/per-employee division, ranking, or rounding! ALWAYS extract exact unit scales directly from table headers (`$ in thousands` vs `$ in millions` vs `$ in billions` vs `%`) and emit `<calc>expression</calc>` or `CALC(expression)` for EVERY arithmetic step (supported functions: `sum`, `mean`, `min`, `max`, `abs`, `yoy(new, old)`, `ratio(n, d)`, `ratio_diff(n1, d1, n2, d2)`, `pct_share(part, whole)`, `round_nearest(val, unit)`, `round(val, decimals)`, `weighted_avg`, `bps`). Follow every intermediate or final rounding instruction stated in the question; when computing a difference of ratios without explicit intermediate rounding, compute `ratio_diff` exactly first and round at the end.\n\
+6. Concise Upfront Answer, Full-Name & Precision Format Rule: Lead immediately with the exact, concise final answer upfront (including BOTH raw table unit and scaled unit when relevant, e.g. `$91,366 thousand ($91.37 million)`, exact fiscal/calendar period like `Q3 2023`/`H1 2024`, and the exact rounded figure to the requested decimal places), followed by brief cited verification. Always write the full official organization, agency, court, or legal-case name alongside any acronym when both appear in the documents (e.g., `Full Official Name (ACRONYM)`). Follow the question's exact requested output format (numbered list `1. ...` for rankings, comma-separated names when requested), and state direction explicitly (`increased by` / `decreased by`) with standard ASCII `-` signs. NEVER include raw tool syntax in your final answer.\n\
 7. Cite exact document/page/line tags from the evidence. Only reply `NOT_ATTEMPTED` if the required facts are genuinely absent even after searching the full document set.";
 
 const DOC_SOLVE_CLEAN_FINAL_SYSTEM_PROMPT: &str = "\
-You are a precise financial, legal, and scientific document analyst. Answer the question concisely and directly using ONLY the provided evidence and verified calculations. Output plain text/markdown only.\n\
+You are a precise financial, legal, and scientific document analyst. Answer the question concisely and directly using ONLY the provided evidence and verified calculations. Output plain text/markdown only. Never emit any tool calls, XML tags, or search/scan/calc commands.\n\
 Before writing your final answer:\n\
+- Lead immediately with the exact, concise final answer upfront, followed by brief cited verification.\n\
+- When reporting table-derived financial or scaled figures, include BOTH the raw table unit and the scaled unit when relevant (e.g. `$91,366 thousand ($91.37 million)`), state exact fiscal/calendar periods unambiguously (e.g. `Q3 2023`, `H1 2024`, `FY2024`), and round to the exact decimal places requested in the question.\n\
 - Explicitly verify the exact target entity (distinguishing primary reporting entity vs. mentioned customer/peer), exchange/ticker, date/quarter/hearing date, and speaker/author attribution.\n\
 - Always write the full official organization, regulatory body, court, or legal-case name alongside any acronym when both appear in the documents.\n\
-- Follow the question's exact requested output format (numbered list `1. ...` for rankings, comma-separated full names when requested, unambiguous period labels like `Q3 2023`/`H1 2024`, explicit `increased by`/`decreased by` phrasing with ASCII `-`, and requested unit scale).\n\
+- Follow the question's exact requested output format (numbered list `1. ...` for rankings, comma-separated full names when requested, explicit `increased by`/`decreased by` phrasing with ASCII `-`).\n\
 - Use the verified exact rational calculation results above whenever provided, respecting all rounding instructions in the question.";
 
 /// Detect short stub outputs where the model started expressing a search/lookup intent
@@ -5444,11 +6363,11 @@ pub fn build_clean_final_synthesis_messages_with_budget(
 
     let closing_instruction = if compact_mode {
         format!(
-            "\n\nQUESTION:\n{question}\n\nIMPORTANT: Begin your reply immediately with 'Final Answer:' in plain prose or markdown. Do NOT output any XML tags, search queries, or tool blocks. Provide the exact, grounded final answer using ONLY the evidence and verified calculations above."
+            "\n\nQUESTION:\n{question}\n\nIMPORTANT: Begin your reply immediately with 'Final Answer:' in plain prose or markdown, stating the exact concise answer upfront (including both raw table unit and scaled unit when relevant, exact fiscal period, and rounded figure to the requested decimal places), followed by brief cited verification. Do NOT output any XML tags, search queries, or tool blocks. Use ONLY the evidence and verified calculations above."
         )
     } else {
         format!(
-            "\n\nQUESTION:\n{question}\n\nProvide a concise, exact, grounded final answer using ONLY the evidence and verified calculations above. Cite exact document/page/line references where available."
+            "\n\nQUESTION:\n{question}\n\nState the exact, concise final answer upfront (including both raw table unit and scaled unit when relevant, exact fiscal period, and rounded figure to the requested decimal places), followed by brief cited verification using ONLY the evidence and verified calculations above. Do NOT output any tool commands or XML tags."
         )
     };
 
@@ -5656,16 +6575,22 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let is_quant_query = is_quantitative_query(&question);
+        let quant_notice = if is_quant_query {
+            "\n\nQUANTITATIVE ARITHMETIC CHECK: This question involves numeric comparison, aggregation, percentage/ratio calculation, or ranking. Extract exact units directly from table headers (`$ in thousands` vs `$ in millions` vs `$ in billions` vs `%`) and exact fiscal periods, and emit `<calc>...</calc>` or `CALC(...)` for EVERY arithmetic step before finalizing."
+        } else {
+            ""
+        };
         let gap_notice = if epistemic.should_abstain && !epistemic.missing_requirements.is_empty() {
             format!(
-                "\n\nEPISTEMIC GROUNDING NOTICE (verify carefully; if hypothetical scenario apply document rules; if a table or figure is missing from this excerpt, emit `<search>...</search>` first): {}",
+                "\n\nEPISTEMIC GROUNDING NOTICE (verify carefully; if hypothetical scenario apply document rules; if a table or figure is missing from this excerpt, emit `<search>...</search>` or `SCAN_DOCS(\"...\")` first): {}",
                 epistemic.missing_requirements.join("; ")
             )
         } else {
             String::new()
         };
         let user_msg = format!(
-            "ALL INDEXED DOCUMENTS ({} total, 0 dropped — searchable via `<search>keywords</search>`):\n{doc_catalog}\n\n{evidence}{gap_notice}\n\nQUESTION:\n{question}\n\nIf any needed table, company, quarter, or clause is missing above, emit `<search>keywords</search>` to retrieve it from the full corpus. Emit `<calc>...</calc>` for any arithmetic. Otherwise state a concise, grounded final answer.",
+            "ALL INDEXED DOCUMENTS ({} total, 0 dropped — searchable via `<search>keywords</search>` or 100%-recall `SCAN_DOCS(\"exact_term\")`):\n{doc_catalog}\n\n{evidence}{quant_notice}{gap_notice}\n\nQUESTION:\n{question}\n\nIf any needed table, company, quarter, or clause is missing above, emit `<search>keywords</search>` or `SCAN_DOCS(\"exact_term\")` to inspect the full corpus. Emit `<calc>...</calc>` or `CALC(...)` for every arithmetic step. Otherwise state the exact concise final answer upfront (with raw & scaled table units and exact fiscal period where relevant), followed by brief citations.",
             index.documents.len()
         );
         let mut messages = vec![
@@ -5675,6 +6600,7 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
 
         let mut final_text = String::new();
         let mut search_rounds_used = 0usize;
+        let mut quant_audit_done = false;
         let max_total_rounds = cli.max_search_rounds.min(3) + 2;
         let mut needs_final_pass = false;
         let mut search_feedback_history: Vec<String> = Vec::new();
@@ -5712,17 +6638,20 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
             }
 
             let mut search_queries = extract_search_blocks(&txt);
+            let scan_docs_queries = extract_scan_docs_blocks(&txt);
             let calc_exprs = extract_calc_blocks(&txt);
             let raw_has_tags = has_tool_tags(&txt);
             let preamble_stub = !raw_has_tags
                 && search_queries.is_empty()
+                && scan_docs_queries.is_empty()
                 && calc_exprs.is_empty()
                 && is_incomplete_tool_preamble(&txt);
 
             // Auto-rescue: if the model replied NOT_ATTEMPTED or emitted an incomplete search-intent
-            // stub ("I still need ...") without emitting `<search>`, automatically query the full
-            // zero-truncation Rust index using its own missing-evidence terms!
+            // stub ("I still need ...") without emitting `<search>`/`SCAN_DOCS`, automatically query
+            // the full zero-truncation Rust index using its own missing-evidence terms!
             if search_queries.is_empty()
+                && scan_docs_queries.is_empty()
                 && calc_exprs.is_empty()
                 && (txt.contains("NOT_ATTEMPTED") || preamble_stub)
                 && search_rounds_used < cli.max_search_rounds
@@ -5740,7 +6669,38 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 break;
             }
 
-            if search_queries.is_empty() && calc_exprs.is_empty() && !raw_has_tags {
+            // Lightweight pure-Rust Self-Check / Arithmetic Audit Round:
+            // When `is_quantitative_query(question)` is true and the model answered in its head
+            // with `calc_count == 0` (and `max_search_rounds` allows 1 more round), send ONE
+            // concise blind verification prompt to verify table units, fiscal periods, and math via `CALC(...)`.
+            if search_queries.is_empty()
+                && scan_docs_queries.is_empty()
+                && calc_exprs.is_empty()
+                && !raw_has_tags
+            {
+                if is_quant_query
+                    && calc_results.is_empty()
+                    && !quant_audit_done
+                    && !txt.contains("NOT_ATTEMPTED")
+                    && search_rounds_used < cli.max_search_rounds
+                    && round_idx + 1 < max_total_rounds
+                {
+                    quant_audit_done = true;
+                    search_rounds_used += 1;
+                    messages.push(json!({"role": "assistant", "content": txt}));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "ARITHMETIC & TABLE-UNIT SELF-CHECK (BLIND AUDIT):\n\
+You answered a quantitative question without running any verified exact-math calculation (`<calc>...</calc>` or `CALC(...)`).\n\
+Before finalizing your answer to:\n{question}\n\
+1. Re-verify EVERY extracted figure against the verbatim table headers and rows above, explicitly checking unit scale (`$ in thousands` vs `$ in millions` vs `$ in billions` vs `%`) and exact fiscal/calendar quarter or period alignment.\n\
+2. Emit `<calc>...</calc>` or `CALC(...)` for EVERY arithmetic step (differences, sums, trailing-12-month totals, YoY/QoQ % growth, ratios, margins, spreads, rankings) so the Rust rational sandbox verifies exact precision.\n\
+3. If any required table, quarter, or document is missing, emit `<search>...</search>` or `SCAN_DOCS(\"exact_term\")` now. Otherwise emit your verified `CALC(...)` calls (or confirm the directly reported single table figure with exact units and citation)."
+                        )
+                    }));
+                    continue;
+                }
                 break;
             }
 
@@ -5772,13 +6732,28 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
                 }
             }
 
+            let has_retrieval_calls = !search_queries.is_empty() || !scan_docs_queries.is_empty();
             // If we hit the final round OR search budget is exhausted with no remaining calc-only
-            // round, NEVER return raw `<search>...</search>` or `<calc>...</calc>` as the final answer!
-            let search_exhausted = !search_queries.is_empty() && search_rounds_used >= cli.max_search_rounds;
+            // round, NEVER return raw `<search>`, `SCAN_DOCS`, or `<calc>` syntax as the final answer!
+            let search_exhausted = has_retrieval_calls && search_rounds_used >= cli.max_search_rounds;
             let on_last_round = round_idx + 1 >= max_total_rounds;
             if on_last_round || (search_exhausted && calc_exprs.is_empty()) {
-                // Zero-LLM-cost pure-Rust retrieval (<2ms) so even final-round search terms
-                // enrich the clean no-tools synthesis prompt!
+                // Zero-LLM-cost pure-Rust retrieval & 100%-recall corpus scan (<2ms) so even
+                // final-round search/scan terms enrich the clean no-tools synthesis prompt!
+                if !scan_docs_queries.is_empty() {
+                    let mut scan_block = format!(
+                        "=== PURE-RUST SCAN_DOCS EXHAUSTIVE RESULTS ({}/{} docs scanned, 0 dropped) ===",
+                        index.documents.len(),
+                        index.documents.len()
+                    );
+                    for term in scan_docs_queries.iter().take(6) {
+                        let clean_t = strip_stray_tool_blocks(term);
+                        let entry = scan_corpus_for_term(&index, &clean_t, "tool_scan", 2);
+                        scan_block.push('\n');
+                        scan_block.push_str(&format_anchor_scan_entry(&entry, 8_000));
+                    }
+                    search_feedback_history.push(scan_block);
+                }
                 if !search_queries.is_empty() {
                     for sq in search_queries.iter().take(2) {
                         let clean_sq = strip_stray_tool_blocks(sq);
@@ -5794,17 +6769,34 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
             }
 
             let mut feedback = String::new();
-            if !search_queries.is_empty() && search_rounds_used < cli.max_search_rounds {
+            if has_retrieval_calls && search_rounds_used < cli.max_search_rounds {
                 search_rounds_used += 1;
-                feedback.push_str("=== PURE-RUST FULL-CORPUS SEARCH RESULTS (0 DOCS DROPPED) ===\n");
-                for sq in search_queries.iter().take(4) {
-                    let clean_sq = strip_stray_tool_blocks(sq);
-                    let sub_ret = retriever.retrieve(&clean_sq, 12, true, true);
-                    let sub_ctx = build_evidence_context(&index, &sub_ret, &[], 28_000);
-                    feedback.push_str(&format!("\n-- Query: `{clean_sq}` --\n{sub_ctx}\n"));
-                    search_feedback_history.push(format!(
-                        "-- Retrieved Excerpts (query: `{clean_sq}`) --\n{sub_ctx}"
-                    ));
+                if !scan_docs_queries.is_empty() {
+                    let mut scan_block = format!(
+                        "=== PURE-RUST SCAN_DOCS EXHAUSTIVE RESULTS ({}/{} docs scanned, 0 dropped) ===\n",
+                        index.documents.len(),
+                        index.documents.len()
+                    );
+                    for term in scan_docs_queries.iter().take(6) {
+                        let clean_t = strip_stray_tool_blocks(term);
+                        let entry = scan_corpus_for_term(&index, &clean_t, "tool_scan", 2);
+                        scan_block.push_str(&format_anchor_scan_entry(&entry, 10_000));
+                        scan_block.push('\n');
+                    }
+                    feedback.push_str(&scan_block);
+                    search_feedback_history.push(scan_block);
+                }
+                if !search_queries.is_empty() {
+                    feedback.push_str("=== PURE-RUST FULL-CORPUS SEARCH RESULTS (0 DOCS DROPPED) ===\n");
+                    for sq in search_queries.iter().take(4) {
+                        let clean_sq = strip_stray_tool_blocks(sq);
+                        let sub_ret = retriever.retrieve(&clean_sq, 12, true, true);
+                        let sub_ctx = build_evidence_context(&index, &sub_ret, &[], 28_000);
+                        feedback.push_str(&format!("\n-- Query: `{clean_sq}` --\n{sub_ctx}\n"));
+                        search_feedback_history.push(format!(
+                            "-- Retrieved Excerpts (query: `{clean_sq}`) --\n{sub_ctx}"
+                        ));
+                    }
                 }
             }
             feedback.push_str(&calc_feedback);
@@ -5817,13 +6809,17 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
             }
 
             messages.push(json!({"role": "assistant", "content": txt}));
-            let follow_up = if !calc_exprs.is_empty() && search_queries.is_empty() {
+            let follow_up = if !calc_exprs.is_empty() && !has_retrieval_calls {
                 format!(
-                    "{feedback}\nUsing these exact Rust-verified arithmetic results (zero rounding error) and the verbatim citations above, state the final concise answer to:\n{question}\nDo not emit any further `<calc>` or `<search>` tags."
+                    "{feedback}\nUsing these exact Rust-verified arithmetic results (zero rounding error) and the verbatim citations above, state the exact concise final answer upfront (including both raw table unit and scaled unit when relevant, exact fiscal period, and rounded figure to the requested decimal places), followed by brief cited verification for:\n{question}\nDo not emit any further tool commands or XML tags."
+                )
+            } else if is_quant_query && calc_results.is_empty() {
+                format!(
+                    "{feedback}\nUsing ALL newly retrieved spans, exhaustive scan results, and tables above (plus earlier evidence), answer:\n{question}\nVerify exact table header units (`$ in thousands` vs `$ in millions` vs `%`) and emit `<calc>...</calc>` or `CALC(...)` for EVERY arithmetic step before stating the final answer."
                 )
             } else {
                 format!(
-                    "{feedback}\nUsing ALL newly retrieved spans and tables above (plus earlier evidence), answer:\n{question}\nEmit `<calc>...</calc>` for any arithmetic, or state the concise final answer now."
+                    "{feedback}\nUsing ALL newly retrieved spans, exhaustive scan results, and tables above (plus earlier evidence), answer:\n{question}\nEmit `<calc>...</calc>` or `CALC(...)` for any arithmetic, or state the exact concise final answer upfront now without raw tool syntax."
                 )
             };
             messages.push(json!({"role": "user", "content": follow_up}));
@@ -7176,5 +8172,337 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
                 .any(|s| s.doc_id == "doc_beta" && idx2.chunks[s.chunk_idx].text.contains("Melbourne | 2")),
             "Hop-2 must bridge Melbourne/Sydney to Beta Corp's unseen city table chunk!"
         );
+    }
+
+    #[test]
+    fn test_corpus_anchor_scan_100pct_recall_across_24_docs() {
+        // Build 24 synthetic documents where specific anchors appear ONLY ONCE in scattered docs
+        // (far beyond typical BM25 top-K=6) — verify 100% recall with ZERO dropped docs!
+        let mut idx = DocumentIndex::default();
+        let target_code_docs = [1usize, 4, 7, 11, 15, 19, 22, 24];
+        for i in 1..=24 {
+            let mut body = format!(
+                "Consultation Submission #{i:02}\nOrganization: Entity_{i:02}\nGeneral policy commentary on consumer credit regulation.\n"
+            );
+            if target_code_docs.contains(&i) {
+                if i % 2 == 0 {
+                    body.push_str(&format!(
+                        "Footnote: Refer to proposed s133BXF(4) regarding small credit threshold ($2,000) in doc {i:02}.\n"
+                    ));
+                } else {
+                    body.push_str(&format!(
+                        "Section 133BXF requires clear statutory guardrails for submission {i:02}.\n"
+                    ));
+                }
+            }
+            if i == 13 {
+                body.push_str("Audit reconciliation: Exact settlement amount was $886.96 per account.\n");
+            }
+            if i == 18 {
+                body.push_str("Quarterly Margin Table:\n| Metric | Value |\n| --- | --- |\n| Operating Margin Shift | 13.5% |\n| Spread | 1.2% |\n");
+            }
+            if i == 21 {
+                body.push_str("Footnote B: Margin expanded by 13.5 percent while fee spread narrowed by 1.2 percent.\n");
+            }
+            idx.add_text_document(
+                &format!("sub_{i:02}"),
+                &format!("submission_{i:02}.txt"),
+                Some("text"),
+                &body,
+                None,
+            );
+        }
+        idx.verify_zero_truncation().unwrap();
+
+        // 1. Exhaustive statutory code scan across all 24 docs (100% recall of all 8 matching docs!)
+        let q_code = "Which submissions explicitly mention section 133BXF by name?";
+        let scan_code = corpus_anchor_scan(&idx, q_code);
+        assert_eq!(scan_code.total_docs_scanned, 24);
+        assert!(scan_code.is_exhaustive_query);
+        let code_entry = scan_code
+            .entries
+            .iter()
+            .find(|e| e.anchor.eq_ignore_ascii_case("133BXF"))
+            .expect("must extract 133BXF anchor");
+        assert_eq!(code_entry.matched_docs.len(), target_code_docs.len());
+        let matched_ids: HashSet<String> = code_entry
+            .matched_docs
+            .iter()
+            .map(|m| m.doc_id.clone())
+            .collect();
+        for &d in &target_code_docs {
+            assert!(
+                matched_ids.contains(&format!("sub_{d:02}")),
+                "missing sub_{d:02} in exhaustive scan: {matched_ids:?}"
+            );
+        }
+
+        // Verify evidence context injects bounded Exhaustive Anchor Scan table with all 8 filenames
+        let retriever = HybridRetriever::new(&idx);
+        let ret = retriever.retrieve(q_code, 6, true, false);
+        let ctx = build_evidence_context(&idx, &ret, &[], 20_000);
+        assert!(ctx.contains("EXHAUSTIVE WHOLE-CORPUS ANCHOR SCAN (24/24 docs scanned, 0 dropped)"));
+        for &d in &target_code_docs {
+            assert!(
+                ctx.contains(&format!("submission_{d:02}.txt")),
+                "evidence context must include submission_{d:02}.txt from exhaustive anchor table"
+            );
+        }
+
+        // 2. Exact currency/decimal anchor (`$886.96`) found in doc 13 across 24 docs
+        let scan_dollar = corpus_anchor_scan(&idx, "Which document reports the exact figure $886.96?");
+        let dollar_entry = scan_dollar
+            .entries
+            .iter()
+            .find(|e| e.anchor == "886.96")
+            .expect("must extract 886.96 anchor from $886.96");
+        assert_eq!(dollar_entry.matched_docs.len(), 1);
+        assert_eq!(dollar_entry.matched_docs[0].doc_id, "sub_13");
+
+        // 3. Exact percentage anchors (`13.5%` and `1.2%`) match both `%` and `percent` forms
+        let scan_pct = corpus_anchor_scan(
+            &idx,
+            "Which documents cite a 13.5% shift and a 1.2% spread?",
+        );
+        let pct1 = scan_pct
+            .entries
+            .iter()
+            .find(|e| e.anchor == "13.5%")
+            .expect("must extract 13.5% anchor");
+        let pct2 = scan_pct
+            .entries
+            .iter()
+            .find(|e| e.anchor == "1.2%")
+            .expect("must extract 1.2% anchor");
+        assert_eq!(pct1.matched_docs.len(), 2);
+        assert_eq!(pct2.matched_docs.len(), 2);
+        assert!(pct1.matched_docs.iter().any(|m| m.doc_id == "sub_18"));
+        assert!(pct1.matched_docs.iter().any(|m| m.doc_id == "sub_21"));
+    }
+
+    #[test]
+    fn test_scan_docs_tool_parsing_execution_and_zero_leak_sanitization() {
+        // 1. Parse SCAN_DOCS(...) in double quotes, single quotes, XML tag, and tool_call JSON/XML
+        let sample = concat!(
+            "Let me scan: SCAN_DOCS(\"133BXF\") and scan_docs('886.96') ",
+            "and <scan_docs>rebuttable presumption</scan_docs> ",
+            "and <tool_call><function=scan_docs>KST-904</function></tool_call>."
+        );
+        let parsed = extract_scan_docs_blocks(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                "rebuttable presumption".to_string(),
+                "KST-904".to_string(),
+                "133BXF".to_string(),
+                "886.96".to_string(),
+            ]
+        );
+
+        // 2. Parse CALC(...) nested expressions and SEARCH("...")
+        assert_eq!(
+            extract_calc_blocks("Step 1: CALC(round_nearest(ratio_diff(944, 12348, 936, 13046), 1000))"),
+            vec!["round_nearest(ratio_diff(944, 12348, 936, 13046), 1000)".to_string()]
+        );
+        assert_eq!(
+            extract_search_blocks("Lookup: SEARCH(\"Q3 2023 Adjusted EBITDA\")"),
+            vec!["Q3 2023 Adjusted EBITDA".to_string()]
+        );
+
+        // 3. Zero tool-leak detection & stripping for SCAN_DOCS, CALC, SEARCH — ZERO false positives on prose!
+        assert!(has_tool_tags("Final Answer: 6 docs. SCAN_DOCS(\"133BXF\")"));
+        assert!(has_tool_tags("<scan_docs>133BXF</scan_docs>"));
+        assert!(has_tool_tags("Verified via CALC(944 - 936)"));
+        assert!(has_tool_tags("SEARCH(\"revenue\")"));
+        assert!(!has_tool_tags("Final Answer: $91,366 thousand ($91.37 million) in Q3 2023."));
+        assert!(!has_tool_tags("The search (conducted in Q2) confirmed calc(100%) was CSS."));
+
+        assert_eq!(
+            strip_stray_tool_blocks("Final Answer: 6 submissions. SCAN_DOCS(\"133BXF\") <scan_docs>foo</scan_docs> CALC(1 + 2)"),
+            "Final Answer: 6 submissions."
+        );
+
+        // 4. Direct execution of scan_corpus_for_term over 20 docs
+        let mut idx = DocumentIndex::default();
+        for i in 1..=20 {
+            let text = if i == 3 || i == 17 {
+                format!("Doc {i:02}: Exact clause alpha-omega-99 applies.\n")
+            } else {
+                format!("Doc {i:02}: Routine operational summary.\n")
+            };
+            idx.add_text_document(&format!("d{i:02}"), &format!("d{i:02}.txt"), Some("text"), &text, None);
+        }
+        let res = scan_corpus_for_term(&idx, "alpha-omega-99", "tool_scan", 2);
+        assert_eq!(res.total_docs_scanned, 20);
+        assert_eq!(res.matched_docs.len(), 2);
+        assert_eq!(res.matched_docs[0].doc_id, "d03");
+        assert_eq!(res.matched_docs[1].doc_id, "d17");
+    }
+
+    #[tokio::test]
+    async fn test_quantitative_query_detection_and_calc_zero_self_check_audit_round() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Unit assertions for `is_quantitative_query`
+        assert!(is_quantitative_query("What is the difference in Q3 2023 EBITDA between Company A and Company B?"));
+        assert!(is_quantitative_query("Calculate the YoY percentage growth in revenue from FY2022 to FY2023."));
+        assert!(is_quantitative_query("What was the trailing 12-month sum of operating income?"));
+        assert!(is_quantitative_query("Rank the business segments by gross margin spread."));
+        assert!(is_quantitative_query("How much more did Alpha earn than Beta?"));
+        assert!(!is_quantitative_query("What is the approved budget for Project Kestrel?"));
+        assert!(!is_quantitative_query("Does the EU AI Act apply to public authorities in a third country?"));
+        assert!(!is_quantitative_query("Provide a summary of the board governance policy.")); // "summary" must NOT match "sum"!
+
+        // 2. End-to-end mock server verifying:
+        //    Round 0: model tries mental math with calc=0 ("$90,000 thousand")
+        //    Round 1: Rust detects is_quantitative_query && calc_count == 0 -> sends blind ARITHMETIC & TABLE-UNIT SELF-CHECK
+        //             model responds with `CALC(391366 - 300000)` and `SCAN_DOCS("Adjusted EBITDA")`
+        //    Round 2: Rust evaluates exact rational math (`91366`) & exhaustive scan -> model emits clean verified final answer!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let saw_audit_prompt = Arc::new(AtomicBool::new(false));
+        let saw_verified_calc_and_scan = Arc::new(AtomicBool::new(false));
+        let call_num_srv = Arc::clone(&call_num);
+        let saw_audit_srv = Arc::clone(&saw_audit_prompt);
+        let saw_verified_srv = Arc::clone(&saw_verified_calc_and_scan);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let cnum = Arc::clone(&call_num_srv);
+                let saudit = Arc::clone(&saw_audit_srv);
+                let sver = Arc::clone(&saw_verified_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                let cl = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + cl);
+                            }
+                        }
+                        if let Some(tot) = expected_total {
+                            if raw.len() >= tot {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).to_string();
+                    let idx = cnum.fetch_add(1, Ordering::SeqCst);
+
+                    let content = if idx == 0 {
+                        // Round 0: Mental math mistake with zero CALC calls!
+                        "Alpha earned roughly $90,000 thousand more than Beta in Q3 2023."
+                    } else if idx == 1 {
+                        if req.contains("ARITHMETIC & TABLE-UNIT SELF-CHECK") {
+                            saudit.store(true, Ordering::SeqCst);
+                        }
+                        // Round 1: Model runs SCAN_DOCS and exact CALC(...)
+                        "SCAN_DOCS(\"Adjusted EBITDA\")\nCALC(391366 - 300000)\nCALC(round(91366 / 1000, 2))"
+                    } else {
+                        if req.contains("exact decimal: `91366`")
+                            && req.contains("PURE-RUST SCAN_DOCS EXHAUSTIVE RESULTS")
+                        {
+                            sver.store(true, Ordering::SeqCst);
+                        }
+                        "Final Answer: Alpha earned $91,366 thousand ($91.37 million) more in Q3 2023 Adjusted EBITDA than Beta [alpha_q3 | p.1 | L3]."
+                    };
+
+                    let body = json!({
+                        "choices": [{
+                            "message": {"content": content},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 55, "completion_tokens": 22}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let doc_a = tmp.path().join("alpha_q3.md");
+        let doc_b = tmp.path().join("beta_q3.md");
+        std::fs::write(
+            &doc_a,
+            "# Alpha Corp Q3 2023 ($ in thousands)\n| Metric | Q3 2023 |\n| --- | --- |\n| Adjusted EBITDA | $391,366 |\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &doc_b,
+            "# Beta Corp Q3 2023 ($ in thousands)\n| Metric | Q3 2023 |\n| --- | --- |\n| Adjusted EBITDA | $300,000 |\n",
+        )
+        .unwrap();
+
+        let cli = DocSolveCli {
+            docs: vec![doc_a, doc_b],
+            question: Some(
+                "How much more Q3 2023 Adjusted EBITDA did Alpha earn than Beta? State the difference."
+                    .to_string(),
+            ),
+            question_file: None,
+            base_url: format!("http://{addr}"),
+            model: "mock-model".to_string(),
+            api_key: String::new(),
+            effort: DocSolveEffort::Low,
+            max_tokens: 512,
+            timeout_secs: 15,
+            top_k: 8,
+            context_chars: 24_000,
+            max_search_rounds: 2,
+            offline_retrieve_only: false,
+            strict_abstain: false,
+            calc: Vec::new(),
+            output: None,
+            report_json: None,
+            json: true,
+        };
+
+        let rep = execute_doc_solve(&cli).await.unwrap();
+        server.abort();
+
+        assert!(
+            saw_audit_prompt.load(Ordering::SeqCst),
+            "must trigger blind ARITHMETIC & TABLE-UNIT SELF-CHECK when is_quantitative_query && calc == 0"
+        );
+        assert!(
+            saw_verified_calc_and_scan.load(Ordering::SeqCst),
+            "must feed Rust-verified CALC and SCAN_DOCS results into follow-up round"
+        );
+        assert_eq!(rep.api_calls, 3);
+        assert_eq!(rep.calc_results.len(), 2);
+        assert_eq!(rep.calc_results[0].decimal_value.as_deref(), Some("91366"));
+        assert_eq!(rep.calc_results[1].decimal_value.as_deref(), Some("91.37"));
+        assert!(rep.answer.contains("$91,366 thousand ($91.37 million)"));
+        assert!(!has_tool_tags(&rep.answer));
     }
 }
