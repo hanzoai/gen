@@ -5993,6 +5993,11 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
     Ok(report)
 }
 
+/// Public in-process entrypoint alias for [`execute_doc_solve`].
+pub async fn run_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
+    execute_doc_solve(cli).await
+}
+
 /// CLI entrypoint dispatched from `main.rs` for `gen doc-solve ...`.
 pub async fn run_argv(argv: &[String]) -> Result<()> {
     let mut full = Vec::with_capacity(argv.len() + 1);

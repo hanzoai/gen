@@ -50,14 +50,27 @@ pub struct BootstrapCi {
     pub std_err: f64,
 }
 
+fn deserialize_opt_id<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(other) => Some(other.to_string()),
+    })
+}
+
 /// Minimal per-task record extracted from benchmark JSONL files for paired comparison.
 #[derive(Debug, Clone, Deserialize)]
 struct BenchOutcomeRowRaw {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_id")]
     id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_id")]
     task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_id")]
     question_id: Option<String>,
     #[serde(default, alias = "pass", alias = "solved")]
     passed: bool,
