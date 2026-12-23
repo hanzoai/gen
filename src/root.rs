@@ -78,6 +78,15 @@ impl Root {
     }
 }
 
+/// The canonical POSIX home environment variable name.
+/// Exposed here so guest/container specs and tests never duplicate the literal outside `src/root.rs`.
+pub(crate) const ENV_HOME: &str = "HOME";
+
+/// The canonical Windows home environment variable name.
+/// Exposed here so Windows sandbox specs never duplicate the literal outside `src/root.rs`.
+#[cfg(target_os = "windows")]
+pub(crate) const ENV_USERPROFILE: &str = "USERPROFILE";
+
 /// The home the environment names for this process, when it names an absolute one.
 pub(crate) fn host_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())

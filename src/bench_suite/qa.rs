@@ -50,11 +50,28 @@ use crate::embedded::minimal::transport::build_http_client;
 // Shared Pure-Rust OpenAI-Compatible Streaming SSE Client
 // ---------------------------------------------------------------------------
 
+/// A single OpenAI-compatible function tool call returned in a chat completion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub arguments: String,
+}
+
 /// Single chat message for `/v1/chat/completions`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl ChatMessage {
@@ -62,6 +79,9 @@ impl ChatMessage {
         Self {
             role: "system".to_string(),
             content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
         }
     }
 
@@ -69,6 +89,70 @@ impl ChatMessage {
         Self {
             role: "user".to_string(),
             content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant_with_tool_calls(
+        content: impl Into<String>,
+        tool_calls: &[ToolCallRecord],
+    ) -> Self {
+        let wire_calls: Vec<Value> = tool_calls
+            .iter()
+            .enumerate()
+            .map(|(idx, tc)| {
+                let id = if tc.id.trim().is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    tc.id.clone()
+                };
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                    }
+                })
+            })
+            .collect();
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            tool_calls: if wire_calls.is_empty() {
+                None
+            } else {
+                Some(wire_calls)
+            },
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        let name_str = name.into();
+        Self {
+            role: "tool".to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+            name: (!name_str.trim().is_empty()).then_some(name_str),
         }
     }
 }
@@ -85,6 +169,7 @@ pub struct ChatRequestParams {
     pub passes: Option<usize>,
     pub seed: Option<u64>,
     pub enable_thinking: bool,
+    pub tools: Option<Vec<Value>>,
     pub timeout: Duration,
 }
 
@@ -93,6 +178,7 @@ pub struct ChatRequestParams {
 pub struct ChatCompletionOutcome {
     pub content: String,
     pub reasoning: String,
+    pub tool_calls: Vec<ToolCallRecord>,
     pub finish_reason: String,
     pub saw_done: bool,
     pub prompt_tokens: u64,
@@ -111,7 +197,7 @@ impl ChatCompletionOutcome {
 }
 
 /// Resolve an OpenAI-compatible `/v1/chat/completions` URL from any base URL
-/// (including `http://127.0.0.1:36900`, `http://isis.hanzo.zt:36900`, or `.../v1`).
+/// (including `http://127.0.0.1:36900`, `http://inference.example.com:36900`, or `.../v1`).
 pub fn resolve_chat_completions_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.ends_with("/v1/chat/completions") {
@@ -224,6 +310,9 @@ pub fn build_chat_request_json(params: &ChatRequestParams) -> Value {
         body["enable_thinking"] = json!(true);
         body["chat_template_kwargs"] = json!({ "enable_thinking": true });
     }
+    if let Some(tools) = params.tools.as_ref().filter(|t| !t.is_empty()) {
+        body["tools"] = json!(tools);
+    }
     body
 }
 
@@ -232,12 +321,14 @@ fn process_sse_event_line(
     line: &str,
     content: &mut String,
     reasoning: &mut String,
+    tool_calls: &mut BTreeMap<usize, ToolCallRecord>,
     finish_reason: &mut String,
     pt: &mut u64,
     ct: &mut u64,
     rt: &mut u64,
     content_chunks: &mut u64,
     reasoning_chunks: &mut u64,
+    tool_call_chunks: &mut u64,
     ttft_ms: &mut Option<f64>,
     t0: Instant,
     err_msg: &mut Option<String>,
@@ -302,7 +393,9 @@ fn process_sse_event_line(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let cc = delta.get("content").and_then(Value::as_str).unwrap_or("");
-            if (!rc.is_empty() || !cc.is_empty()) && ttft_ms.is_none() {
+            let tcs_opt = delta.get("tool_calls").and_then(Value::as_array);
+            let has_tc = tcs_opt.is_some_and(|a| !a.is_empty());
+            if (!rc.is_empty() || !cc.is_empty() || has_tc) && ttft_ms.is_none() {
                 *ttft_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
             }
             if !rc.is_empty() {
@@ -313,12 +406,48 @@ fn process_sse_event_line(
                 content.push_str(cc);
                 *content_chunks += 1;
             }
+            if let Some(tcs) = tcs_opt {
+                for (pos, tc) in tcs.iter().enumerate() {
+                    let idx = tc
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(pos);
+                    let acc = tool_calls.entry(idx).or_default();
+                    if let Some(tc_id) = tc.get("id").and_then(Value::as_str) {
+                        if !tc_id.is_empty() {
+                            acc.id = tc_id.to_string();
+                        }
+                    }
+                    if let Some(func) = tc.get("function").and_then(Value::as_object) {
+                        if let Some(name) = func.get("name").and_then(Value::as_str) {
+                            if !name.is_empty() {
+                                acc.name.push_str(name);
+                            }
+                        }
+                        if let Some(args) = func.get("arguments") {
+                            match args {
+                                Value::String(s) if !s.is_empty() => acc.arguments.push_str(s),
+                                other if other.is_object() => {
+                                    acc.arguments.push_str(&other.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    *tool_call_chunks += 1;
+                }
+            }
         }
     }
     false
 }
 
-fn parse_non_streaming_chat_json(raw: &str, est_pt: u64, elapsed: Duration) -> ChatCompletionOutcome {
+fn parse_non_streaming_chat_json(
+    raw: &str,
+    est_pt: u64,
+    elapsed: Duration,
+) -> ChatCompletionOutcome {
     let wall_ms = elapsed.as_millis() as u64;
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return ChatCompletionOutcome {
@@ -361,6 +490,37 @@ fn parse_non_streaming_chat_json(raw: &str, est_pt: u64, elapsed: Duration) -> C
         reasoning = r;
         content = c;
     }
+    let mut tool_calls = Vec::new();
+    if let Some(tcs) = msg
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+    {
+        for tc in tcs {
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let func = tc.get("function");
+            let name = func
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let arguments = match func.and_then(|f| f.get("arguments")) {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) if !other.is_null() => other.to_string(),
+                _ => String::new(),
+            };
+            if !name.is_empty() || !arguments.is_empty() {
+                tool_calls.push(ToolCallRecord {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+        }
+    }
     let finish_reason = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
@@ -387,6 +547,7 @@ fn parse_non_streaming_chat_json(raw: &str, est_pt: u64, elapsed: Duration) -> C
     ChatCompletionOutcome {
         content,
         reasoning,
+        tool_calls,
         finish_reason,
         saw_done: true,
         prompt_tokens: pt,
@@ -464,12 +625,14 @@ pub async fn call_chat_completions_streaming(
 
     let mut content = String::new();
     let mut reasoning = String::new();
+    let mut tool_calls_map: BTreeMap<usize, ToolCallRecord> = BTreeMap::new();
     let mut finish_reason = String::new();
     let mut pt = 0u64;
     let mut ct = 0u64;
     let mut rt = 0u64;
     let mut content_chunks = 0u64;
     let mut reasoning_chunks = 0u64;
+    let mut tool_call_chunks = 0u64;
     let mut ttft_ms: Option<f64> = None;
     let mut buf = String::new();
     let mut saw_done = false;
@@ -496,12 +659,14 @@ pub async fn call_chat_completions_streaming(
                 &line,
                 &mut content,
                 &mut reasoning,
+                &mut tool_calls_map,
                 &mut finish_reason,
                 &mut pt,
                 &mut ct,
                 &mut rt,
                 &mut content_chunks,
                 &mut reasoning_chunks,
+                &mut tool_call_chunks,
                 &mut ttft_ms,
                 t0,
                 &mut err_msg,
@@ -519,12 +684,14 @@ pub async fn call_chat_completions_streaming(
             buf.trim(),
             &mut content,
             &mut reasoning,
+            &mut tool_calls_map,
             &mut finish_reason,
             &mut pt,
             &mut ct,
             &mut rt,
             &mut content_chunks,
             &mut reasoning_chunks,
+            &mut tool_call_chunks,
             &mut ttft_ms,
             t0,
             &mut err_msg,
@@ -537,20 +704,27 @@ pub async fn call_chat_completions_streaming(
         content = c;
     }
 
+    let tool_calls: Vec<ToolCallRecord> = tool_calls_map
+        .into_values()
+        .filter(|tc| !tc.name.is_empty() || !tc.arguments.is_empty())
+        .collect();
+
     if pt == 0 {
         pt = est_pt;
     }
-    if content_chunks > 0 || reasoning_chunks > 0 {
-        ct = ct.max(content_chunks + reasoning_chunks);
+    if content_chunks > 0 || reasoning_chunks > 0 || tool_call_chunks > 0 {
+        ct = ct.max(content_chunks + reasoning_chunks + tool_call_chunks);
         rt = rt.max(reasoning_chunks);
     }
-    if err_msg.is_none() && content.is_empty() && reasoning.is_empty() {
-        err_msg = Some("EmptyStreamError: SSE stream closed with no content or reasoning".to_string());
+    if err_msg.is_none() && content.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
+        err_msg =
+            Some("EmptyStreamError: SSE stream closed with no content or reasoning".to_string());
     }
 
     ChatCompletionOutcome {
         content,
         reasoning,
+        tool_calls,
         finish_reason,
         saw_done,
         prompt_tokens: pt,
@@ -574,7 +748,9 @@ pub async fn call_chat_with_retries(
     let total_attempts = max_retries.saturating_add(1);
     for attempt in 0..total_attempts {
         let out = call_chat_completions_streaming(client, url, api_key, params).await;
-        let is_empty = out.content.trim().is_empty() && out.reasoning.trim().is_empty();
+        let is_empty = out.content.trim().is_empty()
+            && out.reasoning.trim().is_empty()
+            && out.tool_calls.is_empty();
         if out.error.is_none() && !is_empty {
             return (out, attempt + 1);
         }
@@ -1523,9 +1699,7 @@ fn strip_latex_wrappers(raw: &str) -> String {
     }
     s.replace("\\displaystyle", "")
         .replace("^\\circ", "")
-        .replace('°', "")
-        .replace('$', "")
-        .replace(',', "")
+        .replace(['°', '$', ','], "")
         .trim()
         .to_string()
 }
@@ -1784,7 +1958,7 @@ fn parse_choice_letter_clean(raw: &str) -> Option<char> {
     }
     match chars.next() {
         None => Some(first),
-        Some(c) if matches!(c, '.' | ')' | ':' | ' ') => Some(first),
+        Some('.' | ')' | ':' | ' ') => Some(first),
         _ => None,
     }
 }
@@ -2103,10 +2277,7 @@ pub fn prepare_gpqa_prompt(
 
 fn unwrap_balanced_latex_cmd(input: &str, cmd_prefix: &str) -> String {
     let mut s = input.to_string();
-    loop {
-        let Some(pos) = s.find(cmd_prefix) else {
-            break;
-        };
+    while let Some(pos) = s.find(cmd_prefix) {
         let start = pos + cmd_prefix.len();
         let bytes = s.as_bytes();
         let mut depth = 0usize;
@@ -2391,7 +2562,7 @@ pub fn parse_hle_choice_letter_clean(raw: &str) -> Option<char> {
     }
     match chars.next() {
         None => Some(first),
-        Some(c) if matches!(c, '.' | ')' | ':') => Some(first),
+        Some('.' | ')' | ':') => Some(first),
         _ => None,
     }
 }
@@ -3027,15 +3198,20 @@ pub async fn execute_verification_python_sandbox(
         };
     }
 
-    let path_env = std::env::var("PATH")
-        .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
+    let search = crate::exe::search_path();
+    let path_env = if search.is_empty() {
+        std::ffi::OsString::from("/usr/local/bin:/usr/bin:/bin")
+    } else {
+        search
+    };
 
-    let mut cmd = tokio::process::Command::new("python3");
+    let mut cmd = tokio::process::Command::from(crate::exe::confined(
+        "python3",
+        &path_env,
+        tmp_dir.path(),
+    ));
     cmd.arg(&script_path)
         .current_dir(tmp_dir.path())
-        .env_clear()
-        .env("PATH", path_env)
-        .env("HOME", tmp_dir.path())
         .env("TMPDIR", tmp_dir.path())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONUNBUFFERED", "1")
@@ -3336,6 +3512,7 @@ async fn run_blind_code_verification(
         seed: Some(args.seed.saturating_add(1_000)),
         enable_thinking: true,
         timeout,
+            tools: None,
     };
     let (script_out, script_attempts) =
         call_chat_with_retries(client, url, &args.api_key, &script_params, args.max_retries).await;
@@ -3397,6 +3574,7 @@ async fn run_blind_code_verification(
         seed: Some(args.seed.saturating_add(2_000)),
         enable_thinking: true,
         timeout,
+            tools: None,
     };
     let (adj_out, adj_attempts) =
         call_chat_with_retries(client, url, &args.api_key, &adj_params, args.max_retries).await;
@@ -3741,7 +3919,8 @@ async fn evaluate_qa_item(
             seed: Some(args.seed.saturating_add(sample_idx as u64)),
             enable_thinking: true,
             timeout,
-        };
+                tools: None,
+    };
 
         let (out, attempts) =
             call_chat_with_retries(&client, &url, &args.api_key, &params, args.max_retries).await;

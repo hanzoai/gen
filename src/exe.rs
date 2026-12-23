@@ -98,6 +98,11 @@ pub fn confined(program: impl AsRef<OsStr>, path: &OsStr, home: &Path) -> std::p
     cmd
 }
 
+/// The canonical search-path environment variable name.
+/// Exposed here so platform sandbox specs never duplicate the literal outside `src/exe.rs`.
+#[cfg(target_os = "windows")]
+pub(crate) const ENV_PATH: &str = "PATH";
+
 /// The absolute entries of this process's PATH, joined: the directories [`find`] searches.
 pub fn search_path() -> OsString {
     std::env::var_os("PATH").and_then(|p| search(&p)).unwrap_or_default()

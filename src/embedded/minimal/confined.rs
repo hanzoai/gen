@@ -681,14 +681,17 @@ pub(crate) async fn run_confined(
             #[cfg(target_os = "windows")]
             {
                 let mut env = std::collections::BTreeMap::new();
-                env.insert("HOME".to_string(), cwd.to_string_lossy().into_owned());
                 env.insert(
-                    "USERPROFILE".to_string(),
+                    crate::root::ENV_HOME.to_string(),
+                    cwd.to_string_lossy().into_owned(),
+                );
+                env.insert(
+                    crate::root::ENV_USERPROFILE.to_string(),
                     cwd.to_string_lossy().into_owned(),
                 );
                 env.insert("LANG".to_string(), "C.UTF-8".to_string());
                 env.insert(
-                    "PATH".to_string(),
+                    crate::exe::ENV_PATH.to_string(),
                     crate::exe::search_path().to_string_lossy().into_owned(),
                 );
                 for sys_var in ["SYSTEMROOT", "COMSPEC"] {

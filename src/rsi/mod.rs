@@ -5,10 +5,14 @@
 
 pub mod cli;
 pub mod engine;
+pub mod poui;
+pub mod publish;
 pub mod runner;
 pub mod spec;
 pub mod split;
 pub mod stats;
+pub mod zap_wire;
+
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]

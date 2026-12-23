@@ -53,7 +53,7 @@ fn bench_reward_cli_scores_parallel_rollouts_and_normalizes_grpo_advantages() {
     let out_path = dir.path().join("scored.jsonl");
     let sum_path = dir.path().join("summary.json");
 
-    let rows = vec![
+    let rows = [
         json!({
             "prompt_id": "p1",
             "group_id": "g1",
@@ -151,7 +151,7 @@ fn bench_code_dry_run_validates_dataset_resume_and_baseline_mcnemar() {
     let out_path = dir.path().join("out.jsonl");
     let sum_path = dir.path().join("summary.json");
 
-    let ds = vec![
+    let ds = [
         json!({
             "id": "prob-easy-1",
             "difficulty": "easy",

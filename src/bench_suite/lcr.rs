@@ -567,8 +567,9 @@ pub fn load_existing_lcr_records(path: &Path) -> Result<(Vec<LcrBenchRecord>, Ha
 // Conservative Fail-Closed Deterministic Equivalence Scoring + Tool-Leak Gate
 // ---------------------------------------------------------------------------
 
-/// Strict tool-leak detector: returns `true` if ANY stray `<search>`, `<calc>`,
-/// `<tool_call>`, `<function=`, `<tool_response>`, or closing tool tag remains.
+/// Strict tool-leak detector: returns `true` if ANY stray `<search>`, `<scan_docs>`, `<calc>`,
+/// `<tool_call>`, `<function=`, `<tool_response>`, closing tool tag, or raw `SCAN_DOCS(...)` /
+/// `CALC(...)` / `SEARCH("...")` tool syntax remains.
 pub fn detect_tool_leak(text: &str) -> bool {
     if has_tool_tags(text) {
         return true;
@@ -576,12 +577,14 @@ pub fn detect_tool_leak(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
         "</search>",
+        "</scan_docs>",
         "</calc>",
         "</tool_call>",
         "</function>",
         "<tool_response",
         "</tool_response>",
         "<search ",
+        "<scan_docs ",
         "<calc ",
     ]
     .iter()
@@ -701,7 +704,7 @@ fn normalize_plain(s: &str) -> String {
         }
     }
     out.trim()
-        .trim_end_matches(|c| c == '.' || c == ',' || c == ';')
+        .trim_end_matches(['.', ',', ';'])
         .trim()
         .to_string()
 }
@@ -1185,9 +1188,10 @@ fn extract_numbers(text: &str) -> Vec<ParsedNum> {
         let mut seen_dot = false;
         while i < n {
             let b = bytes[i];
-            if b.is_ascii_digit() {
-                i += 1;
-            } else if b == b',' && i + 3 < n && bytes[i + 1..i + 4].iter().all(|c| c.is_ascii_digit())
+            if b.is_ascii_digit()
+                || (b == b','
+                    && i + 3 < n
+                    && bytes[i + 1..i + 4].iter().all(|c| c.is_ascii_digit()))
             {
                 i += 1;
             } else if b == b'.' && !seen_dot && i + 1 < n && bytes[i + 1].is_ascii_digit() {
@@ -2311,9 +2315,14 @@ pub mod tests {
         let leaks = [
             "<search>equinix headcount</search>\n**Answer: $5,000**",
             "**Answer: $5,000** <calc>944000000/12348</calc>",
+            "<scan_docs>133BXF</scan_docs> 5000",
+            "5000 SCAN_DOCS(\"133BXF\")",
+            "5000 CALC(944 - 936)",
+            "SEARCH(\"revenue\") 5000",
             "<tool_call>{\"name\":\"search\"}</tool_call> 5000",
             "<function=lookup>5000</function>",
             "5000 </search>",
+            "5000 </scan_docs>",
         ];
         for pred in leaks {
             let res = score_lcr_answer(pred, "5000", false);

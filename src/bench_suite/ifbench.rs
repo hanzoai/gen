@@ -538,7 +538,7 @@ fn parse_thrift_val(buf: &[u8], pos: &mut usize, t: u8, in_struct: bool) -> Resu
             *pos += 1;
             Ok(ThriftVal::Int(b))
         }
-        4 | 5 | 6 => {
+        4..=6 => {
             let z = read_uvarint(buf, pos)?;
             Ok(ThriftVal::Int(zigzag_i64(z)))
         }
@@ -1743,9 +1743,12 @@ pub fn word_tokenize(text: &str) -> Vec<String> {
         if !s.is_empty() {
             // Split common English contractions like NLTK TreebankWordTokenizer
             let low = s.to_ascii_lowercase();
-            let split_at = if low.ends_with("n't") && s.len() > 3 {
-                Some(s.len() - 3)
-            } else if (low.ends_with("'re") || low.ends_with("'ve") || low.ends_with("'ll")) && s.len() > 3 {
+            let split_at = if (low.ends_with("n't")
+                || low.ends_with("'re")
+                || low.ends_with("'ve")
+                || low.ends_with("'ll"))
+                && s.len() > 3
+            {
                 Some(s.len() - 3)
             } else if (low.ends_with("'s") || low.ends_with("'d") || low.ends_with("'m")) && s.len() > 2 {
                 Some(s.len() - 2)
@@ -2100,12 +2103,12 @@ fn is_prime(n: usize) -> bool {
     if n == 2 || n == 3 {
         return true;
     }
-    if n % 2 == 0 || n % 3 == 0 {
+    if n.is_multiple_of(2) || n.is_multiple_of(3) {
         return false;
     }
     let mut i = 5;
     while i * i <= n {
-        if n % i == 0 || n % (i + 2) == 0 {
+        if n.is_multiple_of(i) || n.is_multiple_of(i + 2) {
             return false;
         }
         i += 6;
@@ -2796,7 +2799,7 @@ pub fn check_official_instruction(
                         }
                         cur_idx = (cur_idx + 1) % 26;
                         let expected = (b'a' + cur_idx as u8) as char;
-                        if clean.chars().next() != Some(expected) {
+                        if !clean.starts_with(expected) {
                             all_ok = false;
                             break;
                         }
@@ -2822,7 +2825,7 @@ pub fn check_official_instruction(
         "words:consonants" => {
             let is_cons = |c: char| c.is_ascii_lowercase() && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u');
             let low = value.to_lowercase();
-            let words: Vec<&str> = low.trim().split_whitespace().collect();
+            let words: Vec<&str> = low.split_whitespace().collect();
             words.iter().all(|w| {
                 let cs: Vec<char> = w.chars().collect();
                 cs.windows(2).any(|pair| is_cons(pair[0]) && is_cons(pair[1]))
@@ -2960,7 +2963,7 @@ pub fn check_official_instruction(
             };
             let opts: Vec<&str> = opts_raw.split(sep).map(str::trim).collect();
             if strict {
-                opts.iter().any(|o| *o == value)
+                opts.contains(&value)
             } else {
                 let norm_v = strip_ascii_punct_and_space(value).to_lowercase();
                 opts.iter()
@@ -4311,7 +4314,7 @@ pub fn extract_blind_constraints(prompt: &str) -> Vec<BlindConstraint> {
                     .unwrap_or(list_part.len());
                 list_part[..end_part]
                     .split(',')
-                    .map(|s| clean_extracted_keyword(s))
+                    .map(clean_extracted_keyword)
                     .filter(|s| !s.is_empty() && s.len() <= 24)
                     .collect::<Vec<_>>()
             } else {
@@ -4596,7 +4599,7 @@ pub fn extract_blind_constraints(prompt: &str) -> Vec<BlindConstraint> {
             .split_whitespace()
             .next()
             .unwrap_or("")
-            .trim_end_matches(|c: char| c == ',' || c == ';');
+            .trim_end_matches([',', ';']);
         // Note: sep itself can be "..." or "!?!?" or "-" or "SEPARATOR" — only strip a single trailing sentence period if not "..."
         let sep = if sep_tok == "..." || sep_tok == "...." {
             "...".to_string()
@@ -5103,7 +5106,7 @@ fn verify_single_blind_constraint(c: &BlindConstraint, response: &str) -> Option
                 }
                 cur_idx = (cur_idx + 1) % 26;
                 let exp = (b'a' + cur_idx as u8) as char;
-                if clean.chars().next() != Some(exp) {
+                if !clean.starts_with(exp) {
                     bad.push(format!("word #{} '{}' (expected '{}')", i + 1, w, exp));
                     if bad.len() >= 6 {
                         break;
@@ -5152,7 +5155,6 @@ fn verify_single_blind_constraint(c: &BlindConstraint, response: &str) -> Option
             let is_cons = |c: char| c.is_ascii_lowercase() && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u');
             let low = response.to_lowercase();
             let offending: Vec<&str> = low
-                .trim()
                 .split_whitespace()
                 .filter(|w| {
                     let cs: Vec<char> = w.chars().collect();
@@ -5606,7 +5608,7 @@ fn verify_single_blind_constraint(c: &BlindConstraint, response: &str) -> Option
                 let s0 = count_syllables(&words[i]);
                 let s1 = count_syllables(&words[i + 1]);
                 if s0 % 2 == s1 % 2 {
-                    let par = if s0 % 2 == 0 { "even" } else { "odd" };
+                    let par = if s0.is_multiple_of(2) { "even" } else { "odd" };
                     bad.push(format!(
                         "words #{} '{}'({s0}, {par}) -> #{} '{}'({s1}, {par})",
                         i + 1,
@@ -6263,6 +6265,7 @@ async fn generate_blind_response(
         passes: (args.passes > 1).then_some(args.passes),
         seed: Some(args.seed),
         enable_thinking: !matches!(args.effort.to_ascii_lowercase().as_str(), "off" | "none"),
+        tools: None,
         timeout,
     };
 
@@ -6334,6 +6337,7 @@ async fn generate_blind_response(
                     args.effort.to_ascii_lowercase().as_str(),
                     "off" | "none"
                 ),
+                tools: None,
                 timeout,
             };
 

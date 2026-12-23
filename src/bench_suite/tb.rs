@@ -14,7 +14,7 @@
 //! - Pure-Rust OpenAI-compatible streaming SSE agent loop reusing `qa.rs`
 //! - Crash-safe incremental `--out-jsonl`, idempotent `--resume-jsonl`, Wilson 95% CI
 //!   + paired McNemar/bootstrap vs `--baseline-jsonl` via `stats.rs`, and 0-LLM-call
-//!   `--dry-run` validation.
+//!     `--dry-run` validation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -32,7 +32,7 @@ use tokio::task::JoinSet;
 
 use crate::bench_suite::qa::{
     call_chat_with_retries, resolve_chat_completions_url, strip_think_tags, ChatMessage,
-    ChatRequestParams,
+    ChatRequestParams, ToolCallRecord,
 };
 use crate::bench_suite::stats::{
     compare_benchmark_jsonls, wilson_ci, PairedComparison, WilsonCi, Z_95,
@@ -49,6 +49,9 @@ pub const FALLBACK_CHECKPOINTS: &[&str] = &["tbench-science", "tbench-full", "tb
 pub const MIN_DISK_MB: u32 = 12_288;
 pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 600;
 pub const HEAVY_BUILD_MIN_TIMEOUT_SECS: u64 = 1800;
+pub const VERIFIER_OUTPUT_MAX_BYTES: usize = 32 * 1024;
+pub const VERIFIER_TAIL_MAX_CHARS: usize = 500;
+pub const REASONING_PREVIEW_MAX_CHARS: usize = 2_000;
 
 /// Deterministic 20-task `core20` across all 20 scientific sub-disciplines of
 /// `harbor-framework/terminal-bench-science` v0.1.0 (first alphabetically per sub-discipline).
@@ -159,6 +162,33 @@ impl TbSlice {
             Self::Smoke5 => "smoke5",
             Self::Cpu => "cpu",
         }
+    }
+}
+
+/// Tool calling mode for the Terminal-Bench agent loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TbToolMode {
+    /// Send OpenAI native `bash` tool schema and prefer `outcome.tool_calls`, falling back to text tags
+    #[default]
+    Native,
+    /// Auto mode: send OpenAI native `bash` tool schema and accept either native tool calls or text tags
+    Auto,
+    /// Text-only mode: omit OpenAI `tools` schema and parse `<bash>`, `<tool_call>`, or fenced bash
+    Text,
+}
+
+impl TbToolMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Auto => "auto",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn sends_native_tools(self) -> bool {
+        matches!(self, Self::Native | Self::Auto)
     }
 }
 
@@ -288,6 +318,14 @@ pub struct TbBenchArgs {
     /// Maximum characters of combined command stdout/stderr returned per turn
     #[arg(long, default_value_t = 16_000)]
     pub max_output_chars: usize,
+
+    /// Tool calling mode (`native`, `auto`, or `text`; default `native`)
+    #[arg(long, value_enum, default_value = "native")]
+    pub tool_mode: TbToolMode,
+
+    /// Optional directory to write per-task diagnostic traces (`<trace_dir>/<task_id>.trace.json`)
+    #[arg(long)]
+    pub trace_dir: Option<PathBuf>,
 
     /// Offline 0-LLM-call, 0-VM-boot validation of task discovery, `task.toml`, and Dockerfiles
     #[arg(long, default_value_t = false)]
@@ -1138,7 +1176,7 @@ pub fn parse_dockerfile(
     let mut stages: Vec<DockerfileStage> = Vec::new();
     let mut current_workdir = "/app".to_string();
     let mut env_vars = BTreeMap::new();
-    env_vars.insert("HOME".to_string(), "/root".to_string());
+    env_vars.insert(crate::root::ENV_HOME.to_string(), "/root".to_string());
     env_vars.insert("DEBIAN_FRONTEND".to_string(), "noninteractive".to_string());
     env_vars.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
     env_vars.insert("PIP_BREAK_SYSTEM_PACKAGES".to_string(), "1".to_string());
@@ -1605,7 +1643,7 @@ pub fn render_bootstrap_script(parsed: &ParsedDockerfile, airgapped: bool) -> St
     // Replay logical Dockerfile instructions
     let mut cwd = "/app".to_string();
     let mut env_track = BTreeMap::new();
-    env_track.insert("HOME".to_string(), "/root".to_string());
+    env_track.insert(crate::root::ENV_HOME.to_string(), "/root".to_string());
     env_track.insert("DEBIAN_FRONTEND".to_string(), "noninteractive".to_string());
     env_track.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
     env_track.insert("PIP_BREAK_SYSTEM_PACKAGES".to_string(), "1".to_string());
@@ -1916,9 +1954,7 @@ pub struct TbTask {
 
 /// Resolve the default local tasks directory for a Terminal-Bench suite.
 pub fn resolve_default_tasks_dir(suite: TbSuite) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/root"));
+    let home = crate::root::host_home().unwrap_or_else(|| PathBuf::from("/root"));
     let candidates: Vec<PathBuf> = match suite {
         TbSuite::Science => vec![
             home.join("scratch/aa-benchmarks/pinned/terminal_bench_science_v0_1/tasks"),
@@ -2042,7 +2078,7 @@ fn parse_task_toml(task_dir: &Path, relpath: &str, default_id: &str) -> Result<T
     })
 }
 
-fn collect_task_dirs_recursive(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_task_dirs_recursive(_root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if dir.join("instruction.md").is_file() {
         out.push(dir.to_path_buf());
         return Ok(());
@@ -2068,7 +2104,7 @@ fn collect_task_dirs_recursive(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) 
         {
             continue;
         }
-        collect_task_dirs_recursive(root, &entry, out)?;
+        collect_task_dirs_recursive(_root, &entry, out)?;
     }
     Ok(())
 }
@@ -2461,11 +2497,11 @@ pub fn resolve_hanzo_vm_bin(explicit: Option<&Path>) -> Result<PathBuf> {
         }
         bail!("hanzo-vm binary not found at {}", p.display());
     }
-    if let Ok(found) = which::which("hanzo-vm") {
+    if let Some(found) = crate::exe::find("hanzo-vm") {
         return Ok(found);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let local = PathBuf::from(home).join(".local/bin/hanzo-vm");
+    if let Some(home) = crate::root::host_home() {
+        let local = home.join(".local/bin/hanzo-vm");
         if local.is_file() {
             return Ok(local);
         }
@@ -2475,7 +2511,7 @@ pub fn resolve_hanzo_vm_bin(explicit: Option<&Path>) -> Result<PathBuf> {
 
 /// List available `hanzo-vm` checkpoints via `hanzo-vm checkpoint list`.
 pub fn list_hanzo_vm_checkpoints(hanzo_vm_bin: &Path) -> Vec<String> {
-    let Ok(out) = std::process::Command::new(hanzo_vm_bin)
+    let Ok(out) = crate::exe::command(hanzo_vm_bin)
         .args(["checkpoint", "list"])
         .output()
     else {
@@ -2502,11 +2538,11 @@ pub fn select_hanzo_vm_checkpoint(available: &[String], requested: &str) -> Opti
     if req.eq_ignore_ascii_case("none") {
         return None;
     }
-    if !req.is_empty() && !req.eq_ignore_ascii_case("auto") {
-        if available.is_empty() || available.iter().any(|c| c == req) {
-            return Some(req.to_string());
-        }
-        // Fallback chain if requested checkpoint not found
+    if !req.is_empty()
+        && !req.eq_ignore_ascii_case("auto")
+        && (available.is_empty() || available.iter().any(|c| c == req))
+    {
+        return Some(req.to_string());
     }
     for cand in FALLBACK_CHECKPOINTS {
         if available.iter().any(|c| c == cand) {
@@ -2615,7 +2651,7 @@ impl HanzoVmSession {
         let t0 = Instant::now();
         let run_args = build_hanzo_vm_run_args(&workspace, cfg);
 
-        let mut cmd = tokio::process::Command::new(&cfg.hanzo_vm_bin);
+        let mut cmd = crate::exe::tokio_command(&cfg.hanzo_vm_bin);
         cmd.args(&run_args)
             .current_dir(&workspace.session_root)
             .stdin(Stdio::null())
@@ -2956,12 +2992,98 @@ fn find_tag_block(text: &str, open_tag: &str, close_tag: &str) -> Option<String>
     }
 }
 
+fn is_standalone_done_line(line: &str) -> bool {
+    let trimmed = line.trim().to_ascii_lowercase();
+    matches!(trimmed.as_str(), "<done/>" | "<done />" | "<done></done>")
+}
+
+fn strip_trailing_done_tag(line_trimmed_end: &str) -> Option<&str> {
+    let lower = line_trimmed_end.to_ascii_lowercase();
+    for tag in ["<done/>", "<done />", "<done></done>"] {
+        if lower.ends_with(tag) {
+            return Some(&line_trimmed_end[..line_trimmed_end.len() - tag.len()]);
+        }
+    }
+    None
+}
+
+/// Detect a genuine standalone `<done/>` completion signal (ignoring code fences,
+/// backtick/quoted mentions like `` `<done/>` `` or `"<done/>"`, and prose mentions
+/// such as `"I will emit <done/> when finished."`).
 fn has_done_marker(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("<done/>")
-        || lower.contains("<done />")
-        || lower.contains("<done>")
-        || lower.contains("</done>")
+    let mut in_fence = false;
+    let mut last_non_empty_outside_fence: Option<&str> = None;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_standalone_done_line(trimmed) {
+            return true;
+        }
+        last_non_empty_outside_fence = Some(trimmed);
+    }
+
+    // Also allow `<done/>` at the very end of the final non-empty line outside code fences,
+    // provided it is NOT quoted/backticked and NOT preceded by a prose mention cue.
+    if !in_fence {
+        if let Some(last_line) = last_non_empty_outside_fence {
+            if let Some(prefix) = strip_trailing_done_tag(last_line) {
+                // Reject if inside backticks or quotes (e.g. `` `<done/>` ``, `"<done/>"`, `'<done/>'`)
+                let backtick_count = prefix.chars().filter(|&c| c == '`').count();
+                if backtick_count % 2 != 0 {
+                    return false;
+                }
+                if let Some(last_ch) = prefix.chars().last() {
+                    if matches!(last_ch, '`' | '"' | '\'' | '(' | '[') {
+                        return false;
+                    }
+                    // Must be separated by whitespace or sentence punctuation, not glued to an identifier
+                    if last_ch.is_ascii_alphanumeric() || last_ch == '_' || last_ch == '-' {
+                        return false;
+                    }
+                }
+                let last_word = prefix
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_ascii_lowercase();
+                if matches!(
+                    last_word.as_str(),
+                    "emit"
+                        | "output"
+                        | "respond"
+                        | "with"
+                        | "return"
+                        | "send"
+                        | "write"
+                        | "print"
+                        | "use"
+                        | "say"
+                        | "type"
+                        | "include"
+                        | "call"
+                        | "marker"
+                        | "tag"
+                        | "token"
+                ) {
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn extract_fenced_bash(text: &str) -> Option<String> {
@@ -2974,7 +3096,6 @@ fn extract_fenced_bash(text: &str) -> Option<String> {
         let trimmed = lines[i].trim_start();
         if let Some(after_ticks) = trimmed.strip_prefix("```") {
             let lang = after_ticks
-                .trim()
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
@@ -3007,25 +3128,154 @@ fn extract_fenced_bash(text: &str) -> Option<String> {
     best_tagged.or(best_untagged)
 }
 
-/// Extract structured bash command (`<bash>...</bash>` or fenced ```` ```bash ... ``` ````)
-/// and/or `<done/>` termination from an assistant turn after stripping `<think>...</think>`.
+fn extract_xml_or_json_tool_call_cmd(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    // 1) Try Qwen/Zen native XML tool calls:
+    //    <tool_call> ... <function=bash> <parameter=command>...</parameter> </function> </tool_call>
+    //    (also tolerates standalone <function=bash>...</function> without outer <tool_call>)
+    let block_slice = if let Some(tc_start) = lower.find("<tool_call>") {
+        let after_open = tc_start + "<tool_call>".len();
+        let end = lower[after_open..]
+            .find("</tool_call>")
+            .map(|rel| after_open + rel)
+            .unwrap_or(text.len());
+        &text[after_open..end]
+    } else if lower.contains("<function=") {
+        text
+    } else {
+        return None;
+    };
+
+    let block_trim = block_slice.trim();
+    if block_trim.is_empty() {
+        return None;
+    }
+
+    // 1a) JSON payload inside <tool_call>{...}</tool_call>
+    if block_trim.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(block_trim) {
+            let args = v.get("arguments").unwrap_or(&v);
+            for key in ["command", "cmd", "script", "bash", "code", "input"] {
+                if let Some(s) = args.get(key).and_then(|x| x.as_str()) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 1b) XML <parameter=command>...</parameter> (or cmd/script/bash/code, or any single parameter)
+    let bl = block_slice.to_ascii_lowercase();
+    for param in ["command", "cmd", "script", "bash", "code"] {
+        let open_pat = format!("<parameter={param}>");
+        if let Some(p_start) = bl.find(&open_pat) {
+            let body_start = p_start + open_pat.len();
+            if let Some(close_rel) = bl[body_start..].find("</parameter>") {
+                let body = block_slice[body_start..body_start + close_rel].trim();
+                if !body.is_empty() {
+                    return Some(body.to_string());
+                }
+            }
+        }
+    }
+    // Generic <parameter=...>...</parameter> fallback inside <function=...>
+    if let Some(p_start) = bl.find("<parameter=") {
+        if let Some(gt_rel) = bl[p_start..].find('>') {
+            let body_start = p_start + gt_rel + 1;
+            if let Some(close_rel) = bl[body_start..].find("</parameter>") {
+                let body = block_slice[body_start..body_start + close_rel].trim();
+                if !body.is_empty() {
+                    return Some(body.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Standard OpenAI function tool schema for executing bash commands inside the guest microVM.
+pub fn tb_bash_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Execute a bash command inside the Linux microVM workspace",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command to execute"
+                    }
+                },
+                "required": ["command"]
+            }
+        }
+    })
+}
+
+/// Extract a bash command string from a native OpenAI tool call's JSON arguments payload.
+pub fn extract_cmd_from_tool_call_args(raw_args: &str) -> Option<String> {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let obj = match parsed {
+        serde_json::Value::Object(_) => parsed,
+        serde_json::Value::String(inner) => serde_json::from_str(inner.trim()).ok()?,
+        _ => return None,
+    };
+    let args = obj.get("arguments").unwrap_or(&obj);
+    for key in ["command", "cmd", "script", "bash", "code", "input"] {
+        if let Some(s) = args.get(key).and_then(|x| x.as_str()) {
+            let c = s.trim();
+            if !c.is_empty() {
+                return Some(c.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Inspect native OpenAI `tool_calls` first and return `(index, command)` for the first
+/// executable command found.
+pub fn extract_cmd_from_tool_calls(tool_calls: &[ToolCallRecord]) -> Option<(usize, String)> {
+    for (idx, tc) in tool_calls.iter().enumerate() {
+        if let Some(cmd) = extract_cmd_from_tool_call_args(&tc.arguments) {
+            return Some((idx, cmd));
+        }
+    }
+    None
+}
+
+/// Extract structured bash command (`<bash>...</bash>`, native Qwen/Zen `<tool_call>` XML/JSON,
+/// or fenced ```` ```bash ... ``` ````) and/or standalone `<done/>` termination from an assistant
+/// turn after stripping `<think>...</think>`.
+///
+/// Safety invariant: whenever a bash command is present, ALWAYS return `AgentAction::Bash(cmd)`
+/// so the harness executes the command and shows its output to the model before allowing
+/// termination on a subsequent turn.
 pub fn extract_agent_action(raw_response: &str) -> AgentAction {
     let cleaned = strip_think_tags(raw_response);
     let done = has_done_marker(&cleaned);
 
-    let cmd = find_tag_block(&cleaned, "<bash>", "</bash>").or_else(|| {
-        // If `<done/>` is present without an explicit `<bash>` tag, only accept explicitly
-        // tagged bash/sh/shell fences (avoid executing arbitrary summary code blocks).
-        if done {
-            extract_explicit_bash_fence(&cleaned)
-        } else {
-            extract_fenced_bash(&cleaned)
-        }
-    });
+    let cmd = find_tag_block(&cleaned, "<bash>", "</bash>")
+        .or_else(|| extract_xml_or_json_tool_call_cmd(&cleaned))
+        .or_else(|| {
+            // If `<done/>` is present without an explicit `<bash>` tag, only accept explicitly
+            // tagged bash/sh/shell fences (avoid executing arbitrary summary code blocks).
+            if done {
+                extract_explicit_bash_fence(&cleaned)
+            } else {
+                extract_fenced_bash(&cleaned)
+            }
+        });
 
     match (cmd, done) {
-        (Some(c), true) => AgentAction::BashAndDone(c),
-        (Some(c), false) => AgentAction::Bash(c),
+        (Some(c), _) => AgentAction::Bash(c),
         (None, true) => AgentAction::Done,
         (None, false) => AgentAction::NoAction,
     }
@@ -3039,7 +3289,6 @@ fn extract_explicit_bash_fence(text: &str) -> Option<String> {
         let trimmed = lines[i].trim_start();
         if let Some(after_ticks) = trimmed.strip_prefix("```") {
             let lang = after_ticks
-                .trim()
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
@@ -3090,6 +3339,66 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn floor_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// UTF-8 safe byte truncation preserving head (40%) and tail (60%) within `max_bytes`.
+pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes < 96 {
+        let end = floor_char_boundary_idx(text, max_bytes);
+        return text[..end].to_string();
+    }
+    let marker_reserve = 48usize;
+    let budget = max_bytes.saturating_sub(marker_reserve);
+    let head_budget = (budget * 40) / 100;
+    let tail_budget = budget.saturating_sub(head_budget);
+    let head_end = floor_char_boundary_idx(text, head_budget);
+    let tail_start = ceil_char_boundary_idx(text, text.len().saturating_sub(tail_budget));
+    if head_end >= tail_start {
+        let end = floor_char_boundary_idx(text, max_bytes);
+        return text[..end].to_string();
+    }
+    let dropped = tail_start.saturating_sub(head_end);
+    format!(
+        "{}\n... [truncated {dropped} bytes] ...\n{}",
+        &text[..head_end],
+        &text[tail_start..]
+    )
+}
+
+/// Format the last `max_chars` characters of verifier stdout/stderr for concise JSONL diagnostics.
+pub fn format_verifier_tail(stdout: &str, stderr: &str, max_chars: usize) -> Option<String> {
+    let out = stdout.trim();
+    let err = stderr.trim();
+    let combined = match (out.is_empty(), err.is_empty()) {
+        (true, true) => return None,
+        (false, true) => out.to_string(),
+        (true, false) => format!("STDERR:\n{err}"),
+        (false, false) => format!("{out}\nSTDERR:\n{err}"),
+    };
+    Some(tail_chars(&combined, max_chars))
+}
+
 /// Verifier grading outcome derived from `/logs/verifier/reward.txt`,
 /// `/logs/verifier/reward.json`, and `test.sh` exit code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3098,6 +3407,10 @@ pub struct VerifierOutcome {
     pub score: f64,
     pub source: String,
     pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stdout: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr: String,
 }
 
 /// Parse official Terminal-Bench / Harbor verifier reward in canonical priority order:
@@ -3123,6 +3436,8 @@ pub fn parse_verifier_reward(
                         score: clamped,
                         source: "reward.txt".to_string(),
                         exit_code,
+                        stdout: String::new(),
+                        stderr: String::new(),
                     };
                 }
             }
@@ -3144,6 +3459,8 @@ pub fn parse_verifier_reward(
                     score: clamped,
                     source: "reward.json".to_string(),
                     exit_code,
+                    stdout: String::new(),
+                    stderr: String::new(),
                 };
             }
         }
@@ -3155,6 +3472,8 @@ pub fn parse_verifier_reward(
         score: if passed { 1.0 } else { 0.0 },
         source: "exit_code".to_string(),
         exit_code,
+        stdout: String::new(),
+        stderr: String::new(),
     }
 }
 
@@ -3205,6 +3524,8 @@ pub struct TbBenchRecord {
     pub reward_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verifier_tail: Option<String>,
     #[serde(default)]
     pub turns: usize,
     #[serde(default)]
@@ -3308,22 +3629,106 @@ pub struct TbBenchSummary {
     pub summary_sha256: String,
 }
 
+/// Single message entry in `<trace_dir>/<task_id>.trace.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TbTraceMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+}
+
+/// Complete per-task diagnostic trace written to `<trace_dir>/<task_id>.trace.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TbTaskTrace {
+    pub task_id: String,
+    pub turns: usize,
+    pub api_calls: usize,
+    pub passed: bool,
+    pub score: f64,
+    pub done_signaled: bool,
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub messages: Vec<TbTraceMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_exit_code: Option<i32>,
+    pub verifier_stdout: String,
+    pub verifier_stderr: String,
+}
+
+/// Write a per-task trace JSON file to `<trace_dir>/<task_id>.trace.json`.
+pub fn write_task_trace(trace_dir: &Path, trace: &TbTaskTrace) -> Result<PathBuf> {
+    std::fs::create_dir_all(trace_dir)
+        .with_context(|| format!("creating trace directory {}", trace_dir.display()))?;
+    let safe_id: String = trace
+        .task_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = if safe_id.is_empty() || safe_id == "." || safe_id == ".." {
+        "task.trace.json".to_string()
+    } else {
+        format!("{safe_id}.trace.json")
+    };
+    let out_path = trace_dir.join(filename);
+    let body = serde_json::to_string_pretty(trace)?;
+    std::fs::write(&out_path, body)
+        .with_context(|| format!("writing trace file {}", out_path.display()))?;
+    Ok(out_path)
+}
+
 pub fn tb_agent_system_prompt(workdir: &str, max_turns: usize) -> String {
+    tb_agent_system_prompt_for_mode(workdir, max_turns, TbToolMode::Native)
+}
+
+pub fn tb_agent_system_prompt_for_mode(
+    workdir: &str,
+    max_turns: usize,
+    tool_mode: TbToolMode,
+) -> String {
     let budget = if max_turns == 0 {
         "unlimited (bounded only by task wall time) — take as many turns as needed to verify thoroughly".to_string()
     } else {
         format!("up to {max_turns} bash turns")
+    };
+    let step1 = if tool_mode.sends_native_tools() {
+        "1. To execute a bash command, invoke the `bash` tool with `{\"command\": \"...\"}` (or emit a single <bash>...</bash> block)."
+    } else {
+        "1. To execute a bash command, emit a single <bash>...</bash> block (or a ```bash ... ``` fenced block)."
     };
     format!(
         "You are an autonomous expert software & scientific computing engineer solving a Linux terminal task inside an isolated microVM.\n\
          Working directory: {workdir}\n\
          Turn budget: {budget}.\n\n\
          Protocol:\n\
-         1. To execute a bash command, emit a single <bash>...</bash> block (or a ```bash ... ``` fenced block).\n\
+         {step1}\n\
          2. Each command runs in a fresh /bin/bash shell starting in {workdir}; all files you create or edit persist across turns.\n\
          3. After each command you will receive its exit code, stdout, and stderr.\n\
          4. Inspect the workspace, implement a complete, accurate solution, and thoroughly verify your outputs against every requirement.\n\
-         5. When you are completely finished and verified, respond with <done/>."
+         5. When you are completely finished and verified (and need no further commands), respond with <done/> on its own line."
     )
 }
 
@@ -3365,11 +3770,13 @@ pub async fn grade_task_in_vm(
         .ok()
         .flatten();
 
-    let outcome = parse_verifier_reward(
+    let mut outcome = parse_verifier_reward(
         reward_txt.as_deref(),
         reward_json.as_deref(),
         exec_res.exit_code,
     );
+    outcome.stdout = truncate_utf8_bytes(&exec_res.stdout, VERIFIER_OUTPUT_MAX_BYTES);
+    outcome.stderr = truncate_utf8_bytes(&exec_res.stderr, VERIFIER_OUTPUT_MAX_BYTES);
     Ok((outcome, t0.elapsed().as_millis() as u64))
 }
 
@@ -3399,6 +3806,10 @@ pub async fn run_single_tb_task(
         ..Default::default()
     };
 
+    let mut trace_messages: Vec<TbTraceMessage> = Vec::new();
+    let mut verifier_stdout = String::new();
+    let mut verifier_stderr = String::new();
+
     let build_timeout = if args.build_timeout_secs > 0 {
         args.build_timeout_secs
     } else {
@@ -3427,6 +3838,28 @@ pub async fn run_single_tb_task(
             rec.error = Some(format!("vm_boot_error: {err}"));
             rec.wall_ms = t_task.elapsed().as_millis() as u64;
             rec.wall_s = (rec.wall_ms as f64) / 1000.0;
+            if let Some(trace_dir) = args.trace_dir.as_deref() {
+                let trace = TbTaskTrace {
+                    task_id: rec.task_id.clone(),
+                    turns: rec.turns,
+                    api_calls: rec.api_calls,
+                    passed: rec.passed,
+                    score: rec.score,
+                    done_signaled: rec.done_signaled,
+                    timed_out: rec.timed_out,
+                    error: rec.error.clone(),
+                    messages: trace_messages,
+                    verifier_exit_code: rec.verifier_exit_code,
+                    verifier_stdout,
+                    verifier_stderr,
+                };
+                if let Err(e) = write_task_trace(trace_dir, &trace) {
+                    eprintln!(
+                        "[tb] warning: failed writing trace for {}: {e}",
+                        rec.task_id
+                    );
+                }
+            }
             return rec;
         }
     };
@@ -3434,13 +3867,47 @@ pub async fn run_single_tb_task(
     rec.workdir = vm.default_cwd().to_string();
 
     // Multi-turn pure-Rust agent loop (STRICT ZERO LEAKAGE: `tests/` is NOT in VM!)
+    let system_prompt =
+        tb_agent_system_prompt_for_mode(vm.default_cwd(), args.max_turns, args.tool_mode);
+    let user_prompt = format!(
+        "Task ID: {}\n\nInstructions:\n{}",
+        task.id, task.instruction
+    );
     let mut messages = vec![
-        ChatMessage::system(tb_agent_system_prompt(vm.default_cwd(), args.max_turns)),
-        ChatMessage::user(format!(
-            "Task ID: {}\n\nInstructions:\n{}",
-            task.id, task.instruction
-        )),
+        ChatMessage::system(system_prompt.clone()),
+        ChatMessage::user(user_prompt.clone()),
     ];
+    trace_messages.push(TbTraceMessage {
+        role: "system".to_string(),
+        content: system_prompt,
+        turn: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        reasoning_preview: None,
+        action: None,
+        finish_reason: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+    });
+    trace_messages.push(TbTraceMessage {
+        role: "user".to_string(),
+        content: user_prompt,
+        turn: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        reasoning_preview: None,
+        action: None,
+        finish_reason: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+    });
+
+    let native_tools = args
+        .tool_mode
+        .sends_native_tools()
+        .then(|| vec![tb_bash_tool_schema()]);
 
     let agent_deadline = tokio::time::Instant::now() + Duration::from_secs(args.task_timeout_secs);
     let mut consecutive_no_action = 0usize;
@@ -3472,6 +3939,7 @@ pub async fn run_single_tb_task(
                 args.effort.trim().to_ascii_lowercase().as_str(),
                 "" | "off" | "none"
             ),
+            tools: native_tools.clone(),
             timeout: call_timeout,
         };
 
@@ -3483,37 +3951,73 @@ pub async fn run_single_tb_task(
         rec.reasoning_tokens += outcome.reasoning_tokens;
         rec.total_tokens = rec.prompt_tokens + rec.completion_tokens;
 
+        let reasoning_preview = (!outcome.reasoning.is_empty())
+            .then(|| truncate_command_output(&outcome.reasoning, REASONING_PREVIEW_MAX_CHARS));
+        let finish_reason_opt =
+            (!outcome.finish_reason.is_empty()).then(|| outcome.finish_reason.clone());
+
         if let Some(err) = outcome.error {
             rec.error = Some(format!("llm_turn_{turn}: {err}"));
+            trace_messages.push(TbTraceMessage {
+                role: "assistant".to_string(),
+                content: outcome.content,
+                turn: Some(turn),
+                tool_calls: (!outcome.tool_calls.is_empty()).then_some(outcome.tool_calls),
+                tool_call_id: None,
+                name: None,
+                reasoning_preview,
+                action: Some("error".to_string()),
+                finish_reason: finish_reason_opt,
+                prompt_tokens: Some(outcome.prompt_tokens),
+                completion_tokens: Some(outcome.completion_tokens),
+            });
             break;
         }
 
         let assistant_text = outcome.content.clone();
-        messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: assistant_text.clone(),
-        });
 
-        match extract_agent_action(&assistant_text) {
-            AgentAction::Done => {
-                rec.done_signaled = true;
-                break;
-            }
-            AgentAction::NoAction => {
-                consecutive_no_action += 1;
-                if consecutive_no_action >= 2 {
-                    break;
-                }
-                messages.push(ChatMessage::user(
-                    "No <bash>...</bash> command or <done/> marker was detected. \
-                     Emit a <bash>...</bash> command to inspect/solve the task, or <done/> if finished.",
-                ));
-            }
-            AgentAction::Bash(cmd) | AgentAction::BashAndDone(cmd) => {
-                let done_after = matches!(
-                    extract_agent_action(&assistant_text),
-                    AgentAction::BashAndDone(_)
-                );
+        // 1) Prefer native OpenAI tool_calls when returned by the server/model.
+        if !outcome.tool_calls.is_empty() {
+            let normalized_tcs: Vec<ToolCallRecord> = outcome
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(idx, tc)| ToolCallRecord {
+                    id: if tc.id.trim().is_empty() {
+                        format!("call_t{turn}_{idx}")
+                    } else {
+                        tc.id.clone()
+                    },
+                    name: if tc.name.trim().is_empty() {
+                        "bash".to_string()
+                    } else {
+                        tc.name.clone()
+                    },
+                    arguments: tc.arguments.clone(),
+                })
+                .collect();
+
+            messages.push(ChatMessage::assistant_with_tool_calls(
+                assistant_text.clone(),
+                &normalized_tcs,
+            ));
+
+            if let Some((matched_idx, cmd)) = extract_cmd_from_tool_calls(&normalized_tcs) {
+                let tool_name = normalized_tcs[matched_idx].name.clone();
+                trace_messages.push(TbTraceMessage {
+                    role: "assistant".to_string(),
+                    content: assistant_text,
+                    turn: Some(turn),
+                    tool_calls: Some(normalized_tcs.clone()),
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_preview,
+                    action: Some(format!("tool_call:{tool_name}")),
+                    finish_reason: finish_reason_opt,
+                    prompt_tokens: Some(outcome.prompt_tokens),
+                    completion_tokens: Some(outcome.completion_tokens),
+                });
+
                 consecutive_no_action = 0;
                 rec.turns = turn;
 
@@ -3551,19 +4055,189 @@ pub async fn run_single_tb_task(
                         } else {
                             format!("turn {turn}/{}", args.max_turns)
                         };
-                        messages.push(ChatMessage::user(format!(
+                        let tool_output = format!(
                             "Exit code: {} ({turn_label})\n{}",
                             res.exit_code, truncated
-                        )));
+                        );
+                        for (idx, tc) in normalized_tcs.iter().enumerate() {
+                            let body = if idx == matched_idx {
+                                tool_output.clone()
+                            } else {
+                                "(deferred: only one bash command is executed per turn; re-issue if still needed)".to_string()
+                            };
+                            messages.push(ChatMessage::tool_result(&tc.id, &tc.name, body.clone()));
+                            trace_messages.push(TbTraceMessage {
+                                role: "tool".to_string(),
+                                content: body,
+                                turn: Some(turn),
+                                tool_calls: None,
+                                tool_call_id: Some(tc.id.clone()),
+                                name: Some(tc.name.clone()),
+                                reasoning_preview: None,
+                                action: None,
+                                finish_reason: None,
+                                prompt_tokens: None,
+                                completion_tokens: None,
+                            });
+                        }
                     }
                     Err(err) => {
                         rec.error = Some(format!("vm_exec_turn_{turn}: {err}"));
                         break;
                     }
                 }
-                if done_after {
-                    rec.done_signaled = true;
+            } else {
+                trace_messages.push(TbTraceMessage {
+                    role: "assistant".to_string(),
+                    content: assistant_text,
+                    turn: Some(turn),
+                    tool_calls: Some(normalized_tcs.clone()),
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_preview,
+                    action: Some("invalid_tool_call".to_string()),
+                    finish_reason: finish_reason_opt,
+                    prompt_tokens: Some(outcome.prompt_tokens),
+                    completion_tokens: Some(outcome.completion_tokens),
+                });
+                consecutive_no_action += 1;
+                let err_body =
+                    "Error: `bash` tool requires a JSON object with a non-empty `command` string."
+                        .to_string();
+                for tc in &normalized_tcs {
+                    messages.push(ChatMessage::tool_result(&tc.id, &tc.name, err_body.clone()));
+                    trace_messages.push(TbTraceMessage {
+                        role: "tool".to_string(),
+                        content: err_body.clone(),
+                        turn: Some(turn),
+                        tool_calls: None,
+                        tool_call_id: Some(tc.id.clone()),
+                        name: Some(tc.name.clone()),
+                        reasoning_preview: None,
+                        action: None,
+                        finish_reason: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                    });
+                }
+                if consecutive_no_action >= 2 {
                     break;
+                }
+            }
+            continue;
+        }
+
+        // 2) Fallback to text-based command extraction (`<bash>`, `<tool_call>`, fenced bash, `<done/>`).
+        messages.push(ChatMessage::assistant(assistant_text.clone()));
+        let action = extract_agent_action(&assistant_text);
+        let action_label = match &action {
+            AgentAction::Bash(_) | AgentAction::BashAndDone(_) => "bash",
+            AgentAction::Done => "done",
+            AgentAction::NoAction => "no_action",
+        };
+        trace_messages.push(TbTraceMessage {
+            role: "assistant".to_string(),
+            content: assistant_text,
+            turn: Some(turn),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_preview,
+            action: Some(action_label.to_string()),
+            finish_reason: finish_reason_opt,
+            prompt_tokens: Some(outcome.prompt_tokens),
+            completion_tokens: Some(outcome.completion_tokens),
+        });
+
+        match action {
+            AgentAction::Done => {
+                rec.done_signaled = true;
+                break;
+            }
+            AgentAction::NoAction => {
+                consecutive_no_action += 1;
+                if consecutive_no_action >= 2 {
+                    break;
+                }
+                let nudge = if args.tool_mode.sends_native_tools() {
+                    "No bash tool call, <bash>...</bash> command, or standalone <done/> marker was detected. \
+                     Call the `bash` tool (or emit a <bash>...</bash> command) to inspect/solve the task, \
+                     or respond with <done/> on its own line if finished."
+                } else {
+                    "No <bash>...</bash> command or standalone <done/> marker was detected. \
+                     Emit a <bash>...</bash> command to inspect/solve the task, or <done/> on its own line if finished."
+                };
+                messages.push(ChatMessage::user(nudge));
+                trace_messages.push(TbTraceMessage {
+                    role: "user".to_string(),
+                    content: nudge.to_string(),
+                    turn: Some(turn),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_preview: None,
+                    action: None,
+                    finish_reason: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                });
+            }
+            AgentAction::Bash(cmd) | AgentAction::BashAndDone(cmd) => {
+                consecutive_no_action = 0;
+                rec.turns = turn;
+
+                let rem_exec = agent_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_secs();
+                if rem_exec == 0 {
+                    rec.timed_out = true;
+                    break;
+                }
+                let cmd_tmo = args.cmd_timeout_secs.min(rem_exec).max(1);
+                match vm.exec(&cmd, None, cmd_tmo).await {
+                    Ok(res) => {
+                        let mut combined = String::new();
+                        if !res.stdout.is_empty() {
+                            combined.push_str("STDOUT:\n");
+                            combined.push_str(&res.stdout);
+                            if !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                        }
+                        if !res.stderr.is_empty() {
+                            combined.push_str("STDERR:\n");
+                            combined.push_str(&res.stderr);
+                            if !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                        }
+                        if combined.is_empty() {
+                            combined.push_str("(no output)\n");
+                        }
+                        let truncated = truncate_command_output(&combined, args.max_output_chars);
+                        let reply = format!(
+                            "Exit code: {} (turn {}/{})\n{}",
+                            res.exit_code, turn, args.max_turns, truncated
+                        );
+                        messages.push(ChatMessage::user(reply.clone()));
+                        trace_messages.push(TbTraceMessage {
+                            role: "user".to_string(),
+                            content: reply,
+                            turn: Some(turn),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            name: None,
+                            reasoning_preview: None,
+                            action: None,
+                            finish_reason: None,
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                        });
+                    }
+                    Err(err) => {
+                        rec.error = Some(format!("vm_exec_turn_{turn}: {err}"));
+                        break;
+                    }
                 }
             }
         }
@@ -3577,7 +4251,11 @@ pub async fn run_single_tb_task(
                 rec.score = verdict.score;
                 rec.reward_source = verdict.source;
                 rec.verifier_exit_code = Some(verdict.exit_code);
+                rec.last_verifier_tail =
+                    format_verifier_tail(&verdict.stdout, &verdict.stderr, VERIFIER_TAIL_MAX_CHARS);
                 rec.verifier_ms = ver_ms;
+                verifier_stdout = verdict.stdout;
+                verifier_stderr = verdict.stderr;
             }
             Err(err) => {
                 rec.reward_source = "error".to_string();
@@ -3593,6 +4271,30 @@ pub async fn run_single_tb_task(
 
     rec.wall_ms = t_task.elapsed().as_millis() as u64;
     rec.wall_s = ((rec.wall_ms as f64) / 1000.0 * 1000.0).round() / 1000.0;
+
+    if let Some(trace_dir) = args.trace_dir.as_deref() {
+        let trace = TbTaskTrace {
+            task_id: rec.task_id.clone(),
+            turns: rec.turns,
+            api_calls: rec.api_calls,
+            passed: rec.passed,
+            score: rec.score,
+            done_signaled: rec.done_signaled,
+            timed_out: rec.timed_out,
+            error: rec.error.clone(),
+            messages: trace_messages,
+            verifier_exit_code: rec.verifier_exit_code,
+            verifier_stdout,
+            verifier_stderr,
+        };
+        if let Err(e) = write_task_trace(trace_dir, &trace) {
+            eprintln!(
+                "[tb] warning: failed writing trace for {}: {e}",
+                rec.task_id
+            );
+        }
+    }
+
     rec
 }
 
@@ -3919,4 +4621,276 @@ pub fn is_safe_relative_path(path: &Path) -> bool {
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         })
+}
+
+#[cfg(test)]
+mod tool_call_parser_tests {
+    use super::*;
+
+    #[test]
+    fn parses_native_qwen_xml_tool_call() {
+        let resp = "<think>Check files</think>\n<tool_call>\n<function=bash>\n<parameter=command>\nls -la /app\n</parameter>\n</function>\n</tool_call>";
+        assert_eq!(
+            extract_agent_action(resp),
+            AgentAction::Bash("ls -la /app".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_json_tool_call() {
+        let resp = "<tool_call>\n{\"name\":\"bash\",\"arguments\":{\"command\":\"python3 solve.py\"}}\n</tool_call>";
+        assert_eq!(
+            extract_agent_action(resp),
+            AgentAction::Bash("python3 solve.py".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_tool_call_with_done_marker_executes_bash_without_terminating() {
+        let resp = "<tool_call><function=shell><parameter=cmd>cat /app/out.txt</parameter></function></tool_call>\n<done/>";
+        assert_eq!(
+            extract_agent_action(resp),
+            AgentAction::Bash("cat /app/out.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn done_marker_in_backticks_quotes_or_prose_does_not_terminate_early() {
+        // Backticks / quotes / prose without bash -> NoAction (NEVER Done!)
+        assert_eq!(
+            extract_agent_action(
+                "I will inspect the workspace first and emit <done/> when finished."
+            ),
+            AgentAction::NoAction
+        );
+        assert_eq!(
+            extract_agent_action("Once complete, I will output `<done/>`."),
+            AgentAction::NoAction
+        );
+        assert_eq!(
+            extract_agent_action("Once complete, I will output `<done/>`"),
+            AgentAction::NoAction
+        );
+        assert_eq!(
+            extract_agent_action("When verified, respond with \"<done/>\""),
+            AgentAction::NoAction
+        );
+        assert_eq!(
+            extract_agent_action("When verified, I will emit <done/>"),
+            AgentAction::NoAction
+        );
+        assert_eq!(
+            extract_agent_action("Example marker:\n```\n<done/>\n```"),
+            AgentAction::Bash("<done/>".to_string())
+        );
+        assert_eq!(
+            extract_agent_action("Example:\n```text\n<done/>\n```"),
+            AgentAction::NoAction
+        );
+
+        // Genuine standalone <done/> at end or on its own line -> Done
+        assert_eq!(extract_agent_action("<done/>"), AgentAction::Done);
+        assert_eq!(extract_agent_action("  <done />  "), AgentAction::Done);
+        assert_eq!(
+            extract_agent_action("All tests pass and outputs are verified.\n<done/>"),
+            AgentAction::Done
+        );
+        assert_eq!(
+            extract_agent_action("All tests pass and outputs are verified. <done/>"),
+            AgentAction::Done
+        );
+    }
+
+    #[test]
+    fn bash_command_with_prose_mentioning_done_executes_bash_only() {
+        let resp =
+            "I will inspect the workspace first and emit <done/> once everything is verified.\n\
+                    <bash>\nls -la /app\n</bash>";
+        assert_eq!(
+            extract_agent_action(resp),
+            AgentAction::Bash("ls -la /app".to_string())
+        );
+
+        let resp2 = "<bash>python3 solve.py</bash>\n<done/>";
+        assert_eq!(
+            extract_agent_action(resp2),
+            AgentAction::Bash("python3 solve.py".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_command_from_native_tool_calls() {
+        let tcs = vec![
+            ToolCallRecord {
+                id: "call_1".to_string(),
+                name: "bash".to_string(),
+                arguments: r#"{"command":"ls -la /app"}"#.to_string(),
+            },
+            ToolCallRecord {
+                id: "call_2".to_string(),
+                name: "bash".to_string(),
+                arguments: r#"{"cmd":"pwd"}"#.to_string(),
+            },
+        ];
+        assert_eq!(
+            extract_cmd_from_tool_calls(&tcs),
+            Some((0, "ls -la /app".to_string()))
+        );
+
+        // Handles `script` key and double-encoded JSON arguments
+        let tcs_script = vec![ToolCallRecord {
+            id: "call_3".to_string(),
+            name: "bash".to_string(),
+            arguments: r#""{\"script\":\"echo ok\"}""#.to_string(),
+        }];
+        assert_eq!(
+            extract_cmd_from_tool_calls(&tcs_script),
+            Some((0, "echo ok".to_string()))
+        );
+
+        // Rejects empty/malformed JSON
+        let tcs_bad = vec![ToolCallRecord {
+            id: "call_4".to_string(),
+            name: "bash".to_string(),
+            arguments: "{not json".to_string(),
+        }];
+        assert_eq!(extract_cmd_from_tool_calls(&tcs_bad), None);
+
+        // Verify schema definition
+        let schema = tb_bash_tool_schema();
+        assert_eq!(schema["type"], "function");
+        assert_eq!(schema["function"]["name"], "bash");
+        assert_eq!(schema["function"]["parameters"]["required"][0], "command");
+    }
+
+    #[test]
+    fn trace_dir_json_output_and_verifier_truncation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let trace_dir = tmp.path().join("traces");
+
+        // Verify 32 KiB UTF-8 safe byte truncation on multibyte output
+        let big_out = format!("HEAD:{}\nTAIL:AssertionError", "λ".repeat(25_000));
+        let trunc = truncate_utf8_bytes(&big_out, VERIFIER_OUTPUT_MAX_BYTES);
+        assert!(trunc.len() <= VERIFIER_OUTPUT_MAX_BYTES);
+        assert!(trunc.starts_with("HEAD:"));
+        assert!(trunc.ends_with("TAIL:AssertionError"));
+        assert!(trunc.contains("[truncated"));
+
+        // Verify 500-char last_verifier_tail helper
+        let tail = format_verifier_tail(&big_out, "err line\n", VERIFIER_TAIL_MAX_CHARS)
+            .expect("non-empty tail");
+        assert!(tail.chars().count() <= VERIFIER_TAIL_MAX_CHARS);
+        assert!(tail.ends_with("STDERR:\nerr line"));
+        assert!(format_verifier_tail("   ", "\n", VERIFIER_TAIL_MAX_CHARS).is_none());
+
+        let trace = TbTaskTrace {
+            task_id: "reactor-safety-control".to_string(),
+            turns: 2,
+            api_calls: 2,
+            passed: false,
+            score: 0.0,
+            done_signaled: true,
+            timed_out: false,
+            error: None,
+            messages: vec![
+                TbTraceMessage {
+                    role: "system".to_string(),
+                    content: "sys".to_string(),
+                    turn: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_preview: None,
+                    action: None,
+                    finish_reason: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                },
+                TbTraceMessage {
+                    role: "assistant".to_string(),
+                    content: String::new(),
+                    turn: Some(1),
+                    tool_calls: Some(vec![ToolCallRecord {
+                        id: "call_1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"ls -la"}"#.to_string(),
+                    }]),
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_preview: Some("Inspect workspace first".to_string()),
+                    action: Some("tool_call:bash".to_string()),
+                    finish_reason: Some("tool_calls".to_string()),
+                    prompt_tokens: Some(400),
+                    completion_tokens: Some(32),
+                },
+            ],
+            verifier_exit_code: Some(1),
+            verifier_stdout: trunc.clone(),
+            verifier_stderr: "pytest failed".to_string(),
+        };
+
+        let out_path = write_task_trace(&trace_dir, &trace).expect("write trace json");
+        assert_eq!(
+            out_path,
+            trace_dir.join("reactor-safety-control.trace.json")
+        );
+        assert!(out_path.is_file());
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(parsed["task_id"], "reactor-safety-control");
+        assert_eq!(parsed["turns"], 2);
+        assert_eq!(parsed["api_calls"], 2);
+        assert_eq!(parsed["passed"], false);
+        assert_eq!(parsed["done_signaled"], true);
+        assert_eq!(parsed["verifier_exit_code"], 1);
+        assert_eq!(parsed["verifier_stderr"], "pytest failed");
+        assert_eq!(parsed["messages"][1]["action"], "tool_call:bash");
+        assert_eq!(parsed["messages"][1]["finish_reason"], "tool_calls");
+        assert_eq!(parsed["messages"][1]["prompt_tokens"], 400);
+        assert_eq!(parsed["messages"][1]["completion_tokens"], 32);
+        assert_eq!(
+            parsed["messages"][1]["reasoning_preview"],
+            "Inspect workspace first"
+        );
+    }
+
+    #[test]
+    fn tb_cli_parses_trace_dir_and_tool_mode_flags() {
+        use crate::bench_suite::{BenchCli, BenchSubcommand};
+        use clap::Parser;
+
+        let cli_default = BenchCli::try_parse_from(["gen bench", "tb", "--dry-run"])
+            .expect("parse default tb cli");
+        match cli_default.command {
+            BenchSubcommand::Tb(a) => {
+                assert_eq!(a.tool_mode, TbToolMode::Native);
+                assert!(a.trace_dir.is_none());
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+
+        let cli_custom = BenchCli::try_parse_from([
+            "gen bench",
+            "tb",
+            "--suite",
+            "science",
+            "--slice",
+            "smoke5",
+            "--tool-mode",
+            "text",
+            "--trace-dir",
+            "/tmp/tb-traces",
+            "--dry-run",
+        ])
+        .expect("parse custom tb cli");
+        match cli_custom.command {
+            BenchSubcommand::Tb(a) => {
+                assert_eq!(a.tool_mode, TbToolMode::Text);
+                assert_eq!(a.trace_dir, Some(PathBuf::from("/tmp/tb-traces")));
+                assert_eq!(a.slice, TbSlice::Smoke5);
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+    }
 }

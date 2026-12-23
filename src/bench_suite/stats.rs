@@ -369,7 +369,7 @@ fn load_outcome_map(path: &Path) -> Result<BTreeMap<String, BenchOutcomeRow>> {
                     idx + 1
                 )
             })?;
-        let total_tokens = raw.total_tokens.or_else(|| match (raw.prompt_tokens, raw.completion_tokens) {
+        let total_tokens = raw.total_tokens.or(match (raw.prompt_tokens, raw.completion_tokens) {
             (Some(p), Some(c)) => Some(p + c),
             _ => None,
         });

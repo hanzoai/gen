@@ -1973,8 +1973,8 @@ pub async fn verify_stdin_candidate(
             if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
                 let capped: Vec<(String, String)> = pairs.into_iter().take(350).collect();
                 out.oracle_total = capped.len();
-                let mut mismatches: Vec<(usize, String, Option<(String, String, String)>)> =
-                    Vec::new();
+                type OracleMismatch = (usize, String, Option<(String, String, String)>);
+                let mut mismatches: Vec<OracleMismatch> = Vec::new();
                 let t_or = Instant::now();
                 let small_timeout = Duration::from_millis(1200);
                 for (idx, (inp, exp)) in capped.iter().enumerate() {
@@ -2530,8 +2530,7 @@ if __name__ == "__main__":
 fn parse_constraint_upper_bound(line: &str) -> Option<usize> {
     let cleaned = line
         .replace("\\times", "*")
-        .replace('×', "*")
-        .replace('·', "*")
+        .replace(['×', '·'], "*")
         .replace("\\le", "<=")
         .replace("\\leq", "<=")
         .replace('≤', "<=")
@@ -7449,7 +7448,7 @@ print(json.dumps({{
 
             let (new_pairs, pair_err) =
                 build_oracle_pairs(&cli.python_bin, stage0_dir, is_functional).await;
-            let min_needed = local.prev_pairs.min(15).max(1);
+            let min_needed = local.prev_pairs.clamp(1, 15);
             if new_pairs >= min_needed {
                 out.oracle_dual_verified = true;
                 out.replaced_with_brute_b = true;
@@ -7777,7 +7776,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
             .saturating_sub(s2_reserve)
             .max(Duration::from_secs(15))
     } else if cli.adaptive_escalate && total_wall_cap >= Duration::from_secs(360) {
-        Duration::from_secs(cli.timeout_secs.min(145).max(10))
+        Duration::from_secs(cli.timeout_secs.clamp(10, 145))
     } else {
         Duration::from_secs(cli.timeout_secs.max(10))
     };
@@ -9748,9 +9747,8 @@ def gen_max_cases():
             verified_all: false,
             ..Default::default()
         };
-        assert_eq!(
-            should_escalate_to_wave2(false, true, true, 4, &unverified_ev, false, false).0,
-            false
+        assert!(
+            !should_escalate_to_wave2(false, true, true, 4, &unverified_ev, false, false).0
         );
         assert_eq!(
             should_escalate_to_wave2(true, true, true, 4, &verified_ev, false, false),

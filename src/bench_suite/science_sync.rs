@@ -257,6 +257,7 @@ async fn post_json_with_retry(
 }
 
 /// Build deterministic SHA-256 receipt over the canonical receipt fields (excluding volatile upload IDs).
+#[allow(clippy::too_many_arguments)]
 fn compute_receipt_sha256(
     run_id: &str,
     title: &str,

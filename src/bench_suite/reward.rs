@@ -292,13 +292,13 @@ pub fn detect_forbidden_import(code: &str, forbidden: &[String]) -> Option<Strin
             let p = piece.trim();
             if let Some(rest) = p.strip_prefix("import ") {
                 for item in rest.split(',') {
-                    let mod_part = item.trim().split_whitespace().next().unwrap_or("");
+                    let mod_part = item.split_whitespace().next().unwrap_or("");
                     if let Some(hit) = matches_forbidden(mod_part) {
                         return Some(hit);
                     }
                 }
             } else if let Some(rest) = p.strip_prefix("from ") {
-                let mod_part = rest.trim().split_whitespace().next().unwrap_or("");
+                let mod_part = rest.split_whitespace().next().unwrap_or("");
                 if let Some(hit) = matches_forbidden(mod_part) {
                     return Some(hit);
                 }

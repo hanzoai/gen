@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::embedded::minimal::budget::{RunBudget, RunCaps};
 use crate::policy::{is_empty_opt, InferencePolicy};
 
+use super::poui::{
+    from_rsi_report_outcome, PouiEmitterIdentity, PouiSettlementSubmission, PouiWorkReceipt,
+};
 use super::spec::{
     AblationArm, AntiTamperSeal, ItemOutcome, RsiTrack, SandboxIsolationPolicy,
     RECURSIVE_SI_SPEC_VERSION,
@@ -168,6 +171,47 @@ impl RecursiveSiReport {
         self.sandbox.validate()?;
         self.seal.verify(&self.outcomes)
     }
+
+    /// Emit content-addressed [`PouiWorkReceipt`]s for every outcome in this sealed report.
+    ///
+    /// Fail-closed: verifies [`AntiTamperSeal`] and `hanzo-vm` sandbox isolation before
+    /// emitting any receipt. Failed task outcomes emit audit receipts with
+    /// `spot_check_passed = false` (reward = `0`).
+    pub fn emit_poui_receipts(
+        &self,
+        identity: &PouiEmitterIdentity,
+        tokens_per_outcome: u64,
+    ) -> Result<Vec<PouiWorkReceipt>> {
+        self.verify_seal()?;
+        self.outcomes
+            .iter()
+            .map(|o| from_rsi_report_outcome(identity, self, o, tokens_per_outcome))
+            .collect()
+    }
+
+    /// Emit settleable on-chain [`PouiSettlementSubmission`] payloads for every passing,
+    /// rewardable outcome in this sealed report (`spot_check_passed == true` and
+    /// `reward_micro_units > 0`).
+    pub fn emit_poui_submissions(
+        &self,
+        identity: &PouiEmitterIdentity,
+        tokens_per_outcome: u64,
+        pq_attestation_hash: &str,
+    ) -> Result<Vec<PouiSettlementSubmission>> {
+        let receipts = self.emit_poui_receipts(identity, tokens_per_outcome)?;
+        let mut submissions = Vec::new();
+        for receipt in receipts {
+            if receipt.spot_check_passed && receipt.compute_ai_coin_micro_units() > 0 {
+                submissions.push(PouiSettlementSubmission::new(
+                    receipt,
+                    pq_attestation_hash,
+                    Some(identity.chain_id),
+                    identity.evm_recipient.clone(),
+                )?);
+            }
+        }
+        Ok(submissions)
+    }
 }
 
 /// Pluggable task executor for the native `gen` agentic loop inside `hanzo-vm`.
@@ -264,6 +308,20 @@ pub fn run_recursive_si(
     let mut report = analyze_outcomes(cfg, outcomes)?;
     report.sealed = sealed;
     Ok(report)
+}
+
+/// Run the `RecursiveSI v1` evaluation matrix and immediately emit verified
+/// [`PouiWorkReceipt`]s for all outcomes once the report's [`AntiTamperSeal`] is sealed.
+pub fn run_recursive_si_with_poui(
+    cfg: &RsiRunConfig,
+    tasks: &[RsiTask],
+    executor: &dyn RsiTaskExecutor,
+    identity: &PouiEmitterIdentity,
+    tokens_per_outcome: u64,
+) -> Result<(RecursiveSiReport, Vec<PouiWorkReceipt>)> {
+    let report = run_recursive_si(cfg, tasks, executor)?;
+    let receipts = report.emit_poui_receipts(identity, tokens_per_outcome)?;
+    Ok((report, receipts))
 }
 
 /// Analyze a set of raw `ItemOutcome` records into a fully sealed `RecursiveSiReport`.

@@ -481,7 +481,7 @@ async fn lcb_zero_leakage_workspace_and_blind_private_grading() {
         selection,
         zero_leakage_verified: true,
     };
-    let s1 = summarize_records(&[rec.clone()], inputs(sel())).unwrap();
+    let s1 = summarize_records(std::slice::from_ref(&rec), inputs(sel())).unwrap();
     let s2 = summarize_records(&[rec], inputs(sel())).unwrap();
     assert_eq!(s1.summary_sha256, s2.summary_sha256);
     assert_eq!(s1.summary_sha256.len(), 64);
@@ -1276,7 +1276,7 @@ fn pickle_decoder_accepts_only_a_single_string() {
     }
     // A string followed by a REDUCE, a second string, and trailing bytes.
     let mut with_reduce = pickle_str("a");
-    with_reduce.splice(with_reduce.len() - 1..with_reduce.len() - 1, [b'R']);
+    with_reduce.splice(with_reduce.len() - 1..with_reduce.len() - 1, *b"R");
     assert!(decode_pickled_str(&with_reduce).is_err());
     let two = [0x80, 0x04, 0x8c, 1, b'a', 0x8c, 1, b'b', b'.'];
     assert!(decode_pickled_str(&two).is_err());
@@ -1670,9 +1670,9 @@ fn omniscience_kai_threshold_grader_and_exact_index_formulas() {
     // Non-Hallucination Rate = 100 - 2.1053 = 97.8947%
     // Abstention Rate = 279 / 300 * 100 = 93.00%
     let mut verdicts = Vec::new();
-    verdicts.extend(std::iter::repeat(OmniscienceVerdict::Correct).take(15));
-    verdicts.extend(std::iter::repeat(OmniscienceVerdict::Incorrect).take(6));
-    verdicts.extend(std::iter::repeat(OmniscienceVerdict::NotAttempted).take(279));
+    verdicts.extend(std::iter::repeat_n(OmniscienceVerdict::Correct, 15));
+    verdicts.extend(std::iter::repeat_n(OmniscienceVerdict::Incorrect, 6));
+    verdicts.extend(std::iter::repeat_n(OmniscienceVerdict::NotAttempted, 279));
     let m = compute_omniscience_metrics(&verdicts);
     assert_eq!(m.total, 300);
     assert_eq!(m.correct, 15);
@@ -3174,7 +3174,7 @@ RUN echo "ready"
     assert_eq!(parsed.target_python_minor.as_deref(), Some("3.11"));
     assert_eq!(parsed.selected_py_venv.as_deref(), Some("/opt/py311"));
     assert_eq!(parsed.final_workdir, "/app/run");
-    assert_eq!(parsed.env_vars.get("HOME").map(String::as_str), Some("/root"));
+    assert_eq!(parsed.env_vars.get(crate::root::ENV_HOME).map(String::as_str), Some("/root"));
     assert_eq!(
         parsed.env_vars.get("BASE_DIR").map(String::as_str),
         Some("/workspace")
@@ -3257,7 +3257,7 @@ RUN python3 -m pip install --no-cache-dir \
     assert_eq!(parsed.selected_py_venv.as_deref(), Some("/opt/py311"));
     assert!(parsed.legacy_numpy_rewrite);
     assert_eq!(parsed.final_workdir, "/root");
-    assert_eq!(parsed.env_vars.get("HOME").map(String::as_str), Some("/root"));
+    assert_eq!(parsed.env_vars.get(crate::root::ENV_HOME).map(String::as_str), Some("/root"));
 
     let boot = render_bootstrap_script(&parsed, false);
     assert!(boot.contains("for cand in /opt/py311 "));
@@ -3410,10 +3410,10 @@ fn tb_agent_action_extraction_truncation_and_verifier_reward_parsing() {
         AgentAction::Done
     );
 
-    // Combined final `<bash>` + `<done/>` executes final command then stops
+    // Combined `<bash>` + `<done/>` ALWAYS executes bash and continues so model sees output first
     assert_eq!(
         extract_agent_action("<bash>echo ok > /app/out.txt</bash>\n<done/>"),
-        AgentAction::BashAndDone("echo ok > /app/out.txt".to_string())
+        AgentAction::Bash("echo ok > /app/out.txt".to_string())
     );
 
     // No action
@@ -3472,7 +3472,7 @@ fn tb_process_group_reap_kills_entire_pgroup() {
     use crate::bench_suite::tb::{process_group_alive, reap_process_group_sync};
     use std::os::unix::process::CommandExt;
 
-    let mut cmd = std::process::Command::new("/bin/sleep");
+    let mut cmd = crate::exe::command("/bin/sleep");
     cmd.arg("60").process_group(0);
     let mut child = cmd.spawn().expect("spawn sleep in own process group");
     let pgid = child.id();
@@ -3490,7 +3490,7 @@ fn tb_process_group_reap_kills_entire_pgroup() {
 async fn tb_dry_run_real_local_tb_science_and_tb41_tasks() {
     use crate::bench_suite::tb::{
         discover_tb_tasks, resolve_default_tasks_dir, run_tb_bench_cli, select_tb_tasks,
-        TbBenchArgs, TbSlice, TbSuite, TBSCI_CORE20_RELPATHS, TBSCI_SMOKE5_RELPATHS,
+        TbBenchArgs, TbSlice, TbSuite, TbToolMode, TBSCI_CORE20_RELPATHS, TBSCI_SMOKE5_RELPATHS,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -3544,6 +3544,8 @@ async fn tb_dry_run_real_local_tb_science_and_tb41_tasks() {
             allow_net: false,
             concurrency: 1,
             max_output_chars: 16_000,
+            tool_mode: TbToolMode::Native,
+            trace_dir: None,
             dry_run: true,
         };
         run_tb_bench_cli(&args).await.expect("TB-Science dry-run");
@@ -3602,6 +3604,8 @@ async fn tb_dry_run_real_local_tb_science_and_tb41_tasks() {
             allow_net: false,
             concurrency: 1,
             max_output_chars: 16_000,
+            tool_mode: TbToolMode::Native,
+            trace_dir: None,
             dry_run: true,
         };
         run_tb_bench_cli(&args).await.expect("TB-4.1 dry-run");
@@ -3741,10 +3745,7 @@ async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
     let mut header_end: Option<usize> = None;
     let mut content_len: usize = 0;
 
-    loop {
-        let Ok(n) = sock.read(&mut buf).await else {
-            break;
-        };
+    while let Ok(n) = sock.read(&mut buf).await {
         if n == 0 {
             break;
         }
@@ -3804,6 +3805,7 @@ async fn qa_wire_serialization_passes_xhigh_max_tokens_and_sandbox_bounds() {
         passes: Some(3),
         seed: Some(42),
         enable_thinking: true,
+        tools: None,
         timeout: Duration::from_secs(14_400),
     };
     let wire = build_chat_request_json(&params);
