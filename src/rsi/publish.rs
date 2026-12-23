@@ -1330,21 +1330,20 @@ pub fn keccak256(input: &[u8]) -> [u8; 32] {
     const RATE: usize = 136;
     let mut state = [0u64; 25];
 
-    let mut chunks = input.chunks_exact(RATE);
-    for block in &mut chunks {
-        for (i, lane) in block.chunks_exact(8).enumerate() {
-            state[i] ^= u64::from_le_bytes(lane.try_into().unwrap());
+    let (blocks, rem) = input.as_chunks::<RATE>();
+    for block in blocks {
+        for (i, lane) in block.as_chunks::<8>().0.iter().enumerate() {
+            state[i] ^= u64::from_le_bytes(*lane);
         }
         keccak_f1600(&mut state);
     }
 
-    let rem = chunks.remainder();
     let mut last = [0u8; RATE];
     last[..rem.len()].copy_from_slice(rem);
     last[rem.len()] ^= 0x01;
     last[RATE - 1] ^= 0x80;
-    for (i, lane) in last.chunks_exact(8).enumerate() {
-        state[i] ^= u64::from_le_bytes(lane.try_into().unwrap());
+    for (i, lane) in last.as_chunks::<8>().0.iter().enumerate() {
+        state[i] ^= u64::from_le_bytes(*lane);
     }
     keccak_f1600(&mut state);
 

@@ -1812,7 +1812,10 @@ mod tests {
         // Changing node_id or iteration must change reason_hash.
         let mut c_other_node = c_lower.clone();
         c_other_node.node_id = "other-node-99".into();
-        assert_ne!(h1, compute_slash_reason_hash(&c_other_node, &[r_a.clone()]));
+        assert_ne!(
+            h1,
+            compute_slash_reason_hash(&c_other_node, std::slice::from_ref(&r_a))
+        );
 
         // Verify PouiSettlement._isValidNodeId parity.
         assert!(is_valid_poui_node_id("bc250_node-01.mainnet"));
