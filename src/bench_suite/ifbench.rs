@@ -6153,6 +6153,7 @@ async fn generate_blind_response(
         passes: (args.passes > 1).then_some(args.passes),
         seed: Some(args.seed),
         enable_thinking: !matches!(args.effort.to_ascii_lowercase().as_str(), "off" | "none"),
+        tools: None,
         timeout,
     };
 
@@ -6224,6 +6225,7 @@ async fn generate_blind_response(
                     args.effort.to_ascii_lowercase().as_str(),
                     "off" | "none"
                 ),
+                tools: None,
                 timeout,
             };
 

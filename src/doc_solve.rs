@@ -4,7 +4,12 @@
 //! Architecture (100% pure Rust CPU core, zero extra crate dependencies):
 //! 1. **Zero-Truncation Multi-Document & Table Indexer (`DocumentIndex`)**
 //!    - Ingests `.txt`, `.md`, `.csv`, `.tsv`, `.pdf` (`pdftotext -layout` with pure-Rust
-//!      `/FlateDecode` PDF stream fallback), directories, and `.zip` archives.
+//!      `/FlateDecode` PDF stream fallback), `.xlsx` (OOXML workbooks with sharedStrings,
+//!      inlineStr, styles/percentages/dates -> Markdown tables), `.docx` (OOXML paragraphs,
+//!      headings, `<w:tbl>` tables, footnotes), `.eml` (RFC 2822/MIME multipart, base64,
+//!      quoted-printable, RFC 2047 headers), `.json` (Slack exports + structured records),
+//!      `.html`/`.htm` (tag/script/style stripping + HTML tables), `.ics` (iCalendar events),
+//!      directories, and `.zip` archives.
 //!    - Parses page markers (`\f`, `[Page N]`, `--- Page N ---`), Markdown/CSV/TSV and
 //!      whitespace-aligned tables with automatic unit-scale detection (`in thousands`,
 //!      `in millions`, `in billions`, `in trillions`), accounting negatives `($18.50)`,
@@ -39,6 +44,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate};
 use clap::{Parser, ValueEnum};
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
@@ -79,7 +86,7 @@ impl DocSolveEffort {
     about = "Native Rust zero-truncation multi-document, table, legal-carveout, and exact-rational-math solver with Kai epistemic abstention"
 )]
 pub struct DocSolveCli {
-    /// Document path(s) to index (repeatable: .txt, .md, .csv, .tsv, .pdf, directory, or .zip)
+    /// Document path(s) to index (repeatable: .txt, .md, .csv, .tsv, .pdf, .xlsx, .docx, .eml, .json, .html, .htm, .ics, directory, or .zip)
     #[arg(long = "docs", value_name = "DOC_PATH", required = true, action = clap::ArgAction::Append)]
     pub docs: Vec<PathBuf>,
 
@@ -228,17 +235,17 @@ impl ExactRat {
             idx += 1;
         }
         let rest = &s[idx..];
-        let (mantissa, exp10): (&str, i32) =
-            if let Some(epos) = rest.find(|c| c == 'e' || c == 'E') {
-                let m = &rest[..epos];
-                let e_str = &rest[epos + 1..];
-                let e: i32 = e_str
-                    .parse()
-                    .with_context(|| format!("invalid exponent in decimal literal {raw:?}"))?;
-                (m, e)
-            } else {
-                (rest, 0)
-            };
+        let (mantissa, exp10): (&str, i32) = if let Some(epos) = rest.find(|c| c == 'e' || c == 'E')
+        {
+            let m = &rest[..epos];
+            let e_str = &rest[epos + 1..];
+            let e: i32 = e_str
+                .parse()
+                .with_context(|| format!("invalid exponent in decimal literal {raw:?}"))?;
+            (m, e)
+        } else {
+            (rest, 0)
+        };
 
         let (int_part, frac_part) = if let Some(dot) = mantissa.find('.') {
             (&mantissa[..dot], &mantissa[dot + 1..])
@@ -416,7 +423,8 @@ impl ExactRat {
         let rounded = if rem >= ad - rem { quot + 1 } else { quot };
         let r_i = i128::try_from(rounded).map_err(|_| anyhow!("round overflow"))?;
         if neg {
-            r_i.checked_neg().ok_or_else(|| anyhow!("round neg overflow"))
+            r_i.checked_neg()
+                .ok_or_else(|| anyhow!("round neg overflow"))
         } else {
             Ok(r_i)
         }
@@ -685,7 +693,10 @@ fn tokenize_math_expr(expr: &str) -> Result<Vec<MathTok>> {
                 toks.push(MathTok::Comma);
                 i += 1;
             }
-            _ => bail!("disallowed character {:?} in exact-math expression", b as char),
+            _ => bail!(
+                "disallowed character {:?} in exact-math expression",
+                b as char
+            ),
         }
     }
     Ok(toks)
@@ -823,8 +834,8 @@ impl<'a> MathParser<'a> {
             if !exp_rat.is_integer() {
                 bail!("exact rational exponentiation requires an integer exponent");
             }
-            let exp = i32::try_from(exp_rat.num)
-                .map_err(|_| anyhow!("exponent out of i32 range"))?;
+            let exp =
+                i32::try_from(exp_rat.num).map_err(|_| anyhow!("exponent out of i32 range"))?;
             return base.pow_i32(exp);
         }
         Ok(base)
@@ -914,7 +925,9 @@ fn eval_builtin_func(name: &str, args: &[MathArg]) -> Result<ExactRat> {
         "min" => {
             let vals = MathArg::flatten_args(args);
             let mut it = vals.into_iter();
-            let mut best = it.next().ok_or_else(|| anyhow!("min() requires at least 1 value"))?;
+            let mut best = it
+                .next()
+                .ok_or_else(|| anyhow!("min() requires at least 1 value"))?;
             for v in it {
                 if v.cmp_exact(best)? == std::cmp::Ordering::Less {
                     best = v;
@@ -925,7 +938,9 @@ fn eval_builtin_func(name: &str, args: &[MathArg]) -> Result<ExactRat> {
         "max" => {
             let vals = MathArg::flatten_args(args);
             let mut it = vals.into_iter();
-            let mut best = it.next().ok_or_else(|| anyhow!("max() requires at least 1 value"))?;
+            let mut best = it
+                .next()
+                .ok_or_else(|| anyhow!("max() requires at least 1 value"))?;
             for v in it {
                 if v.cmp_exact(best)? == std::cmp::Ordering::Greater {
                     best = v;
@@ -948,9 +963,7 @@ fn eval_builtin_func(name: &str, args: &[MathArg]) -> Result<ExactRat> {
             if old.is_zero() {
                 bail!("yoy() denominator (old value) cannot be zero");
             }
-            cur.sub(old)?
-                .div(old.abs()?)?
-                .mul(ExactRat::from_i128(100))
+            cur.sub(old)?.div(old.abs()?)?.mul(ExactRat::from_i128(100))
         }
         "ratio" | "exact_ratio" => {
             if args.len() != 2 {
@@ -1552,20 +1565,151 @@ fn extract_xml_tag_blocks(text: &str, tag: &str) -> Vec<String> {
 
 // Sorted ASCII slice for O(log N) binary_search with zero heap allocations
 const STOPWORDS_SORTED: &[&str] = &[
-    "a", "about", "above", "according", "after", "all", "also", "amount", "an", "and", "answer",
-    "any", "are", "as", "at", "average", "based", "be", "been", "before", "being", "between",
-    "both", "but", "by", "calculate", "can", "change", "compare", "compute", "could", "determine",
-    "did", "difference", "do", "document", "documents", "does", "during", "each", "exact",
-    "exactly", "explain", "figure", "figures", "find", "following", "for", "from", "give",
-    "growth", "had", "has", "have", "her", "here", "his", "how", "i", "identify", "if", "in",
-    "into", "is", "it", "its", "just", "list", "many", "may", "mean", "might", "more", "most",
-    "much", "must", "no", "not", "number", "of", "on", "only", "or", "other", "our", "out", "over",
-    "per", "percent", "percentage", "please", "proportion", "provide", "provided", "question",
-    "ratio", "report", "reports", "shall", "she", "should", "show", "so", "some", "state", "such",
-    "sum", "summarize", "than", "that", "the", "their", "them", "then", "there", "these", "they",
-    "this", "those", "through", "to", "total", "under", "up", "using", "value", "was", "we",
-    "were", "what", "when", "where", "which", "while", "who", "whom", "why", "will", "with",
-    "within", "would", "year", "years", "you", "your",
+    "a",
+    "about",
+    "above",
+    "according",
+    "after",
+    "all",
+    "also",
+    "amount",
+    "an",
+    "and",
+    "answer",
+    "any",
+    "are",
+    "as",
+    "at",
+    "average",
+    "based",
+    "be",
+    "been",
+    "before",
+    "being",
+    "between",
+    "both",
+    "but",
+    "by",
+    "calculate",
+    "can",
+    "change",
+    "compare",
+    "compute",
+    "could",
+    "determine",
+    "did",
+    "difference",
+    "do",
+    "document",
+    "documents",
+    "does",
+    "during",
+    "each",
+    "exact",
+    "exactly",
+    "explain",
+    "figure",
+    "figures",
+    "find",
+    "following",
+    "for",
+    "from",
+    "give",
+    "growth",
+    "had",
+    "has",
+    "have",
+    "her",
+    "here",
+    "his",
+    "how",
+    "i",
+    "identify",
+    "if",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "just",
+    "list",
+    "many",
+    "may",
+    "mean",
+    "might",
+    "more",
+    "most",
+    "much",
+    "must",
+    "no",
+    "not",
+    "number",
+    "of",
+    "on",
+    "only",
+    "or",
+    "other",
+    "our",
+    "out",
+    "over",
+    "per",
+    "percent",
+    "percentage",
+    "please",
+    "proportion",
+    "provide",
+    "provided",
+    "question",
+    "ratio",
+    "report",
+    "reports",
+    "shall",
+    "she",
+    "should",
+    "show",
+    "so",
+    "some",
+    "state",
+    "such",
+    "sum",
+    "summarize",
+    "than",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "to",
+    "total",
+    "under",
+    "up",
+    "using",
+    "value",
+    "was",
+    "we",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "why",
+    "will",
+    "with",
+    "within",
+    "would",
+    "year",
+    "years",
+    "you",
+    "your",
 ];
 
 fn is_stopword(low: &str) -> bool {
@@ -1681,7 +1825,8 @@ fn tokenize_bm25(text: &str) -> Vec<String> {
         if has_sep {
             for part in tok.split(|c: char| c == '-' || c == '_' || c == '.') {
                 if part != tok
-                    && (part.len() > 1 || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+                    && (part.len() > 1
+                        || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
                     && !is_stopword(part)
                 {
                     toks.push(part.to_string());
@@ -1782,7 +1927,11 @@ pub fn parse_exact_cell(
     }
     // Strip trailing footnote markers (`*`, `†`, `‡`, `[1]`)
     loop {
-        if let Some(stripped) = s.strip_suffix('*').or_else(|| s.strip_suffix('†')).or_else(|| s.strip_suffix('‡')) {
+        if let Some(stripped) = s
+            .strip_suffix('*')
+            .or_else(|| s.strip_suffix('†'))
+            .or_else(|| s.strip_suffix('‡'))
+        {
             s = stripped.trim_end();
             continue;
         }
@@ -1821,9 +1970,15 @@ pub fn parse_exact_cell(
     }
 
     let mut currency = String::new();
-    for cur in ["US$", "A$", "C$", "HK$", "NZ$", "S$", "[$]", "$", "€", "£", "¥"] {
+    for cur in [
+        "US$", "A$", "C$", "HK$", "NZ$", "S$", "[$]", "$", "€", "£", "¥",
+    ] {
         if let Some(rest) = s.strip_prefix(cur) {
-            currency = if cur == "[$]" { "$".to_string() } else { cur.to_string() };
+            currency = if cur == "[$]" {
+                "$".to_string()
+            } else {
+                cur.to_string()
+            };
             s = rest.trim_start();
             break;
         }
@@ -2148,10 +2303,12 @@ fn extract_identifiers_from_lines(lines: &[&str], base_line_no: usize) -> Vec<Ex
                 let nxt = clean_edge_punct(words[wi + 1]);
                 if !nxt.is_empty()
                     && nxt.len() <= 20
-                    && nxt.bytes().any(|b| b.is_ascii_digit() || matches!(b, b'I' | b'V' | b'X' | b'A'..=b'F'))
-                    && nxt
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'(' | b')' | b'-'))
+                    && nxt.bytes().any(|b| {
+                        b.is_ascii_digit() || matches!(b, b'I' | b'V' | b'X' | b'A'..=b'F')
+                    })
+                    && nxt.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'(' | b')' | b'-')
+                    })
                 {
                     let val = format!("{clean_w} {nxt}");
                     let key = (val.to_ascii_lowercase(), ln_no);
@@ -2231,7 +2388,11 @@ fn extract_identifiers_from_lines(lines: &[&str], base_line_no: usize) -> Vec<Ex
             }
 
             // 4. Footnotes `[1]`, `(*)`
-            if raw_w.starts_with('[') && raw_w.ends_with(']') && raw_w.len() >= 3 && raw_w.len() <= 5 {
+            if raw_w.starts_with('[')
+                && raw_w.ends_with(']')
+                && raw_w.len() >= 3
+                && raw_w.len() <= 5
+            {
                 let inner = &raw_w[1..raw_w.len() - 1];
                 if inner.bytes().all(|b| b.is_ascii_digit()) {
                     let key = (raw_w.to_ascii_lowercase(), ln_no);
@@ -2290,7 +2451,12 @@ pub fn extract_entities(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut words: Vec<&str> = Vec::with_capacity(32);
 
-    for segment in src.split(|c: char| matches!(c, '\n' | '.' | '?' | '!' | ';' | ':' | ',' | '|' | '(' | ')')) {
+    for segment in src.split(|c: char| {
+        matches!(
+            c,
+            '\n' | '.' | '?' | '!' | ';' | ':' | ',' | '|' | '(' | ')'
+        )
+    }) {
         if !segment.bytes().any(|b| b.is_ascii_uppercase()) {
             continue;
         }
@@ -2652,9 +2818,11 @@ pub fn extract_pdf_pages(path: &Path) -> Result<(Vec<String>, String)> {
             }
         }
     }
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading PDF {}", path.display()))?;
-    Ok((extract_pdf_pages_pure_rust(&bytes), "pure_rust_pdf".to_string()))
+    let bytes = std::fs::read(path).with_context(|| format!("reading PDF {}", path.display()))?;
+    Ok((
+        extract_pdf_pages_pure_rust(&bytes),
+        "pure_rust_pdf".to_string(),
+    ))
 }
 
 fn read_le_u16(b: &[u8], off: usize) -> Result<u16> {
@@ -2744,13 +2912,2465 @@ pub fn read_zip_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(entries)
 }
 
+// ---------------------------------------------------------------------------
+// Enterprise Dataroom Parsers (Pure-Rust CPU-Only: XLSX, DOCX, EML, JSON, HTML, ICS)
+// ---------------------------------------------------------------------------
+
+/// Unescape XML and common HTML entities (named, decimal `&#NNN;`, and hex `&#xHHH;`).
+pub fn unescape_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = s[i + 1..].find(';') {
+                if semi_rel > 0 && semi_rel <= 12 {
+                    let ent = &s[i + 1..i + 1 + semi_rel];
+                    let decoded: Option<char> = if let Some(num_str) = ent.strip_prefix('#') {
+                        let cp = if let Some(hex) = num_str
+                            .strip_prefix('x')
+                            .or_else(|| num_str.strip_prefix('X'))
+                        {
+                            u32::from_str_radix(hex, 16).ok()
+                        } else {
+                            num_str.parse::<u32>().ok()
+                        };
+                        cp.and_then(char::from_u32)
+                    } else {
+                        match ent {
+                            "amp" => Some('&'),
+                            "lt" => Some('<'),
+                            "gt" => Some('>'),
+                            "quot" => Some('"'),
+                            "apos" => Some('\''),
+                            "nbsp" | "ensp" | "emsp" | "thinsp" => Some(' '),
+                            "ndash" => Some('\u{2013}'),
+                            "mdash" => Some('\u{2014}'),
+                            "lsquo" => Some('\u{2018}'),
+                            "rsquo" => Some('\u{2019}'),
+                            "ldquo" => Some('\u{201C}'),
+                            "rdquo" => Some('\u{201D}'),
+                            "bull" => Some('\u{2022}'),
+                            "middot" => Some('\u{00B7}'),
+                            "hellip" => Some('\u{2026}'),
+                            "copy" => Some('\u{00A9}'),
+                            "reg" => Some('\u{00AE}'),
+                            "trade" => Some('\u{2122}'),
+                            "plusmn" => Some('\u{00B1}'),
+                            "times" => Some('\u{00D7}'),
+                            "divide" => Some('\u{00F7}'),
+                            "euro" => Some('\u{20AC}'),
+                            "pound" => Some('\u{00A3}'),
+                            "yen" => Some('\u{00A5}'),
+                            "cent" => Some('\u{00A2}'),
+                            "deg" => Some('\u{00B0}'),
+                            "sect" => Some('\u{00A7}'),
+                            "para" => Some('\u{00B6}'),
+                            "laquo" => Some('\u{00AB}'),
+                            "raquo" => Some('\u{00BB}'),
+                            _ => None,
+                        }
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        i += semi_rel + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extract an XML/HTML attribute value from a tag header slice (e.g., `name="..."` or `r:id='...'`).
+fn xml_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag_inner.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    // Skip leading tag name
+    while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < n {
+        while i < n && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= n || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < n
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let found_name = &tag_inner[name_start..i];
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let vstart = i;
+            while i < n && bytes[i] != quote {
+                i += 1;
+            }
+            let slice = &tag_inner[vstart..i];
+            if i < n {
+                i += 1;
+            }
+            slice
+        } else {
+            let vstart = i;
+            while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            &tag_inner[vstart..i]
+        };
+        if found_name == attr_name || found_name.eq_ignore_ascii_case(attr_name) {
+            return Some(unescape_xml_entities(val));
+        }
+    }
+    None
+}
+
+/// Find the byte offset of the matching `>` closing a tag starting at `<` (respecting quotes).
+fn find_tag_end(s: &str, lt_pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = lt_pos + 1;
+    let mut quote: Option<u8> = None;
+    while i < n {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the next opening tag matching `tag_name` (exact or with prefix boundary, e.g. `<w:p>` or `<w:p ...>`).
+/// Returns `(lt_pos, gt_pos, is_self_closing)`.
+fn find_next_open_tag(s: &str, from: usize, tag_name: &str) -> Option<(usize, usize, bool)> {
+    let bytes = s.as_bytes();
+    let needle = tag_name.as_bytes();
+    let n = bytes.len();
+    let m = needle.len();
+    let mut i = from;
+    while i + 1 + m < n {
+        let rel = s[i..].find('<')?;
+        let lt = i + rel;
+        let after = lt + 1;
+        if after + m <= n && &bytes[after..after + m] == needle {
+            let next_b = bytes.get(after + m).copied().unwrap_or(b'>');
+            if next_b == b'>' || next_b == b'/' || next_b.is_ascii_whitespace() {
+                if let Some(gt) = find_tag_end(s, lt) {
+                    let self_closing = gt > lt + 1 && bytes[gt - 1] == b'/';
+                    return Some((lt, gt, self_closing));
+                }
+            }
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+/// Find matching closing tag `</tag_name>` given the start byte right after the opening `>`,
+/// correctly tracking nested `<tag_name ...>` elements. Returns `(close_lt, close_gt)`.
+fn find_matching_close_tag(s: &str, after_open: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let needle = tag_name.as_bytes();
+    let n = bytes.len();
+    let m = needle.len();
+    let mut depth = 1usize;
+    let mut i = after_open;
+    while i < n {
+        let rel = s[i..].find('<')?;
+        let lt = i + rel;
+        let after = lt + 1;
+        if after < n && bytes[after] == b'/' {
+            let cname = after + 1;
+            if cname + m <= n && &bytes[cname..cname + m] == needle {
+                let nb = bytes.get(cname + m).copied().unwrap_or(b'>');
+                if nb == b'>' || nb.is_ascii_whitespace() {
+                    if let Some(gt) = find_tag_end(s, lt) {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((lt, gt));
+                        }
+                        i = gt + 1;
+                        continue;
+                    }
+                }
+            }
+        } else if after + m <= n && &bytes[after..after + m] == needle {
+            let nb = bytes.get(after + m).copied().unwrap_or(b'>');
+            if nb == b'>' || nb == b'/' || nb.is_ascii_whitespace() {
+                if let Some(gt) = find_tag_end(s, lt) {
+                    let self_closing = gt > lt + 1 && bytes[gt - 1] == b'/';
+                    if !self_closing {
+                        depth += 1;
+                    }
+                    i = gt + 1;
+                    continue;
+                }
+            }
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+fn sanitize_md_cell(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == '|' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push('/');
+            out.push(' ');
+            prev_space = true;
+        } else if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn format_markdown_table(rows: &[Vec<String>]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if max_cols == 0 {
+        return String::new();
+    }
+    if rows.len() < 2 || max_cols < 2 {
+        return rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| sanitize_md_cell(c))
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let mut out = String::new();
+    let header_cells: Vec<String> = (0..max_cols)
+        .map(|ci| {
+            rows[0]
+                .get(ci)
+                .map(|s| sanitize_md_cell(s))
+                .unwrap_or_default()
+        })
+        .collect();
+    out.push_str("| ");
+    out.push_str(&header_cells.join(" | "));
+    out.push_str(" |\n|");
+    for _ in 0..max_cols {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+    for r in &rows[1..] {
+        let cells: Vec<String> = (0..max_cols)
+            .map(|ci| r.get(ci).map(|s| sanitize_md_cell(s)).unwrap_or_default())
+            .collect();
+        if cells.iter().all(|c| c.is_empty()) {
+            continue;
+        }
+        out.push_str("| ");
+        out.push_str(&cells.join(" | "));
+        out.push_str(" |\n");
+    }
+    out.trim_end().to_string()
+}
+
+// ---- 1. Pure-Rust XLSX Spreadsheet Parser ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XlsxStyleKind {
+    General,
+    Percent,
+    Date,
+}
+
+fn xlsx_col_ref_to_index(cell_ref: &str) -> Option<usize> {
+    let mut col = 0usize;
+    let mut seen = false;
+    for b in cell_ref.bytes() {
+        if b.is_ascii_alphabetic() {
+            seen = true;
+            let v = (b.to_ascii_uppercase() - b'A') as usize + 1;
+            col = col.checked_mul(26)?.checked_add(v)?;
+        } else {
+            break;
+        }
+    }
+    seen.then(|| col - 1)
+}
+
+fn extract_xlsx_text_runs(xml_fragment: &str) -> String {
+    // Strip phonetic runs <rPh>...</rPh> if present
+    let mut cleaned = String::with_capacity(xml_fragment.len());
+    let mut cursor = 0usize;
+    while let Some((lt, gt, sc)) = find_next_open_tag(xml_fragment, cursor, "rPh") {
+        cleaned.push_str(&xml_fragment[cursor..lt]);
+        if sc {
+            cursor = gt + 1;
+        } else if let Some((_, close_gt)) = find_matching_close_tag(xml_fragment, gt + 1, "rPh") {
+            cursor = close_gt + 1;
+        } else {
+            cursor = gt + 1;
+        }
+    }
+    cleaned.push_str(&xml_fragment[cursor..]);
+
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while let Some((_, gt, sc)) = find_next_open_tag(&cleaned, pos, "t") {
+        if sc {
+            pos = gt + 1;
+            continue;
+        }
+        if let Some((close_lt, close_gt)) = find_matching_close_tag(&cleaned, gt + 1, "t") {
+            out.push_str(&unescape_xml_entities(&cleaned[gt + 1..close_lt]));
+            pos = close_gt + 1;
+        } else {
+            pos = gt + 1;
+        }
+    }
+    out
+}
+
+fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some((_, gt, sc)) = find_next_open_tag(xml, pos, "si") {
+        if sc {
+            out.push(String::new());
+            pos = gt + 1;
+            continue;
+        }
+        if let Some((close_lt, close_gt)) = find_matching_close_tag(xml, gt + 1, "si") {
+            out.push(extract_xlsx_text_runs(&xml[gt + 1..close_lt]));
+            pos = close_gt + 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn classify_xlsx_format_code(num_fmt_id: u32, custom_fmts: &HashMap<u32, String>) -> XlsxStyleKind {
+    if matches!(num_fmt_id, 9 | 10) {
+        return XlsxStyleKind::Percent;
+    }
+    if matches!(num_fmt_id, 14..=22 | 45..=47) {
+        return XlsxStyleKind::Date;
+    }
+    if let Some(code) = custom_fmts.get(&num_fmt_id) {
+        // Strip quoted literal sections and [Bracketed] locale/color codes
+        let mut bare = String::with_capacity(code.len());
+        let mut in_q = false;
+        let mut in_b = false;
+        let mut esc = false;
+        for ch in code.chars() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if ch == '\\' {
+                esc = true;
+                continue;
+            }
+            if ch == '"' {
+                in_q = !in_q;
+                continue;
+            }
+            if !in_q && ch == '[' {
+                in_b = true;
+                continue;
+            }
+            if !in_q && ch == ']' {
+                in_b = false;
+                continue;
+            }
+            if !in_q && !in_b {
+                bare.push(ch.to_ascii_lowercase());
+            }
+        }
+        if bare.contains('%') {
+            return XlsxStyleKind::Percent;
+        }
+        if bare.contains("yy") || (bare.contains("mm") && bare.contains("dd")) {
+            return XlsxStyleKind::Date;
+        }
+    }
+    XlsxStyleKind::General
+}
+
+fn parse_xlsx_styles(xml: &str) -> Vec<XlsxStyleKind> {
+    let mut custom_fmts: HashMap<u32, String> = HashMap::new();
+    let mut pos = 0usize;
+    while let Some((lt, gt, _)) = find_next_open_tag(xml, pos, "numFmt") {
+        let tag = &xml[lt + 1..gt];
+        if let (Some(id_s), Some(code)) = (xml_attr(tag, "numFmtId"), xml_attr(tag, "formatCode")) {
+            if let Ok(id) = id_s.parse::<u32>() {
+                custom_fmts.insert(id, code);
+            }
+        }
+        pos = gt + 1;
+    }
+
+    let mut styles = Vec::new();
+    if let Some((_, xfs_gt, sc)) = find_next_open_tag(xml, 0, "cellXfs") {
+        if !sc {
+            if let Some((xfs_end, _)) = find_matching_close_tag(xml, xfs_gt + 1, "cellXfs") {
+                let block = &xml[xfs_gt + 1..xfs_end];
+                let mut xpos = 0usize;
+                while let Some((lt, gt, xf_sc)) = find_next_open_tag(block, xpos, "xf") {
+                    let tag = &block[lt + 1..gt];
+                    let fmt_id = xml_attr(tag, "numFmtId")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    styles.push(classify_xlsx_format_code(fmt_id, &custom_fmts));
+                    if xf_sc {
+                        xpos = gt + 1;
+                    } else if let Some((_, cgt)) = find_matching_close_tag(block, gt + 1, "xf") {
+                        xpos = cgt + 1;
+                    } else {
+                        xpos = gt + 1;
+                    }
+                }
+            }
+        }
+    }
+    styles
+}
+
+fn format_xlsx_numeric(raw: &str, style: XlsxStyleKind, date1904: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match style {
+        XlsxStyleKind::Percent => {
+            if let Ok(rat) = ExactRat::parse_decimal(trimmed) {
+                if let Ok(pct) = rat.mul(ExactRat::from_i128(100)) {
+                    return format!("{}%", pct.to_decimal_string(4));
+                }
+            }
+            trimmed.to_string()
+        }
+        XlsxStyleKind::Date => {
+            if let Ok(serial_f) = trimmed.parse::<f64>() {
+                let days = serial_f.floor() as i64;
+                if (1..=120_000).contains(&days) {
+                    let base = if date1904 {
+                        NaiveDate::from_ymd_opt(1904, 1, 1)
+                    } else {
+                        NaiveDate::from_ymd_opt(1899, 12, 30)
+                    };
+                    if let Some(d0) = base {
+                        if let Some(d) = d0.checked_add_signed(ChronoDuration::days(days)) {
+                            return d.format("%Y-%m-%d").to_string();
+                        }
+                    }
+                }
+            }
+            trimmed.to_string()
+        }
+        XlsxStyleKind::General => {
+            // Clean classic Excel IEEE-754 noise (e.g. `0.15000000000000002` -> `0.15`) using exact rationals
+            if let Some(dot) = trimmed.find('.') {
+                let frac = &trimmed[dot + 1..];
+                if frac.len() >= 10
+                    && !trimmed.contains('e')
+                    && !trimmed.contains('E')
+                    && (frac.contains("00000") || frac.contains("99999"))
+                {
+                    if let Ok(rat) = ExactRat::parse_decimal(trimmed) {
+                        if let Ok(rounded) = rat.round_dec(10) {
+                            return rounded.to_decimal_string(10);
+                        }
+                    }
+                }
+            }
+            trimmed.to_string()
+        }
+    }
+}
+
+fn normalize_ooxml_target(target: &str, base_dir: &str) -> String {
+    let norm = target.replace('\\', "/");
+    let stripped = norm.trim_start_matches('/');
+    if norm.starts_with('/') {
+        stripped.to_ascii_lowercase()
+    } else if stripped.to_ascii_lowercase().starts_with(base_dir) {
+        stripped.to_ascii_lowercase()
+    } else {
+        format!("{base_dir}{stripped}").to_ascii_lowercase()
+    }
+}
+
+fn parse_xlsx_worksheet_rows(
+    sheet_xml: &str,
+    shared_strings: &[String],
+    styles: &[XlsxStyleKind],
+    date1904: bool,
+) -> Vec<(usize, BTreeMap<usize, String>)> {
+    let mut rows_out: Vec<(usize, BTreeMap<usize, String>)> = Vec::new();
+    let scan_slice = if let Some((_, gt, sc)) = find_next_open_tag(sheet_xml, 0, "sheetData") {
+        if sc {
+            return rows_out;
+        }
+        if let Some((end_lt, _)) = find_matching_close_tag(sheet_xml, gt + 1, "sheetData") {
+            &sheet_xml[gt + 1..end_lt]
+        } else {
+            &sheet_xml[gt + 1..]
+        }
+    } else {
+        sheet_xml
+    };
+
+    let mut pos = 0usize;
+    let mut next_row_num = 1usize;
+    while let Some((lt, gt, sc)) = find_next_open_tag(scan_slice, pos, "row") {
+        let rtag = &scan_slice[lt + 1..gt];
+        let row_num = xml_attr(rtag, "r")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(next_row_num);
+        next_row_num = row_num + 1;
+        if sc {
+            pos = gt + 1;
+            continue;
+        }
+        let Some((close_lt, close_gt)) = find_matching_close_tag(scan_slice, gt + 1, "row") else {
+            break;
+        };
+        let row_body = &scan_slice[gt + 1..close_lt];
+        pos = close_gt + 1;
+
+        let mut row_cells: BTreeMap<usize, String> = BTreeMap::new();
+        let mut cpos = 0usize;
+        let mut cur_col = 0usize;
+        while let Some((clt, cgt, csc)) = find_next_open_tag(row_body, cpos, "c") {
+            let ctag = &row_body[clt + 1..cgt];
+            let col_idx = xml_attr(ctag, "r")
+                .and_then(|r| xlsx_col_ref_to_index(&r))
+                .unwrap_or(cur_col);
+            cur_col = col_idx + 1;
+            if csc {
+                cpos = cgt + 1;
+                continue;
+            }
+            let Some((c_close_lt, c_close_gt)) = find_matching_close_tag(row_body, cgt + 1, "c")
+            else {
+                break;
+            };
+            let cell_body = &row_body[cgt + 1..c_close_lt];
+            cpos = c_close_gt + 1;
+
+            let cell_type = xml_attr(ctag, "t").unwrap_or_default();
+            let style_idx = xml_attr(ctag, "s")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let style = styles
+                .get(style_idx)
+                .copied()
+                .unwrap_or(XlsxStyleKind::General);
+
+            let extract_child = |tag: &str| -> Option<String> {
+                let (_, vgt, vsc) = find_next_open_tag(cell_body, 0, tag)?;
+                if vsc {
+                    return Some(String::new());
+                }
+                let (vclose_lt, _) = find_matching_close_tag(cell_body, vgt + 1, tag)?;
+                Some(unescape_xml_entities(&cell_body[vgt + 1..vclose_lt]))
+            };
+
+            let val = match cell_type.as_str() {
+                "s" => extract_child("v")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .and_then(|idx| shared_strings.get(idx))
+                    .cloned()
+                    .unwrap_or_default(),
+                "inlineStr" => {
+                    if let Some((_, is_gt, is_sc)) = find_next_open_tag(cell_body, 0, "is") {
+                        if !is_sc {
+                            if let Some((is_end, _)) =
+                                find_matching_close_tag(cell_body, is_gt + 1, "is")
+                            {
+                                extract_xlsx_text_runs(&cell_body[is_gt + 1..is_end])
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        extract_xlsx_text_runs(cell_body)
+                    }
+                }
+                "str" | "e" => extract_child("v").unwrap_or_default(),
+                "b" => match extract_child("v").as_deref().map(str::trim) {
+                    Some("1") => "TRUE".to_string(),
+                    Some("0") => "FALSE".to_string(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                },
+                _ => {
+                    if let Some(raw_v) = extract_child("v") {
+                        if raw_v.trim().is_empty() {
+                            extract_child("f")
+                                .filter(|f| !f.trim().is_empty())
+                                .map(|f| format!("={}", f.trim()))
+                                .unwrap_or_default()
+                        } else {
+                            format_xlsx_numeric(&raw_v, style, date1904)
+                        }
+                    } else {
+                        extract_child("f")
+                            .filter(|f| !f.trim().is_empty())
+                            .map(|f| format!("={}", f.trim()))
+                            .unwrap_or_default()
+                    }
+                }
+            };
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                row_cells.insert(col_idx, trimmed);
+            }
+        }
+        if !row_cells.is_empty() {
+            rows_out.push((row_num, row_cells));
+        }
+    }
+    rows_out
+}
+
+fn render_xlsx_sheet_markdown(
+    sheet_name: &str,
+    rows: &[(usize, BTreeMap<usize, String>)],
+) -> String {
+    let mut out = format!("# Sheet: {sheet_name}\n");
+    if rows.is_empty() {
+        return out;
+    }
+
+    // Split non-empty rows into contiguous blocks whenever a blank row gap occurs
+    // OR when transitioning between single-cell narrative/title lines and multi-column tables.
+    let mut idx = 0usize;
+    let n = rows.len();
+    while idx < n {
+        if rows[idx].1.len() <= 1 {
+            // Single-cell title, caption, or methodology note line
+            for val in rows[idx].1.values() {
+                out.push_str(val.trim());
+                out.push('\n');
+            }
+            if idx + 1 < n && rows[idx + 1].0 > rows[idx].0 + 1 {
+                out.push('\n');
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Collect contiguous multi-column table block (allowing at most 0 blank row gaps)
+        let start = idx;
+        let mut end = idx + 1;
+        while end < n && rows[end].0 <= rows[end - 1].0 + 1 {
+            // Stop table block if a single-cell row appears and is followed by a blank row or another single-cell row
+            if rows[end].1.len() <= 1 {
+                let next_is_multi =
+                    end + 1 < n && rows[end + 1].0 == rows[end].0 + 1 && rows[end + 1].1.len() >= 2;
+                if !next_is_multi {
+                    break;
+                }
+            }
+            end += 1;
+        }
+
+        let block = &rows[start..end];
+        let multi_rows = block.iter().filter(|(_, m)| m.len() >= 2).count();
+        if block.len() >= 2 && multi_rows >= 2 {
+            let min_col = block
+                .iter()
+                .flat_map(|(_, m)| m.keys().copied())
+                .min()
+                .unwrap_or(0);
+            let max_col = block
+                .iter()
+                .flat_map(|(_, m)| m.keys().copied())
+                .max()
+                .unwrap_or(min_col);
+            let width = max_col - min_col + 1;
+            let mut table_rows: Vec<Vec<String>> = Vec::with_capacity(block.len());
+            for (_, cmap) in block {
+                let mut rvec = vec![String::new(); width];
+                for (&c, v) in cmap {
+                    rvec[c - min_col] = v.clone();
+                }
+                table_rows.push(rvec);
+            }
+            out.push_str(&format_markdown_table(&table_rows));
+            out.push_str("\n\n");
+        } else {
+            for (_, cmap) in block {
+                let line = cmap
+                    .values()
+                    .map(|v| sanitize_md_cell(v))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                out.push_str(&line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        idx = end;
+    }
+    out.trim_end().to_string()
+}
+
+/// Pure-Rust `.xlsx` OOXML spreadsheet extractor.
+/// Emits each worksheet as a page (`\x0c`-delimited) with `# Sheet: <name>` and Markdown pipe tables
+/// fed directly into `DocumentIndex`'s structured table indexer.
+pub fn extract_xlsx_text(bytes: &[u8]) -> Result<String> {
+    let entries = read_zip_entries(bytes).context("reading .xlsx ZIP container")?;
+    let mut map: HashMap<String, &[u8]> = HashMap::with_capacity(entries.len());
+    for (name, data) in &entries {
+        let norm = name
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        map.insert(norm, data.as_slice());
+    }
+
+    let shared_strings: Vec<String> = map
+        .get("xl/sharedstrings.xml")
+        .map(|b| parse_xlsx_shared_strings(&String::from_utf8_lossy(b)))
+        .unwrap_or_default();
+
+    let styles: Vec<XlsxStyleKind> = map
+        .get("xl/styles.xml")
+        .map(|b| parse_xlsx_styles(&String::from_utf8_lossy(b)))
+        .unwrap_or_default();
+
+    // Parse workbook relationships (rId -> xl/worksheets/sheetN.xml)
+    let mut rels: HashMap<String, String> = HashMap::new();
+    if let Some(rel_bytes) = map.get("xl/_rels/workbook.xml.rels") {
+        let rel_xml = String::from_utf8_lossy(rel_bytes);
+        let mut pos = 0usize;
+        while let Some((lt, gt, _)) = find_next_open_tag(&rel_xml, pos, "Relationship") {
+            let tag = &rel_xml[lt + 1..gt];
+            if let (Some(id), Some(target)) = (xml_attr(tag, "Id"), xml_attr(tag, "Target")) {
+                rels.insert(id, normalize_ooxml_target(&target, "xl/"));
+            }
+            pos = gt + 1;
+        }
+    }
+
+    // Parse sheet order & names from xl/workbook.xml
+    let mut date1904 = false;
+    let mut sheets: Vec<(String, String)> = Vec::new();
+    if let Some(wb_bytes) = map.get("xl/workbook.xml") {
+        let wb_xml = String::from_utf8_lossy(wb_bytes);
+        if let Some((lt, gt, _)) = find_next_open_tag(&wb_xml, 0, "workbookPr") {
+            let tag = &wb_xml[lt + 1..gt];
+            if matches!(
+                xml_attr(tag, "date1904").as_deref(),
+                Some("1" | "true" | "TRUE")
+            ) {
+                date1904 = true;
+            }
+        }
+        let mut pos = 0usize;
+        let mut fallback_idx = 1usize;
+        while let Some((lt, gt, _)) = find_next_open_tag(&wb_xml, pos, "sheet") {
+            let tag = &wb_xml[lt + 1..gt];
+            let name = xml_attr(tag, "name").unwrap_or_else(|| format!("Sheet{fallback_idx}"));
+            let target = xml_attr(tag, "r:id")
+                .or_else(|| xml_attr(tag, "id"))
+                .and_then(|rid| rels.get(&rid).cloned())
+                .unwrap_or_else(|| format!("xl/worksheets/sheet{fallback_idx}.xml"));
+            sheets.push((name, target));
+            fallback_idx += 1;
+            pos = gt + 1;
+        }
+    }
+
+    // Fallback if workbook.xml didn't list sheets
+    if sheets.is_empty() {
+        let mut ws_paths: Vec<String> = map
+            .keys()
+            .filter(|k| k.starts_with("xl/worksheets/sheet") && k.ends_with(".xml"))
+            .cloned()
+            .collect();
+        ws_paths.sort();
+        for (i, p) in ws_paths.into_iter().enumerate() {
+            sheets.push((format!("Sheet{}", i + 1), p));
+        }
+    }
+
+    let mut pages = Vec::with_capacity(sheets.len());
+    for (sheet_name, sheet_path) in sheets {
+        let Some(sheet_bytes) = map.get(&sheet_path) else {
+            continue;
+        };
+        let sheet_xml = String::from_utf8_lossy(sheet_bytes);
+        let rows = parse_xlsx_worksheet_rows(&sheet_xml, &shared_strings, &styles, date1904);
+        pages.push(render_xlsx_sheet_markdown(&sheet_name, &rows));
+    }
+
+    if pages.is_empty() {
+        bail!("no worksheets found inside .xlsx archive");
+    }
+    Ok(pages.join("\x0c"))
+}
+
+// ---- 2. Pure-Rust DOCX Word Document Parser ----
+
+fn extract_docx_paragraph(p_xml: &str) -> (Option<usize>, String) {
+    let mut heading_level: Option<usize> = None;
+    if let Some((lt, gt, _)) = find_next_open_tag(p_xml, 0, "w:pStyle") {
+        let tag = &p_xml[lt + 1..gt];
+        if let Some(val) = xml_attr(tag, "w:val").or_else(|| xml_attr(tag, "val")) {
+            let low = val.to_ascii_lowercase();
+            if low == "title" {
+                heading_level = Some(1);
+            } else if let Some(rest) = low.strip_prefix("heading") {
+                if let Ok(lvl) = rest.trim().parse::<usize>() {
+                    heading_level = Some(lvl.clamp(1, 6));
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    let bytes = p_xml.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let Some(rel) = p_xml[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel;
+        let Some(gt) = find_tag_end(p_xml, lt) else {
+            break;
+        };
+        let tag = &p_xml[lt + 1..gt];
+        let tag_name = tag
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        match tag_name {
+            "w:t" | "w:delText" | "w:instrText" if tag_name == "w:t" => {
+                let sc = gt > lt + 1 && bytes[gt - 1] == b'/';
+                if !sc {
+                    if let Some((clt, cgt)) = find_matching_close_tag(p_xml, gt + 1, "w:t") {
+                        out.push_str(&unescape_xml_entities(&p_xml[gt + 1..clt]));
+                        i = cgt + 1;
+                        continue;
+                    }
+                }
+            }
+            "w:tab" => out.push('\t'),
+            "w:br" | "w:cr" => out.push('\n'),
+            _ => {}
+        }
+        i = gt + 1;
+    }
+    (heading_level, out.trim().to_string())
+}
+
+fn extract_docx_table_markdown(tbl_xml: &str) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut rpos = 0usize;
+    while let Some((_, rgt, rsc)) = find_next_open_tag(tbl_xml, rpos, "w:tr") {
+        if rsc {
+            rpos = rgt + 1;
+            continue;
+        }
+        let Some((r_end, r_cgt)) = find_matching_close_tag(tbl_xml, rgt + 1, "w:tr") else {
+            break;
+        };
+        let row_xml = &tbl_xml[rgt + 1..r_end];
+        rpos = r_cgt + 1;
+
+        let mut cells: Vec<String> = Vec::new();
+        let mut cpos = 0usize;
+        while let Some((_, cgt, csc)) = find_next_open_tag(row_xml, cpos, "w:tc") {
+            if csc {
+                cells.push(String::new());
+                cpos = cgt + 1;
+                continue;
+            }
+            let Some((c_end, c_cgt)) = find_matching_close_tag(row_xml, cgt + 1, "w:tc") else {
+                break;
+            };
+            let cell_xml = &row_xml[cgt + 1..c_end];
+            cpos = c_cgt + 1;
+
+            let mut paras: Vec<String> = Vec::new();
+            let mut ppos = 0usize;
+            while let Some((_, pgt, psc)) = find_next_open_tag(cell_xml, ppos, "w:p") {
+                if psc {
+                    ppos = pgt + 1;
+                    continue;
+                }
+                let Some((p_end, p_cgt)) = find_matching_close_tag(cell_xml, pgt + 1, "w:p") else {
+                    break;
+                };
+                let (_, ptxt) = extract_docx_paragraph(&cell_xml[pgt + 1..p_end]);
+                if !ptxt.is_empty() {
+                    paras.push(ptxt);
+                }
+                ppos = p_cgt + 1;
+            }
+            cells.push(paras.join("; "));
+        }
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+    }
+    format_markdown_table(&rows)
+}
+
+fn extract_docx_body_blocks(body_xml: &str, out: &mut Vec<String>) {
+    let bytes = body_xml.as_bytes();
+    let n = bytes.len();
+    let mut pos = 0usize;
+    while pos < n {
+        let Some(rel) = body_xml[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel;
+        let Some(gt) = find_tag_end(body_xml, lt) else {
+            break;
+        };
+        let tag = &body_xml[lt + 1..gt];
+        let sc = gt > lt + 1 && bytes[gt - 1] == b'/';
+        let tag_name = tag
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        match tag_name {
+            "w:tbl" if !sc => {
+                if let Some((end_lt, end_gt)) = find_matching_close_tag(body_xml, gt + 1, "w:tbl") {
+                    let md = extract_docx_table_markdown(&body_xml[gt + 1..end_lt]);
+                    if !md.is_empty() {
+                        out.push(format!("\n{md}\n"));
+                    }
+                    pos = end_gt + 1;
+                    continue;
+                }
+            }
+            "w:p" if !sc => {
+                if let Some((end_lt, end_gt)) = find_matching_close_tag(body_xml, gt + 1, "w:p") {
+                    let (hlvl, txt) = extract_docx_paragraph(&body_xml[gt + 1..end_lt]);
+                    if !txt.is_empty() {
+                        if let Some(lvl) = hlvl {
+                            out.push(format!("{} {txt}", "#".repeat(lvl)));
+                        } else {
+                            out.push(txt);
+                        }
+                    }
+                    pos = end_gt + 1;
+                    continue;
+                }
+            }
+            "w:sdtContent" if !sc => {
+                if let Some((end_lt, end_gt)) =
+                    find_matching_close_tag(body_xml, gt + 1, "w:sdtContent")
+                {
+                    extract_docx_body_blocks(&body_xml[gt + 1..end_lt], out);
+                    pos = end_gt + 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        pos = gt + 1;
+    }
+}
+
+/// Pure-Rust `.docx` OOXML Word document extractor.
+/// Extracts headings, paragraphs, `<w:tbl>` tables (as Markdown pipe tables), and footnotes.
+pub fn extract_docx_text(bytes: &[u8]) -> Result<String> {
+    let entries = read_zip_entries(bytes).context("reading .docx ZIP container")?;
+    let mut map: HashMap<String, &[u8]> = HashMap::with_capacity(entries.len());
+    for (name, data) in &entries {
+        let norm = name
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        map.insert(norm, data.as_slice());
+    }
+
+    let doc_bytes = map
+        .get("word/document.xml")
+        .ok_or_else(|| anyhow!("missing word/document.xml inside .docx archive"))?;
+    let doc_xml = String::from_utf8_lossy(doc_bytes);
+    let body_slice = if let Some((_, bgt, sc)) = find_next_open_tag(&doc_xml, 0, "w:body") {
+        if sc {
+            ""
+        } else if let Some((bend, _)) = find_matching_close_tag(&doc_xml, bgt + 1, "w:body") {
+            &doc_xml[bgt + 1..bend]
+        } else {
+            &doc_xml[bgt + 1..]
+        }
+    } else {
+        doc_xml.as_ref()
+    };
+
+    let mut blocks: Vec<String> = Vec::new();
+    extract_docx_body_blocks(body_slice, &mut blocks);
+
+    // Append non-empty footnotes if present
+    if let Some(fn_bytes) = map.get("word/footnotes.xml") {
+        let fn_xml = String::from_utf8_lossy(fn_bytes);
+        let mut fn_blocks: Vec<String> = Vec::new();
+        let mut pos = 0usize;
+        while let Some((lt, gt, sc)) = find_next_open_tag(&fn_xml, pos, "w:footnote") {
+            let tag = &fn_xml[lt + 1..gt];
+            let ftype = xml_attr(tag, "w:type").unwrap_or_default();
+            if sc {
+                pos = gt + 1;
+                continue;
+            }
+            let Some((end_lt, end_gt)) = find_matching_close_tag(&fn_xml, gt + 1, "w:footnote")
+            else {
+                break;
+            };
+            if ftype != "separator" && ftype != "continuationSeparator" {
+                let mut inner = Vec::new();
+                extract_docx_body_blocks(&fn_xml[gt + 1..end_lt], &mut inner);
+                let joined = inner.join(" ");
+                if !joined.trim().is_empty() {
+                    let fid = xml_attr(tag, "w:id").unwrap_or_default();
+                    if fid.is_empty() {
+                        fn_blocks.push(joined);
+                    } else {
+                        fn_blocks.push(format!("[{fid}] {joined}"));
+                    }
+                }
+            }
+            pos = end_gt + 1;
+        }
+        if !fn_blocks.is_empty() {
+            blocks.push("\n## Footnotes".to_string());
+            blocks.extend(fn_blocks);
+        }
+    }
+
+    Ok(blocks.join("\n"))
+}
+
+// ---- 3. Pure-Rust HTML / HTM Parser (tag/script/style stripping + HTML tables) ----
+
+fn strip_html_tag_pair_ci(html: &str, tag: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}");
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    let bytes = lower.as_bytes();
+    while let Some(rel) = lower[cursor..].find(&open) {
+        let start = cursor + rel;
+        let after = start + open.len();
+        let nb = bytes.get(after).copied().unwrap_or(b'>');
+        if nb != b'>' && nb != b'/' && !nb.is_ascii_whitespace() {
+            out.push_str(&html[cursor..after]);
+            cursor = after;
+            continue;
+        }
+        out.push_str(&html[cursor..start]);
+        if let Some(gt) = find_tag_end(html, start) {
+            if gt > start + 1 && html.as_bytes()[gt - 1] == b'/' {
+                cursor = gt + 1;
+                continue;
+            }
+            if let Some(crel) = lower[gt + 1..].find(&close) {
+                let clt = gt + 1 + crel;
+                if let Some(cgt) = find_tag_end(html, clt) {
+                    cursor = cgt + 1;
+                    continue;
+                }
+            }
+            cursor = html.len();
+            break;
+        } else {
+            cursor = html.len();
+            break;
+        }
+    }
+    if cursor < html.len() {
+        out.push_str(&html[cursor..]);
+    }
+    out
+}
+
+fn strip_html_comments(html: &str) -> String {
+    if !html.contains("<!--") {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = html[cursor..].find("<!--") {
+        let start = cursor + rel;
+        out.push_str(&html[cursor..start]);
+        if let Some(erel) = html[start + 4..].find("-->") {
+            cursor = start + 4 + erel + 3;
+        } else {
+            cursor = html.len();
+            break;
+        }
+    }
+    if cursor < html.len() {
+        out.push_str(&html[cursor..]);
+    }
+    out
+}
+
+fn strip_html_inline_tags(frag: &str) -> String {
+    let mut out = String::with_capacity(frag.len());
+    let mut i = 0usize;
+    let bytes = frag.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(gt) = find_tag_end(frag, i) {
+                let tname = frag[i + 1..gt]
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(tname.as_str(), "br" | "p" | "div" | "li") {
+                    out.push(' ');
+                }
+                i = gt + 1;
+                continue;
+            }
+        }
+        let ch = frag[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    unescape_xml_entities(&out)
+}
+
+fn find_next_html_tag_ci(
+    lower: &str,
+    orig: &str,
+    from: usize,
+    tag_low: &str,
+) -> Option<(usize, usize, bool)> {
+    let bytes = lower.as_bytes();
+    let needle = tag_low.as_bytes();
+    let n = bytes.len();
+    let m = needle.len();
+    let mut i = from;
+    while i + 1 + m < n {
+        let rel = lower[i..].find('<')?;
+        let lt = i + rel;
+        let after = lt + 1;
+        if after + m <= n && &bytes[after..after + m] == needle {
+            let nb = bytes.get(after + m).copied().unwrap_or(b'>');
+            if nb == b'>' || nb == b'/' || nb.is_ascii_whitespace() {
+                if let Some(gt) = find_tag_end(orig, lt) {
+                    let sc = gt > lt + 1 && orig.as_bytes()[gt - 1] == b'/';
+                    return Some((lt, gt, sc));
+                }
+            }
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+fn find_matching_html_close_ci(
+    lower: &str,
+    orig: &str,
+    after_open: usize,
+    tag_low: &str,
+) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    let needle = tag_low.as_bytes();
+    let n = bytes.len();
+    let m = needle.len();
+    let mut depth = 1usize;
+    let mut i = after_open;
+    while i < n {
+        let rel = lower[i..].find('<')?;
+        let lt = i + rel;
+        let after = lt + 1;
+        if after < n && bytes[after] == b'/' {
+            let cname = after + 1;
+            if cname + m <= n && &bytes[cname..cname + m] == needle {
+                let nb = bytes.get(cname + m).copied().unwrap_or(b'>');
+                if nb == b'>' || nb.is_ascii_whitespace() {
+                    if let Some(gt) = find_tag_end(orig, lt) {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((lt, gt));
+                        }
+                        i = gt + 1;
+                        continue;
+                    }
+                }
+            }
+        } else if after + m <= n && &bytes[after..after + m] == needle {
+            let nb = bytes.get(after + m).copied().unwrap_or(b'>');
+            if nb == b'>' || nb == b'/' || nb.is_ascii_whitespace() {
+                if let Some(gt) = find_tag_end(orig, lt) {
+                    let sc = gt > lt + 1 && orig.as_bytes()[gt - 1] == b'/';
+                    if !sc {
+                        depth += 1;
+                    }
+                    i = gt + 1;
+                    continue;
+                }
+            }
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+fn parse_html_table_to_markdown(table_html: &str) -> String {
+    let low = table_html.to_ascii_lowercase();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut rpos = 0usize;
+    while let Some((_, rgt, rsc)) = find_next_html_tag_ci(&low, table_html, rpos, "tr") {
+        if rsc {
+            rpos = rgt + 1;
+            continue;
+        }
+        let Some((r_end, r_cgt)) = find_matching_html_close_ci(&low, table_html, rgt + 1, "tr")
+        else {
+            break;
+        };
+        let row_orig = &table_html[rgt + 1..r_end];
+        let row_low = &low[rgt + 1..r_end];
+        rpos = r_cgt + 1;
+
+        let mut cells: Vec<String> = Vec::new();
+        let mut cpos = 0usize;
+        while cpos < row_orig.len() {
+            let next_th = find_next_html_tag_ci(row_low, row_orig, cpos, "th");
+            let next_td = find_next_html_tag_ci(row_low, row_orig, cpos, "td");
+            let chosen = match (next_th, next_td) {
+                (Some(a), Some(b)) => {
+                    if a.0 < b.0 {
+                        Some(("th", a))
+                    } else {
+                        Some(("td", b))
+                    }
+                }
+                (Some(a), None) => Some(("th", a)),
+                (None, Some(b)) => Some(("td", b)),
+                (None, None) => None,
+            };
+            let Some((cname, (_, cgt, csc))) = chosen else {
+                break;
+            };
+            if csc {
+                cells.push(String::new());
+                cpos = cgt + 1;
+                continue;
+            }
+            if let Some((c_end, c_cgt)) =
+                find_matching_html_close_ci(row_low, row_orig, cgt + 1, cname)
+            {
+                cells.push(
+                    strip_html_inline_tags(&row_orig[cgt + 1..c_end])
+                        .trim()
+                        .to_string(),
+                );
+                cpos = c_cgt + 1;
+            } else {
+                break;
+            }
+        }
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+    }
+    format_markdown_table(&rows)
+}
+
+/// Pure-Rust HTML/HTM text & table extractor.
+/// Strips `<script>`, `<style>`, `<noscript>`, `<svg>`, comments; preserves `<title>`,
+/// `<meta name="description">`, headings, paragraphs, lists, and HTML `<table>` as Markdown tables.
+pub fn extract_html_text(raw_html: &str) -> String {
+    let mut header_lines: Vec<String> = Vec::new();
+    let raw_low = raw_html.to_ascii_lowercase();
+    if let Some((_, gt, sc)) = find_next_html_tag_ci(&raw_low, raw_html, 0, "title") {
+        if !sc {
+            if let Some((end_lt, _)) =
+                find_matching_html_close_ci(&raw_low, raw_html, gt + 1, "title")
+            {
+                let title = strip_html_inline_tags(&raw_html[gt + 1..end_lt])
+                    .trim()
+                    .to_string();
+                if !title.is_empty() {
+                    header_lines.push(format!("# {title}"));
+                }
+            }
+        }
+    }
+    // Extract meta description if present
+    let mut mpos = 0usize;
+    while let Some((lt, gt, _)) = find_next_html_tag_ci(&raw_low, raw_html, mpos, "meta") {
+        let tag = &raw_html[lt + 1..gt];
+        let is_desc = xml_attr(tag, "name").is_some_and(|v| v.eq_ignore_ascii_case("description"));
+        if is_desc {
+            if let Some(content) = xml_attr(tag, "content") {
+                let c = content.trim();
+                if !c.is_empty() {
+                    header_lines.push(c.to_string());
+                }
+            }
+            break;
+        }
+        mpos = gt + 1;
+    }
+
+    let s0 = strip_html_comments(raw_html);
+    let s1 = strip_html_tag_pair_ci(&s0, "script");
+    let s2 = strip_html_tag_pair_ci(&s1, "style");
+    let s3 = strip_html_tag_pair_ci(&s2, "noscript");
+    let s4 = strip_html_tag_pair_ci(&s3, "svg");
+    let s5 = strip_html_tag_pair_ci(&s4, "head");
+
+    let low = s5.to_ascii_lowercase();
+    let bytes = s5.as_bytes();
+    let n = bytes.len();
+    let mut body = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'<' {
+            if let Some(gt) = find_tag_end(&s5, i) {
+                let tag_raw = s5[i + 1..gt].trim();
+                let is_close = tag_raw.starts_with('/');
+                let tname = tag_raw
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let sc = gt > i + 1 && bytes[gt - 1] == b'/';
+
+                if !is_close && !sc && tname == "table" {
+                    if let Some((end_lt, end_gt)) =
+                        find_matching_html_close_ci(&low, &s5, gt + 1, "table")
+                    {
+                        let md = parse_html_table_to_markdown(&s5[gt + 1..end_lt]);
+                        if !md.is_empty() {
+                            body.push_str("\n\n");
+                            body.push_str(&md);
+                            body.push_str("\n\n");
+                        }
+                        i = end_gt + 1;
+                        continue;
+                    }
+                }
+
+                if !is_close {
+                    match tname.as_str() {
+                        "h1" => body.push_str("\n\n# "),
+                        "h2" => body.push_str("\n\n## "),
+                        "h3" => body.push_str("\n\n### "),
+                        "h4" => body.push_str("\n\n#### "),
+                        "h5" => body.push_str("\n\n##### "),
+                        "h6" => body.push_str("\n\n###### "),
+                        "li" => body.push_str("\n- "),
+                        "br" | "hr" => body.push('\n'),
+                        "p" | "div" | "section" | "article" | "header" | "footer" | "nav"
+                        | "blockquote" | "pre" | "tr" => body.push('\n'),
+                        _ => {}
+                    }
+                } else if matches!(
+                    tname.as_str(),
+                    "h1" | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "p"
+                        | "div"
+                        | "li"
+                        | "section"
+                        | "article"
+                        | "header"
+                        | "footer"
+                        | "nav"
+                        | "blockquote"
+                        | "pre"
+                        | "tr"
+                ) {
+                    body.push('\n');
+                }
+                i = gt + 1;
+                continue;
+            }
+        }
+        let ch = s5[i..].chars().next().unwrap();
+        body.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let decoded = unescape_xml_entities(&body);
+    let mut clean_lines: Vec<String> = Vec::new();
+    for h in header_lines {
+        clean_lines.push(h);
+    }
+    let mut prev_blank = false;
+    for raw_ln in decoded.lines() {
+        // Collapse internal horizontal whitespace except inside markdown pipe table lines
+        let trimmed = raw_ln.trim();
+        if trimmed.is_empty() {
+            if !prev_blank && !clean_lines.is_empty() {
+                clean_lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            clean_lines.push(trimmed.to_string());
+        } else {
+            let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            clean_lines.push(collapsed);
+        }
+    }
+    clean_lines.join("\n").trim().to_string()
+}
+
+// ---- 4. Pure-Rust EML / RFC 2822 + MIME Parser ----
+
+fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let n = input.len();
+    let mut i = 0usize;
+    while i < n {
+        if input[i] == b'=' {
+            if i + 1 < n && input[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < n && input[i + 1] == b'\r' && input[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+            if i + 2 < n {
+                if let (Some(hi), Some(lo)) = (hex_nibble(input[i + 1]), hex_nibble(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base64_lenient(input: &[u8]) -> Vec<u8> {
+    let cleaned: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
+        .unwrap_or_else(|_| input.to_vec())
+}
+
+fn decode_rfc2047_header(raw: &str) -> String {
+    if !raw.contains("=?") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while let Some(rel) = raw[pos..].find("=?") {
+        let start = pos + rel;
+        out.push_str(&raw[pos..start]);
+        let rest = &raw[start + 2..];
+        let Some(q1) = rest.find('?') else {
+            out.push_str(&raw[start..]);
+            return out;
+        };
+        let after_cs = &rest[q1 + 1..];
+        let Some(q2) = after_cs.find('?') else {
+            out.push_str(&raw[start..]);
+            return out;
+        };
+        let enc = &after_cs[..q2];
+        let payload_rest = &after_cs[q2 + 1..];
+        let Some(end_rel) = payload_rest.find("?=") else {
+            out.push_str(&raw[start..]);
+            return out;
+        };
+        let payload = &payload_rest[..end_rel];
+        let decoded_bytes = if enc.eq_ignore_ascii_case("B") {
+            decode_base64_lenient(payload.as_bytes())
+        } else if enc.eq_ignore_ascii_case("Q") {
+            let underscored = payload.replace('_', " ");
+            decode_quoted_printable(underscored.as_bytes())
+        } else {
+            payload.as_bytes().to_vec()
+        };
+        out.push_str(&String::from_utf8_lossy(&decoded_bytes));
+        pos = start + 2 + q1 + 1 + q2 + 1 + end_rel + 2;
+        // Skip whitespace between adjacent RFC 2047 encoded words
+        let ws_end = raw[pos..]
+            .find(|c: char| !c.is_ascii_whitespace())
+            .map(|r| pos + r)
+            .unwrap_or(raw.len());
+        if raw[ws_end..].starts_with("=?") {
+            pos = ws_end;
+        }
+    }
+    out.push_str(&raw[pos..]);
+    out
+}
+
+fn split_mime_headers_and_body(raw: &[u8]) -> (HashMap<String, String>, &[u8]) {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, 4usize))
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|p| (p, 2usize))
+        });
+
+    let (hdr_bytes, body_bytes) = match sep {
+        Some((p, slen)) => (&raw[..p], &raw[p + slen..]),
+        None => (raw, &raw[raw.len()..]),
+    };
+
+    let hdr_str = normalize_newlines(&String::from_utf8_lossy(hdr_bytes));
+    let mut unfolded: Vec<String> = Vec::new();
+    for ln in hdr_str.lines() {
+        if (ln.starts_with(' ') || ln.starts_with('\t')) && !unfolded.is_empty() {
+            if let Some(last) = unfolded.last_mut() {
+                last.push(' ');
+                last.push_str(ln.trim());
+            }
+        } else if !ln.trim().is_empty() {
+            unfolded.push(ln.to_string());
+        }
+    }
+
+    let mut map: HashMap<String, String> = HashMap::new();
+    for ln in unfolded {
+        if let Some((k, v)) = ln.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            map.entry(key).or_insert(val);
+        }
+    }
+    (map, body_bytes)
+}
+
+fn parse_mime_content_type(ct_header: &str) -> (String, Option<String>) {
+    let mut parts = ct_header.split(';');
+    let media = parts
+        .next()
+        .unwrap_or("text/plain")
+        .trim()
+        .to_ascii_lowercase();
+    let mut boundary = None;
+    for param in parts {
+        let p = param.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                let b = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                if !b.is_empty() {
+                    boundary = Some(b);
+                }
+            }
+        }
+    }
+    (media, boundary)
+}
+
+fn decode_mime_transfer(body: &[u8], cte: &str) -> Vec<u8> {
+    let low = cte.trim().to_ascii_lowercase();
+    if low == "base64" {
+        decode_base64_lenient(body)
+    } else if low == "quoted-printable" {
+        decode_quoted_printable(body)
+    } else {
+        body.to_vec()
+    }
+}
+
+fn extract_mime_body_recursive(
+    headers: &HashMap<String, String>,
+    body: &[u8],
+    depth: usize,
+) -> String {
+    if depth > 8 {
+        return String::new();
+    }
+    let ct_raw = headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("text/plain");
+    let (media, boundary) = parse_mime_content_type(ct_raw);
+    let cte = headers
+        .get("content-transfer-encoding")
+        .map(String::as_str)
+        .unwrap_or("");
+
+    if media.starts_with("multipart/") {
+        if let Some(bnd) = boundary {
+            let marker = format!("--{bnd}");
+            let marker_bytes = marker.as_bytes();
+            let mut part_slices: Vec<&[u8]> = Vec::new();
+            let mut pos = 0usize;
+            while let Some(found) = find_bytes(body, marker_bytes, pos) {
+                let after = found + marker_bytes.len();
+                if body.get(after..after + 2) == Some(b"--") {
+                    break;
+                }
+                let mut part_start = after;
+                if body.get(part_start) == Some(&b'\r') {
+                    part_start += 1;
+                }
+                if body.get(part_start) == Some(&b'\n') {
+                    part_start += 1;
+                }
+                let next_bnd = find_bytes(body, marker_bytes, part_start).unwrap_or(body.len());
+                let mut part_end = next_bnd;
+                if part_end > part_start && body[part_end - 1] == b'\n' {
+                    part_end -= 1;
+                }
+                if part_end > part_start && body[part_end - 1] == b'\r' {
+                    part_end -= 1;
+                }
+                if part_end > part_start {
+                    part_slices.push(&body[part_start..part_end]);
+                }
+                pos = next_bnd;
+            }
+
+            if media == "multipart/alternative" {
+                let mut plain_text = String::new();
+                let mut html_text = String::new();
+                for slice in part_slices {
+                    let (sh, sb) = split_mime_headers_and_body(slice);
+                    let (sm, _) = parse_mime_content_type(
+                        sh.get("content-type")
+                            .map(String::as_str)
+                            .unwrap_or("text/plain"),
+                    );
+                    let extracted = extract_mime_body_recursive(&sh, sb, depth + 1);
+                    if extracted.trim().is_empty() {
+                        continue;
+                    }
+                    if sm == "text/plain" && plain_text.is_empty() {
+                        plain_text = extracted;
+                    } else if sm == "text/html" && html_text.is_empty() {
+                        html_text = extracted;
+                    } else if plain_text.is_empty() {
+                        plain_text = extracted;
+                    }
+                }
+                if !plain_text.is_empty() {
+                    return plain_text;
+                }
+                return html_text;
+            }
+
+            let mut collected: Vec<String> = Vec::new();
+            for slice in part_slices {
+                let (sh, sb) = split_mime_headers_and_body(slice);
+                let extracted = extract_mime_body_recursive(&sh, sb, depth + 1);
+                if !extracted.trim().is_empty() {
+                    collected.push(extracted);
+                }
+            }
+            return collected.join("\n\n");
+        }
+    }
+
+    if media == "message/rfc822" {
+        let decoded = decode_mime_transfer(body, cte);
+        return extract_eml_text(&decoded).unwrap_or_default();
+    }
+
+    if media == "text/plain" || media.is_empty() {
+        let decoded = decode_mime_transfer(body, cte);
+        return normalize_newlines(&String::from_utf8_lossy(&decoded))
+            .trim()
+            .to_string();
+    }
+
+    if media == "text/html" {
+        let decoded = decode_mime_transfer(body, cte);
+        let html = String::from_utf8_lossy(&decoded);
+        return extract_html_text(&html);
+    }
+
+    if media.starts_with("text/") {
+        let decoded = decode_mime_transfer(body, cte);
+        return normalize_newlines(&String::from_utf8_lossy(&decoded))
+            .trim()
+            .to_string();
+    }
+
+    // Skip binary image/application payloads cleanly (no base64 noise in the index!)
+    String::new()
+}
+
+/// Pure-Rust `.eml` RFC 2822 + MIME email extractor.
+/// Extracts decoded `Subject`/`From`/`To`/`Cc`/`Date` headers and decoded `text/plain` or `text/html` body.
+pub fn extract_eml_text(bytes: &[u8]) -> Result<String> {
+    let (headers, body) = split_mime_headers_and_body(bytes);
+    let mut out = String::new();
+    for (label, key) in [
+        ("Subject", "subject"),
+        ("From", "from"),
+        ("To", "to"),
+        ("Cc", "cc"),
+        ("Date", "date"),
+    ] {
+        if let Some(val) = headers.get(key) {
+            let dec = decode_rfc2047_header(val);
+            if !dec.trim().is_empty() {
+                out.push_str(label);
+                out.push_str(": ");
+                out.push_str(dec.trim());
+                out.push('\n');
+            }
+        }
+    }
+    let body_text = extract_mime_body_recursive(&headers, body, 0);
+    if !out.is_empty() && !body_text.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&body_text);
+    Ok(out.trim().to_string())
+}
+
+// ---- 5. Pure-Rust JSON / Slack Export Parser ----
+
+fn parse_slack_users_map(bytes: &[u8]) -> Option<HashMap<String, String>> {
+    let val: Value = serde_json::from_slice(bytes).ok()?;
+    let arr = val.as_array()?;
+    let mut map = HashMap::new();
+    for item in arr {
+        let obj = item.as_object()?;
+        let id = obj.get("id").and_then(Value::as_str)?;
+        let name = obj
+            .get("real_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                obj.get("profile")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("real_name").or_else(|| p.get("display_name")))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| obj.get("name").and_then(Value::as_str))?;
+        map.insert(id.to_string(), name.to_string());
+    }
+    (!map.is_empty()).then_some(map)
+}
+
+fn format_unix_ts_utc(ts_str: &str) -> String {
+    let sec_part = ts_str.split('.').next().unwrap_or(ts_str).trim();
+    if let Ok(secs) = sec_part.parse::<i64>() {
+        if let Some(dt) = DateTime::from_timestamp(secs, 0) {
+            return dt.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+        }
+    }
+    ts_str.to_string()
+}
+
+fn resolve_slack_markup(text: &str, users: Option<&HashMap<String, String>>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find('<') {
+        let lt = pos + rel;
+        out.push_str(&text[pos..lt]);
+        if let Some(gt_rel) = text[lt + 1..].find('>') {
+            let inner = &text[lt + 1..lt + 1 + gt_rel];
+            if let Some(uid_raw) = inner.strip_prefix('@') {
+                let uid = uid_raw.split('|').next().unwrap_or(uid_raw);
+                if let Some(name) = users.and_then(|m| m.get(uid)) {
+                    out.push('@');
+                    out.push_str(name);
+                } else if let Some((_, alias)) = uid_raw.split_once('|') {
+                    out.push('@');
+                    out.push_str(alias);
+                } else {
+                    out.push('@');
+                    out.push_str(uid);
+                }
+            } else if let Some(ch_raw) = inner.strip_prefix('#') {
+                if let Some((_, cname)) = ch_raw.split_once('|') {
+                    out.push('#');
+                    out.push_str(cname);
+                } else {
+                    out.push('#');
+                    out.push_str(ch_raw);
+                }
+            } else if let Some((url, label)) = inner.split_once('|') {
+                if url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with("mailto:")
+                {
+                    out.push_str(label);
+                    out.push_str(" (");
+                    out.push_str(url);
+                    out.push(')');
+                } else {
+                    out.push_str(label);
+                }
+            } else {
+                out.push_str(inner);
+            }
+            pos = lt + 1 + gt_rel + 1;
+            continue;
+        }
+        out.push('<');
+        pos = lt + 1;
+    }
+    out.push_str(&text[pos..]);
+    unescape_xml_entities(&out)
+}
+
+fn format_json_scalar(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(format_json_scalar)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(k, val)| {
+                let sv = format_json_scalar(val);
+                (!sv.is_empty()).then(|| format!("{k}: {sv}"))
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+
+fn render_generic_json(val: &Value, indent: usize, out: &mut String) {
+    let pad = "  ".repeat(indent);
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                match v {
+                    Value::Null => {}
+                    Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                        let sv = format_json_scalar(v);
+                        if !sv.is_empty() {
+                            out.push_str(&format!("{pad}{k}: {sv}\n"));
+                        }
+                    }
+                    Value::Array(arr) if arr.is_empty() => {}
+                    Value::Array(arr)
+                        if arr.iter().all(|x| {
+                            matches!(x, Value::Bool(_) | Value::Number(_) | Value::String(_))
+                        }) =>
+                    {
+                        out.push_str(&format!("{pad}{k}: {}\n", format_json_scalar(v)));
+                    }
+                    Value::Object(sub) if sub.is_empty() => {}
+                    _ => {
+                        out.push_str(&format!("{pad}{k}:\n"));
+                        render_generic_json(v, indent + 1, out);
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                match item {
+                    Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                        let sv = format_json_scalar(item);
+                        if !sv.is_empty() {
+                            out.push_str(&format!("{pad}- {sv}\n"));
+                        }
+                    }
+                    Value::Object(_) => {
+                        out.push_str(&format!("{pad}Record {}:\n", idx + 1));
+                        render_generic_json(item, indent + 1, out);
+                    }
+                    _ => render_generic_json(item, indent + 1, out),
+                }
+            }
+        }
+        _ => {
+            let sv = format_json_scalar(val);
+            if !sv.is_empty() {
+                out.push_str(&format!("{pad}{sv}\n"));
+            }
+        }
+    }
+}
+
+/// Pure-Rust `.json` Slack export & structured record extractor.
+/// Renders Slack message logs with resolved timestamps/authors, Slack `users.json` & `channels.json`
+/// directories as Markdown tables, flat object arrays as Markdown tables, and nested JSON compactly.
+pub fn extract_json_text(
+    bytes: &[u8],
+    channel_hint: Option<&str>,
+    date_hint: Option<&str>,
+    slack_users: Option<&HashMap<String, String>>,
+) -> Result<String> {
+    let val: Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(_) => return Ok(normalize_newlines(&String::from_utf8_lossy(bytes))),
+    };
+
+    if let Some(arr) = val.as_array() {
+        // Case 1: Slack message export array
+        let is_slack_messages = !arr.is_empty()
+            && arr.iter().take(5).any(|item| {
+                item.as_object().is_some_and(|o| {
+                    o.get("type").and_then(Value::as_str) == Some("message")
+                        || (o.contains_key("text") && o.contains_key("ts"))
+                })
+            });
+        if is_slack_messages {
+            let mut out = String::new();
+            match (channel_hint, date_hint) {
+                (Some(ch), Some(dt)) => out.push_str(&format!("# Slack Channel: #{ch} ({dt})\n")),
+                (Some(ch), None) => out.push_str(&format!("# Slack Channel: #{ch}\n")),
+                (None, Some(dt)) => out.push_str(&format!("# Slack Messages ({dt})\n")),
+                (None, None) => out.push_str("# Slack Messages\n"),
+            }
+            for item in arr {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let ts = obj
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .map(format_unix_ts_utc)
+                    .unwrap_or_default();
+                let uid = obj
+                    .get("user")
+                    .and_then(Value::as_str)
+                    .or_else(|| obj.get("username").and_then(Value::as_str))
+                    .or_else(|| obj.get("bot_id").and_then(Value::as_str))
+                    .unwrap_or("unknown");
+                let author = if let Some(real_name) = slack_users.and_then(|m| m.get(uid)) {
+                    format!("{real_name} ({uid})")
+                } else {
+                    uid.to_string()
+                };
+                let thread_tag = match (
+                    obj.get("thread_ts").and_then(Value::as_str),
+                    obj.get("ts").and_then(Value::as_str),
+                ) {
+                    (Some(tts), Some(mts)) if tts != mts => " [thread reply]",
+                    _ => "",
+                };
+                let raw_text = obj.get("text").and_then(Value::as_str).unwrap_or("");
+                let resolved_text = resolve_slack_markup(raw_text, slack_users);
+                if !resolved_text.trim().is_empty() {
+                    if ts.is_empty() {
+                        out.push_str(&format!("{author}{thread_tag}: {}\n", resolved_text.trim()));
+                    } else {
+                        out.push_str(&format!(
+                            "[{ts}] {author}{thread_tag}: {}\n",
+                            resolved_text.trim()
+                        ));
+                    }
+                }
+                if let Some(atts) = obj.get("attachments").and_then(Value::as_array) {
+                    for att in atts {
+                        if let Some(ao) = att.as_object() {
+                            let title = ao.get("title").and_then(Value::as_str).unwrap_or("");
+                            let atext = ao
+                                .get("text")
+                                .or_else(|| ao.get("fallback"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let combined = format!("{title} {atext}").trim().to_string();
+                            if !combined.is_empty() {
+                                out.push_str(&format!("  Attachment: {combined}\n"));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(out.trim_end().to_string());
+        }
+
+        // Case 2: Slack users.json directory
+        let is_slack_users = !arr.is_empty()
+            && arr.iter().take(3).all(|item| {
+                item.as_object().is_some_and(|o| {
+                    o.contains_key("id")
+                        && (o.contains_key("real_name") || o.contains_key("profile"))
+                })
+            });
+        if is_slack_users {
+            let mut rows = vec![vec![
+                "User ID".to_string(),
+                "Name".to_string(),
+                "Title".to_string(),
+                "Email".to_string(),
+                "Timezone".to_string(),
+            ]];
+            for item in arr {
+                let Some(o) = item.as_object() else {
+                    continue;
+                };
+                let id = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let prof = o.get("profile").and_then(Value::as_object);
+                let name = o
+                    .get("real_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        prof.and_then(|p| p.get("real_name"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| o.get("name").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let title = prof
+                    .and_then(|p| p.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let email = prof
+                    .and_then(|p| p.get("email"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tz = o
+                    .get("tz")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                rows.push(vec![id, name, title, email, tz]);
+            }
+            return Ok(format!(
+                "# Slack Users Directory\n{}",
+                format_markdown_table(&rows)
+            ));
+        }
+
+        // Case 3: Slack channels.json directory
+        let is_slack_channels = !arr.is_empty()
+            && arr.iter().take(3).all(|item| {
+                item.as_object().is_some_and(|o| {
+                    o.contains_key("id")
+                        && o.contains_key("name")
+                        && (o.contains_key("purpose") || o.contains_key("topic"))
+                })
+            });
+        if is_slack_channels {
+            let mut rows = vec![vec![
+                "Channel ID".to_string(),
+                "Name".to_string(),
+                "Purpose".to_string(),
+                "Topic".to_string(),
+                "Members".to_string(),
+            ]];
+            for item in arr {
+                let Some(o) = item.as_object() else {
+                    continue;
+                };
+                let id = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = o
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let purpose = o
+                    .get("purpose")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let topic = o
+                    .get("topic")
+                    .and_then(Value::as_object)
+                    .and_then(|t| t.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let members = o
+                    .get("members")
+                    .and_then(Value::as_array)
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(Value::as_str)
+                            .map(|uid| {
+                                slack_users
+                                    .and_then(|u| u.get(uid))
+                                    .map(|rn| format!("{rn} ({uid})"))
+                                    .unwrap_or_else(|| uid.to_string())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                rows.push(vec![id, name, purpose, topic, members]);
+            }
+            return Ok(format!(
+                "# Slack Channels Directory\n{}",
+                format_markdown_table(&rows)
+            ));
+        }
+
+        // Case 4: Generic flat array of objects (<= 12 columns) -> Markdown table
+        if arr.len() >= 2 && arr.iter().all(Value::is_object) {
+            let mut col_set: Vec<String> = Vec::new();
+            let mut all_scalar = true;
+            for item in arr {
+                if let Some(o) = item.as_object() {
+                    for (k, v) in o {
+                        if v.is_object() || v.is_array() {
+                            all_scalar = false;
+                            break;
+                        }
+                        if !col_set.contains(k) {
+                            col_set.push(k.clone());
+                        }
+                    }
+                }
+                if !all_scalar || col_set.len() > 12 {
+                    break;
+                }
+            }
+            if all_scalar && col_set.len() >= 2 && col_set.len() <= 12 {
+                let mut rows = Vec::with_capacity(arr.len() + 1);
+                rows.push(col_set.clone());
+                for item in arr {
+                    let o = item.as_object().unwrap();
+                    rows.push(
+                        col_set
+                            .iter()
+                            .map(|k| o.get(k).map(format_json_scalar).unwrap_or_default())
+                            .collect(),
+                    );
+                }
+                return Ok(format_markdown_table(&rows));
+            }
+        }
+    }
+
+    let mut out = String::new();
+    render_generic_json(&val, 0, &mut out);
+    Ok(out.trim_end().to_string())
+}
+
+// ---- 6. Pure-Rust ICS iCalendar Parser ----
+
+fn unescape_ics_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n' | 'N') => out.push('\n'),
+                Some(',') => out.push(','),
+                Some(';') => out.push(';'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_ics_datetime(raw_val: &str, tzid: Option<&str>) -> String {
+    let v = raw_val.trim();
+    let formatted = if v.len() >= 15 && v.as_bytes()[8] == b'T' {
+        let date = format!("{}-{}-{}", &v[0..4], &v[4..6], &v[6..8]);
+        let time = format!("{}:{}", &v[9..11], &v[11..13]);
+        if v.ends_with('Z') {
+            format!("{date} {time} UTC")
+        } else {
+            format!("{date} {time}")
+        }
+    } else if v.len() == 8 && v.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}-{}-{}", &v[0..4], &v[4..6], &v[6..8])
+    } else {
+        v.to_string()
+    };
+    if let Some(tz) = tzid {
+        if !formatted.ends_with("UTC") {
+            return format!("{formatted} ({tz})");
+        }
+    }
+    formatted
+}
+
+fn extract_ics_param(params: &str, key: &str) -> Option<String> {
+    for part in params.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                return Some(v.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn format_ics_person(params: &str, val: &str) -> String {
+    let email = val
+        .trim()
+        .strip_prefix("mailto:")
+        .or_else(|| val.trim().strip_prefix("MAILTO:"))
+        .unwrap_or(val.trim());
+    if let Some(cn) = extract_ics_param(params, "CN") {
+        if !email.is_empty() && !cn.eq_ignore_ascii_case(email) {
+            return format!("{cn} <{email}>");
+        }
+        return cn;
+    }
+    email.to_string()
+}
+
+/// Pure-Rust `.ics` RFC 5545 iCalendar extractor.
+/// Unfolds continuation lines and renders calendar metadata + each `VEVENT` cleanly.
+pub fn extract_ics_text(raw_ics: &str) -> String {
+    let norm = normalize_newlines(raw_ics);
+    let mut unfolded: Vec<String> = Vec::new();
+    for ln in norm.lines() {
+        if (ln.starts_with(' ') || ln.starts_with('\t')) && !unfolded.is_empty() {
+            if let Some(last) = unfolded.last_mut() {
+                last.push_str(&ln[1..]);
+            }
+        } else {
+            unfolded.push(ln.to_string());
+        }
+    }
+
+    let mut cal_name = String::new();
+    let mut cal_tz = String::new();
+    let mut events: Vec<String> = Vec::new();
+    let mut in_event = false;
+    let mut summary = String::new();
+    let mut dtstart = String::new();
+    let mut dtend = String::new();
+    let mut location = String::new();
+    let mut description = String::new();
+    let mut organizer = String::new();
+    let mut rrule = String::new();
+    let mut status = String::new();
+    let mut attendees: Vec<String> = Vec::new();
+
+    for ln in &unfolded {
+        let trimmed = ln.trim();
+        if trimmed.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            in_event = true;
+            summary.clear();
+            dtstart.clear();
+            dtend.clear();
+            location.clear();
+            description.clear();
+            organizer.clear();
+            rrule.clear();
+            status.clear();
+            attendees.clear();
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("END:VEVENT") {
+            in_event = false;
+            let mut ev = String::new();
+            if !summary.is_empty() {
+                ev.push_str(&format!("## Event: {summary}\n"));
+            } else {
+                ev.push_str("## Event\n");
+            }
+            if !dtstart.is_empty() {
+                ev.push_str(&format!("Start: {dtstart}\n"));
+            }
+            if !dtend.is_empty() {
+                ev.push_str(&format!("End: {dtend}\n"));
+            }
+            if !location.is_empty() {
+                ev.push_str(&format!("Location: {location}\n"));
+            }
+            if !organizer.is_empty() {
+                ev.push_str(&format!("Organizer: {organizer}\n"));
+            }
+            if !attendees.is_empty() {
+                ev.push_str(&format!("Attendees: {}\n", attendees.join(", ")));
+            }
+            if !rrule.is_empty() {
+                ev.push_str(&format!("Recurrence: {rrule}\n"));
+            }
+            if !status.is_empty() {
+                ev.push_str(&format!("Status: {status}\n"));
+            }
+            if !description.is_empty() {
+                ev.push_str(&format!("Description: {description}\n"));
+            }
+            events.push(ev.trim_end().to_string());
+            continue;
+        }
+
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let (prop_name, params) = lhs.split_once(';').unwrap_or((lhs, ""));
+        let prop_up = prop_name.trim().to_ascii_uppercase();
+        if !in_event {
+            if prop_up == "X-WR-CALNAME" && cal_name.is_empty() {
+                cal_name = unescape_ics_text(rhs.trim());
+            } else if prop_up == "X-WR-TIMEZONE" && cal_tz.is_empty() {
+                cal_tz = rhs.trim().to_string();
+            }
+            continue;
+        }
+        match prop_up.as_str() {
+            "SUMMARY" => summary = unescape_ics_text(rhs.trim()),
+            "DTSTART" => {
+                let tz = extract_ics_param(params, "TZID");
+                dtstart = format_ics_datetime(rhs, tz.as_deref());
+            }
+            "DTEND" => {
+                let tz = extract_ics_param(params, "TZID");
+                dtend = format_ics_datetime(rhs, tz.as_deref());
+            }
+            "LOCATION" => location = unescape_ics_text(rhs.trim()),
+            "DESCRIPTION" => description = unescape_ics_text(rhs.trim()),
+            "ORGANIZER" => organizer = format_ics_person(params, rhs),
+            "ATTENDEE" => attendees.push(format_ics_person(params, rhs)),
+            "RRULE" => rrule = rhs.trim().to_string(),
+            "STATUS" => status = rhs.trim().to_string(),
+            _ => {}
+        }
+    }
+
+    if events.is_empty() {
+        return unfolded.join("\n");
+    }
+
+    let mut out = String::new();
+    if !cal_name.is_empty() {
+        out.push_str(&format!("# Calendar: {cal_name}\n"));
+        if !cal_tz.is_empty() {
+            out.push_str(&format!("Timezone: {cal_tz}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str(&events.join("\n\n"));
+    out
+}
+
+fn is_bare_iso_date_stem(stem: &str) -> bool {
+    let b = stem.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
 fn is_supported_doc_ext(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
-        Some("txt" | "md" | "markdown" | "csv" | "tsv" | "pdf")
+        Some(
+            "txt"
+                | "md"
+                | "markdown"
+                | "csv"
+                | "tsv"
+                | "pdf"
+                | "xlsx"
+                | "docx"
+                | "eml"
+                | "json"
+                | "html"
+                | "htm"
+                | "ics"
+        )
     )
 }
 
@@ -3062,7 +5682,10 @@ fn is_currency_prefix_token(tok: &str) -> bool {
 }
 
 fn is_placeholder_cell_token(tok: &str) -> bool {
-    matches!(tok, "-" | "--" | "N/A" | "n/a" | "NA" | "NM" | "N/M" | "nil")
+    matches!(
+        tok,
+        "-" | "--" | "N/A" | "n/a" | "NA" | "NM" | "N/M" | "nil"
+    )
 }
 
 fn is_bare_calendar_year_cell(tok: &str) -> bool {
@@ -3306,7 +5929,9 @@ fn extract_pdf_table_headers_and_caption(
         while idx < prev_norm.len() {
             let cur = prev_norm[idx].as_str();
             if is_month_prefix_line(cur) && cur.len() <= 24 {
-                if idx + 1 < prev_norm.len() && is_bare_calendar_year_cell(prev_norm[idx + 1].as_str()) {
+                if idx + 1 < prev_norm.len()
+                    && is_bare_calendar_year_cell(prev_norm[idx + 1].as_str())
+                {
                     stacked.push(format!("{cur} {}", prev_norm[idx + 1]));
                     idx += 2;
                     continue;
@@ -3353,7 +5978,10 @@ fn extract_pdf_table_headers_and_caption(
     // Build caption prioritizing title/unit-scale lines from the preceding non-empty lines
     let mut cap_parts: Vec<String> = Vec::new();
     for norm in &prev_norm {
-        if norm.is_empty() || is_bare_calendar_year_cell(norm) || (is_month_prefix_line(norm) && norm.len() <= 16) {
+        if norm.is_empty()
+            || is_bare_calendar_year_cell(norm)
+            || (is_month_prefix_line(norm) && norm.len() <= 16)
+        {
             continue;
         }
         if !cap_parts.contains(norm) {
@@ -3422,7 +6050,8 @@ fn extract_tables_from_page(
         if parsed.len() >= 2 {
             let headers = parsed[0].0.clone();
             let rows: Vec<Vec<String>> = parsed[1..].iter().map(|(r, _)| r.clone()).collect();
-            let raw_lines: Vec<String> = parsed[1..].iter().map(|(_, l)| (*l).to_string()).collect();
+            let raw_lines: Vec<String> =
+                parsed[1..].iter().map(|(_, l)| (*l).to_string()).collect();
             let row_line_numbers: Vec<usize> = lines
                 .iter()
                 .enumerate()
@@ -3490,7 +6119,8 @@ fn extract_tables_from_page(
                 };
                 let b_start = line_byte_starts[i];
                 let b_end = line_byte_starts[j - 1] + lines[j - 1].len();
-                let row_line_numbers: Vec<usize> = ((i + 2)..j).map(|li| line_offset + li + 1).collect();
+                let row_line_numbers: Vec<usize> =
+                    ((i + 2)..j).map(|li| line_offset + li + 1).collect();
                 tables.push(build_parsed_table(
                     format!("{doc_id}:p{page}:t{t_idx}"),
                     doc_id,
@@ -3587,7 +6217,8 @@ fn extract_tables_from_page(
                         data_rows.push(row);
                         raw_data.push(lines[bi].to_string());
                     }
-                    let cap_lines: Vec<&str> = (block_indices[0].saturating_sub(3)..block_indices[0])
+                    let cap_lines: Vec<&str> = (block_indices[0].saturating_sub(3)
+                        ..block_indices[0])
                         .map(|k| lines[k].trim())
                         .filter(|s| !s.is_empty())
                         .collect();
@@ -3681,10 +6312,8 @@ fn extract_tables_from_page(
                 if compat {
                     if let Some(prefix) = pending_label_prefix.take() {
                         // Prepend wrapped label continuation (e.g. `Net (income) loss attributable to non-controlling` + `interests`)
-                        let starts_lower = lbl
-                            .bytes()
-                            .next()
-                            .is_some_and(|b| b.is_ascii_lowercase());
+                        let starts_lower =
+                            lbl.bytes().next().is_some_and(|b| b.is_ascii_lowercase());
                         let prefix_continues = !prefix.ends_with(':')
                             && (prefix.ends_with(" and")
                                 || prefix.ends_with(" of")
@@ -3723,7 +6352,11 @@ fn extract_tables_from_page(
                     m_blanks += 1;
                     m += 1;
                 }
-                if m_blanks <= 1 && m < lines.len() && !used[m] && !is_horizontal_divider_line(lines[m]) {
+                if m_blanks <= 1
+                    && m < lines.len()
+                    && !used[m]
+                    && !is_horizontal_divider_line(lines[m])
+                {
                     if let Some((_, nxt_cells, nxt_ncnt)) = parse_pdf_numeric_row(lines[m]) {
                         let compat = nxt_cells.len().abs_diff(expected_val_cols) <= 2
                             && (nxt_ncnt >= 2 || nxt_cells.len() == expected_val_cols);
@@ -3965,7 +6598,10 @@ impl Default for DocumentIndex {
 
 impl DocumentIndex {
     pub fn new(chunk_chars: usize, chunk_overlap_chars: usize) -> Self {
-        assert!(chunk_chars > chunk_overlap_chars, "chunk_chars must exceed overlap");
+        assert!(
+            chunk_chars > chunk_overlap_chars,
+            "chunk_chars must exceed overlap"
+        );
         Self {
             chunk_chars,
             chunk_overlap_chars,
@@ -4182,7 +6818,8 @@ impl DocumentIndex {
             chunk_count: doc_chunk_idx_list.len(),
             table_count: doc_table_count,
         };
-        self.doc_chunk_indices.insert(doc_id.clone(), doc_chunk_idx_list);
+        self.doc_chunk_indices
+            .insert(doc_id.clone(), doc_chunk_idx_list);
         self.documents.insert(doc_id, indexed.clone());
         indexed
     }
@@ -4196,15 +6833,58 @@ impl DocumentIndex {
             let mut files = Vec::new();
             walk_dir_sorted(path, &mut files)?;
             if files.is_empty() {
-                bail!("no supported documents found in directory {}", path.display());
+                bail!(
+                    "no supported documents found in directory {}",
+                    path.display()
+                );
+            }
+            // Pre-load any Slack `users.json` directories so channel exports resolve user IDs to real names
+            let mut slack_user_dirs: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+            for f in &files {
+                if f.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("users.json"))
+                {
+                    if let Ok(raw) = std::fs::read(f) {
+                        if let Some(umap) = parse_slack_users_map(&raw) {
+                            if let Some(dir) = f.parent() {
+                                slack_user_dirs.insert(dir.to_path_buf(), umap);
+                            }
+                        }
+                    }
+                }
             }
             let mut docs = Vec::with_capacity(files.len());
             for f in files {
-                docs.extend(self.add_path(&f)?);
+                let umap = f.parent().and_then(|p| {
+                    slack_user_dirs
+                        .get(p)
+                        .or_else(|| p.parent().and_then(|gp| slack_user_dirs.get(gp)))
+                });
+                docs.extend(self.add_single_file(&f, umap)?);
             }
             return Ok(docs);
         }
 
+        // Single-file Slack user lookup if adjacent/parent `users.json` exists
+        let local_users = path.parent().and_then(|p| {
+            let cand1 = p.join("users.json");
+            let cand2 = p.parent().map(|gp| gp.join("users.json"));
+            [Some(cand1), cand2]
+                .into_iter()
+                .flatten()
+                .find(|c| c.is_file())
+                .and_then(|c| std::fs::read(c).ok())
+                .and_then(|b| parse_slack_users_map(&b))
+        });
+        self.add_single_file(path, local_users.as_ref())
+    }
+
+    fn add_single_file(
+        &mut self,
+        path: &Path,
+        slack_users: Option<&HashMap<String, String>>,
+    ) -> Result<Vec<IndexedDocument>> {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -4215,6 +6895,20 @@ impl DocumentIndex {
             let zip_bytes =
                 std::fs::read(path).with_context(|| format!("reading ZIP {}", path.display()))?;
             let entries = read_zip_entries(&zip_bytes)?;
+            let mut zip_users: Option<HashMap<String, String>> = None;
+            for (name, data) in &entries {
+                if Path::new(name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("users.json"))
+                {
+                    if let Some(umap) = parse_slack_users_map(data) {
+                        zip_users = Some(umap);
+                        break;
+                    }
+                }
+            }
+            let eff_users = zip_users.as_ref().or(slack_users);
             let mut docs = Vec::new();
             for (name, data) in entries {
                 let entry_path = Path::new(&name);
@@ -4230,42 +6924,69 @@ impl DocumentIndex {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or(&name);
-                if e_ext == "pdf" {
-                    let pages = extract_pdf_pages_pure_rust(&data);
-                    let joined = pages.join("\x0c");
-                    docs.push(self.add_text_document(
-                        stem,
-                        &name,
-                        Some("pdf"),
-                        &joined,
-                        Some("pure_rust_pdf".to_string()),
-                    ));
-                } else {
-                    let txt = String::from_utf8_lossy(&data);
-                    docs.push(self.add_text_document(stem, &name, None, &txt, None));
-                }
+                let parent_dir = entry_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str());
+                let (doc_id_hint, channel_hint, date_hint) =
+                    if e_ext == "json" && is_bare_iso_date_stem(stem) {
+                        if let Some(ch) = parent_dir {
+                            (format!("{ch}_{stem}"), Some(ch), Some(stem))
+                        } else {
+                            (stem.to_string(), None, Some(stem))
+                        }
+                    } else {
+                        (stem.to_string(), parent_dir, None)
+                    };
+                docs.push(self.add_extracted_bytes(
+                    &e_ext,
+                    &doc_id_hint,
+                    &name,
+                    &data,
+                    None,
+                    channel_hint,
+                    date_hint,
+                    eff_users,
+                )?);
             }
             if docs.is_empty() {
-                bail!("no supported documents inside ZIP archive {}", path.display());
+                bail!(
+                    "no supported documents inside ZIP archive {}",
+                    path.display()
+                );
             }
             return Ok(docs);
         }
 
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("doc");
-        let source_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(stem);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
+        let parent_dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
+
+        let (doc_id_hint, source_name, channel_hint, date_hint) =
+            if ext == "json" && is_bare_iso_date_stem(stem) {
+                if let Some(ch) = parent_dir {
+                    (
+                        format!("{ch}_{stem}"),
+                        format!("{ch}/{file_name}"),
+                        Some(ch),
+                        Some(stem),
+                    )
+                } else {
+                    (stem.to_string(), file_name.to_string(), None, Some(stem))
+                }
+            } else {
+                (stem.to_string(), file_name.to_string(), parent_dir, None)
+            };
 
         if ext == "pdf" {
             let (pages, backend) = extract_pdf_pages(path)?;
             let joined = pages.join("\x0c");
             return Ok(vec![self.add_text_document(
-                stem,
-                source_name,
+                &doc_id_hint,
+                &source_name,
                 Some("pdf"),
                 &joined,
                 Some(backend),
@@ -4274,14 +6995,77 @@ impl DocumentIndex {
 
         let raw_bytes =
             std::fs::read(path).with_context(|| format!("reading document {}", path.display()))?;
-        let text = String::from_utf8_lossy(&raw_bytes);
-        Ok(vec![self.add_text_document(
-            stem,
-            source_name,
-            None,
-            &text,
-            None,
-        )])
+        Ok(vec![self.add_extracted_bytes(
+            &ext,
+            &doc_id_hint,
+            &source_name,
+            &raw_bytes,
+            Some(path),
+            channel_hint,
+            date_hint,
+            slack_users,
+        )?])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_extracted_bytes(
+        &mut self,
+        ext: &str,
+        doc_id_hint: &str,
+        source_name: &str,
+        data: &[u8],
+        _disk_path: Option<&Path>,
+        channel_hint: Option<&str>,
+        date_hint: Option<&str>,
+        slack_users: Option<&HashMap<String, String>>,
+    ) -> Result<IndexedDocument> {
+        match ext {
+            "pdf" => {
+                let pages = extract_pdf_pages_pure_rust(data);
+                let joined = pages.join("\x0c");
+                Ok(self.add_text_document(
+                    doc_id_hint,
+                    source_name,
+                    Some("pdf"),
+                    &joined,
+                    Some("pure_rust_pdf".to_string()),
+                ))
+            }
+            "xlsx" => {
+                let text = extract_xlsx_text(data)
+                    .with_context(|| format!("parsing XLSX spreadsheet {source_name}"))?;
+                Ok(self.add_text_document(doc_id_hint, source_name, Some("xlsx"), &text, None))
+            }
+            "docx" => {
+                let text = extract_docx_text(data)
+                    .with_context(|| format!("parsing DOCX document {source_name}"))?;
+                Ok(self.add_text_document(doc_id_hint, source_name, Some("docx"), &text, None))
+            }
+            "eml" => {
+                let text = extract_eml_text(data)
+                    .with_context(|| format!("parsing EML email {source_name}"))?;
+                Ok(self.add_text_document(doc_id_hint, source_name, Some("eml"), &text, None))
+            }
+            "json" => {
+                let text = extract_json_text(data, channel_hint, date_hint, slack_users)
+                    .with_context(|| format!("parsing JSON document {source_name}"))?;
+                Ok(self.add_text_document(doc_id_hint, source_name, Some("json"), &text, None))
+            }
+            "html" | "htm" => {
+                let raw = String::from_utf8_lossy(data);
+                let text = extract_html_text(&raw);
+                Ok(self.add_text_document(doc_id_hint, source_name, Some("html"), &text, None))
+            }
+            "ics" => {
+                let raw = String::from_utf8_lossy(data);
+                let text = extract_ics_text(&raw);
+                Ok(self.add_text_document(doc_id_hint, source_name, Some("ics"), &text, None))
+            }
+            _ => {
+                let text = String::from_utf8_lossy(data);
+                Ok(self.add_text_document(doc_id_hint, source_name, None, &text, None))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4381,7 +7165,10 @@ impl DocumentIndex {
     /// Prove 100% byte/character coverage across every indexed document (zero silent truncation).
     pub fn verify_zero_truncation(&self) -> Result<ZeroTruncationReport> {
         if self.docs_dropped != 0 {
-            bail!("zero-truncation check failed: docs_dropped={}", self.docs_dropped);
+            bail!(
+                "zero-truncation check failed: docs_dropped={}",
+                self.docs_dropped
+            );
         }
         for (doc_id, doc) in &self.documents {
             if doc.byte_count == 0 {
@@ -4392,7 +7179,10 @@ impl DocumentIndex {
                 .get(doc_id)
                 .ok_or_else(|| anyhow!("missing chunk index list for {doc_id}"))?;
             if c_indices.is_empty() {
-                bail!("document {doc_id} has {} bytes but 0 chunks", doc.byte_count);
+                bail!(
+                    "document {doc_id} has {} bytes but 0 chunks",
+                    doc.byte_count
+                );
             }
             let mut intervals: Vec<(usize, usize)> = c_indices
                 .iter()
@@ -4443,6 +7233,18 @@ fn infer_doc_type(source_name: &str) -> String {
         "tsv".to_string()
     } else if low.ends_with(".md") || low.ends_with(".markdown") {
         "markdown".to_string()
+    } else if low.ends_with(".xlsx") {
+        "xlsx".to_string()
+    } else if low.ends_with(".docx") {
+        "docx".to_string()
+    } else if low.ends_with(".eml") {
+        "eml".to_string()
+    } else if low.ends_with(".json") {
+        "json".to_string()
+    } else if low.ends_with(".html") || low.ends_with(".htm") {
+        "html".to_string()
+    } else if low.ends_with(".ics") {
+        "ics".to_string()
     } else {
         "text".to_string()
     }
@@ -5237,7 +8039,8 @@ pub fn extract_query_exact_needles(query: &str) -> Vec<String> {
             let after = &rest[s + 1..];
             if let Some(e) = after.find(quote_ch) {
                 let inner = after[..e].trim();
-                if inner.len() >= 2 && inner.len() <= 80 && seen.insert(inner.to_ascii_lowercase()) {
+                if inner.len() >= 2 && inner.len() <= 80 && seen.insert(inner.to_ascii_lowercase())
+                {
                     needles.push(inner.to_string());
                 }
                 rest = &after[e + 1..];
@@ -5270,12 +8073,7 @@ fn extract_crossref_targets(text: &str) -> Vec<String> {
                     .unwrap_or(tail.len())
                     .min(48);
                 let cand = tail[..end].trim();
-                if cand.len() >= 3
-                    && cand
-                        .bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_uppercase())
-                {
+                if cand.len() >= 3 && cand.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
                     out.push(cand.to_string());
                 }
             }
@@ -5439,10 +8237,12 @@ impl<'a> HybridRetriever<'a> {
         let mut scored: Vec<(f64, TableLookupHit)> = Vec::new();
 
         for tb in &self.index.tables {
-            let cap_toks: HashSet<String> =
-                tokenize_keywords_unique(&format!("{} {} {}", tb.caption, tb.section, tb.source_name))
-                    .into_iter()
-                    .collect();
+            let cap_toks: HashSet<String> = tokenize_keywords_unique(&format!(
+                "{} {} {}",
+                tb.caption, tb.section, tb.source_name
+            ))
+            .into_iter()
+            .collect();
             let cap_overlap = q_toks.intersection(&cap_toks).count() as f64;
 
             for (ci, hdr) in tb.headers.iter().enumerate() {
@@ -5471,8 +8271,18 @@ impl<'a> HybridRetriever<'a> {
                     if row_overlap == 0.0 && col_overlap == 0.0 {
                         continue;
                     }
-                    let dv = tb.numeric_rows.get(ri).and_then(|r| r.get(ci)).copied().flatten();
-                    let sv = tb.scaled_rows.get(ri).and_then(|r| r.get(ci)).copied().flatten();
+                    let dv = tb
+                        .numeric_rows
+                        .get(ri)
+                        .and_then(|r| r.get(ci))
+                        .copied()
+                        .flatten();
+                    let sv = tb
+                        .scaled_rows
+                        .get(ri)
+                        .and_then(|r| r.get(ci))
+                        .copied()
+                        .flatten();
                     if dv.is_none() && ci > 0 {
                         continue;
                     }
@@ -5649,9 +8459,15 @@ impl<'a> HybridRetriever<'a> {
             let ch = &self.index.chunks[c_idx];
             let mut snip_terms = matched.clone();
             snip_terms.extend(
-                ["not apply", "exempt", "except", "derogation", "public authorities"]
-                    .iter()
-                    .map(|s| s.to_string()),
+                [
+                    "not apply",
+                    "exempt",
+                    "except",
+                    "derogation",
+                    "public authorities",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
             );
             let quote = extract_verbatim_snippet(ch, &snip_terms, &[], 420);
             let cit = Citation {
@@ -5973,7 +8789,9 @@ impl<'a> HybridRetriever<'a> {
                         } else {
                             0.0
                         };
-                        let quant_bonus = if is_quant && (!ch.table_ids.is_empty() || !ch.extracted_numbers.is_empty()) {
+                        let quant_bonus = if is_quant
+                            && (!ch.table_ids.is_empty() || !ch.extracted_numbers.is_empty())
+                        {
                             2.5
                         } else {
                             0.0
@@ -6040,7 +8858,12 @@ impl<'a> HybridRetriever<'a> {
                     doc_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                     for &(sc, ci) in doc_scored.iter().take(need) {
                         seen_cidx.insert(ci);
-                        selected.push((ci, sc.max(0.01), 1, vec!["doc_coverage_floor".to_string()]));
+                        selected.push((
+                            ci,
+                            sc.max(0.01),
+                            1,
+                            vec!["doc_coverage_floor".to_string()],
+                        ));
                     }
                 }
             }
@@ -6117,9 +8940,12 @@ impl<'a> HybridRetriever<'a> {
                 line_start: ch.line_start,
                 line_end: ch.line_end,
                 score: (sc * 10000.0).round() / 10000.0,
-                bm25_score: (bm25_map.get(&c_idx).copied().unwrap_or(0.0) * 10000.0).round() / 10000.0,
-                exact_score: (exact_map.get(&c_idx).copied().unwrap_or(0.0) * 10000.0).round() / 10000.0,
-                numeric_score: (numeric_map.get(&c_idx).copied().unwrap_or(0.0) * 10000.0).round() / 10000.0,
+                bm25_score: (bm25_map.get(&c_idx).copied().unwrap_or(0.0) * 10000.0).round()
+                    / 10000.0,
+                exact_score: (exact_map.get(&c_idx).copied().unwrap_or(0.0) * 10000.0).round()
+                    / 10000.0,
+                numeric_score: (numeric_map.get(&c_idx).copied().unwrap_or(0.0) * 10000.0).round()
+                    / 10000.0,
                 hop,
                 match_reasons: dedup_reasons,
                 matched_terms,
@@ -6212,9 +9038,14 @@ impl KaiAbstentionGate {
         let mut corpus_retrieved_low = String::new();
         for sp in &retrieval.spans {
             let ch = &index.chunks[sp.chunk_idx];
-            corpus_retrieved_low.push_str(&ch.source_name.replace(['_', '-', '.'], " ").to_ascii_lowercase());
+            corpus_retrieved_low.push_str(
+                &ch.source_name
+                    .replace(['_', '-', '.'], " ")
+                    .to_ascii_lowercase(),
+            );
             corpus_retrieved_low.push(' ');
-            corpus_retrieved_low.push_str(&ch.doc_id.replace(['_', '-', '.'], " ").to_ascii_lowercase());
+            corpus_retrieved_low
+                .push_str(&ch.doc_id.replace(['_', '-', '.'], " ").to_ascii_lowercase());
             corpus_retrieved_low.push(' ');
             corpus_retrieved_low.push_str(&normalize_search_text(&ch.section).to_ascii_lowercase());
             corpus_retrieved_low.push('\n');
@@ -6223,17 +9054,24 @@ impl KaiAbstentionGate {
         }
         for sp in &retrieval.carveout_spans {
             let ch = &index.chunks[sp.chunk_idx];
-            corpus_retrieved_low.push_str(&ch.source_name.replace(['_', '-', '.'], " ").to_ascii_lowercase());
+            corpus_retrieved_low.push_str(
+                &ch.source_name
+                    .replace(['_', '-', '.'], " ")
+                    .to_ascii_lowercase(),
+            );
             corpus_retrieved_low.push('\n');
             corpus_retrieved_low.push_str(&ch.text_search_low);
             corpus_retrieved_low.push('\n');
         }
         for th in &retrieval.table_hits {
-            corpus_retrieved_low.push_str(&normalize_search_text(&th.row_label).to_ascii_lowercase());
+            corpus_retrieved_low
+                .push_str(&normalize_search_text(&th.row_label).to_ascii_lowercase());
             corpus_retrieved_low.push(' ');
-            corpus_retrieved_low.push_str(&normalize_search_text(&th.col_header).to_ascii_lowercase());
+            corpus_retrieved_low
+                .push_str(&normalize_search_text(&th.col_header).to_ascii_lowercase());
             corpus_retrieved_low.push(' ');
-            corpus_retrieved_low.push_str(&normalize_search_text(&th.raw_value).to_ascii_lowercase());
+            corpus_retrieved_low
+                .push_str(&normalize_search_text(&th.raw_value).to_ascii_lowercase());
             corpus_retrieved_low.push('\n');
         }
 
@@ -6268,7 +9106,9 @@ impl KaiAbstentionGate {
                         }
                     } else if per_low.starts_with("fy") && digits.len() == 2 {
                         Some(format!("20{digits}"))
-                    } else if (per_low.starts_with('q') || per_low.ends_with('q')) && digits.len() == 3 {
+                    } else if (per_low.starts_with('q') || per_low.ends_with('q'))
+                        && digits.len() == 3
+                    {
                         Some(format!("20{}", &digits[1..]))
                     } else {
                         None
@@ -6524,12 +9364,7 @@ fn resolve_chat_url(base_url: &str) -> String {
 
 pub const CLEAN_SYNTHESIS_MAX_CHARS: usize = 88_000;
 pub const CLEAN_SYNTHESIS_COMPACT_MAX_CHARS: usize = 48_000;
-pub const DISALLOW_TOOL_TAG_STOPS: &[&str] = &[
-    "<search>",
-    "<tool_call>",
-    "<function=",
-    "<calc>",
-];
+pub const DISALLOW_TOOL_TAG_STOPS: &[&str] = &["<search>", "<tool_call>", "<function=", "<calc>"];
 
 #[derive(Debug, Clone, Default)]
 struct LlmCallOutcome {
@@ -6547,9 +9382,13 @@ fn is_tool_tag_stop_reason(stop_reason: Option<&str>) -> bool {
         return false;
     };
     let low = sr.to_ascii_lowercase();
-    DISALLOW_TOOL_TAG_STOPS
-        .iter()
-        .any(|&tag| low.contains(tag) || low.contains("<search") || low.contains("<tool_call") || low.contains("<function=") || low.contains("<calc"))
+    DISALLOW_TOOL_TAG_STOPS.iter().any(|&tag| {
+        low.contains(tag)
+            || low.contains("<search")
+            || low.contains("<tool_call")
+            || low.contains("<function=")
+            || low.contains("<calc")
+    })
 }
 
 /// Build the OpenAI-compatible `/v1/chat/completions` JSON request body for `doc-solve`.
@@ -6957,9 +9796,8 @@ pub fn is_incomplete_tool_preamble(text: &str) -> bool {
     ]
     .iter()
     .any(|p| low.starts_with(p));
-    let has_answer_marker = low.contains("final answer")
-        || low.contains("answer:")
-        || low.contains("not_attempted");
+    let has_answer_marker =
+        low.contains("final answer") || low.contains("answer:") || low.contains("not_attempted");
     starts_like_intent && !has_answer_marker
 }
 
@@ -7047,13 +9885,15 @@ pub fn build_clean_final_synthesis_messages_with_budget(
     let clean_catalog_raw = strip_stray_tool_blocks(doc_catalog);
     let catalog_cap = (budget / 6).max(1_000);
     let clean_catalog = if clean_catalog_raw.chars().count() > catalog_cap {
-        format!("{}...", truncate_str(&clean_catalog_raw, catalog_cap.saturating_sub(3)))
+        format!(
+            "{}...",
+            truncate_str(&clean_catalog_raw, catalog_cap.saturating_sub(3))
+        )
     } else {
         clean_catalog_raw
     };
-    let header_block = format!(
-        "ALL INDEXED DOCUMENTS ({doc_count} total, 0 dropped):\n{clean_catalog}\n\n"
-    );
+    let header_block =
+        format!("ALL INDEXED DOCUMENTS ({doc_count} total, 0 dropped):\n{clean_catalog}\n\n");
 
     let mut calc_block = String::new();
     if !calc_feedback_history.is_empty() {
@@ -7213,11 +10053,7 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
     let gate = KaiAbstentionGate::default();
     let epistemic = gate.evaluate(&question, &retrieval, &index);
 
-    let citations: Vec<Citation> = retrieval
-        .spans
-        .iter()
-        .map(|s| s.citation.clone())
-        .collect();
+    let citations: Vec<Citation> = retrieval.spans.iter().map(|s| s.citation.clone()).collect();
     let carveout_citations: Vec<Citation> = retrieval
         .carveout_spans
         .iter()
@@ -7313,10 +10149,8 @@ pub async fn execute_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
         let mut calc_feedback_history: Vec<String> = Vec::new();
 
         for round_idx in 0..max_total_rounds {
-            let max_tok_this = effective_doc_solve_max_tokens(
-                cli.max_tokens,
-                round_idx == max_total_rounds - 1,
-            );
+            let max_tok_this =
+                effective_doc_solve_max_tokens(cli.max_tokens, round_idx == max_total_rounds - 1);
             let pass = call_chat_streaming(
                 &client,
                 &url,
@@ -7432,7 +10266,8 @@ Before finalizing your answer to:\n{question}\n\
                             "- `<calc>{}</calc>` => ERROR: {cerr}\n",
                             cr.expression,
                         ));
-                        calc_feedback_history.push(format!("- `{}` => ERROR: {cerr}", cr.expression));
+                        calc_feedback_history
+                            .push(format!("- `{}` => ERROR: {cerr}", cr.expression));
                     }
                     calc_results.push(cr);
                 }
@@ -7441,7 +10276,8 @@ Before finalizing your answer to:\n{question}\n\
             let has_retrieval_calls = !search_queries.is_empty() || !scan_docs_queries.is_empty();
             // If we hit the final round OR search budget is exhausted with no remaining calc-only
             // round, NEVER return raw `<search>`, `SCAN_DOCS`, or `<calc>` syntax as the final answer!
-            let search_exhausted = has_retrieval_calls && search_rounds_used >= cli.max_search_rounds;
+            let search_exhausted =
+                has_retrieval_calls && search_rounds_used >= cli.max_search_rounds;
             let on_last_round = round_idx + 1 >= max_total_rounds;
             if on_last_round || (search_exhausted && calc_exprs.is_empty()) {
                 // Zero-LLM-cost pure-Rust retrieval & 100%-recall corpus scan (<2ms) so even
@@ -7493,7 +10329,9 @@ Before finalizing your answer to:\n{question}\n\
                     search_feedback_history.push(scan_block);
                 }
                 if !search_queries.is_empty() {
-                    feedback.push_str("=== PURE-RUST FULL-CORPUS SEARCH RESULTS (0 DOCS DROPPED) ===\n");
+                    feedback.push_str(
+                        "=== PURE-RUST FULL-CORPUS SEARCH RESULTS (0 DOCS DROPPED) ===\n",
+                    );
                     for sq in search_queries.iter().take(4) {
                         let clean_sq = strip_stray_tool_blocks(sq);
                         let sub_ret = retriever.retrieve(&clean_sq, 12, true, true);
@@ -7688,8 +10526,11 @@ Before finalizing your answer to:\n{question}\n\
                 std::fs::create_dir_all(parent)?;
             }
         }
-        std::fs::write(rpath, format!("{}\n", serde_json::to_string_pretty(&report)?))
-            .with_context(|| format!("writing report JSON to {}", rpath.display()))?;
+        std::fs::write(
+            rpath,
+            format!("{}\n", serde_json::to_string_pretty(&report)?),
+        )
+        .with_context(|| format!("writing report JSON to {}", rpath.display()))?;
     }
 
     Ok(report)
@@ -7839,16 +10680,27 @@ mod tests {
         for (id, body) in &docs {
             index.add_text_document(id, &format!("{id}.txt"), Some("text"), body, None);
         }
-        let zt = index.verify_zero_truncation().expect("zero truncation must hold");
+        let zt = index
+            .verify_zero_truncation()
+            .expect("zero truncation must hold");
         let idx_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         assert_eq!(zt.docs_indexed, 10);
         assert_eq!(zt.docs_dropped, 0);
-        assert!(zt.total_bytes >= 250_000, "corpus should be >=250KB, got {}", zt.total_bytes);
+        assert!(
+            zt.total_bytes >= 250_000,
+            "corpus should be >=250KB, got {}",
+            zt.total_bytes
+        );
         assert!(zt.all_docs_100pct_covered);
 
         let retriever = HybridRetriever::new(&index);
-        let ret = retriever.retrieve("What capital tranche does ZRX-7741 authorize?", 8, true, true);
+        let ret = retriever.retrieve(
+            "What capital tranche does ZRX-7741 authorize?",
+            8,
+            true,
+            true,
+        );
         assert!(
             ret.spans
                 .iter()
@@ -7861,9 +10713,15 @@ mod tests {
         );
         // Release mode runs in <5ms; allow generous margin in unoptimized debug builds while asserting fast execution.
         #[cfg(not(debug_assertions))]
-        assert!(idx_ms < 25.0, "250KB release indexing took {idx_ms:.2}ms (expected <25ms)");
+        assert!(
+            idx_ms < 25.0,
+            "250KB release indexing took {idx_ms:.2}ms (expected <25ms)"
+        );
         #[cfg(debug_assertions)]
-        assert!(idx_ms < 500.0, "250KB debug indexing unexpectedly slow: {idx_ms:.2}ms");
+        assert!(
+            idx_ms < 500.0,
+            "250KB debug indexing unexpectedly slow: {idx_ms:.2}ms"
+        );
     }
 
     #[test]
@@ -7904,7 +10762,13 @@ mod tests {
 | Operating Margin | 19.4% | 20.1% |
 ";
         let mut idx = DocumentIndex::default();
-        idx.add_text_document("equinix_q3", "equinix_q3.md", Some("markdown"), md_doc, None);
+        idx.add_text_document(
+            "equinix_q3",
+            "equinix_q3.md",
+            Some("markdown"),
+            md_doc,
+            None,
+        );
         assert_eq!(idx.tables.len(), 1);
         let tb = &idx.tables[0];
         assert_eq!(tb.unit_label, "millions");
@@ -7941,7 +10805,8 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         idx.verify_zero_truncation().unwrap();
 
         let retriever = HybridRetriever::new(&idx);
-        let q = "Does the EU AI Act apply to public authorities in a third country under Article 2?";
+        let q =
+            "Does the EU AI Act apply to public authorities in a third country under Article 2?";
         let res = retriever.retrieve(q, 6, true, true);
 
         assert!(
@@ -7959,7 +10824,11 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
 
         let gate = KaiAbstentionGate::default();
         let dec = gate.evaluate(q, &res, &idx);
-        assert!(!dec.should_abstain, "EU AI Act query should be ANSWERABLE: {:?}", dec.missing_requirements);
+        assert!(
+            !dec.should_abstain,
+            "EU AI Act query should be ANSWERABLE: {:?}",
+            dec.missing_requirements
+        );
         assert!(!dec.carveout_warnings.is_empty());
     }
 
@@ -8008,17 +10877,18 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             res.hop2_terms
         );
         assert!(
-            res.spans
-                .iter()
-                .any(|s| s.doc_id == "doc_01" && s.hop == 1),
+            res.spans.iter().any(|s| s.doc_id == "doc_01" && s.hop == 1),
             "Hop-1 must retrieve doc_01"
         );
         assert!(
+            res.spans.iter().any(|s| s.doc_id == "doc_09"
+                && s.hop == 2
+                && s.verbatim_quote.contains("$14,750,000")),
+            "Hop-2 must bridge KST-904 to doc_09 with budget $14,750,000; spans={:?}",
             res.spans
                 .iter()
-                .any(|s| s.doc_id == "doc_09" && s.hop == 2 && s.verbatim_quote.contains("$14,750,000")),
-            "Hop-2 must bridge KST-904 to doc_09 with budget $14,750,000; spans={:?}",
-            res.spans.iter().map(|s| (&s.doc_id, s.hop)).collect::<Vec<_>>()
+                .map(|s| (&s.doc_id, s.hop))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -8038,7 +10908,8 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         let gate = KaiAbstentionGate::default();
 
         // Absent entity, absent code, absent year -> MUST abstain with NOT_ATTEMPTED
-        let absent_q = "What was the Q4 2029 revenue of Hyperion Orbital Dynamics under contract HYPR-999?";
+        let absent_q =
+            "What was the Q4 2029 revenue of Hyperion Orbital Dynamics under contract HYPR-999?";
         let ret = retriever.retrieve(absent_q, 6, true, true);
         let dec = gate.evaluate(absent_q, &ret, &idx);
         assert!(dec.should_abstain);
@@ -8069,10 +10940,7 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
                 "doc_01.txt",
                 b"Project Kestrel maps to engineering code KST-904.\n",
             ),
-            (
-                "doc_09.csv",
-                b"Code,Approved Budget\nKST-904,$14750000\n",
-            ),
+            ("doc_09.csv", b"Code,Approved Budget\nKST-904,$14750000\n"),
         ]);
         let mut f = std::fs::File::create(&zip_path).unwrap();
         f.write_all(&zip_bytes).unwrap();
@@ -8093,7 +10961,10 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             max_search_rounds: 2,
             offline_retrieve_only: true,
             strict_abstain: false,
-            calc: vec!["yoy(120, 100)".to_string(), "pct_share(25, 200)".to_string()],
+            calc: vec![
+                "yoy(120, 100)".to_string(),
+                "pct_share(25, 200)".to_string(),
+            ],
             output: None,
             report_json: None,
             json: true,
@@ -8105,17 +10976,25 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         assert!(!rep_ok.abstained);
         assert_eq!(rep_ok.verdict, "RETRIEVED_OFFLINE");
         assert_eq!(rep_ok.calc_results[0].decimal_value.as_deref(), Some("20"));
-        assert_eq!(rep_ok.calc_results[1].decimal_value.as_deref(), Some("12.5"));
+        assert_eq!(
+            rep_ok.calc_results[1].decimal_value.as_deref(),
+            Some("12.5")
+        );
 
         // 2. Absent entity with offline_retrieve_only=false STILL makes 0 LLM calls!
         let cli_abstain = DocSolveCli {
             offline_retrieve_only: false,
-            question: Some("What is the revenue of Nonexistent Corp under ZZ-9999 in 2031?".to_string()),
+            question: Some(
+                "What is the revenue of Nonexistent Corp under ZZ-9999 in 2031?".to_string(),
+            ),
             calc: Vec::new(),
             ..cli_ok
         };
         let rep_abs = execute_doc_solve(&cli_abstain).await.unwrap();
-        assert_eq!(rep_abs.api_calls, 0, "Kai gate must short-circuit with 0 LLM calls");
+        assert_eq!(
+            rep_abs.api_calls, 0,
+            "Kai gate must short-circuit with 0 LLM calls"
+        );
         assert!(rep_abs.abstained);
         assert_eq!(rep_abs.verdict, "NOT_ATTEMPTED");
     }
@@ -8155,7 +11034,9 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
     fn test_strip_xml_tag_blocks_and_has_tool_tags() {
         assert!(has_tool_tags("<search>revenue 2025</search>"));
         assert!(has_tool_tags("Result: <CALC>1 + 2</CALC>"));
-        assert!(has_tool_tags("<tool_call><function=search>Baum</search></tool_call>"));
+        assert!(has_tool_tags(
+            "<tool_call><function=search>Baum</search></tool_call>"
+        ));
         assert!(!has_tool_tags("Revenue was $14.75 million."));
         assert_eq!(
             extract_search_blocks("<tool_call><function=search>Baum</search></tool_call>"),
@@ -8166,7 +11047,9 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             vec!["KST-904 budget".to_string()]
         );
         assert_eq!(
-            extract_search_blocks(r#"<tool_call>{"name":"search","arguments":{"query":"Baum Q4"}}</tool_call>"#),
+            extract_search_blocks(
+                r#"<tool_call>{"name":"search","arguments":{"query":"Baum Q4"}}</tool_call>"#
+            ),
             vec!["Baum Q4".to_string()]
         );
         assert_eq!(
@@ -8226,9 +11109,9 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
                                 && !msgs_ser.contains("<calc>"),
                             "clean final synthesis messages must contain ZERO tool tags: {msgs_ser}"
                         );
-                        let stops = body_json["stop"]
-                            .as_array()
-                            .expect("clean final synthesis request must include tool-tag stop sequences");
+                        let stops = body_json["stop"].as_array().expect(
+                            "clean final synthesis request must include tool-tag stop sequences",
+                        );
                         assert!(stops.iter().any(|v| v == "<search>"));
                         assert!(stops.iter().any(|v| v == "<tool_call>"));
                         assert!(stops.iter().any(|v| v == "<function="));
@@ -8352,7 +11235,9 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     if let Some(body_start) = req.find("\r\n\r\n") {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[body_start + 4..]) {
+                        if let Ok(v) =
+                            serde_json::from_str::<serde_json::Value>(&req[body_start + 4..])
+                        {
                             if let Some(mt) = v.get("max_tokens").and_then(|x| x.as_u64()) {
                                 seen.lock().unwrap().push(mt);
                             }
@@ -8440,15 +11325,28 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             "What did the General Court hold in Crocs Inc v EUIPO?",
         );
 
-        assert_eq!(msgs.len(), 2, "clean final synthesis must have ONLY system + user (zero assistant tool history)");
+        assert_eq!(
+            msgs.len(),
+            2,
+            "clean final synthesis must have ONLY system + user (zero assistant tool history)"
+        );
         assert_eq!(msgs[0]["role"], "system");
         assert_eq!(msgs[1]["role"], "user");
 
         let serialized = serde_json::to_string(&msgs).unwrap();
         let lower = serialized.to_ascii_lowercase();
-        assert!(!lower.contains("<search"), "clean final prompt must contain ZERO <search> instructions/history: {serialized}");
-        assert!(!lower.contains("<tool_call"), "clean final prompt must contain ZERO <tool_call> instructions/history: {serialized}");
-        assert!(!lower.contains("<calc"), "clean final prompt must contain ZERO <calc> instructions/history: {serialized}");
+        assert!(
+            !lower.contains("<search"),
+            "clean final prompt must contain ZERO <search> instructions/history: {serialized}"
+        );
+        assert!(
+            !lower.contains("<tool_call"),
+            "clean final prompt must contain ZERO <tool_call> instructions/history: {serialized}"
+        );
+        assert!(
+            !lower.contains("<calc"),
+            "clean final prompt must contain ZERO <calc> instructions/history: {serialized}"
+        );
 
         // Must include initial evidence + ALL accumulated search snippets + ALL verified calcs + question
         assert!(serialized.contains("crocs_euipo.pdf"));
@@ -8480,9 +11378,18 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert!(stops.contains(&"<search>"), "missing <search> stop: {stops:?}");
-        assert!(stops.contains(&"<tool_call>"), "missing <tool_call> stop: {stops:?}");
-        assert!(stops.contains(&"<function="), "missing <function= stop: {stops:?}");
+        assert!(
+            stops.contains(&"<search>"),
+            "missing <search> stop: {stops:?}"
+        );
+        assert!(
+            stops.contains(&"<tool_call>"),
+            "missing <tool_call> stop: {stops:?}"
+        );
+        assert!(
+            stops.contains(&"<function="),
+            "missing <function= stop: {stops:?}"
+        );
         assert!(stops.contains(&"<calc>"), "missing <calc> stop: {stops:?}");
         assert_eq!(body_disallowed["temperature"], json!(0.0));
 
@@ -8534,8 +11441,14 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             user_std.chars().count()
         );
         assert!(user_std.contains(q), "question must always be preserved");
-        assert!(user_std.contains("exact decimal: `8`"), "verified calc must always be preserved");
-        assert!(!has_tool_tags(user_std), "clean synthesis prompt must contain zero tool tags");
+        assert!(
+            user_std.contains("exact decimal: `8`"),
+            "verified calc must always be preserved"
+        );
+        assert!(
+            !has_tool_tags(user_std),
+            "clean synthesis prompt must contain zero tool tags"
+        );
 
         // 4. Compact fallback mode caps cleanly <= 48_000 chars with 'Final Answer:' instruction
         let msgs_compact = build_clean_final_synthesis_messages_with_budget(
@@ -8678,9 +11591,8 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
 
         let tmp = tempfile::tempdir().unwrap();
         let doc_path = tmp.path().join("doc.txt");
-        let mut big_doc = String::from(
-            "Project Kestrel (code KST-904) has an approved budget of $14,750,000.\n",
-        );
+        let mut big_doc =
+            String::from("Project Kestrel (code KST-904) has an approved budget of $14,750,000.\n");
         for i in 0..1400 {
             big_doc.push_str(&format!(
                 "Supplemental operational schedule row #{i:04}: regional infrastructure baseline details.\n"
@@ -8725,20 +11637,28 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         assert!(!has_tool_tags(&rep.answer));
 
         // Verify attempt 0 sent stop sequences and capped prompt <= 88K
-        let stops0 = observed_clean[0]["stop"].as_array().expect("attempt 0 must include stop");
+        let stops0 = observed_clean[0]["stop"]
+            .as_array()
+            .expect("attempt 0 must include stop");
         assert!(stops0.iter().any(|v| v == "<search>"));
         assert!(stops0.iter().any(|v| v == "<tool_call>"));
         assert!(stops0.iter().any(|v| v == "<function="));
         assert_eq!(observed_clean[0]["reasoning_effort"], json!("medium"));
-        let u0 = observed_clean[0]["messages"][1]["content"].as_str().unwrap();
+        let u0 = observed_clean[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap();
         assert!(u0.chars().count() <= CLEAN_SYNTHESIS_MAX_CHARS);
 
         // Verify attempt 1 used compact <= 48K prompt + effort=none + temperature=0.0 + stop
-        let stops1 = observed_clean[1]["stop"].as_array().expect("attempt 1 must include stop");
+        let stops1 = observed_clean[1]["stop"]
+            .as_array()
+            .expect("attempt 1 must include stop");
         assert!(stops1.iter().any(|v| v == "<search>"));
         assert_eq!(observed_clean[1]["reasoning_effort"], json!("none"));
         assert_eq!(observed_clean[1]["temperature"], json!(0.0));
-        let u1 = observed_clean[1]["messages"][1]["content"].as_str().unwrap();
+        let u1 = observed_clean[1]["messages"][1]["content"]
+            .as_str()
+            .unwrap();
         assert!(
             u1.chars().count() <= CLEAN_SYNTHESIS_COMPACT_MAX_CHARS,
             "compact fallback prompt exceeded 48K chars: {}",
@@ -8756,7 +11676,9 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         assert!(is_incomplete_tool_preamble(
             "I need DLR's 2Q23 Adjusted EBITDA and Equinix's exact reconciliation figure."
         ));
-        assert!(is_incomplete_tool_preamble("Let me search for the balance sheet."));
+        assert!(is_incomplete_tool_preamble(
+            "Let me search for the balance sheet."
+        ));
         assert!(!is_incomplete_tool_preamble(
             "Final Answer: Equinix earned $91,366 thousand more than Digital Realty."
         ));
@@ -8855,7 +11777,13 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         doc_beta.push_str(
             "\nAsia Pacific Regional Portfolio\n| Market | Sites |\n| --- | --- |\n| Sydney | 4 |\n| Melbourne | 2 |\n",
         );
-        idx2.add_text_document("doc_beta", "beta_supp.md", Some("markdown"), &doc_beta, None);
+        idx2.add_text_document(
+            "doc_beta",
+            "beta_supp.md",
+            Some("markdown"),
+            &doc_beta,
+            None,
+        );
         idx2.verify_zero_truncation().unwrap();
 
         let r2 = HybridRetriever::new(&idx2);
@@ -8873,9 +11801,8 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             res2.hop2_terms
         );
         assert!(
-            res2.spans
-                .iter()
-                .any(|s| s.doc_id == "doc_beta" && idx2.chunks[s.chunk_idx].text.contains("Melbourne | 2")),
+            res2.spans.iter().any(|s| s.doc_id == "doc_beta"
+                && idx2.chunks[s.chunk_idx].text.contains("Melbourne | 2")),
             "Hop-2 must bridge Melbourne/Sydney to Beta Corp's unseen city table chunk!"
         );
     }
@@ -8902,7 +11829,9 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
                 }
             }
             if i == 13 {
-                body.push_str("Audit reconciliation: Exact settlement amount was $886.96 per account.\n");
+                body.push_str(
+                    "Audit reconciliation: Exact settlement amount was $886.96 per account.\n",
+                );
             }
             if i == 18 {
                 body.push_str("Quarterly Margin Table:\n| Metric | Value |\n| --- | --- |\n| Operating Margin Shift | 13.5% |\n| Spread | 1.2% |\n");
@@ -8956,7 +11885,8 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         }
 
         // 2. Exact currency/decimal anchor (`$886.96`) found in doc 13 across 24 docs
-        let scan_dollar = corpus_anchor_scan(&idx, "Which document reports the exact figure $886.96?");
+        let scan_dollar =
+            corpus_anchor_scan(&idx, "Which document reports the exact figure $886.96?");
         let dollar_entry = scan_dollar
             .entries
             .iter()
@@ -9007,7 +11937,9 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
 
         // 2. Parse CALC(...) nested expressions and SEARCH("...")
         assert_eq!(
-            extract_calc_blocks("Step 1: CALC(round_nearest(ratio_diff(944, 12348, 936, 13046), 1000))"),
+            extract_calc_blocks(
+                "Step 1: CALC(round_nearest(ratio_diff(944, 12348, 936, 13046), 1000))"
+            ),
             vec!["round_nearest(ratio_diff(944, 12348, 936, 13046), 1000)".to_string()]
         );
         assert_eq!(
@@ -9020,8 +11952,12 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         assert!(has_tool_tags("<scan_docs>133BXF</scan_docs>"));
         assert!(has_tool_tags("Verified via CALC(944 - 936)"));
         assert!(has_tool_tags("SEARCH(\"revenue\")"));
-        assert!(!has_tool_tags("Final Answer: $91,366 thousand ($91.37 million) in Q3 2023."));
-        assert!(!has_tool_tags("The search (conducted in Q2) confirmed calc(100%) was CSS."));
+        assert!(!has_tool_tags(
+            "Final Answer: $91,366 thousand ($91.37 million) in Q3 2023."
+        ));
+        assert!(!has_tool_tags(
+            "The search (conducted in Q2) confirmed calc(100%) was CSS."
+        ));
 
         assert_eq!(
             strip_stray_tool_blocks("Final Answer: 6 submissions. SCAN_DOCS(\"133BXF\") <scan_docs>foo</scan_docs> CALC(1 + 2)"),
@@ -9036,7 +11972,13 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             } else {
                 format!("Doc {i:02}: Routine operational summary.\n")
             };
-            idx.add_text_document(&format!("d{i:02}"), &format!("d{i:02}.txt"), Some("text"), &text, None);
+            idx.add_text_document(
+                &format!("d{i:02}"),
+                &format!("d{i:02}.txt"),
+                Some("text"),
+                &text,
+                None,
+            );
         }
         let res = scan_corpus_for_term(&idx, "alpha-omega-99", "tool_scan", 2);
         assert_eq!(res.total_docs_scanned, 20);
@@ -9055,14 +11997,30 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         use tokio::net::TcpListener;
 
         // 1. Unit assertions for `is_quantitative_query`
-        assert!(is_quantitative_query("What is the difference in Q3 2023 EBITDA between Company A and Company B?"));
-        assert!(is_quantitative_query("Calculate the YoY percentage growth in revenue from FY2022 to FY2023."));
-        assert!(is_quantitative_query("What was the trailing 12-month sum of operating income?"));
-        assert!(is_quantitative_query("Rank the business segments by gross margin spread."));
-        assert!(is_quantitative_query("How much more did Alpha earn than Beta?"));
-        assert!(!is_quantitative_query("What is the approved budget for Project Kestrel?"));
-        assert!(!is_quantitative_query("Does the EU AI Act apply to public authorities in a third country?"));
-        assert!(!is_quantitative_query("Provide a summary of the board governance policy.")); // "summary" must NOT match "sum"!
+        assert!(is_quantitative_query(
+            "What is the difference in Q3 2023 EBITDA between Company A and Company B?"
+        ));
+        assert!(is_quantitative_query(
+            "Calculate the YoY percentage growth in revenue from FY2022 to FY2023."
+        ));
+        assert!(is_quantitative_query(
+            "What was the trailing 12-month sum of operating income?"
+        ));
+        assert!(is_quantitative_query(
+            "Rank the business segments by gross margin spread."
+        ));
+        assert!(is_quantitative_query(
+            "How much more did Alpha earn than Beta?"
+        ));
+        assert!(!is_quantitative_query(
+            "What is the approved budget for Project Kestrel?"
+        ));
+        assert!(!is_quantitative_query(
+            "Does the EU AI Act apply to public authorities in a third country?"
+        ));
+        assert!(!is_quantitative_query(
+            "Provide a summary of the board governance policy."
+        )); // "summary" must NOT match "sum"!
 
         // 2. End-to-end mock server verifying:
         //    Round 0: model tries mental math with calc=0 ("$90,000 thousand")
@@ -9225,7 +12183,10 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
             "normalize_search_text must preserve newlines 1-to-1"
         );
         // Single underscore identifiers must remain intact
-        assert_eq!(normalize_search_text("aa_lcr_6 and __bold__"), "aa_lcr_6 and bold");
+        assert_eq!(
+            normalize_search_text("aa_lcr_6 and __bold__"),
+            "aa_lcr_6 and bold"
+        );
 
         let mut idx = DocumentIndex::default();
         idx.add_text_document(
@@ -9260,7 +12221,11 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         );
 
         let scan = scan_corpus_for_term(&idx, "stockholders' equity", "tool_scan", 2);
-        assert_eq!(scan.matched_docs.len(), 1, "SCAN_DOCS must match smart-apostrophe bold text");
+        assert_eq!(
+            scan.matched_docs.len(),
+            1,
+            "SCAN_DOCS must match smart-apostrophe bold text"
+        );
         assert!(
             scan.matched_docs[0].snippets[0].contains("**Total stockholders’ equity**"),
             "verbatim citation snippet must preserve raw source text: {:?}",
@@ -9309,13 +12274,19 @@ Adjusted EBITDA margin 45% 44%\n";
             idx.tables.len(),
             2,
             "should extract exactly 2 PDF financial tables and 0 prose false positives; got {:?}",
-            idx.tables.iter().map(|t| (&t.table_id, &t.caption, t.rows.len())).collect::<Vec<_>>()
+            idx.tables
+                .iter()
+                .map(|t| (&t.table_id, &t.caption, t.rows.len()))
+                .collect::<Vec<_>>()
         );
 
         let bs = &idx.tables[0];
         assert_eq!(bs.table_format, "pdf_numeric");
         assert_eq!(bs.unit_label, "thousands");
-        assert_eq!(bs.headers, vec!["Metric", "June 30, 2023", "December 31, 2022"]);
+        assert_eq!(
+            bs.headers,
+            vec!["Metric", "June 30, 2023", "December 31, 2022"]
+        );
         let eq_row_idx = bs
             .rows
             .iter()
@@ -9341,8 +12312,14 @@ Adjusted EBITDA margin 45% 44%\n";
 
         let ops = &idx.tables[1];
         assert_eq!(ops.unit_label, "thousands");
-        assert_eq!(ops.headers, vec!["Metric", "June 30, 2023", "March 31, 2023"]);
-        assert!(ops.rows.iter().any(|r| r[0] == "Net income" && r[1] == "207,013"));
+        assert_eq!(
+            ops.headers,
+            vec!["Metric", "June 30, 2023", "March 31, 2023"]
+        );
+        assert!(ops
+            .rows
+            .iter()
+            .any(|r| r[0] == "Net income" && r[1] == "207,013"));
     }
 
     #[test]
@@ -9350,7 +12327,10 @@ Adjusted EBITDA margin 45% 44%\n";
         let mut idx = DocumentIndex::new(500, 80);
 
         // Two verbose documents with many matching chunks & tables
-        for (doc_id, company) in [("dlr_press", "Digital Realty Press"), ("dlr_supp", "Digital Realty Supp")] {
+        for (doc_id, company) in [
+            ("dlr_press", "Digital Realty Press"),
+            ("dlr_supp", "Digital Realty Supp"),
+        ] {
             let mut body = String::new();
             for sec in 1..=12 {
                 body.push_str(&format!(
@@ -9383,18 +12363,33 @@ Adjusted EBITDA margin 45% 44%\n";
              Non-controlling interests (109) (134)\n\n\
              **Total stockholders’ equity** **12,024,000** **11,505,832**\n",
         );
-        idx.add_text_document("eqix_small", "Equinix_Q2_2023.txt", Some("txt"), &small_doc, None);
+        idx.add_text_document(
+            "eqix_small",
+            "Equinix_Q2_2023.txt",
+            Some("txt"),
+            &small_doc,
+            None,
+        );
 
         let ret = HybridRetriever::new(&idx);
-        let q = "What is the difference in total stockholders' equity at June 30, 2023 in thousands?";
+        let q =
+            "What is the difference in total stockholders' equity at June 30, 2023 in thousands?";
         let res = ret.retrieve(q, 30, true, false);
 
-        let eqix_chunks = res.spans.iter().filter(|s| s.doc_id == "eqix_small").count();
+        let eqix_chunks = res
+            .spans
+            .iter()
+            .filter(|s| s.doc_id == "eqix_small")
+            .count();
         assert!(
             eqix_chunks >= 6,
             "smaller 3rd doc must receive proportional floor chunks (not starved to 2); got {eqix_chunks}"
         );
-        let eqix_table_hits = res.table_hits.iter().filter(|h| h.doc_id == "eqix_small").count();
+        let eqix_table_hits = res
+            .table_hits
+            .iter()
+            .filter(|h| h.doc_id == "eqix_small")
+            .count();
         assert!(
             eqix_table_hits >= 1,
             "search_tables must include balanced table hits from smaller 3rd doc; got 0"
@@ -9405,7 +12400,11 @@ Adjusted EBITDA margin 45% 44%\n";
                 .take(12)
                 .any(|h| h.doc_id == "eqix_small" && h.raw_value == "12,024,000"),
             "smaller 3rd doc's matching table row must appear near top of table_hits: {:?}",
-            res.table_hits.iter().take(12).map(|h| (&h.doc_id, &h.row_label, &h.raw_value)).collect::<Vec<_>>()
+            res.table_hits
+                .iter()
+                .take(12)
+                .map(|h| (&h.doc_id, &h.row_label, &h.raw_value))
+                .collect::<Vec<_>>()
         );
 
         // Even under a tight context budget, core-span promotion keeps smaller doc's evidence present
@@ -9418,7 +12417,8 @@ Adjusted EBITDA margin 45% 44%\n";
 
     #[test]
     fn test_v7_real_aa_lcr_equinix_offline_retrieval_if_present() {
-        let dir = Path::new("/tmp/aa_lcr_extracted_data/extracted/lcr/Company_Documents/co_dc_2Q23");
+        let dir =
+            Path::new("/tmp/aa_lcr_extracted_data/extracted/lcr/Company_Documents/co_dc_2Q23");
         if !dir.exists() {
             return;
         }
@@ -9443,7 +12443,9 @@ Adjusted EBITDA margin 45% 44%\n";
         let r6 = ret.retrieve(q6, 36, true, true);
         let ctx6 = build_evidence_context(&idx, &r6, &[], 120_000);
         assert!(
-            r6.table_hits.iter().any(|h| h.source_name.contains("Equinix") && h.raw_value == "12,024,000"),
+            r6.table_hits
+                .iter()
+                .any(|h| h.source_name.contains("Equinix") && h.raw_value == "12,024,000"),
             "aa_lcr_6 table_hits must contain Equinix 12,024,000"
         );
         assert!(
@@ -9463,5 +12465,442 @@ Adjusted EBITDA margin 45% 44%\n";
             ctx9.contains("207,013") && ctx9.contains("$207 million"),
             "aa_lcr_9 round-0 evidence packet should surface BOTH Equinix 207,013 and $207 million"
         );
+    }
+
+    #[test]
+    fn test_enterprise_xlsx_shared_strings_inline_styles_and_multi_sheet_tables() {
+        let workbook_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Revenue_Model" sheetId="1" r:id="rId1"/>
+    <sheet name="Capex_Schedule" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#;
+
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Target="/xl/worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Target="worksheets/sheet2.xml"/>
+</Relationships>"#;
+
+        let shared_strings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="7" uniqueCount="7">
+  <si><t>Aurora Eggs Financial Summary ($ in millions)</t></si>
+  <si><t>Segment</t></si>
+  <si><t>FY26 Revenue</t></si>
+  <si><t>EBITDA Margin</t></si>
+  <si><r><t>Foodstuffs </t></r><r><t>Retail</t></r></si>
+  <si><t>Woolworths NZ</t></si>
+  <si><t>Total Revenue</t></si>
+</sst>"#;
+
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="2">
+    <numFmt numFmtId="164" formatCode="0.0%"/>
+    <numFmt numFmtId="165" formatCode="yyyy-mm-dd"/>
+  </numFmts>
+  <cellXfs count="3">
+    <xf numFmtId="0"/>
+    <xf numFmtId="164"/>
+    <xf numFmtId="165"/>
+  </cellXfs>
+</styleSheet>"#;
+
+        let sheet1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+    <row r="2"></row>
+    <row r="3">
+      <c r="A3" t="s"><v>1</v></c>
+      <c r="B3" t="s"><v>2</v></c>
+      <c r="C3" t="s"><v>3</v></c>
+    </row>
+    <row r="4">
+      <c r="A4" t="s"><v>4</v></c>
+      <c r="B4" t="n"><v>42.5</v></c>
+      <c r="C4" s="1" t="n"><v>0.185</v></c>
+    </row>
+    <row r="5">
+      <c r="A5" t="s"><v>5</v></c>
+      <c r="B5" t="n"><v>31.25</v></c>
+      <c r="C5" s="1" t="n"><v>0.162</v></c>
+    </row>
+    <row r="6">
+      <c r="A6" t="s"><v>6</v></c>
+      <c r="B6"><f>SUM(B4:B5)</f><v>73.75</v></c>
+      <c r="C6" s="1"><v>0.175</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+        // Excel serial 46146 = 2026-05-04
+        let sheet2_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Barn Conversion Capex Schedule (&#177;2% tolerance)</t></is></c></row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>Project</t></is></c>
+      <c r="B3" t="inlineStr"><is><t>Target Date</t></is></c>
+      <c r="C3" t="inlineStr"><is><t>FY26 Capex</t></is></c>
+    </row>
+    <row r="4">
+      <c r="A4" t="inlineStr"><is><t>Waikato Shed 4</t></is></c>
+      <c r="B4" s="2" t="n"><v>46146</v></c>
+      <c r="C4" t="n"><v>8.4</v></c>
+    </row>
+    <row r="5">
+      <c r="A5" t="inlineStr"><is><t>Canterbury Grading Line</t></is></c>
+      <c r="B5" s="2" t="n"><v>46200</v></c>
+      <c r="C5" t="n"><v>4.1</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+        let xlsx_bytes = make_test_zip(&[
+            ("xl/workbook.xml", workbook_xml.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", rels_xml.as_bytes()),
+            ("xl/sharedStrings.xml", shared_strings_xml.as_bytes()),
+            ("xl/styles.xml", styles_xml.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
+            ("xl/worksheets/sheet2.xml", sheet2_xml.as_bytes()),
+        ]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let xlsx_path = tmp.path().join("aurora_model.xlsx");
+        std::fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+
+        let mut idx = DocumentIndex::default();
+        let docs = idx.add_path(&xlsx_path).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].doc_type, "xlsx");
+        assert_eq!(docs[0].page_count, 2, "two worksheets must map to 2 pages");
+        assert_eq!(
+            docs[0].table_count, 2,
+            "both sheets must be indexed as structured tables"
+        );
+        idx.verify_zero_truncation().unwrap();
+
+        let t1 = &idx.tables[0];
+        assert_eq!(t1.section, "Sheet: Revenue_Model");
+        assert_eq!(t1.unit_label, "millions");
+        assert_eq!(t1.headers, vec!["Segment", "FY26 Revenue", "EBITDA Margin"]);
+        assert_eq!(t1.rows[0], vec!["Foodstuffs Retail", "42.5", "18.5%"]);
+        assert_eq!(t1.rows[2], vec!["Total Revenue", "73.75", "17.5%"]);
+        assert_eq!(
+            t1.scaled_rows[2][1].unwrap().to_decimal_string(2),
+            "73750000"
+        );
+
+        let t2 = &idx.tables[1];
+        assert_eq!(t2.section, "Sheet: Capex_Schedule");
+        assert!(t2.caption.contains("±2%"));
+        assert_eq!(t2.rows[0], vec!["Waikato Shed 4", "2026-05-04", "8.4"]);
+
+        let ret = HybridRetriever::new(&idx);
+        let res = ret.retrieve(
+            "Aurora Eggs Foodstuffs Retail FY26 Revenue Waikato capex",
+            8,
+            true,
+            true,
+        );
+        assert!(res.table_hits.iter().any(|h| h.raw_value == "42.5"));
+        assert!(res.table_hits.iter().any(|h| h.raw_value == "8.4"));
+    }
+
+    #[test]
+    fn test_enterprise_docx_paragraphs_headings_tables_and_footnotes() {
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Project Albatross IC Memo</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Aurora Eggs supplies Foodstuffs &amp; Woolworths NZ across Waikato and Canterbury.</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Retailer</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Volume Share</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>FY26 Revenue (NZ$M)</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Foodstuffs</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>54.0%</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>38.6</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Woolworths NZ</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>36.5%</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>26.1</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p>
+      <w:r><w:t>Board review scheduled for May 2026.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+
+        let footnotes_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:footnote>
+  <w:footnote w:id="1"><w:p><w:r><w:t>Excludes foodservice distributor Bidfood volumes.</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+
+        let docx_bytes = make_test_zip(&[
+            ("word/document.xml", document_xml.as_bytes()),
+            ("word/footnotes.xml", footnotes_xml.as_bytes()),
+        ]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docx_path = tmp.path().join("ic_memo.docx");
+        std::fs::write(&docx_path, &docx_bytes).unwrap();
+
+        let mut idx = DocumentIndex::default();
+        let docs = idx.add_path(&docx_path).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].doc_type, "docx");
+        assert_eq!(
+            docs[0].table_count, 1,
+            "Word <w:tbl> must be indexed into tables"
+        );
+        assert!(docs[0]
+            .headings
+            .iter()
+            .any(|h| h == "Project Albatross IC Memo"));
+        idx.verify_zero_truncation().unwrap();
+
+        let joined: String = idx
+            .chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Foodstuffs & Woolworths NZ"));
+        assert!(joined.contains("Excludes foodservice distributor Bidfood volumes."));
+        assert_eq!(
+            idx.tables[0].headers,
+            vec!["Retailer", "Volume Share", "FY26 Revenue (NZ$M)"]
+        );
+        assert_eq!(idx.tables[0].rows[0], vec!["Foodstuffs", "54.0%", "38.6"]);
+    }
+
+    #[test]
+    fn test_enterprise_eml_base64_qp_and_multipart_with_binary_skip() {
+        // 1. Base64 single-part EML with RFC 2047 subject
+        let plain_body = "Weekly note: Aurora Eggs FY26 capex budget is NZ$12.5M.";
+        let b64_body = base64::engine::general_purpose::STANDARD.encode(plain_body);
+        let subj_b64 =
+            base64::engine::general_purpose::STANDARD.encode("Project Albatross — Weekly Update");
+        let eml_b64 = format!(
+            "From: Hugh Pemberton <hugh@halberd.com>\r\n\
+             To: Deal Team <albatross@halberd.com>\r\n\
+             Date: Tue, 12 May 2026 06:30:00 -0400\r\n\
+             Subject: =?utf-8?B?{subj_b64}?=\r\n\
+             Content-Type: text/plain; charset=\"utf-8\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n\
+             {b64_body}\r\n"
+        );
+        let parsed_b64 = extract_eml_text(eml_b64.as_bytes()).unwrap();
+        assert!(parsed_b64.contains("Subject: Project Albatross — Weekly Update"));
+        assert!(parsed_b64.contains("From: Hugh Pemberton <hugh@halberd.com>"));
+        assert!(parsed_b64.contains("Aurora Eggs FY26 capex budget is NZ$12.5M."));
+
+        // 2. Quoted-printable EML
+        let eml_qp = "From: Daniel Reyes <daniel@halberd.com>\r\n\
+            To: Team <team@halberd.com>\r\n\
+            Subject: Kickoff Allocation\r\n\
+            Date: Mon, 04 May 2026 08:31:12 -0400\r\n\
+            Content-Type: text/plain; charset=\"utf-8\"\r\n\
+            Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+            Foodstuffs contract renewal is due Q3=\r\n 2026 at NZ$8.50=2Fdozen.\r\n";
+        let parsed_qp = extract_eml_text(eml_qp.as_bytes()).unwrap();
+        assert!(parsed_qp.contains("Foodstuffs contract renewal is due Q3 2026 at NZ$8.50/dozen."));
+
+        // 3. Nested multipart/related + multipart/alternative + inline PNG (binary must be skipped!)
+        let eml_multi = "From: Iris Beaumont <iris@halberd.com>\r\n\
+            To: deal-team@halberd.com\r\n\
+            Subject: Value Chain Annex\r\n\
+            Date: Wed, 13 May 2026 18:42:48 -0400\r\n\
+            Content-Type: multipart/related; boundary=\"REL_BND\"; type=\"multipart/alternative\"\r\n\r\n\
+            --REL_BND\r\n\
+            Content-Type: multipart/alternative; boundary=\"ALT_BND\"\r\n\r\n\
+            --ALT_BND\r\n\
+            Content-Type: text/plain; charset=\"utf-8\"\r\n\
+            Content-Transfer-Encoding: 7bit\r\n\r\n\
+            Retailer EBITDA per dozen runs ~2.5x producer EBITDA.\r\n\
+            --ALT_BND\r\n\
+            Content-Type: text/html; charset=\"utf-8\"\r\n\r\n\
+            <html><body><p>HTML duplicate body</p></body></html>\r\n\
+            --ALT_BND--\r\n\
+            --REL_BND\r\n\
+            Content-Type: image/png; name=\"chart.png\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n\
+            iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk\r\n\
+            --REL_BND--\r\n";
+        let parsed_multi = extract_eml_text(eml_multi.as_bytes()).unwrap();
+        assert!(parsed_multi.contains("Subject: Value Chain Annex"));
+        assert!(parsed_multi.contains("Retailer EBITDA per dozen runs ~2.5x producer EBITDA."));
+        assert!(
+            !parsed_multi.contains("iVBORw0KGgo"),
+            "binary PNG base64 must be excluded"
+        );
+    }
+
+    #[test]
+    fn test_enterprise_json_slack_export_and_structured_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slack_root = tmp.path().join("slack_export");
+        let ch_dir = slack_root.join("albatross-deal");
+        std::fs::create_dir_all(&ch_dir).unwrap();
+
+        let users_json = r#"[
+          {"id": "U001", "real_name": "Hugh Pemberton", "tz": "America/New_York", "profile": {"title": "Managing Partner", "email": "hugh@halberd.com"}},
+          {"id": "U002", "real_name": "Vivian Holst", "tz": "Pacific/Auckland", "profile": {"title": "Sector Partner", "email": "vivian@halberd.com"}}
+        ]"#;
+        let channels_json = r#"[
+          {"id": "C0ALB001", "name": "albatross-deal", "purpose": {"value": "Aurora Eggs deal execution"}, "topic": {"value": "IC memo due Friday"}, "members": ["U001", "U002"]}
+        ]"#;
+        let messages_json = r#"[
+          {"type": "message", "user": "U001", "text": "<@U002> confirm Aurora Eggs FY26 revenue &amp; capex in <#C0ALB001|albatross-deal>.", "ts": "1777898520.868599"},
+          {"type": "message", "user": "U002", "text": "Confirmed: NZ$73.75M revenue and NZ$12.5M capex.", "ts": "1777898610.525219", "thread_ts": "1777898520.868599"}
+        ]"#;
+        let records_json = r#"[
+          {"sku": "Free-Range 12pk", "retailer": "Foodstuffs", "price_nzd": 8.50},
+          {"sku": "Barn 12pk", "retailer": "Woolworths NZ", "price_nzd": 7.00}
+        ]"#;
+
+        std::fs::write(slack_root.join("users.json"), users_json).unwrap();
+        std::fs::write(slack_root.join("channels.json"), channels_json).unwrap();
+        std::fs::write(ch_dir.join("2026-05-04.json"), messages_json).unwrap();
+        std::fs::write(tmp.path().join("retail_prices.json"), records_json).unwrap();
+
+        let mut idx = DocumentIndex::default();
+        let docs = idx.add_path(tmp.path()).unwrap();
+        assert_eq!(docs.len(), 4);
+        idx.verify_zero_truncation().unwrap();
+
+        let msg_doc = idx
+            .documents
+            .get("albatross-deal_2026-05-04")
+            .expect("Slack daily log must include channel prefix in doc_id");
+        assert_eq!(msg_doc.doc_type, "json");
+        let msg_text: String = idx.doc_chunk_indices["albatross-deal_2026-05-04"]
+            .iter()
+            .map(|&ci| idx.chunks[ci].text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(msg_text.contains("# Slack Channel: #albatross-deal (2026-05-04)"));
+        assert!(msg_text.contains("Hugh Pemberton (U001)"));
+        assert!(msg_text.contains("@Vivian Holst"));
+        assert!(msg_text.contains("#albatross-deal"));
+        assert!(msg_text.contains("[thread reply]"));
+        assert!(msg_text.contains("2026-05-04"));
+        assert!(msg_text.contains("revenue & capex"));
+
+        // users.json, channels.json, and flat retail_prices.json should all register structured tables!
+        assert!(idx.documents["users"].table_count >= 1);
+        assert!(idx.documents["channels"].table_count >= 1);
+        assert!(idx.documents["retail_prices"].table_count >= 1);
+    }
+
+    #[test]
+    fn test_enterprise_html_ics_and_nested_zip_ingestion() {
+        let html = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>Aurora Eggs &mdash; NZ Producer</title>
+  <meta name="description" content="Family-owned NZ egg producer since 1954.">
+  <style>body { color: #333; }</style>
+  <script>window.__secret_noise = "DO_NOT_INDEX_SCRIPT";</script>
+</head>
+<body>
+  <!-- HTML comment noise -->
+  <h1>Farm Overview</h1>
+  <p>Supplying Foodstuffs &amp; Woolworths NZ with &#177;2% variance.</p>
+  <table class="facts">
+    <tr><th>Region</th><th>Birds (000s)</th></tr>
+    <tr><td>Waikato</td><td>420</td></tr>
+    <tr><td>Canterbury</td><td>285</td></tr>
+  </table>
+</body>
+</html>"#;
+
+        let ics = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+X-WR-CALNAME:Project Albatross Kickoff Week\r\n\
+X-WR-TIMEZONE:America/New_York\r\n\
+BEGIN:VEVENT\r\n\
+DTSTART;TZID=America/New_York:20260508T130000\r\n\
+DTEND;TZID=America/New_York:20260508T150000\r\n\
+summary:Project Albatross - Kickoff\r\n\
+LOCATION:Boardroom 2 / Zoom\r\n\
+description:Project kickoff. Hugh in person\\, Vivian dialling\r\n  from Auckland.\r\n\
+ORGANIZER;CN=Daniel Reyes:mailto:daniel.reyes@halberd.com\r\n\
+ATTENDEE;CN=Vivian Holst;ROLE=REQ-PARTICIPANT:mailto:vivian.holst@halberd.com\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let html_path = tmp.path().join("snapshot.html");
+        let ics_path = tmp.path().join("kickoff.ics");
+        std::fs::write(&html_path, html).unwrap();
+        std::fs::write(&ics_path, ics).unwrap();
+
+        let mut idx = DocumentIndex::default();
+        idx.add_path(&html_path).unwrap();
+        idx.add_path(&ics_path).unwrap();
+        idx.verify_zero_truncation().unwrap();
+
+        let html_text: String = idx.doc_chunk_indices["snapshot"]
+            .iter()
+            .map(|&ci| idx.chunks[ci].text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(html_text.contains("# Aurora Eggs — NZ Producer"));
+        assert!(html_text.contains("Family-owned NZ egg producer since 1954."));
+        assert!(html_text.contains("Foodstuffs & Woolworths NZ with ±2% variance."));
+        assert!(!html_text.contains("DO_NOT_INDEX_SCRIPT"));
+        assert!(!html_text.contains("color: #333"));
+        assert!(!html_text.contains("HTML comment noise"));
+        assert_eq!(idx.documents["snapshot"].table_count, 1);
+        assert_eq!(idx.tables[0].rows[0], vec!["Waikato", "420"]);
+        assert_eq!(
+            idx.tables[0].scaled_rows[0][1]
+                .unwrap()
+                .to_decimal_string(0),
+            "420000"
+        );
+
+        let ics_text: String = idx.doc_chunk_indices["kickoff"]
+            .iter()
+            .map(|&ci| idx.chunks[ci].text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(ics_text.contains("# Calendar: Project Albatross Kickoff Week"));
+        assert!(ics_text.contains("## Event: Project Albatross - Kickoff"));
+        assert!(ics_text.contains("Start: 2026-05-08 13:00 (America/New_York)"));
+        assert!(ics_text.contains("Organizer: Daniel Reyes <daniel.reyes@halberd.com>"));
+        assert!(ics_text.contains("Vivian dialling from Auckland."));
+
+        // Also verify nested ZIP archive containing HTML + ICS + EML indexes all entries cleanly
+        let zip_bytes = make_test_zip(&[
+            ("site.html", html.as_bytes()),
+            ("cal.ics", ics.as_bytes()),
+            (
+                "note.eml",
+                b"Subject: Quick Note\r\nFrom: a@b.com\r\n\r\nHello Aurora.",
+            ),
+        ]);
+        let zip_path = tmp.path().join("dataroom.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+        let mut zidx = DocumentIndex::default();
+        let zdocs = zidx.add_path(&zip_path).unwrap();
+        assert_eq!(zdocs.len(), 3);
+        zidx.verify_zero_truncation().unwrap();
     }
 }

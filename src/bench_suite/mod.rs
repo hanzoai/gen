@@ -94,7 +94,7 @@ pub enum BenchSubcommand {
     Code(lcb::CodeBenchArgs),
     /// Run a resumable pure-Rust AA-LCR benchmark using the native in-process `doc-solve` engine
     Lcr(lcr::LcrBenchArgs),
-    /// Run a resumable pure-Rust AIME 2025 or GPQA Diamond QA benchmark
+    /// Run a resumable pure-Rust AIME 2025, GPQA Diamond, or HLE Diamond QA benchmark
     Qa(qa::QaBenchArgs),
     /// Run a resumable pure-Rust AA-Omniscience calibrated abstention benchmark (Kai-65 no-critic)
     Omniscience(omniscience::OmniscienceBenchArgs),

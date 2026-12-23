@@ -1558,6 +1558,7 @@ fn gpqa_extraction_ignores_reasoning_noise_and_shuffles_deterministically() {
         question: "Energy gap?\n\n(A) 10^-11 eV\n(B) 10^-8 eV\n(C) 10^-9 eV\n(D) 10^-4 eV\n\nPlease write your final answer in the form of \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}".to_string(),
         gold: "D".to_string(),
         choices: None,
+        ..Default::default()
     };
 
     let p1 = prepare_gpqa_prompt(&item, true, 42);
@@ -3403,10 +3404,10 @@ fn tb_agent_action_extraction_truncation_and_verifier_reward_parsing() {
         AgentAction::Done
     );
 
-    // Combined final `<bash>` + `<done/>` executes final command then stops
+    // Combined `<bash>` + `<done/>` ALWAYS executes bash and continues so model sees output first
     assert_eq!(
         extract_agent_action("<bash>echo ok > /app/out.txt</bash>\n<done/>"),
-        AgentAction::BashAndDone("echo ok > /app/out.txt".to_string())
+        AgentAction::Bash("echo ok > /app/out.txt".to_string())
     );
 
     // No action
@@ -3483,7 +3484,7 @@ fn tb_process_group_reap_kills_entire_pgroup() {
 async fn tb_dry_run_real_local_tb_science_and_tb41_tasks() {
     use crate::bench_suite::tb::{
         discover_tb_tasks, resolve_default_tasks_dir, run_tb_bench_cli, select_tb_tasks,
-        TbBenchArgs, TbSlice, TbSuite, TBSCI_CORE20_RELPATHS, TBSCI_SMOKE5_RELPATHS,
+        TbBenchArgs, TbSlice, TbSuite, TbToolMode, TBSCI_CORE20_RELPATHS, TBSCI_SMOKE5_RELPATHS,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -3537,6 +3538,8 @@ async fn tb_dry_run_real_local_tb_science_and_tb41_tasks() {
             allow_net: false,
             concurrency: 1,
             max_output_chars: 16_000,
+            tool_mode: TbToolMode::Native,
+            trace_dir: None,
             dry_run: true,
         };
         run_tb_bench_cli(&args).await.expect("TB-Science dry-run");
@@ -3595,6 +3598,8 @@ async fn tb_dry_run_real_local_tb_science_and_tb41_tasks() {
             allow_net: false,
             concurrency: 1,
             max_output_chars: 16_000,
+            tool_mode: TbToolMode::Native,
+            trace_dir: None,
             dry_run: true,
         };
         run_tb_bench_cli(&args).await.expect("TB-4.1 dry-run");
@@ -3797,6 +3802,7 @@ async fn qa_wire_serialization_passes_xhigh_max_tokens_and_sandbox_bounds() {
         passes: Some(3),
         seed: Some(42),
         enable_thinking: true,
+        tools: None,
         timeout: Duration::from_secs(14_400),
     };
     let wire = build_chat_request_json(&params);

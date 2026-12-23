@@ -1198,6 +1198,7 @@ async fn evaluate_omniscience_item(
             passes: (args.passes > 1).then_some(args.passes),
             seed: None,
             enable_thinking: true,
+            tools: None,
             timeout,
         };
         let (out, attempts) =
@@ -1254,6 +1255,7 @@ async fn evaluate_omniscience_item(
         passes: (args.passes > 1).then_some(args.passes),
         seed: None,
         enable_thinking: true,
+        tools: None,
         timeout,
     };
     let (r1, att1) =
@@ -1288,6 +1290,7 @@ async fn evaluate_omniscience_item(
                 passes: None,
                 seed: None,
                 enable_thinking: true,
+                tools: None,
                 timeout,
             };
             let (r2, att2) =
@@ -1323,6 +1326,7 @@ async fn evaluate_omniscience_item(
                 passes: None,
                 seed: None,
                 enable_thinking: true,
+                tools: None,
                 timeout,
             };
             let (r3, att3) =
