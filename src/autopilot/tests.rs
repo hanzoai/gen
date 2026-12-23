@@ -241,9 +241,10 @@ async fn autopilot_six_step_submit_watermark_and_negative_control_rollback() {
     let mut store = make_base_store();
     let mut cache = EvalCache::new();
     let dev_items: Vec<DevItem> = (0..6)
-        .map(|i| DevItem::new(format!("dev-{i}"), format!("prompt {i}")))
+        .map(|i| DevItem::new(format!("dev-{i}"), format!("dev-family-{i}"), format!("prompt {i}")))
         .collect();
-    let controls = vec![DevItem::new("ctrl-0", "control prompt 0")];
+    let controls = vec![DevItem::new("ctrl-0", "ctrl-0", "control prompt 0")];
+    let heldout = vec![DevItem::new("held-0", "held-0", "held-out prompt 0"), DevItem::new("held-1", "held-1", "held-out prompt 1")];
     let cfg = make_cfg("run-submit-1");
 
     // Sabotage dev-2 so it regresses ctrl-0 and triggers atomic rollback!
@@ -260,6 +261,7 @@ async fn autopilot_six_step_submit_watermark_and_negative_control_rollback() {
         &mut cache,
         &dev_items,
         &controls,
+        &heldout,
         &SlotEvaluator,
         &proposer,
         &oracle,
@@ -275,7 +277,7 @@ async fn autopilot_six_step_submit_watermark_and_negative_control_rollback() {
     assert_eq!(rep.watermarks.len(), 1, "K=5 watermark should fire once");
     assert!(!rep.watermarks[0].rolled_back);
     assert_eq!(rep.reserved_gate.decision, GateDecision::Submit);
-    assert!(rep.final_dev_score > rep.baseline_dev_score);
+    assert!(rep.final_selection_score > rep.baseline_selection_score);
     assert!(rep.negative_controls.iter().any(|nc| nc.regressed));
     assert!(rep.cache_hits > 0);
 }
@@ -340,8 +342,8 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
     let baseline_sha = store.active_sha256();
     let mut cache = EvalCache::new();
     let dev_items = vec![
-        DevItem::new("dev-0", "p0"),
-        DevItem::new("dev-1", "p1"),
+        DevItem::new("dev-0", "dev-0", "p0"),
+        DevItem::new("dev-1", "dev-1", "p1"),
     ];
     let cfg = make_cfg("run-withdraw-1");
     let proposer = SlotProposer { sabotage_item: None };
@@ -355,6 +357,7 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
         &mut cache,
         &dev_items,
         &[],
+        &[DevItem::new("held-0", "held-0", "held-out prompt 0")],
         &SlotEvaluator,
         &proposer,
         &oracle,
@@ -378,4 +381,120 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
     assert_eq!(calls[2].0, "/v1/research/artifacts");
     assert_eq!(calls[2].1["encoding"], json!("base64"));
     assert_eq!(calls[2].1["immutable"], json!(true));
+}
+
+/// Counts how often each item is scored, so a test can see what the loop looked at.
+struct Counting {
+    inner: SlotEvaluator,
+    seen: Mutex<BTreeMap<String, usize>>,
+}
+
+impl DevEvaluator for Counting {
+    fn evaluate(&self, item: &DevItem, weights: &BTreeMap<String, Matrix>) -> Result<EvalResult> {
+        *self.seen.lock().unwrap().entry(item.item_id.clone()).or_default() += 1;
+        self.inner.evaluate(item, weights)
+    }
+}
+
+#[tokio::test]
+async fn heldout_items_are_scored_twice_and_never_selected_on() {
+    let mut store = make_base_store();
+    let mut cache = EvalCache::new();
+    let dev_items: Vec<DevItem> = (0..4).map(|i| DevItem::new(format!("dev-{i}"), format!("dev-family-{i}"), format!("prompt {i}"))).collect();
+    let heldout = vec![DevItem::new("dev-9", "dev-9", "held-out prompt 9"), DevItem::new("dev-8", "dev-8", "held-out prompt 8")];
+    let evaluator = Counting { inner: SlotEvaluator, seen: Mutex::new(BTreeMap::new()) };
+    let oracle = StaticReservedOracle { decision: GateDecision::Submit };
+
+    let rep = run_surgical_autopilot(
+        &make_cfg("run-heldout-1"),
+        &mut store,
+        &mut cache,
+        &dev_items,
+        &[],
+        &heldout,
+        &evaluator,
+        &SlotProposer { sabotage_item: None },
+        &oracle,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(rep.accepted_edits, 4);
+    let seen = evaluator.seen.lock().unwrap();
+    for h in &heldout {
+        assert_eq!(seen[&h.item_id], 2, "held-out `{}` is scored before the first edit and after the last, no more", h.item_id);
+        assert!(rep.steps.iter().all(|s| s.target_item_id != h.item_id), "a held-out item was chosen as an edit target");
+        assert!(rep.negative_controls.iter().all(|n| n.control_item_id != h.item_id));
+    }
+    assert!(rep.final_selection_score > rep.baseline_selection_score, "the loop improves what it chose on");
+    assert_eq!(rep.final_heldout_score, rep.baseline_heldout_score, "and says nothing about held-out items it did not generalise to");
+}
+
+#[tokio::test]
+async fn overlapping_or_empty_heldout_is_refused_before_anything_runs() {
+    let dev_items = vec![DevItem::new("dev-0", "dev-0", "prompt 0"), DevItem::new("dev-1", "dev-1", "prompt 1")];
+    let controls = vec![DevItem::new("ctrl-0", "ctrl-0", "control prompt 0")];
+    let oracle = StaticReservedOracle { decision: GateDecision::Submit };
+    let cases: Vec<(&str, Vec<DevItem>)> = vec![
+        ("report side is empty", vec![]),
+        ("`dev-1` is on both", vec![DevItem::new("dev-1", "dev-1", "something new")]),
+        ("`twin` is in a family that has items on the select side", vec![DevItem::new("twin", "dev-0", "a perturbed twin of prompt 0")]),
+        ("`nameless` names no family", vec![DevItem::new("nameless", " ", "an item with no family")]),
+        ("`late` repeats a select-side prompt", vec![DevItem::new("late", "late", "prompt 0")]),
+        ("`copy` repeats a select-side prompt", vec![DevItem::new("copy", "copy", "control prompt 0")]),
+    ];
+    for (needle, heldout) in cases {
+        let mut store = make_base_store();
+        let before = store.active_sha256();
+        let err = run_surgical_autopilot(
+            &make_cfg("run-overlap-1"),
+            &mut store,
+            &mut EvalCache::new(),
+            &dev_items,
+            &controls,
+            &heldout,
+            &SlotEvaluator,
+            &SlotProposer { sabotage_item: None },
+            &oracle,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(needle), "{err} should contain {needle}");
+        assert_eq!(store.active_sha256(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_digest_that_is_not_the_prompts_is_refused_and_a_renumbered_twin_is_a_twin() {
+    let dev = vec![DevItem::new("dev-0", "fam-a", "Compute the sum of 12 and 7 and report it")];
+    let oracle = StaticReservedOracle { decision: GateDecision::Submit };
+    let refused = |heldout: Vec<DevItem>| {
+        let (dev, oracle) = (dev.clone(), &oracle);
+        async move {
+            run_surgical_autopilot(
+                &make_cfg("run-twin-1"),
+                &mut make_base_store(),
+                &mut EvalCache::new(),
+                &dev,
+                &[],
+                &heldout,
+                &SlotEvaluator,
+                &SlotProposer { sabotage_item: None },
+                oracle,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+        }
+    };
+    // The file says another digest than the prompt's: refused, whatever it says.
+    let mut forged = DevItem::new("held-0", "fam-b", "A different held-out question about tides");
+    forged.prompt_digest = "f".repeat(64);
+    assert!(refused(vec![forged]).await.contains("prompt_digest"));
+    // Honest digests, the same template with other numbers and other spacing: the same prompt.
+    let twin = DevItem::new("held-1", "fam-b", "compute the SUM of 31 and 9   and report it");
+    assert!(refused(vec![twin]).await.contains("repeats a select-side prompt"));
 }

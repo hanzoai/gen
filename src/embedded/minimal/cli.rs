@@ -13,6 +13,8 @@ use tokio::net::TcpListener;
 
 use crate::backend::{effective_sandbox_mode, resolve, Approval, BackendKind, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
+use crate::policy::{is_bool_policy_flag, is_policy_flag, InferencePolicy};
+use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::settings::Settings;
 
@@ -23,9 +25,9 @@ use super::eval::{
 use super::shell::{
     minimal_tools_json, structured_reference_tools_schema, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
-    DEFAULT_MAX_STEPS,
 };
-use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
+use super::toolkit::{toolkit_tools_json, ToolkitSpec};
+use super::{budget, run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
 /// Dispatch `hanzo eval <run|suites|results|inspect|bench|fhe-keygen> [flags]`.
 pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
@@ -34,45 +36,69 @@ pub async fn run(args: &[String], root: Option<Root>) -> Result<()> {
         return Ok(());
     };
     match sub {
-        "run" => run_eval_subcmd(&args[1..]).await,
+        "run" => {
+            if super::eval::manifest::cli::has_manifest_flag(&args[1..]) {
+                super::eval::manifest::run_cli(&args[1..], root).await
+            } else {
+                run_eval_subcmd(&args[1..]).await
+            }
+        }
+        "ablation" => super::eval::ablation::run_cli(&args[1..]).await,
         "suites" => run_eval_suites(&args[1..]),
         "results" | "fleet" | "leaderboard" => run_eval_results(&args[1..]).await,
         "inspect" => run_inspect(&args[1..], root),
         "bench" => run_bench(&args[1..]).await,
         "fhe-keygen" | "keygen" => run_eval_fhe_keygen(&args[1..]),
+        "wedge" | "wedges" => crate::wedges::cli::run_argv(&args[1..]).await,
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
         }
-        flag if flag.starts_with('-') => run_eval_subcmd(args).await,
+        flag if flag.starts_with('-') => {
+            if super::eval::manifest::cli::has_manifest_flag(args) {
+                super::eval::manifest::run_cli(args, root).await
+            } else {
+                run_eval_subcmd(args).await
+            }
+        }
         other => bail!(
-            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `suites`, `results`, `inspect`, `bench`, or `fhe-keygen`"
+            "unknown `hanzo eval` subcommand `{other}` — expected `run`, `ablation`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`, or `wedge`"
         ),
     }
 }
 
 /// Returns true if the first token after `hanzo eval` belongs to the built-in
-/// Hanzo Gen eval runner (`run`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`).
+/// Hanzo Gen eval runner (`run`, `ablation`, `suites`, `results`, `inspect`, `bench`, `fhe-keygen`).
 pub fn is_eval_subcommand(arg: &str) -> bool {
     matches!(
         arg,
-        "run" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen"
+        "run" | "ablation" | "suites" | "results" | "fleet" | "leaderboard" | "inspect" | "bench" | "fhe-keygen" | "keygen" | "wedge" | "wedges"
     )
 }
 
-fn print_help() {
-    println!(
-        "\
+const HELP: &str = "\
 hanzo eval — run Hanzo Gen evals, inspect profiles, and sync Hanzo Gen results
 
 USAGE:
-  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--model <id>] [--api <url>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval run --manifest <suite.json> [--policy <policy.json>] --engine-url <url> --checkpoint-sha256 <64-hex> [--hmem-mode <off|gate|combined>] [--abstention <none|calibrated_unknown>] [--baseline-receipt <path>] [--out <receipt.json>] [--json]
+  hanzo eval run [--suite <core|quick|path.json>] [--profile <minimal|structured|both>] [--toolkit <solve|rsi|factory|ops|a+b>] [--lazy] [--model <id>] [--effort <auto|off|minimal|low|medium|high|xhigh|max>] [--loop-passes <1..9>] [--early-halt-rms <0..1>] [--qsa-top-k <256..65536>] [--router-temp <0.5..2.0>] [--effort-gate <0..1>] [--evolved] [--instructions <text>] [--no-sandbox] [--concurrency <n>] [--study <id>] [--api <url>] [--engine-url <url> --checkpoint-sha256 <hex>] [--max-steps <n>] [--run-max-cost-usd <n>] [--run-max-tokens <n>] [--run-max-wall-secs <n>] [--mock] [--share | --share-private [--cohort-pubkey <path|b64>]] [--dataset <name>] [--source <cli|desktop>] [--out <file>] [--json]
+  hanzo eval ablation [--arms <v0,v1,v2,v3,v4,v5,v6,v7,rsi>] [--baseline <arm>] [--suite <core|quick|path.json>] [--max-items <n>] (--mock | --api-base <url> [--checkpoint-sha256 <hex>]) [--model <id>] [--out <file>] [--json]
   hanzo eval suites [--json]
   hanzo eval results [--dataset <name>] [--suite <name>] [--model <filter>] [--limit <n>] [--api <url>] [--json]
-  hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
+  hanzo eval inspect [--json] [--profile <adaptive|minimal|structured>] [--toolkit <solve|rsi|factory|ops|a+b>] [--lazy] [--backend <name>] [--model <id>] [--ask | --no-sandbox] [--cwd <dir>]
   hanzo eval bench [--json]
-  hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]"
-    );
+  hanzo eval fhe-keygen [--out-pk <file>] [--out-sk <file>] [--json]
+  hanzo eval wedge <omniscience|gdp-pdf-mirror|terminal-bench> --suite <path.jsonl> --engine-url <url> --checkpoint-sha256 <64-hex> [--hmem-mode off|gate|combined] [--study <id>] [--baseline-receipt <path>] [--out <receipt.json>] [--json]
+
+A measured run names the engine and its checkpoint: --engine-url is the engine's own URL, never a
+gateway alias, and --checkpoint-sha256 is the SHA-256 of the base model it must serve. The two go
+together; the run refuses on a mismatch and stops if the engine changes. A task of a suite read
+from a file is sealed unless it says \"sealed\": false, and a sealed suite runs only that way. The
+cloud route and --mock are not trainable. Limits: there are none unless you set one. --max-steps
+bounds a task; --run-max-cost-usd, --run-max-tokens and --run-max-wall-secs bound the whole run.";
+
+fn print_help() {
+    println!("{HELP}");
 }
 
 fn run_eval_fhe_keygen(args: &[String]) -> Result<()> {
@@ -159,6 +185,7 @@ fn run_eval_suites(args: &[String]) -> Result<()> {
 async fn run_eval_subcmd(args: &[String]) -> Result<()> {
     let mut cfg = EvalRunConfig::default();
     let mut as_json = false;
+    let mut lazy_flag = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -171,13 +198,61 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
         match a {
             "--json" => as_json = true,
             "--mock" => cfg.mock = true,
+            "--no-sandbox" | "--unconfined" => cfg.no_sandbox = true,
+            "--evolved" => {
+                cfg.instructions =
+                    Some(crate::rsi::engine::EVOLVED_EXECUTION_INSTRUCTIONS.to_string())
+            }
+            "--instructions" => cfg.instructions = Some(next(&mut i, "--instructions")?),
+            "--effort" => {
+                let raw = next(&mut i, "--effort")?;
+                cfg.effort = Some(ReasoningEffort::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!("invalid --effort `{raw}` (expected auto|off|minimal|low|medium|high|xhigh|max)")
+                })?);
+            }
+            "--concurrency" | "-j" => {
+                cfg.concurrency = next(&mut i, a)?
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("{a} must be an integer (1..=32)"))?;
+            }
+            "--study" => cfg.study = Some(next(&mut i, "--study")?),
             "--share" | "--cloud" => cfg.share = true,
             "--share-private" => cfg.share_private = true,
             "--cohort-pubkey" => cfg.cohort_pubkey = Some(next(&mut i, "--cohort-pubkey")?),
             "--suite" => cfg.suite = next(&mut i, "--suite")?,
             "--profile" => cfg.profile = EvalProfileMode::parse(&next(&mut i, "--profile")?)?,
+            "--toolkit" => cfg.toolkit = ToolkitSpec::parse(&next(&mut i, "--toolkit")?)?,
+            "--lazy" => lazy_flag = true,
             "--model" => cfg.model = Some(next(&mut i, "--model")?),
             "--api" => cfg.api = Some(next(&mut i, "--api")?),
+            "--run-max-cost-usd" => {
+                cfg.run_caps.max_cost_usd = Some(budget::usd(
+                    next(&mut i, "--run-max-cost-usd")?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--run-max-cost-usd must be a number"))?,
+                    "--run-max-cost-usd",
+                )?)
+            }
+            "--run-max-tokens" => {
+                cfg.run_caps.max_tokens = Some(budget::tokens(
+                    next(&mut i, "--run-max-tokens")?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--run-max-tokens must be an integer"))?,
+                    "--run-max-tokens",
+                )?)
+            }
+            "--run-max-wall-secs" => {
+                cfg.run_caps.max_wall_secs = Some(budget::seconds(
+                    next(&mut i, "--run-max-wall-secs")?
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--run-max-wall-secs must be an integer"))?,
+                    "--run-max-wall-secs",
+                )?)
+            }
+            "--engine-url" => cfg.engine_url = Some(next(&mut i, "--engine-url")?),
+            "--checkpoint-sha256" => {
+                cfg.checkpoint_sha256 = Some(next(&mut i, "--checkpoint-sha256")?)
+            }
             "--token" => cfg.token = Some(next(&mut i, "--token")?),
             "--org" => cfg.org = Some(next(&mut i, "--org")?),
             "--dataset" => cfg.dataset = next(&mut i, "--dataset")?,
@@ -190,6 +265,17 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                 )
             }
             "--out" => cfg.out = Some(PathBuf::from(next(&mut i, "--out")?)),
+            flag if is_bool_policy_flag(flag) => {
+                cfg.inference_policy
+                    .get_or_insert_with(InferencePolicy::default)
+                    .set(flag, "true")?;
+            }
+            flag if is_policy_flag(flag) => {
+                let val = next(&mut i, flag)?;
+                cfg.inference_policy
+                    .get_or_insert_with(InferencePolicy::default)
+                    .set(flag, &val)?;
+            }
             "-h" | "--help" => {
                 print_help();
                 return Ok(());
@@ -199,18 +285,40 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
                     cfg.suite = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--profile=") {
                     cfg.profile = EvalProfileMode::parse(v)?;
+                } else if let Some(v) = other.strip_prefix("--toolkit=") {
+                    cfg.toolkit = ToolkitSpec::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--model=") {
                     cfg.model = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--api=") {
                     cfg.api = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--engine-url=") {
+                    cfg.engine_url = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--checkpoint-sha256=") {
+                    cfg.checkpoint_sha256 = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--dataset=") {
                     cfg.dataset = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--source=") {
                     cfg.source = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--cohort-pubkey=") {
                     cfg.cohort_pubkey = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--effort=") {
+                    cfg.effort = Some(ReasoningEffort::parse(v).ok_or_else(|| {
+                        anyhow::anyhow!("invalid --effort `{v}` (expected auto|off|minimal|low|medium|high|xhigh|max)")
+                    })?);
+                } else if let Some(v) = other.strip_prefix("--instructions=") {
+                    cfg.instructions = Some(v.to_string());
+                } else if let Some(v) = other.strip_prefix("--concurrency=") {
+                    cfg.concurrency = v
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("--concurrency must be an integer (1..=32)"))?;
+                } else if let Some(v) = other.strip_prefix("--study=") {
+                    cfg.study = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     cfg.out = Some(PathBuf::from(v));
+                } else if let Some((k, v)) = other.split_once('=').filter(|(k, _)| is_policy_flag(k)) {
+                    cfg.inference_policy
+                        .get_or_insert_with(InferencePolicy::default)
+                        .set(k, v)?;
                 } else {
                     bail!("unexpected argument `{other}` to `hanzo eval run`");
                 }
@@ -219,6 +327,9 @@ async fn run_eval_subcmd(args: &[String]) -> Result<()> {
         i += 1;
     }
 
+    if lazy_flag {
+        cfg.toolkit = cfg.toolkit.with_lazy(true);
+    }
     let receipt = run_eval(cfg).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
@@ -397,7 +508,7 @@ struct InspectBoundaries {
     default_command_timeout_secs: u64,
     max_command_timeout_secs: u64,
     max_output_bytes: usize,
-    max_steps: u32,
+    max_steps: Option<u32>,
     model_editable_history_env: String,
     immutable_audit_trail: bool,
 }
@@ -408,6 +519,8 @@ struct InspectOutput {
     profile: String,
     requested_profile: String,
     adaptive_selected_profile: Option<String>,
+    toolkit: String,
+    lazy_capabilities: Vec<String>,
     backend: String,
     model: String,
     native_runtime: bool,
@@ -423,6 +536,8 @@ struct InspectOutput {
 fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
     let mut as_json = false;
     let mut profile_flag: Option<HarnessProfile> = None;
+    let mut toolkit_spec = ToolkitSpec::solve();
+    let mut lazy_flag = false;
     let mut backend_kind = BackendKind::Dev;
     let mut model = crate::DEFAULT_MODEL.to_string();
     let mut ask = false;
@@ -433,13 +548,19 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => as_json = true,
-            "--ask" | "--safe" => ask = true,
-            "--no-sandbox" | "--runc" | "--bare" => no_sandbox = true,
+            "--ask" => ask = true,
+            "--no-sandbox" => no_sandbox = true,
             "--profile" => {
                 let v = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--profile requires a value"))?;
                 profile_flag = Some(HarnessProfile::parse(v)?);
                 i += 1;
             }
+            "--toolkit" => {
+                let v = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--toolkit requires a value"))?;
+                toolkit_spec = ToolkitSpec::parse(v)?;
+                i += 1;
+            }
+            "--lazy" => lazy_flag = true,
             "--backend" => {
                 let v = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--backend requires a value"))?;
                 backend_kind = BackendKind::parse(v)?;
@@ -462,6 +583,8 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
             other => {
                 if let Some(v) = other.strip_prefix("--profile=") {
                     profile_flag = Some(HarnessProfile::parse(v)?);
+                } else if let Some(v) = other.strip_prefix("--toolkit=") {
+                    toolkit_spec = ToolkitSpec::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--backend=") {
                     backend_kind = BackendKind::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--model=") {
@@ -478,6 +601,9 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
         i += 1;
     }
 
+    if lazy_flag {
+        toolkit_spec = toolkit_spec.with_lazy(true);
+    }
     if ask && no_sandbox {
         bail!("--ask and --no-sandbox are mutually exclusive");
     }
@@ -498,12 +624,20 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
     };
 
     let status = if native && effective == HarnessProfile::Minimal {
+        let tk_tools = toolkit_tools_json(&toolkit_spec);
+        let fallback = (!toolkit_spec.is_default_minimal()).then(|| {
+            format!(
+                "composable toolkit '{}' enables {} tools",
+                toolkit_spec.canonical_expr(),
+                toolkit_spec.tool_names().len()
+            )
+        });
         HarnessProfileStatus::from_serialized_native_tools(
             requested,
-            &minimal_tools_json(),
+            &tk_tools,
             "hanzo-native-minimal",
             &sandbox_mode,
-            None,
+            fallback,
         )
     } else if native {
         let fallback = (requested == HarnessProfile::Adaptive).then(|| {
@@ -534,6 +668,12 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
         },
         requested_profile: requested.as_str().to_string(),
         adaptive_selected_profile: adaptive_selected.map(|p| p.as_str().to_string()),
+        toolkit: toolkit_spec.canonical_expr(),
+        lazy_capabilities: toolkit_spec
+            .lazy_capabilities()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
         backend: backend_kind.as_str().to_string(),
         model,
         native_runtime: native && effective == HarnessProfile::Minimal,
@@ -552,7 +692,7 @@ fn run_inspect(args: &[String], root: Option<Root>) -> Result<()> {
             default_command_timeout_secs: DEFAULT_COMMAND_TIMEOUT_SECS,
             max_command_timeout_secs: DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-            max_steps: DEFAULT_MAX_STEPS,
+            max_steps: None,
             model_editable_history_env: "GEN_HISTORY_FILE".to_string(),
             immutable_audit_trail: true,
         },
@@ -625,7 +765,7 @@ async fn run_bench(args: &[String]) -> Result<()> {
     };
 
     // Run a real serialized minimal turn against a loopback mock server to prove
-    // effective_tool_count == 1, live meter, and boundary enforcement.
+    // verified minimal tool count (shell + repl), live meter, and boundary enforcement.
     let (mock_url, _server) = start_bench_mock().await?;
     let root_dir = tempfile::tempdir()?;
     let ws_dir = tempfile::tempdir()?;
@@ -789,4 +929,48 @@ async fn start_bench_mock() -> Result<(String, tokio::task::JoinHandle<()>)> {
         }
     });
     Ok((format!("http://{addr}"), handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_help_says_what_a_measured_run_needs_and_what_bounds_it() {
+        for flag in ["--engine-url", "--checkpoint-sha256", "--max-steps", "--run-max-cost-usd", "--run-max-tokens", "--run-max-wall-secs"] {
+            assert!(HELP.contains(flag), "the eval help leaves out {flag}");
+        }
+        assert!(HELP.contains("The two go\ntogether"), "the help must say the engine and its checkpoint go together");
+    }
+
+    #[tokio::test]
+    async fn an_engine_and_its_checkpoint_go_together() {
+        for a in [
+            &["--engine-url", "http://127.0.0.1:9"][..],
+            &["--engine-url=http://127.0.0.1:9"][..],
+            &["--checkpoint-sha256", "ab"][..],
+            &["--checkpoint-sha256=ab"][..],
+        ] {
+            let e = run_eval_subcmd(&args(a)).await.unwrap_err();
+            assert!(e.to_string().contains("go together"), "{a:?}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_limit_that_allows_nothing_is_refused_and_a_large_one_is_not_a_ceiling() {
+        for (flag, value) in [("--run-max-tokens", "0"), ("--run-max-cost-usd", "0"), ("--run-max-wall-secs", "0"), ("--max-steps", "0")] {
+            let e = run_eval_subcmd(&args(&["--mock", "--suite", "quick", flag, value])).await.unwrap_err();
+            assert!(e.to_string().contains(flag) && e.to_string().contains("leave it unset"), "{flag} {value}: {e}");
+        }
+        run_eval_subcmd(&args(&[
+            "--mock", "--suite", "quick", "--run-max-cost-usd", "1e12", "--run-max-tokens", "18446744073709551615",
+            "--run-max-wall-secs", "99999999999", "--max-steps", "4000000000",
+        ]))
+        .await
+        .unwrap();
+    }
 }

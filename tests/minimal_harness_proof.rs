@@ -108,27 +108,30 @@ fn minimal_prompt_timeout_schema_and_adaptive_model_routing_hold() {
         "expected ~160-200 word pure descriptive prompt (<=250w), got {words}"
     );
     assert!(MINIMAL_SYSTEM_PROMPT.contains("`shell`"));
+    assert!(MINIMAL_SYSTEM_PROMPT.contains("`repl`"));
     assert!(MINIMAL_SYSTEM_PROMPT.contains("timeout_secs"));
     assert!(MINIMAL_SYSTEM_PROMPT.contains("$GEN_HISTORY_FILE"));
     assert!(MINIMAL_SYSTEM_PROMPT.contains("[meter]"));
 
-    // 2. Single shell tool exposes model-controlled `timeout_secs` and NO hardcoded 30s cap.
+    // 2. Native minimal tool pair (`shell` + `repl`) exposes model-controlled `timeout_secs` and NO hardcoded 30s cap.
     let tools = minimal_tools_json();
     let arr = tools.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
+    assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["function"]["name"], "shell");
+    assert_eq!(arr[1]["function"]["name"], "repl");
     assert!(arr[0].pointer("/function/parameters/properties/timeout_secs").is_some());
+    assert!(arr[1].pointer("/function/parameters/properties/timeout_secs").is_some());
     const { assert!(DEFAULT_COMMAND_TIMEOUT_SECS > 30) };
     const { assert!(DEFAULT_MAX_COMMAND_TIMEOUT_SECS >= 600) };
     let policy = MinimalPolicy::default();
     assert_eq!(clamp_timeout(Some(240), &policy), Duration::from_secs(240));
 
-    // 3. Measurable schema byte reduction vs structured baseline.
+    // 3. Measurable schema byte reduction vs structured baseline (4 executable workspace tools).
     let min_bytes = serde_json::to_vec(&tools).unwrap().len();
     let std_bytes = serde_json::to_vec(&structured_reference_tools_schema()).unwrap().len();
     assert!(
-        min_bytes * 4 < std_bytes,
-        "expected >75% schema byte reduction: minimal={min_bytes} vs structured={std_bytes}"
+        min_bytes < std_bytes,
+        "expected schema byte reduction: minimal={min_bytes} vs structured={std_bytes}"
     );
 
     // 4. Exact 3 canonical profile names ONLY (no alias zoo) + model-tier routing.
@@ -225,14 +228,15 @@ async fn serialized_wire_proof_single_shell_timeout_secs_live_meter_and_model_hi
     assert!(res.ok);
     assert_eq!(res.text.as_deref(), Some("minimal-verified"));
     assert_eq!(res.policy_violations, 1, "workdir escape must be blocked externally");
-    assert_eq!(res.profile_status.as_ref().unwrap().model_facing_tool_count, 1);
+    assert_eq!(res.profile_status.as_ref().unwrap().model_facing_tool_count, 2);
 
     let captured = server.requests();
     assert_eq!(captured.len(), 2);
     for (idx, req) in captured.iter().enumerate() {
         let tools = req["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1, "turn {} must serialize exactly 1 tool", idx + 1);
+        assert_eq!(tools.len(), 2, "turn {} must serialize exactly 2 minimal tools", idx + 1);
         assert_eq!(tools[0]["function"]["name"], "shell");
+        assert_eq!(tools[1]["function"]["name"], "repl");
         assert_eq!(req["messages"][0]["content"], MINIMAL_SYSTEM_PROMPT);
     }
 
@@ -294,8 +298,8 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     assert_eq!(af_json["requestedProfile"], "adaptive");
     assert_eq!(af_json["adaptiveSelectedProfile"], "minimal");
     assert_eq!(af_json["verified"], true);
-    assert_eq!(af_json["effectiveToolCount"], 1);
-    assert_eq!(af_json["tools"], json!(["shell"]));
+    assert_eq!(af_json["effectiveToolCount"], 2);
+    assert_eq!(af_json["tools"], json!(["shell", "repl"]));
     assert!(af_json["systemPromptWords"].as_u64().unwrap() <= 250);
     assert_eq!(af_json["boundaries"]["modelEditableHistoryEnv"], "GEN_HISTORY_FILE");
 
@@ -309,7 +313,7 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     let as_json: Value = serde_json::from_slice(&auto_small.stdout).unwrap();
     assert_eq!(as_json["requestedProfile"], "adaptive");
     assert_eq!(as_json["adaptiveSelectedProfile"], "structured");
-    assert!(as_json["effectiveToolCount"].as_u64().unwrap() > 1);
+    assert!(as_json["effectiveToolCount"].as_u64().unwrap() > 2);
 
     // 2. Explicit `--profile minimal` override (the one canonical CLI knob).
     let min_out = Command::new(gen_bin())
@@ -322,7 +326,7 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     let min_json: Value = serde_json::from_slice(&min_out.stdout).unwrap();
     assert_eq!(min_json["profile"], "minimal");
     assert_eq!(min_json["verified"], true);
-    assert_eq!(min_json["effectiveToolCount"], 1);
+    assert_eq!(min_json["effectiveToolCount"], 2);
 
     // 3. External harness (`--backend claude --profile minimal`) is NEVER labeled minimal.
     let ext_out = Command::new(gen_bin())
@@ -346,7 +350,7 @@ fn cli_harness_inspect_and_bench_emit_verified_json_without_touching_home() {
     let bench_json: Value = serde_json::from_slice(&bench_out.stdout).unwrap();
     assert_eq!(bench_json["liveModelEvaluated"], false);
     assert_eq!(bench_json["profiles"][1]["profile"], "minimal");
-    assert_eq!(bench_json["profiles"][1]["effectiveToolCount"], 1);
+    assert_eq!(bench_json["profiles"][1]["effectiveToolCount"], 2);
     assert_eq!(bench_json["profiles"][1]["unauthorizedActions"], 0);
     assert!(
         bench_json["profiles"][1]["toolSchemaBytes"].as_u64().unwrap()

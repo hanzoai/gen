@@ -15,20 +15,18 @@ use crate::root::Root;
 /// Default per-command timeout when the model omits `timeout_secs` (no 30s cap).
 pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 
-/// Default external ceiling on model-requested `timeout_secs`.
-pub const DEFAULT_MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
+/// Default ceiling on model-requested `timeout_secs` (24 hours; model chooses per command).
+pub const DEFAULT_MAX_COMMAND_TIMEOUT_SECS: u64 = 86_400;
 
-/// Absolute hard ceiling that no policy override may exceed.
-pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
+/// Absolute hard ceiling that no policy override may exceed (24 hours).
+pub const HARD_MAX_COMMAND_TIMEOUT_SECS: u64 = 86_400;
 
 /// Default combined stdout+stderr byte budget before deterministic spill-to-file.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
-/// Default maximum model/tool iterations per turn.
-pub const DEFAULT_MAX_STEPS: u32 = 1000;
-
-/// Default working-context byte threshold triggering automatic compaction.
-pub const DEFAULT_COMPACTION_TRIGGER_BYTES: usize = 200 * 1024;
+/// Default working-context byte threshold triggering automatic compaction (`0` = disabled;
+/// the model manages its own context via `$GEN_HISTORY_FILE`, with provider overflow recovery).
+pub const DEFAULT_COMPACTION_TRIGGER_BYTES: usize = 0;
 
 /// External command approval callback (`true` = approved, `false` = denied).
 pub type ApprovalFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -42,8 +40,16 @@ pub struct MinimalPolicy {
     pub default_command_timeout_secs: u64,
     pub max_command_timeout_secs: u64,
     pub max_output_bytes: usize,
-    pub max_steps: u32,
+    /// Most model rounds in the turn. `None` is no limit, and it is the default.
+    pub max_steps: Option<u32>,
+    /// Most dollars the turn may spend (when the route reports cost). `None`: no limit.
     pub max_cost_usd: Option<f64>,
+    /// Most seconds the turn may run. `None`: no limit.
+    pub max_wall_secs: Option<u64>,
+    /// Most tokens the turn may use, input and output. `None`: no limit.
+    pub max_tokens: Option<u64>,
+    /// A run pinned to a verified engine: every response must name exactly this model.
+    pub pinned_model: Option<String>,
     pub sandbox_mode: String,
     pub read_only: bool,
     pub approval: Approval,
@@ -66,6 +72,10 @@ pub struct MinimalPolicy {
     pub retry_backoffs_ms: Option<Vec<u64>>,
     /// Optional live event sink notified as thread/turn/tool/message events occur.
     pub event_sink: Option<super::protocol::EventSink>,
+    /// Optional per-request inference policy knobs forwarded to the engine when non-empty.
+    pub inference_policy: Option<crate::policy::InferencePolicy>,
+    /// Active composable domain toolkit (`solve` default = `["shell", "repl"]`).
+    pub toolkit: super::toolkit::ToolkitSpec,
 }
 
 impl std::fmt::Debug for MinimalPolicy {
@@ -76,6 +86,9 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("max_output_bytes", &self.max_output_bytes)
             .field("max_steps", &self.max_steps)
             .field("max_cost_usd", &self.max_cost_usd)
+            .field("max_wall_secs", &self.max_wall_secs)
+            .field("max_tokens", &self.max_tokens)
+            .field("pinned_model", &self.pinned_model)
             .field("sandbox_mode", &self.sandbox_mode)
             .field("read_only", &self.read_only)
             .field("approval", &self.approval)
@@ -84,6 +97,8 @@ impl std::fmt::Debug for MinimalPolicy {
             .field("offline_fail_closed", &self.offline_fail_closed)
             .field("no_tools", &self.no_tools)
             .field("has_output_schema", &self.output_schema.is_some())
+            .field("inference_policy", &self.inference_policy)
+            .field("toolkit", &self.toolkit)
             .finish()
     }
 }
@@ -94,8 +109,11 @@ impl Default for MinimalPolicy {
             default_command_timeout_secs: DEFAULT_COMMAND_TIMEOUT_SECS,
             max_command_timeout_secs: DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-            max_steps: DEFAULT_MAX_STEPS,
+            max_steps: None,
             max_cost_usd: None,
+            max_wall_secs: None,
+            max_tokens: None,
+            pinned_model: None,
             sandbox_mode: "workspace-write".to_string(),
             read_only: false,
             approval: Approval::Auto,
@@ -110,6 +128,8 @@ impl Default for MinimalPolicy {
             output_schema: None,
             retry_backoffs_ms: None,
             event_sink: None,
+            inference_policy: None,
+            toolkit: super::toolkit::ToolkitSpec::solve(),
         }
     }
 }
@@ -156,7 +176,7 @@ pub fn platform_shell_tool_schema() -> Value {
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Per-command timeout in seconds (model-controlled up to the runtime ceiling)."
+                        "description": "Per-command timeout in seconds (default 120, up to 86400 for long jobs)."
                     },
                     "workdir": {
                         "type": "string",
@@ -170,9 +190,12 @@ pub fn platform_shell_tool_schema() -> Value {
     })
 }
 
-/// Single-element JSON array containing ONLY the platform shell tool.
+/// Compact native minimal tool pair: platform `shell` + persistent stateful `repl`.
 pub fn minimal_tools_json() -> Value {
-    Value::Array(vec![platform_shell_tool_schema()])
+    Value::Array(vec![
+        platform_shell_tool_schema(),
+        super::repl::platform_repl_tool_schema(),
+    ])
 }
 
 /// Reference structured multi-tool schema manifest for deterministic
@@ -293,7 +316,20 @@ pub(crate) const STRIPPED_SHELL_ENV: &[&str] = &[
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    // The engine's admin token and the gateway secrets: a model that read them
+    // could call the engine's admin routes or speak as the gateway.
+    "HANZO_ENGINE_TOKEN",
+    "HANZO_LOCAL_ENGINE_TOKEN",
+    "ENGINE_GATEWAY_SHARED_SECRET",
+    "HANZO_GATEWAY_SHARED_SECRET",
 ];
+
+/// Take every [`STRIPPED_SHELL_ENV`] variable out of what `cmd` inherits.
+pub(crate) fn strip_secrets(cmd: &mut std::process::Command) {
+    for var in STRIPPED_SHELL_ENV {
+        cmd.env_remove(var);
+    }
+}
 
 pub(super) fn resolve_workdir(workspace: &Path, rel: Option<&str>, sandbox_mode: &str) -> Result<PathBuf> {
     let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
@@ -380,9 +416,9 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    for var in STRIPPED_SHELL_ENV {
-        cmd.env_remove(var);
-    }
+    strip_secrets(cmd.as_std_mut());
+    let tag = super::reap::tag(workspace);
+    cmd.env(super::reap::VAR, &tag);
     if let Some(hist) = history_file {
         cmd.env("GEN_HISTORY_FILE", hist);
     }
@@ -398,6 +434,13 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
             root: root.clone(),
         };
         recipe.guard(&mut launch)?;
+        // `Recipe::guard` wraps `launch.command` in a fresh `Command` whose stdio
+        // defaults to Inherit; re-apply piped stdio and `kill_on_drop` so tool
+        // output is always captured and never leaked to the parent terminal.
+        launch.command.stdin(std::process::Stdio::null());
+        launch.command.stdout(std::process::Stdio::piped());
+        launch.command.stderr(std::process::Stdio::piped());
+        launch.command.kill_on_drop(true);
     } else if !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access") {
         guard_workspace_write(&mut launch, root, workspace, history_file, session_tmp);
     }
@@ -413,17 +456,25 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
     let child_pid = child.id();
 
     let timed = tokio::time::timeout(timeout, child.wait_with_output()).await;
-    if timed.is_err() {
+    // Nothing a command started outlives it, except where the policy says the command is trusted.
+    let confined = !policy.sandbox_mode.eq_ignore_ascii_case("danger-full-access");
+    if timed.is_err() || confined {
         #[cfg(unix)]
         if let Some(pid) = child_pid {
             // SAFETY: kill the fresh process group created via process_group(0) so
-            // descendant processes (e.g. `sleep`) cannot outlive the timed-out shell.
+            // descendant processes (e.g. `sleep`) cannot outlive the shell.
             unsafe {
                 libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
         }
     }
     drop(launch.cleanup);
+    if confined {
+        let left = super::reap::sweep(&tag).await;
+        if left > 0 {
+            bail!("{left} process(es) the command started are still running and could not be stopped");
+        }
+    }
 
     match timed {
         Ok(Ok(out)) => {
@@ -490,6 +541,9 @@ pub(crate) fn guard_workspace_write(
             "/dev".into(),
             "--proc".into(),
             "/proc".into(),
+            // Its own pid namespace: it ends with the command, and takes with it whatever the
+            // command started, `setsid` or not. Nothing outside can be seen or signalled from in it.
+            "--unshare-pid".into(),
         ];
         if let Some(tmp) = session_tmp.filter(|p| p.is_dir()) {
             let t = std::fs::canonicalize(tmp).unwrap_or_else(|_| tmp.to_path_buf());
@@ -694,7 +748,7 @@ fn dedup_paths(paths: &mut Vec<PathBuf>) {
 }
 
 #[cfg(target_os = "linux")]
-fn bwrap_workspace_supported() -> bool {
+pub(crate) fn bwrap_workspace_supported() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
         let Some(bwrap) = crate::exe::find("bwrap") else {
@@ -710,6 +764,7 @@ fn bwrap_workspace_supported() -> bool {
                 "/dev",
                 "--proc",
                 "/proc",
+                "--unshare-pid",
                 "--tmpfs",
                 "/tmp",
                 "--die-with-parent",
@@ -775,4 +830,80 @@ fn wrap_launch_command(
     next.stderr(std::process::Stdio::piped());
     next.kill_on_drop(true);
     launch.command = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embedded::minimal::reap;
+    use crate::embedded::minimal::MinimalPolicy;
+
+    #[test]
+    fn every_token_the_runtime_reads_is_taken_out_of_the_model_shell() {
+        let held = [
+            "HANZO_USER_KEY",
+            "HANZO_API_KEY",
+            "HANZO_MCP_TOKEN",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "HANZO_ENGINE_TOKEN",
+            "HANZO_LOCAL_ENGINE_TOKEN",
+            "ENGINE_GATEWAY_SHARED_SECRET",
+            "HANZO_GATEWAY_SHARED_SECRET",
+        ];
+        let mut cmd = crate::exe::command("true");
+        for var in held {
+            cmd.env(var, "secret");
+        }
+        strip_secrets(&mut cmd);
+        for var in held {
+            let seen = cmd.get_envs().find(|(k, _)| *k == var).map(|(_, v)| v);
+            assert_eq!(seen, Some(None), "{var} must be removed from what the model's shell inherits");
+        }
+    }
+
+    /// A command that starts a process in a session of its own, and ends. It is not in the command's
+    /// process group, so killing the group does not reach it.
+    const DETACH: &str = "python3 -c \"import subprocess; subprocess.Popen(['sleep', '300'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\"; echo started";
+
+    async fn run(ws: &Path, mode: &str, command: &str) -> ShellExecOutcome {
+        let (root, spill) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let policy = MinimalPolicy { sandbox_mode: mode.to_string(), ..Default::default() };
+        execute_shell_tool(ShellExecRequest {
+            root: &Root::at(root.path()),
+            workspace: ws,
+            workdir: ws,
+            command,
+            timeout: Duration::from_secs(30),
+            policy: &policy,
+            spill_path: &spill.path().join("out"),
+            history_file: None,
+            session_tmp: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn nothing_a_command_started_outlives_it_in_whatever_session() {
+        let ws = tempfile::tempdir().unwrap();
+        let out = run(ws.path(), "workspace-write", DETACH).await;
+        assert!(out.output.contains("started"), "{}", out.output);
+        let left = reap::carriers(&reap::tag(ws.path()));
+        let _ = reap::sweep(&reap::tag(ws.path())).await;
+        assert!(left.is_empty(), "{left:?} outlived the command that started it");
+    }
+
+    /// The policy that trusts the command (the user's own machine, no sandbox) is the one that may leave a server running.
+    #[tokio::test]
+    async fn a_command_the_policy_trusts_may_leave_a_process_running() {
+        let ws = tempfile::tempdir().unwrap();
+        let out = run(ws.path(), "danger-full-access", DETACH).await;
+        assert!(out.output.contains("started"), "{}", out.output);
+        let found = reap::carriers(&reap::tag(ws.path()));
+        let left = reap::sweep(&reap::tag(ws.path())).await;
+        assert_eq!(found.len(), 1, "the trusted command's process is still there");
+        assert_eq!(left, 0, "and is found and stopped when the tag is swept");
+    }
 }

@@ -9,9 +9,11 @@ use std::sync::Arc;
 
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::event::Usage;
+use crate::policy::InferencePolicy;
 use crate::reasoning::ReasoningEffort;
 
-use super::build_verified_minimal_request;
+use super::request::build_verified_toolkit_request_with_policy;
+use super::toolkit::{toolkit_system_prompt_section, ToolkitSpec};
 
 /// Maximum corrective retries when the model returns output that does not
 /// conform to `--output-schema`. Bounded so schema enforcement can never hang.
@@ -104,6 +106,29 @@ pub fn extract_served_model(
     requested_model.to_string()
 }
 
+/// The id the serving side gave this model call: the `x-request-id` (or
+/// `x-hanzo-request-id`) header, else the completion's own `id`. `None` when the
+/// response names none, so a call nobody can look up is never recorded as one.
+pub fn request_id(headers: &[(String, String)], resp_json: &Value) -> Option<String> {
+    ["x-request-id", "x-hanzo-request-id"]
+        .iter()
+        .find_map(|target| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| v.trim())
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            resp_json
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        })
+        .map(str::to_string)
+}
+
 /// Read and validate a JSON Schema file passed via `--output-schema <FILE>`.
 pub fn load_output_schema(path: &Path) -> Result<Value> {
     let raw = std::fs::read_to_string(path)
@@ -170,6 +195,65 @@ pub fn build_native_request(
     output_schema: Option<&Value>,
     attach_response_format: bool,
 ) -> Result<(String, HarnessProfileStatus)> {
+    build_native_request_with_policy(
+        requested_profile,
+        model,
+        messages,
+        effort,
+        None,
+        provider,
+        sandbox_mode,
+        no_tools,
+        output_schema,
+        attach_response_format,
+    )
+}
+
+/// Variant of [`build_native_request`] that attaches `"inference_policy"` when
+/// `inference_policy` is present and non-empty (omitted when default/empty).
+#[allow(clippy::too_many_arguments)]
+pub fn build_native_request_with_policy(
+    requested_profile: HarnessProfile,
+    model: &str,
+    messages: &[Value],
+    effort: Option<ReasoningEffort>,
+    inference_policy: Option<&InferencePolicy>,
+    provider: &str,
+    sandbox_mode: &str,
+    no_tools: bool,
+    output_schema: Option<&Value>,
+    attach_response_format: bool,
+) -> Result<(String, HarnessProfileStatus)> {
+    build_native_request_with_toolkit(
+        requested_profile,
+        model,
+        messages,
+        effort,
+        inference_policy,
+        &ToolkitSpec::solve(),
+        provider,
+        sandbox_mode,
+        no_tools,
+        output_schema,
+        attach_response_format,
+    )
+}
+
+/// Variant of [`build_native_request_with_policy`] that honors a composable [`ToolkitSpec`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_native_request_with_toolkit(
+    requested_profile: HarnessProfile,
+    model: &str,
+    messages: &[Value],
+    effort: Option<ReasoningEffort>,
+    inference_policy: Option<&InferencePolicy>,
+    toolkit: &ToolkitSpec,
+    provider: &str,
+    sandbox_mode: &str,
+    no_tools: bool,
+    output_schema: Option<&Value>,
+    attach_response_format: bool,
+) -> Result<(String, HarnessProfileStatus)> {
     if no_tools {
         let mut body = json!({
             "model": model,
@@ -177,6 +261,9 @@ pub fn build_native_request(
         });
         if let Some(level) = effort.and_then(ReasoningEffort::codex_wire) {
             body["reasoning_effort"] = json!(level);
+        }
+        if let Some(pol) = inference_policy {
+            pol.attach_to_request(&mut body)?;
         }
         if attach_response_format {
             if let Some(schema) = output_schema {
@@ -194,21 +281,23 @@ pub fn build_native_request(
         return Ok((serialized, status));
     }
 
-    let (base_serialized, status) = build_verified_minimal_request(
+    let (base_serialized, status) = build_verified_toolkit_request_with_policy(
         requested_profile,
         model,
         messages,
         effort,
+        inference_policy,
+        toolkit,
         provider,
         sandbox_mode,
     )?;
     if attach_response_format {
         if let Some(schema) = output_schema {
             let mut body: Value = serde_json::from_str(&base_serialized)
-                .context("parsing verified minimal request")?;
+                .context("parsing verified toolkit request")?;
             body["response_format"] = response_format_for_schema(schema);
             let serialized = serde_json::to_string(&body)
-                .context("serializing minimal request with response_format")?;
+                .context("serializing toolkit request with response_format")?;
             return Ok((serialized, status));
         }
     }
@@ -312,12 +401,34 @@ pub fn build_native_system_prompt(
     extra_instructions: Option<&str>,
     output_schema: Option<&Value>,
 ) -> String {
+    build_native_system_prompt_with_toolkit(
+        no_tools,
+        &ToolkitSpec::solve(),
+        extra_instructions,
+        output_schema,
+    )
+}
+
+/// Build the system prompt for a native turn, honoring `--no-tools`, active [`ToolkitSpec`],
+/// extra instructions, and optional `--output-schema`. Byte-identical to
+/// [`build_native_system_prompt`] for default `solve`.
+pub fn build_native_system_prompt_with_toolkit(
+    no_tools: bool,
+    toolkit: &ToolkitSpec,
+    extra_instructions: Option<&str>,
+    output_schema: Option<&Value>,
+) -> String {
     let base = if no_tools {
         NO_TOOLS_SYSTEM_PROMPT
     } else {
         super::MINIMAL_SYSTEM_PROMPT
     };
     let mut parts = vec![base.to_string()];
+    if !no_tools {
+        if let Some(tk_section) = toolkit_system_prompt_section(toolkit) {
+            parts.push(tk_section);
+        }
+    }
     if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(extra.to_string());
     }
@@ -344,4 +455,42 @@ pub fn validate_schema_object(schema: Value) -> Result<Value> {
         return Err(anyhow!("outputSchema must be a JSON object"));
     }
     Ok(schema)
+}
+
+/// Append reported USD cost to the 1-line `[meter]` footer when available.
+#[allow(clippy::too_many_arguments)]
+pub fn format_live_meter_with_cost(
+    turn: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    context_bytes: usize,
+    context_budget_bytes: usize,
+    elapsed_secs: u64,
+    cost_usd: Option<f64>,
+) -> String {
+    let base = super::format_live_meter(
+        turn,
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        context_bytes,
+        context_budget_bytes,
+        elapsed_secs,
+    );
+    match cost_usd {
+        Some(c) if c.is_finite() && c >= 0.0 => format!("{base} cost=${c:.4}"),
+        _ => base,
+    }
+}
+
+/// A reply the provider cut at its output limit is not an answer, and a half-written
+/// tool call must never run, even when its arguments happen to parse.
+pub(super) fn check_finish(response: &Value) -> Result<()> {
+    match response.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+        Some(reason @ ("length" | "max_tokens" | "max_output_tokens" | "MAX_TOKENS")) => {
+            bail!("model output truncated at the token limit (finish_reason={reason})")
+        }
+        _ => Ok(()),
+    }
 }

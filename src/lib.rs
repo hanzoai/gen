@@ -29,12 +29,14 @@ pub mod app_server;
 pub mod args;
 pub mod autopilot;
 pub mod backend;
+pub mod bench_suite;
 pub mod catalog;
 mod claude;
 pub mod context;
 pub mod control;
 pub mod contract;
 mod dev;
+pub mod doc_solve;
 pub mod embedded;
 pub mod enso;
 // The status vocabulary IS part of the session client's signature (`set_status`),
@@ -52,8 +54,11 @@ mod kit;
 pub mod learning;
 pub mod ledger;
 pub mod mcp;
+pub mod memory;
+pub mod mugen;
 pub mod native;
 mod native_repl;
+pub mod policy;
 pub mod private;
 pub mod proc;
 pub mod reasoning;
@@ -64,12 +69,16 @@ pub mod sample;
 pub mod savings;
 pub mod session;
 pub mod settings;
+pub mod solve;
+pub mod syntax_gate;
 mod summary;
 pub mod target;
 mod theme;
 pub mod tier;
+pub mod wedges;
 pub mod wsp;
 pub mod zap;
+pub mod zoo;
 mod lifecycle;
 mod readonly;
 mod render;
@@ -89,6 +98,7 @@ pub use args::Args;
 pub use contract::{HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus};
 pub use enso::enso_glyph;
 pub use host::{Account, Host, Profile, Provider, SIGNED_OUT};
+pub use policy::InferencePolicy;
 pub use reasoning::ReasoningEffort;
 pub use root::Root;
 
@@ -138,7 +148,7 @@ pub struct Options {
     /// Optional JSON Schema file describing the expected final response shape.
     pub output_schema: Option<std::path::PathBuf>,
     pub project_mcp: bool,
-    /// Opt OUT of auto-approve (`--ask` / `--safe`): the backend runs in its own
+    /// Opt OUT of auto-approve (`--ask`): the backend runs in its own
     /// ask-for-permission mode. Wins over `~/.hanzo/settings.json` `autoApprove`.
     pub ask: bool,
     /// Escalate PAST auto-approve to a full bypass that also drops the sandbox
@@ -159,11 +169,19 @@ pub struct Options {
     pub learn: bool,
     /// Bypass configured learning and recall for this session.
     pub skip_project_memory: bool,
-    /// Reasoning effort level (`--effort` / `--reasoning-effort`): `auto`,
+    /// Reasoning effort level (`--effort`): `auto`,
     /// `off` (`none`), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
     pub effort: Option<ReasoningEffort>,
     /// Harness execution profile (`--profile`): `adaptive` (default), `minimal`, or `structured`.
     pub profile: Option<HarnessProfile>,
+    /// Composable domain toolkit (`--toolkit`): `solve` (default), `rsi`, `factory`, `ops`, or `+`-composed.
+    pub toolkit: embedded::minimal::ToolkitSpec,
+    /// Per-turn limits set for this session, none unless given (`--max-steps`, `--max-wall-secs`, `--max-cost-usd`, `--max-tokens`).
+    pub limits: embedded::minimal::Limits,
+    /// Optional per-request inference policy knobs (`--loop-passes`, `--early-halt-rms`, `--qsa-top-k`, `--qsa-unlimited-window`, `--qsa-prefill-chunk`, `--router-temp`, `--effort-gate`).
+    pub inference_policy: InferencePolicy,
+    /// Optional Tier 1 Zen 8 / HMEM nonlinear TTT fast-state overlay path (`--zen8-overlay`).
+    pub zen8_overlay: Option<PathBuf>,
     pub task: Option<String>,
     pub passthrough: Vec<String>,
     /// Where this session keeps what it writes, decided by the launcher.
@@ -288,7 +306,7 @@ pub(crate) fn cloud_resume_block(
             "session belongs to {other}; you are now {active}. A cloud session cannot move \
              between orgs, so your local conversation resumes with full context and a NEW cloud \
              session is registered, billed to {} from the first turn. \
-             (`hanzo auth use {other}` to go back to the original session.)",
+             (`hanzo auth switch {other}` to go back to the original session.)",
             active.owner
         ),
     })
@@ -403,7 +421,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     }
 
     // Auto-approve: run the agent's actions without a per-action prompt by default
-    // (the confirmed default). `--ask`/`--safe` opt out; `--no-sandbox` escalates to
+    // (the confirmed default). `--ask` opts out; `--no-sandbox` escalates to
     // a full bypass; else `~/.hanzo/settings.json` `autoApprove` decides, ON by
     // default. This governs ONLY the backend's permission mode — never the trust
     // gate: the repo `.mcp.json`/settings stay untrusted (`--strict-mcp-config` +
@@ -873,3 +891,6 @@ fn uuid_v4() -> String {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod spec_tests;

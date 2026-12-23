@@ -24,13 +24,21 @@
 //!       checksums.sha256
 //! ```
 
+mod answer;
 pub mod compiler;
+pub mod corpus;
+mod corpus_io;
 pub mod correction_store;
 pub mod corrections;
+pub mod distill;
+mod distill_cli;
 pub mod engine_compile;
+pub mod engine_identity;
 mod eval;
 pub mod eval_receipt_v2;
 pub mod format;
+pub mod hmem;
+mod hmem_ple;
 pub mod ingest;
 pub mod memory;
 pub mod policy;
@@ -38,6 +46,7 @@ pub mod preferences;
 pub mod redact;
 pub mod runtime;
 pub mod shadow;
+mod signals;
 pub mod startup;
 pub mod ttt;
 mod verify;

@@ -209,6 +209,36 @@ pub enum WeightsSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Compile verified working-memory facts or a corpus file directly into a Zen 7 `.hmem` v1 bank
+    CompileHmem {
+        /// Output `.hmem` binary path (defaults to `.hanzo/weights/project.hmem`)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional input JSONL/JSONL.gz/Parquet file or URL (defaults to `.hanzo/memory/facts.jsonl`)
+        #[arg(long)]
+        input: Option<String>,
+        /// Memory bank ID (defaults to `project-<project_id>`)
+        #[arg(long)]
+        bank_id: Option<String>,
+        /// Quantization format (`f32`, `int8`, `int4`)
+        #[arg(long, default_value = "int8")]
+        quant: String,
+        /// Per-head PLE embedding width
+        #[arg(long, default_value_t = hmem::DEFAULT_HEAD_WIDTH)]
+        head_width: usize,
+        /// Optional directory of sealed benchmark references for decontamination
+        #[arg(long)]
+        decontam_dir: Option<PathBuf>,
+        /// Target agent role for private agent memory
+        #[arg(long)]
+        agent: Option<String>,
+        /// Scope (`project` or `agent`)
+        #[arg(long)]
+        scope: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Execute a parsed [`WeightsSubcommand`] against `project_root` and return formatted output.
@@ -520,13 +550,91 @@ pub async fn execute(project_root: &Path, cmd: WeightsSubcommand) -> Result<Stri
                 Ok(format_live_verification_report(&report))
             }
         }
+        WeightsSubcommand::CompileHmem {
+            out,
+            input,
+            bank_id,
+            quant,
+            head_width,
+            decontam_dir,
+            agent,
+            scope,
+            json,
+        } => {
+            let learning = ProjectLearning::open(project_root)?;
+            let target_scope = resolve_scope(scope.as_deref(), agent.as_deref())?;
+            let project_id = compute_project_id(project_root);
+            let namespace = compute_scope_namespace(&project_id, &target_scope);
+            let out_path = match out {
+                Some(p) => p,
+                None => learning.policy().resolve_weights_dir(project_root)?.join(PROJECT_HMEM_FILE),
+            };
+            let bank_id = bank_id.unwrap_or_else(|| format!("project-{project_id}"));
+            let row_quant: hmem::RowQuant = quant.parse()?;
+
+            let facts = if let Some(ref src) = input {
+                let rows = corpus::read_corpus_rows(src, corpus::LicensePartition::Permissive, None).await?;
+                let refs = corpus::load_decontam_references(decontam_dir.as_deref(), None)?;
+                let (kept, _, _) = corpus::decontaminate_corpus(rows, &refs, corpus::LicensePartition::Permissive)?;
+                corpus::materialize_hmem_facts(&kept)
+            } else {
+                learning
+                    .memory()
+                    .load_facts(Some(&target_scope))?
+                    .iter()
+                    .filter(|f| f.verified)
+                    .map(hmem::HmemFact::from_memory_fact)
+                    .collect()
+            };
+
+            let cfg = hmem::HmemCompileConfig {
+                bank_id,
+                namespace,
+                head_width,
+                quant: row_quant,
+                source_repo: input.unwrap_or_else(|| project_root.display().to_string()),
+                project_id: Some(project_id),
+                ..Default::default()
+            };
+            let (bank, report) = hmem::compile_hmem_from_facts(&facts, &cfg)?;
+            let file_bytes = hmem::save_hmem(&bank, &out_path)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "out_path": out_path.display().to_string(),
+                    "file_bytes": file_bytes,
+                    "report": report,
+                }))?)
+            } else {
+                Ok(format!(
+                    "Compiled .hmem bank `{}` ({} entries, {} unique PLE rows, {} bytes, quant={}) -> {}",
+                    report.bank_id,
+                    report.entry_count,
+                    report.unique_rows,
+                    file_bytes,
+                    report.quant,
+                    out_path.display()
+                ))
+            }
+        }
     }
 }
 
 /// Run `gen weights ...` directly from raw argv slice (after `weights`).
 pub async fn run_argv(args: &[String], cwd: &Path) -> Result<()> {
     let argv = std::iter::once("weights".to_string()).chain(args.iter().cloned());
-    let parsed = WeightsCli::try_parse_from(argv)?;
+    let parsed = match WeightsCli::try_parse_from(argv) {
+        Ok(p) => p,
+        Err(e)
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            print!("{e}");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let out = execute(cwd, parsed.command).await?;
     println!("{out}");
     Ok(())

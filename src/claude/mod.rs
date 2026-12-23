@@ -10,7 +10,7 @@
 //! `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` (Bearer).
 //!
 //! Auto-approve is ON by default (`--dangerously-skip-permissions`), the confirmed
-//! default; `--ask`/`--safe` (or `autoApprove: false`) opt out and hand back the
+//! default; `--ask` (or `autoApprove: false`) opt out and hand back the
 //! user's own permission mode. The trust gate is INDEPENDENT of and unweakened by
 //! this: `--strict-mcp-config` + `--setting-sources user` still keep the repo's own
 //! `.mcp.json` and settings/hooks out of the process env, so auto-approve never
@@ -389,6 +389,7 @@ fn result_event(v: &Value) -> Vec<Mapped> {
         num_turns: v.get("num_turns").and_then(Value::as_u64),
         duration_ms: v.get("duration_ms").and_then(Value::as_u64),
         served_model: None,
+        request_ids: Vec::new(),
     };
     if !usage.is_empty() {
         out.push(Mapped::Usage(usage));

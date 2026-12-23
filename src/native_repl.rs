@@ -297,14 +297,17 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
             }
             _ => {}
         });
-        let policy = MinimalPolicy {
+        let mut policy = MinimalPolicy {
             sandbox_mode: ctx.sandbox_mode.clone(),
             approval: ctx.approval,
             no_tools: ctx.opts.no_tools,
             output_schema,
             event_sink: Some(sink),
+            inference_policy: ctx.opts.inference_policy.normalized()?,
+            toolkit: ctx.opts.toolkit.clone(),
             ..Default::default()
         };
+        ctx.opts.limits.apply(&mut policy)?;
         let cloud_ref = client.as_ref().zip(session_id.as_deref());
         let turn = run_native_minimal_turn(MinimalTurnParams {
             root: ctx.root,
@@ -509,15 +512,18 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
             hook
         });
 
-        let policy = MinimalPolicy {
+        let mut policy = MinimalPolicy {
             sandbox_mode: ctx.sandbox_mode.clone(),
             approval: ctx.approval,
             approval_hook,
             no_tools: ctx.opts.no_tools,
             output_schema: output_schema.clone(),
             event_sink: Some(sink),
+            inference_policy: ctx.opts.inference_policy.normalized()?,
+            toolkit: ctx.opts.toolkit.clone(),
             ..Default::default()
         };
+        ctx.opts.limits.apply(&mut policy)?;
         let cloud_ref = client.as_ref().zip(session_id.as_deref());
         match run_native_minimal_turn(MinimalTurnParams {
             root: ctx.root,

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::backend::{Launch, Scratch};
-use crate::embedded::minimal::shell::{guard_workspace_write, STRIPPED_SHELL_ENV};
+use crate::embedded::minimal::shell::{guard_workspace_write, strip_secrets};
 use crate::root::Root;
 use crate::runner::{clamp_bytes, readonly, RoutedRun, DEFAULT_RUN_TIMEOUT, MAX_TEXT_BYTES};
 
@@ -107,9 +107,7 @@ pub async fn execute(tool: DirectTool, run: &RoutedRun, root: &Root, cwd: &Path)
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    for var in STRIPPED_SHELL_ENV {
-        cmd.env_remove(var);
-    }
+    strip_secrets(cmd.as_std_mut());
 
     let mut launch = Launch {
         command: cmd,

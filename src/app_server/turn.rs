@@ -13,6 +13,7 @@ use crate::embedded::minimal::{
     SessionStore,
 };
 use crate::native_repl::resolve_native_route;
+use crate::policy::InferencePolicy;
 use crate::reasoning::ReasoningEffort;
 use crate::routing::resolve_routing;
 use crate::settings::Settings;
@@ -38,6 +39,17 @@ pub(super) async fn handle_turn_start(
     let output_schema = match params.get("outputSchema") {
         Some(v) if !v.is_null() => {
             Some(validate_schema_object(v.clone()).map_err(|e| (-32602, e.to_string()))?)
+        }
+        _ => None,
+    };
+    let inference_policy = match params
+        .get("inferencePolicy")
+        .or_else(|| params.get("inference_policy"))
+    {
+        Some(v) if !v.is_null() => {
+            let parsed: InferencePolicy = serde_json::from_value(v.clone())
+                .map_err(|e| (-32602, format!("invalid inference_policy: {e}")))?;
+            parsed.normalized().map_err(|e| (-32602, e.to_string()))?
         }
         _ => None,
     };
@@ -117,6 +129,7 @@ pub(super) async fn handle_turn_start(
             resume_existing,
             prompt,
             output_schema,
+            inference_policy,
             cancel_rx,
         )
         .await;
@@ -134,6 +147,7 @@ async fn execute_turn_bg(
     resume_existing: bool,
     prompt: String,
     output_schema: Option<Value>,
+    inference_policy: Option<InferencePolicy>,
     cancel_rx: watch::Receiver<bool>,
 ) {
     let started_at = unix_secs();
@@ -362,16 +376,25 @@ async fn execute_turn_bg(
         }
     }
 
-    let policy = MinimalPolicy {
+    let merged_inference_policy = inference_policy
+        .unwrap_or_default()
+        .merge_with_default(&state.overrides.inference_policy)
+        .normalized()
+        .ok()
+        .flatten();
+    let mut policy = MinimalPolicy {
         sandbox_mode: thread.sandbox.clone(),
         approval: thread.approval,
         no_tools: state.overrides.disable_tools,
         output_schema,
         event_sink: Some(sink),
+        inference_policy: merged_inference_policy,
         ..Default::default()
     };
 
-    let res = run_native_minimal_turn(MinimalTurnParams {
+    let res = match state.overrides.limits.apply(&mut policy) {
+        Err(e) => Err(e),
+        Ok(()) => run_native_minimal_turn(MinimalTurnParams {
         root: &state.root,
         cwd: &thread.cwd,
         prompt: &prompt,
@@ -386,7 +409,8 @@ async fn execute_turn_bg(
         cancel: Some(cancel_rx),
         learning: None,
     })
-    .await;
+    .await,
+    };
 
     let dur = started_inst.elapsed().as_millis() as i64;
     match res {

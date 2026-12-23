@@ -284,7 +284,7 @@ impl Route {
 ///
 /// Three states, so the user's confirmed always-on default and the two opt-outs
 /// each have exactly one representation (resolved once in [`super::resolve_approval`]):
-///   - `Ask` — the backend's own ask-for-permission mode (`--ask`/`--safe`, or
+///   - `Ask` — the backend's own ask-for-permission mode (`--ask`, or
 ///     `autoApprove: false`). Nothing is added; the user's sandbox governs.
 ///   - `Auto` — auto-approve, sandbox KEPT (the default). Claude
 ///     `--dangerously-skip-permissions`; `dev` `approval_policy=never` +

@@ -1,0 +1,993 @@
+{
+  "name": "steps",
+  "default_max_steps": null,
+  "exceeded": [
+    {
+      "step": 1,
+      "limit": 100,
+      "exceeded": false
+    },
+    {
+      "step": 100,
+      "limit": 100,
+      "exceeded": false
+    },
+    {
+      "step": 101,
+      "limit": 100,
+      "exceeded": true
+    },
+    {
+      "step": 1000,
+      "limit": 5000,
+      "exceeded": false
+    },
+    {
+      "step": 5001,
+      "limit": 5000,
+      "exceeded": true
+    },
+    {
+      "step": 1,
+      "limit": 0,
+      "exceeded": true
+    },
+    {
+      "step": 1,
+      "limit": 1,
+      "exceeded": false
+    },
+    {
+      "step": 2,
+      "limit": 1,
+      "exceeded": true
+    },
+    {
+      "step": 1,
+      "limit": null,
+      "exceeded": false
+    },
+    {
+      "step": 1000,
+      "limit": null,
+      "exceeded": false
+    },
+    {
+      "step": 1001,
+      "limit": null,
+      "exceeded": false
+    },
+    {
+      "step": 4294967295,
+      "limit": null,
+      "exceeded": false
+    },
+    {
+      "step": 4294967295,
+      "limit": 4294967295,
+      "exceeded": false
+    }
+  ],
+  "check": [
+    {
+      "value": 0,
+      "ok": false
+    },
+    {
+      "value": 1,
+      "ok": true
+    },
+    {
+      "value": 100,
+      "ok": true
+    },
+    {
+      "value": 1000,
+      "ok": true
+    },
+    {
+      "value": 1001,
+      "ok": true
+    },
+    {
+      "value": 5000,
+      "ok": true
+    },
+    {
+      "value": 1000000,
+      "ok": true
+    },
+    {
+      "value": 4294967295,
+      "ok": true
+    }
+  ],
+  "caps": {
+    "default_caps": {
+      "max_cost_usd": null,
+      "max_tokens": null,
+      "max_wall_secs": null
+    },
+    "cost": [
+      {
+        "spent": 0.0,
+        "cap": 20.0,
+        "message": null
+      },
+      {
+        "spent": 20.0,
+        "cap": 20.0,
+        "message": null
+      },
+      {
+        "spent": 20.0001,
+        "cap": 20.0,
+        "message": "budget limit exceeded: cost $20.0001 > max $20.0000"
+      },
+      {
+        "spent": 50.0,
+        "cap": null,
+        "message": null
+      },
+      {
+        "spent": null,
+        "cap": 20.0,
+        "message": null
+      },
+      {
+        "spent": null,
+        "cap": null,
+        "message": null
+      },
+      {
+        "spent": 1.5,
+        "cap": 1.0,
+        "message": "budget limit exceeded: cost $1.5000 > max $1.0000"
+      },
+      {
+        "spent": 1000000000000.0,
+        "cap": null,
+        "message": null
+      }
+    ],
+    "wall": [
+      {
+        "elapsed_secs": 0,
+        "cap_secs": 1800,
+        "message": null
+      },
+      {
+        "elapsed_secs": 1800,
+        "cap_secs": 1800,
+        "message": null
+      },
+      {
+        "elapsed_secs": 1801,
+        "cap_secs": 1800,
+        "message": "wall-clock limit exceeded: 1801s > max 1800s"
+      },
+      {
+        "elapsed_secs": 99999,
+        "cap_secs": null,
+        "message": null
+      },
+      {
+        "elapsed_secs": 5,
+        "cap_secs": 4,
+        "message": "wall-clock limit exceeded: 5s > max 4s"
+      },
+      {
+        "elapsed_secs": 1000000000,
+        "cap_secs": null,
+        "message": null
+      }
+    ],
+    "repeat": [
+      {
+        "name": "four identical failures earn no note",
+        "sequence": [
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          }
+        ],
+        "note": null
+      },
+      {
+        "name": "five identical failures earn a note",
+        "sequence": [
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          }
+        ],
+        "note": "the same command has now failed 5 times in a row; try a different approach"
+      },
+      {
+        "name": "the note comes again at ten",
+        "sequence": [
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          }
+        ],
+        "note": "the same command has now failed 10 times in a row; try a different approach"
+      },
+      {
+        "name": "and not at eleven",
+        "sequence": [
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          }
+        ],
+        "note": null
+      },
+      {
+        "name": "a success resets",
+        "sequence": [
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": false
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          }
+        ],
+        "note": null
+      },
+      {
+        "name": "a different command resets",
+        "sequence": [
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make test",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          },
+          {
+            "command": "make",
+            "failed": true
+          }
+        ],
+        "note": null
+      },
+      {
+        "name": "failures of different commands never earn one",
+        "sequence": [
+          {
+            "command": "c0",
+            "failed": true
+          },
+          {
+            "command": "c1",
+            "failed": true
+          },
+          {
+            "command": "c2",
+            "failed": true
+          },
+          {
+            "command": "c3",
+            "failed": true
+          },
+          {
+            "command": "c4",
+            "failed": true
+          },
+          {
+            "command": "c5",
+            "failed": true
+          },
+          {
+            "command": "c6",
+            "failed": true
+          },
+          {
+            "command": "c7",
+            "failed": true
+          },
+          {
+            "command": "c8",
+            "failed": true
+          },
+          {
+            "command": "c9",
+            "failed": true
+          },
+          {
+            "command": "c10",
+            "failed": true
+          },
+          {
+            "command": "c11",
+            "failed": true
+          },
+          {
+            "command": "c12",
+            "failed": true
+          },
+          {
+            "command": "c13",
+            "failed": true
+          },
+          {
+            "command": "c14",
+            "failed": true
+          },
+          {
+            "command": "c15",
+            "failed": true
+          },
+          {
+            "command": "c16",
+            "failed": true
+          },
+          {
+            "command": "c17",
+            "failed": true
+          },
+          {
+            "command": "c18",
+            "failed": true
+          },
+          {
+            "command": "c19",
+            "failed": true
+          },
+          {
+            "command": "c20",
+            "failed": true
+          },
+          {
+            "command": "c21",
+            "failed": true
+          },
+          {
+            "command": "c22",
+            "failed": true
+          },
+          {
+            "command": "c23",
+            "failed": true
+          },
+          {
+            "command": "c24",
+            "failed": true
+          },
+          {
+            "command": "c25",
+            "failed": true
+          },
+          {
+            "command": "c26",
+            "failed": true
+          },
+          {
+            "command": "c27",
+            "failed": true
+          },
+          {
+            "command": "c28",
+            "failed": true
+          },
+          {
+            "command": "c29",
+            "failed": true
+          }
+        ],
+        "note": null
+      },
+      {
+        "name": "spellings of one command count together",
+        "sequence": [
+          {
+            "command": "make test",
+            "failed": true
+          },
+          {
+            "command": "make  test ;",
+            "failed": true
+          },
+          {
+            "command": "make test # retry",
+            "failed": true
+          },
+          {
+            "command": " make test&",
+            "failed": true
+          },
+          {
+            "command": "make test",
+            "failed": true
+          }
+        ],
+        "note": "the same command has now failed 5 times in a row; try a different approach"
+      },
+      {
+        "name": "a different argument is a different command",
+        "sequence": [
+          {
+            "command": "make a",
+            "failed": true
+          },
+          {
+            "command": "make a",
+            "failed": true
+          },
+          {
+            "command": "make a",
+            "failed": true
+          },
+          {
+            "command": "make b",
+            "failed": true
+          },
+          {
+            "command": "make b",
+            "failed": true
+          },
+          {
+            "command": "make b",
+            "failed": true
+          }
+        ],
+        "note": null
+      },
+      {
+        "name": "twenty-five failures go on being counted",
+        "sequence": [
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          },
+          {
+            "command": "x",
+            "failed": true
+          }
+        ],
+        "note": "the same command has now failed 25 times in a row; try a different approach"
+      }
+    ],
+    "repeat_nudge_every": 5,
+    "tokens": [
+      {
+        "used": 0,
+        "cap": 100,
+        "message": null
+      },
+      {
+        "used": 100,
+        "cap": 100,
+        "message": null
+      },
+      {
+        "used": 101,
+        "cap": 100,
+        "message": "token limit exceeded: 101 > max 100"
+      },
+      {
+        "used": 1000000000,
+        "cap": null,
+        "message": null
+      },
+      {
+        "used": 3000000,
+        "cap": 2000000,
+        "message": "token limit exceeded: 3000000 > max 2000000"
+      }
+    ],
+    "check_seconds": [
+      {
+        "secs": 0,
+        "ok": false
+      },
+      {
+        "secs": 1,
+        "ok": true
+      },
+      {
+        "secs": 1800,
+        "ok": true
+      },
+      {
+        "secs": 86400,
+        "ok": true
+      },
+      {
+        "secs": 86401,
+        "ok": true
+      },
+      {
+        "secs": 1000000000000,
+        "ok": true
+      }
+    ],
+    "check_usd": [
+      {
+        "usd": 0.01,
+        "ok": true
+      },
+      {
+        "usd": 20.0,
+        "ok": true
+      },
+      {
+        "usd": 1000.0,
+        "ok": true
+      },
+      {
+        "usd": 1000.01,
+        "ok": true
+      },
+      {
+        "usd": 10000.5,
+        "ok": true
+      },
+      {
+        "usd": 1000000000000.0,
+        "ok": true
+      },
+      {
+        "usd": 0.0,
+        "ok": false
+      },
+      {
+        "usd": -1.0,
+        "ok": false
+      },
+      {
+        "usd": 1e+300,
+        "ok": true
+      }
+    ],
+    "check_tokens": [
+      {
+        "tokens": 0,
+        "ok": false
+      },
+      {
+        "tokens": 1,
+        "ok": true
+      },
+      {
+        "tokens": 2000000,
+        "ok": true
+      },
+      {
+        "tokens": 100000000,
+        "ok": true
+      },
+      {
+        "tokens": 100000001,
+        "ok": true
+      },
+      {
+        "tokens": 2000000000,
+        "ok": true
+      },
+      {
+        "tokens": 2000000001,
+        "ok": true
+      },
+      {
+        "tokens": 18446744073709551615,
+        "ok": true
+      }
+    ],
+    "run": {
+      "default_caps": {
+        "max_cost_usd": null,
+        "max_tokens": null,
+        "max_wall_secs": null
+      },
+      "cases": [
+        {
+          "name": "no limit stops nothing",
+          "spent_usd": 1000000000.0,
+          "tokens": 1000000000000,
+          "elapsed_secs": 10000000,
+          "caps": {
+            "max_cost_usd": null,
+            "max_tokens": null,
+            "max_wall_secs": null
+          },
+          "message": null
+        },
+        {
+          "name": "no limit stops nothing, the same with every cap written null",
+          "spent_usd": 1000000000.0,
+          "tokens": 1000000000000,
+          "elapsed_secs": 10000000,
+          "caps": {
+            "max_cost_usd": null,
+            "max_tokens": null,
+            "max_wall_secs": null
+          },
+          "message": null
+        },
+        {
+          "name": "within every limit",
+          "spent_usd": 10.0,
+          "tokens": 1000,
+          "elapsed_secs": 60,
+          "caps": {
+            "max_cost_usd": 200.0,
+            "max_tokens": 50000000,
+            "max_wall_secs": 21600
+          },
+          "message": null
+        },
+        {
+          "name": "exactly the spend limit",
+          "spent_usd": 200.0,
+          "tokens": 0,
+          "elapsed_secs": 0,
+          "caps": {
+            "max_cost_usd": 200.0,
+            "max_tokens": null,
+            "max_wall_secs": null
+          },
+          "message": null
+        },
+        {
+          "name": "over the spend limit",
+          "spent_usd": 200.5,
+          "tokens": 0,
+          "elapsed_secs": 0,
+          "caps": {
+            "max_cost_usd": 200.0,
+            "max_tokens": null,
+            "max_wall_secs": null
+          },
+          "message": "run budget limit exceeded: cost $200.5000 > max $200.0000"
+        },
+        {
+          "name": "over the token limit",
+          "spent_usd": 0.0,
+          "tokens": 50000001,
+          "elapsed_secs": 0,
+          "caps": {
+            "max_cost_usd": null,
+            "max_tokens": 50000000,
+            "max_wall_secs": null
+          },
+          "message": "run token limit exceeded: 50000001 > max 50000000"
+        },
+        {
+          "name": "over the wall limit",
+          "spent_usd": 0.0,
+          "tokens": 0,
+          "elapsed_secs": 21601,
+          "caps": {
+            "max_cost_usd": null,
+            "max_tokens": null,
+            "max_wall_secs": 21600
+          },
+          "message": "run wall-clock limit exceeded: 21601s > max 21600s"
+        },
+        {
+          "name": "spend is checked before tokens and wall",
+          "spent_usd": 300.0,
+          "tokens": 60000000,
+          "elapsed_secs": 99999,
+          "caps": {
+            "max_cost_usd": 200.0,
+            "max_tokens": 50000000,
+            "max_wall_secs": 21600
+          },
+          "message": "run budget limit exceeded: cost $300.0000 > max $200.0000"
+        },
+        {
+          "name": "a route that reports no cost is bounded by tokens when tokens are limited",
+          "spent_usd": 0.0,
+          "tokens": 3000,
+          "elapsed_secs": 0,
+          "caps": {
+            "max_cost_usd": 1.0,
+            "max_tokens": 2500,
+            "max_wall_secs": null
+          },
+          "message": "run token limit exceeded: 3000 > max 2500"
+        }
+      ]
+    },
+    "normalise": [
+      {
+        "command": "make",
+        "normalised": "make"
+      },
+      {
+        "command": "  make   test  ",
+        "normalised": "make test"
+      },
+      {
+        "command": "make test;",
+        "normalised": "make test"
+      },
+      {
+        "command": "make test &",
+        "normalised": "make test"
+      },
+      {
+        "command": "make test # again",
+        "normalised": "make test"
+      },
+      {
+        "command": "make test ; &",
+        "normalised": "make test ;"
+      },
+      {
+        "command": "echo a;b",
+        "normalised": "echo a;b"
+      },
+      {
+        "command": "cargo build #quiet",
+        "normalised": "cargo build"
+      },
+      {
+        "command": "a#b",
+        "normalised": "a#b"
+      },
+      {
+        "command": "",
+        "normalised": ""
+      },
+      {
+        "command": "make\t test",
+        "normalised": "make test"
+      }
+    ]
+  }
+}

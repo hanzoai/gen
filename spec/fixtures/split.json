@@ -1,0 +1,527 @@
+{
+  "name": "split",
+  "note": "assign() takes the item id or, to keep a family on one side, the family; a prompt is compared as normalise() reads it",
+  "assign": [
+    {
+      "item_id": "q-001",
+      "seed": 0,
+      "report_per_mille": 500,
+      "expect": "select"
+    },
+    {
+      "item_id": "q-001",
+      "seed": 42,
+      "report_per_mille": 300,
+      "expect": "select"
+    },
+    {
+      "item_id": "q-001",
+      "seed": 7,
+      "report_per_mille": 0,
+      "expect": "select"
+    },
+    {
+      "item_id": "q-001",
+      "seed": 7,
+      "report_per_mille": 1000,
+      "expect": "report"
+    },
+    {
+      "item_id": "q-002",
+      "seed": 0,
+      "report_per_mille": 500,
+      "expect": "report"
+    },
+    {
+      "item_id": "q-002",
+      "seed": 42,
+      "report_per_mille": 300,
+      "expect": "report"
+    },
+    {
+      "item_id": "q-002",
+      "seed": 7,
+      "report_per_mille": 0,
+      "expect": "select"
+    },
+    {
+      "item_id": "q-002",
+      "seed": 7,
+      "report_per_mille": 1000,
+      "expect": "report"
+    },
+    {
+      "item_id": "q-003",
+      "seed": 0,
+      "report_per_mille": 500,
+      "expect": "report"
+    },
+    {
+      "item_id": "q-003",
+      "seed": 42,
+      "report_per_mille": 300,
+      "expect": "select"
+    },
+    {
+      "item_id": "q-003",
+      "seed": 7,
+      "report_per_mille": 0,
+      "expect": "select"
+    },
+    {
+      "item_id": "q-003",
+      "seed": 7,
+      "report_per_mille": 1000,
+      "expect": "report"
+    },
+    {
+      "item_id": "gpqa_diamond_0007",
+      "seed": 0,
+      "report_per_mille": 500,
+      "expect": "report"
+    },
+    {
+      "item_id": "gpqa_diamond_0007",
+      "seed": 42,
+      "report_per_mille": 300,
+      "expect": "select"
+    },
+    {
+      "item_id": "gpqa_diamond_0007",
+      "seed": 7,
+      "report_per_mille": 0,
+      "expect": "select"
+    },
+    {
+      "item_id": "gpqa_diamond_0007",
+      "seed": 7,
+      "report_per_mille": 1000,
+      "expect": "report"
+    },
+    {
+      "item_id": "é-ünï",
+      "seed": 0,
+      "report_per_mille": 500,
+      "expect": "report"
+    },
+    {
+      "item_id": "é-ünï",
+      "seed": 42,
+      "report_per_mille": 300,
+      "expect": "select"
+    },
+    {
+      "item_id": "é-ünï",
+      "seed": 7,
+      "report_per_mille": 0,
+      "expect": "select"
+    },
+    {
+      "item_id": "é-ünï",
+      "seed": 7,
+      "report_per_mille": 1000,
+      "expect": "report"
+    },
+    {
+      "item_id": "x",
+      "seed": 0,
+      "report_per_mille": 500,
+      "expect": "report"
+    },
+    {
+      "item_id": "x",
+      "seed": 42,
+      "report_per_mille": 300,
+      "expect": "select"
+    },
+    {
+      "item_id": "x",
+      "seed": 7,
+      "report_per_mille": 0,
+      "expect": "select"
+    },
+    {
+      "item_id": "x",
+      "seed": 7,
+      "report_per_mille": 1000,
+      "expect": "report"
+    },
+    {
+      "item_id": "",
+      "seed": 0,
+      "report_per_mille": 500,
+      "expect": "select"
+    },
+    {
+      "item_id": "",
+      "seed": 42,
+      "report_per_mille": 300,
+      "expect": "select"
+    },
+    {
+      "item_id": "",
+      "seed": 7,
+      "report_per_mille": 0,
+      "expect": "select"
+    },
+    {
+      "item_id": "",
+      "seed": 7,
+      "report_per_mille": 1000,
+      "expect": "report"
+    }
+  ],
+  "normalise": [
+    {
+      "prompt": "Hello  World",
+      "normalised": "hello world"
+    },
+    {
+      "prompt": "Task 12: add 7 and 345",
+      "normalised": "task #: add # and #"
+    },
+    {
+      "prompt": "  A\tB\nC ",
+      "normalised": "a b c"
+    },
+    {
+      "prompt": "É",
+      "normalised": "É"
+    },
+    {
+      "prompt": "x1y22z",
+      "normalised": "x#y#z"
+    },
+    {
+      "prompt": "",
+      "normalised": ""
+    },
+    {
+      "prompt": "Solve the  TASK",
+      "normalised": "solve the task"
+    }
+  ],
+  "disjoint": [
+    {
+      "name": "disjoint",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        },
+        {
+          "id": "b",
+          "family": "f2",
+          "prompt": "bravo"
+        }
+      ],
+      "report": [
+        {
+          "id": "c",
+          "family": "f3",
+          "prompt": "charlie"
+        },
+        {
+          "id": "d",
+          "family": "f4",
+          "prompt": "delta"
+        }
+      ],
+      "error": null
+    },
+    {
+      "name": "no select side is fine",
+      "select": [],
+      "report": [
+        {
+          "id": "c",
+          "family": "f3",
+          "prompt": "charlie"
+        }
+      ],
+      "error": null
+    },
+    {
+      "name": "families within the report side may repeat",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [
+        {
+          "id": "c",
+          "family": "f3",
+          "prompt": "charlie"
+        },
+        {
+          "id": "d",
+          "family": "f3",
+          "prompt": "delta"
+        }
+      ],
+      "error": null
+    },
+    {
+      "name": "empty report",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [],
+      "error": "empty_report"
+    },
+    {
+      "name": "shared id",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [
+        {
+          "id": "a",
+          "family": "f2",
+          "prompt": "other"
+        }
+      ],
+      "error": "shared_id"
+    },
+    {
+      "name": "shared family under another id and prompt",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f1",
+          "prompt": "india"
+        }
+      ],
+      "error": "shared_family"
+    },
+    {
+      "name": "shared prompt under another id and family",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f9",
+          "prompt": "alpha"
+        }
+      ],
+      "error": "shared_digest"
+    },
+    {
+      "name": "id checked before family and prompt",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "error": "shared_id"
+    },
+    {
+      "name": "family checked before prompt",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "error": "shared_family"
+    },
+    {
+      "name": "an item with no family on the report side",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "",
+          "prompt": "india"
+        }
+      ],
+      "error": "missing_family"
+    },
+    {
+      "name": "an item with a blank family on the select side",
+      "select": [
+        {
+          "id": "a",
+          "family": "  ",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f2",
+          "prompt": "india"
+        }
+      ],
+      "error": "missing_family"
+    },
+    {
+      "name": "empty report is checked before families",
+      "select": [
+        {
+          "id": "a",
+          "family": "",
+          "prompt": "alpha"
+        }
+      ],
+      "report": [],
+      "error": "empty_report"
+    },
+    {
+      "name": "case and spacing do not make a different prompt",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "Solve the  TASK"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f9",
+          "prompt": "solve\nthe task "
+        }
+      ],
+      "error": "shared_digest"
+    },
+    {
+      "name": "a different number is the same prompt",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "Compute 12 plus 7"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f9",
+          "prompt": "compute 99 plus 1000"
+        }
+      ],
+      "error": "shared_digest"
+    },
+    {
+      "name": "a light rewording is a near duplicate",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "write a function that reads a csv file of daily temperatures computes the rolling seven day average and prints the three hottest weeks together with their dates in ascending order of date"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f9",
+          "prompt": "write a function that reads a csv file of daily temperatures computes the rolling seven day average and prints the three coldest weeks together with their dates in ascending order of date"
+        }
+      ],
+      "error": "shared_near_duplicate"
+    },
+    {
+      "name": "an unrelated prompt of the same length is fine",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "write a function that reads a csv file of daily temperatures computes the rolling seven day average and prints the three hottest weeks together with their dates in ascending order of date"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f9",
+          "prompt": "parse an rfc three three nine nine timestamp into seconds since the epoch and reject any value whose offset is not a whole number of minutes or whose year is before nineteen seventy"
+        }
+      ],
+      "error": null
+    },
+    {
+      "name": "a rewording of half the prompt is not a copy",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "write a function that reads a csv file of daily temperatures computes the rolling seven day average and prints the three hottest weeks together with their dates in ascending order of date"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f9",
+          "prompt": "write a function that reads a csv file of daily temperatures computes the rolling seven day parse an rfc three three nine nine timestamp into seconds since the epoch and reject any"
+        }
+      ],
+      "error": null
+    },
+    {
+      "name": "an exact copy is reported as an exact copy",
+      "select": [
+        {
+          "id": "a",
+          "family": "f1",
+          "prompt": "write a function that reads a csv file of daily temperatures computes the rolling seven day average and prints the three hottest weeks together with their dates in ascending order of date"
+        }
+      ],
+      "report": [
+        {
+          "id": "z",
+          "family": "f9",
+          "prompt": "write a function that reads a csv file of daily temperatures computes the rolling seven day average and prints the three hottest weeks together with their dates in ascending order of date"
+        }
+      ],
+      "error": "shared_digest"
+    }
+  ]
+}

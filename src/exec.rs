@@ -20,11 +20,12 @@ use std::sync::Arc;
 use crate::backend::{effective_sandbox_mode, Approval, BackendKind};
 use crate::contract::HarnessProfile;
 use crate::embedded::minimal::{
-    load_output_schema, run_with_project_memory, EventSink, MinimalPolicy, MinimalTurnParams,
-    NativeTurnEvent,
+    load_output_schema, run_with_project_memory, EventSink, Limits, MinimalPolicy, MinimalTurnParams,
+    NativeTurnEvent, ToolkitSpec,
 };
 use crate::host::{self, Host};
 use crate::native_repl::resolve_native_route;
+use crate::policy::{is_bool_policy_flag, is_policy_flag, InferencePolicy};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 use crate::routing::{resolve_approval, resolve_effort, resolve_profile, resolve_routing};
@@ -45,11 +46,14 @@ pub struct ExecArgs {
     pub skip_git_repo_check: bool,
     pub effort: Option<ReasoningEffort>,
     pub profile: Option<HarnessProfile>,
+    pub toolkit: ToolkitSpec,
     pub resume: Option<String>,
     pub brand: String,
     pub api: Option<String>,
     pub instructions: Option<String>,
     pub config_overrides: Vec<String>,
+    pub limits: Limits,
+    pub inference_policy: InferencePolicy,
     pub prompt: Option<String>,
 }
 
@@ -63,9 +67,11 @@ pub struct ConfigOverrides {
     pub disable_tools: bool,
     pub developer_instructions: Option<String>,
     pub base_url: Option<String>,
+    pub limits: Limits,
+    pub inference_policy: InferencePolicy,
 }
 
-pub fn parse_config_overrides(entries: &[String]) -> ConfigOverrides {
+pub fn parse_config_overrides(entries: &[String]) -> Result<ConfigOverrides> {
     let mut out = ConfigOverrides::default();
     let mut selected_provider: Option<String> = None;
     let mut provider_urls: HashMap<String, String> = HashMap::new();
@@ -91,8 +97,14 @@ pub fn parse_config_overrides(entries: &[String]) -> ConfigOverrides {
                 }
             }
             "developer_instructions" if !val.is_empty() => out.developer_instructions = Some(val),
+            "max_steps" | "max_wall_secs" | "max_cost_usd" | "max_tokens" => {
+                out.limits.set(key, &val)?;
+            }
             "model_provider" if !val.is_empty() => selected_provider = Some(val),
             other => {
+                if out.inference_policy.set(other, &val)? {
+                    continue;
+                }
                 if let Some(rest) = other.strip_prefix("model_providers.") {
                     if let Some(name) = rest.strip_suffix(".base_url") {
                         if !val.is_empty() {
@@ -111,7 +123,7 @@ pub fn parse_config_overrides(entries: &[String]) -> ConfigOverrides {
     } else if provider_urls.len() == 1 {
         out.base_url = provider_urls.into_values().next();
     }
-    out
+    Ok(out)
 }
 
 fn unquote_toml_value(v: &str) -> String {
@@ -136,17 +148,29 @@ USAGE:
 OPTIONS:
       --json                         Emit canonical ThreadEvent JSONL on stdout
       --output-schema <FILE>         Enforce JSON Schema on the final response
-      --skip-project-memory          Skip automatic recall for this local turn
+      --no-learn                     Skip automatic recall for this local turn
       --project-memory               Require indexed facts on a fresh local Engine turn
       --no-tools                     Omit all tools for pure text/JSON calls
   -m, --model <MODEL>                Model id (e.g. enso-auto, zen7, zen7-coder)
   -C, --cwd <DIR>                    Working directory for this run
   -s, --sandbox <MODE>               Sandbox mode: read-only | workspace-write | danger-full-access
-      --ask, --safe                  Require approval before executing shell commands
+      --ask                          Require approval before executing shell commands
       --no-sandbox                   Drop workspace sandbox (full host access)
       --skip-git-repo-check          Skip git repository trust check
       --effort <LEVEL>               Reasoning effort: auto | off | minimal | low | medium | high | xhigh | max
       --profile <PROFILE>            Harness profile: adaptive | minimal | structured
+      --toolkit <SPEC>               Composable domain toolkit: solve (default) | rsi | factory | ops (e.g. rsi+ops)
+      --max-steps <N>                Most model rounds in the turn (unset: no limit)
+      --max-wall-secs <N>            Most seconds the turn may run (unset: no limit)
+      --max-cost-usd <N>             Most dollars the turn may spend when the route reports cost (unset: no limit)
+      --max-tokens <N>               Most tokens the turn may use, input and output (unset: no limit)
+      --loop-passes <N>              Recurrent loop pass count (1..=9)
+      --early-halt-rms <FLOAT>       Early-halt relative RMS threshold ([0.0, 1.0])
+      --qsa-top-k <TOKENS>           Sparse-attention top-k budget (power of 2 in 256..=65536)
+      --qsa-unlimited-window         Enable Tier 0 unlimited QSA token window
+      --qsa-prefill-chunk <TOKENS>   Tier 0 QSA prefill chunk size (power of 2 in 256..=131072)
+      --router-temp <FLOAT>          MoE router logit temperature ([0.5, 2.0])
+      --effort-gate <FLOAT>          Continuous reasoning-effort gate ([0.0, 1.0])
       --resume <SESSION_ID>          Resume a previous native session
       --api <URL>                    Override Hanzo gateway / OpenAI-compatible API URL
       --brand <BRAND>                Auth brand (default: hanzo)
@@ -162,6 +186,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
         ..Default::default()
     };
     let mut is_resume_subcmd = false;
+    let mut lazy = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0;
 
@@ -189,15 +214,15 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                 return Ok(None);
             }
             "--json" => out.json = true,
-            "--project-memory" | "--skip-project-memory" | "--no-learn" => {
+            "--project-memory" | "--no-learn" => {
                 let required = a == "--project-memory";
                 if out.project_memory.replace(required).is_some_and(|old| old != required) {
                     bail!("conflicting project memory flags");
                 }
             }
             "--no-tools" => out.no_tools = true,
-            "--ask" | "--safe" => out.ask = true,
-            "--no-sandbox" | "--runc" | "--bare" | "--dangerously-bypass-approvals-and-sandbox" => {
+            "--ask" => out.ask = true,
+            "--no-sandbox" | "--dangerously-bypass-approvals-and-sandbox" => {
                 out.no_sandbox = true;
             }
             "--skip-git-repo-check" => out.skip_git_repo_check = true,
@@ -205,7 +230,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
             "-m" | "--model" => out.model = Some(next_val(&mut i, a)?),
             "-C" | "--cwd" | "--cd" => out.cwd = Some(PathBuf::from(next_val(&mut i, a)?)),
             "-s" | "--sandbox" => out.sandbox = Some(next_val(&mut i, a)?),
-            "--effort" | "--reasoning-effort" => {
+            "--effort" => {
                 let raw = next_val(&mut i, a)?;
                 out.effort = Some(
                     ReasoningEffort::parse(&raw)
@@ -215,6 +240,24 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
             "--profile" => {
                 let raw = next_val(&mut i, a)?;
                 out.profile = Some(HarnessProfile::parse(&raw)?);
+            }
+            "--toolkit" => {
+                let raw = next_val(&mut i, a)?;
+                out.toolkit = ToolkitSpec::parse(&raw)?;
+            }
+            "--lazy" => {
+                lazy = true;
+            }
+            "--max-steps" | "--max-wall-secs" | "--max-cost-usd" | "--max-tokens" => {
+                let value = next_val(&mut i, a)?;
+                out.limits.set(a, &value)?;
+            }
+            flag if is_bool_policy_flag(flag) => {
+                out.inference_policy.set(flag, "true")?;
+            }
+            flag if is_policy_flag(flag) => {
+                let value = next_val(&mut i, flag)?;
+                out.inference_policy.set(flag, &value)?;
             }
             "--resume" => out.resume = Some(next_val(&mut i, a)?),
             "--api" => out.api = Some(next_val(&mut i, a)?),
@@ -234,13 +277,15 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                     out.cwd = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--sandbox=").or_else(|| other.strip_prefix("-s=")) {
                     out.sandbox = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--effort=").or_else(|| other.strip_prefix("--reasoning-effort=")) {
+                } else if let Some(v) = other.strip_prefix("--effort=") {
                     out.effort = Some(
                         ReasoningEffort::parse(v)
                             .ok_or_else(|| anyhow!("invalid reasoning effort '{v}'"))?,
                     );
                 } else if let Some(v) = other.strip_prefix("--profile=") {
                     out.profile = Some(HarnessProfile::parse(v)?);
+                } else if let Some(v) = other.strip_prefix("--toolkit=") {
+                    out.toolkit = ToolkitSpec::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--resume=") {
                     out.resume = Some(v.to_string());
                 } else if let Some(v) = other.strip_prefix("--api=") {
@@ -249,6 +294,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
                     out.brand = v.to_string();
                 } else if let Some(v) = other.strip_prefix("--config=").or_else(|| other.strip_prefix("-c=")) {
                     out.config_overrides.push(v.to_string());
+                } else if other.split_once('=').map(|(k, v)| out.limits.set(k, v)).transpose()?.unwrap_or(false) {
+                    // a limit given as --max-steps=300
+                } else if other.split_once('=').map(|(k, v)| out.inference_policy.set(k, v)).transpose()?.unwrap_or(false) {
+                    // an inference policy knob given as --loop-passes=3
                 } else if other.starts_with('-') && other != "-" {
                     bail!("unexpected flag `{other}` to `gen exec`");
                 } else {
@@ -257,6 +306,10 @@ pub fn parse_args(args: &[String]) -> Result<Option<ExecArgs>> {
             }
         }
         i += 1;
+    }
+
+    if lazy {
+        out.toolkit = out.toolkit.with_lazy(true);
     }
 
     if out.ask && out.no_sandbox {
@@ -376,7 +429,7 @@ pub async fn run_exec(
         None => None,
     };
 
-    let overrides = parse_config_overrides(&args.config_overrides);
+    let overrides = parse_config_overrides(&args.config_overrides)?;
     let no_tools = args.no_tools || overrides.disable_tools;
     let model_flag = args.model.as_deref().or(overrides.model.as_deref());
     let api_override = args.api.as_deref().or(overrides.base_url.as_deref());
@@ -507,14 +560,21 @@ pub async fn run_exec(
         None
     };
 
-    let policy = MinimalPolicy {
+    let merged_policy = args
+        .inference_policy
+        .merge_with_default(&overrides.inference_policy)
+        .normalized()?;
+    let mut policy = MinimalPolicy {
         sandbox_mode,
         approval,
         no_tools,
         output_schema,
         event_sink,
+        inference_policy: merged_policy,
+        toolkit: args.toolkit,
         ..Default::default()
     };
+    args.limits.or(overrides.limits).apply(&mut policy)?;
 
     let res = run_with_project_memory(MinimalTurnParams {
         root: &root,
@@ -547,4 +607,32 @@ pub async fn run_exec(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn turn_limits_come_from_flags_and_config_and_a_flag_wins() {
+        let args = parse_args(&argv(&["--max-steps", "300", "--max-wall-secs=7200", "-c", "max_steps=50", "-c", "max_tokens=9", "hello"]))
+            .unwrap()
+            .unwrap();
+        let overrides = parse_config_overrides(&args.config_overrides).unwrap();
+        let limits = args.limits.or(overrides.limits);
+        assert_eq!((limits.max_steps, limits.max_wall_secs, limits.max_tokens), (Some(300), Some(7200), Some(9)));
+        assert_eq!(args.prompt.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_limit_that_is_not_a_number_is_refused_not_ignored() {
+        assert!(parse_args(&argv(&["--max-steps", "many", "hi"])).is_err());
+        assert!(parse_args(&argv(&["--max-cost-usd=lots", "hi"])).is_err());
+        assert!(parse_config_overrides(&argv(&["max_tokens=lots"])).is_err());
+        assert!(parse_args(&argv(&["--max-steps"])).is_err(), "a flag with no value");
+    }
 }

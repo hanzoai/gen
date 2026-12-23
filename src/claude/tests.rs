@@ -58,7 +58,7 @@ fn headless_argv_streams_json_and_routes_via_env_bearer() {
     assert!(args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
     assert!(args.iter().any(|a| a == "--verbose"));
     // Auto-approve is ON by default -> skip the per-action permission prompt.
-    // (`--ask`/`--safe` opt out; see `ask_opts_out_of_auto_approve`.) We still
+    // (`--ask` opts out; see `ask_opts_out_of_auto_approve`.) We still
     // never pass a `--permission-mode`.
     assert!(args.iter().any(|a| a == "--dangerously-skip-permissions"));
     assert!(!args.iter().any(|a| a == "--permission-mode"));
@@ -507,7 +507,7 @@ fn skips_permissions(l: &Launch) -> bool {
     argv(l).iter().any(|a| a == "--dangerously-skip-permissions")
 }
 
-/// `--ask` / `--safe` (or `autoApprove: false`) opt out of auto-approve: no
+/// `--ask` (or `autoApprove: false`) opt out of auto-approve: no
 /// `--dangerously-skip-permissions` — the user's own permission mode governs.
 #[test]
 fn ask_opts_out_of_auto_approve() {

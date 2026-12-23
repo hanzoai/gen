@@ -204,6 +204,10 @@ mod tests {
             skip_project_memory: false,
             effort: None,
             profile: None,
+            toolkit: Default::default(),
+            limits: Default::default(),
+            inference_policy: Default::default(),
+            zen8_overlay: None,
             passthrough: vec![],
             root: crate::root::scratch(),
         };
@@ -263,6 +267,10 @@ mod tests {
             skip_project_memory: false,
             effort: Some(crate::reasoning::ReasoningEffort::XHigh),
             profile: None,
+            toolkit: Default::default(),
+            limits: Default::default(),
+            inference_policy: Default::default(),
+            zen8_overlay: None,
             passthrough: vec![],
             root: crate::root::scratch(),
         };

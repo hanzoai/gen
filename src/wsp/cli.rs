@@ -278,7 +278,7 @@ pub fn mcp_tool_schemas() -> Value {
 
 pub async fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
     let mut full = Vec::with_capacity(argv.len() + 1);
-    full.push("gen wsp".to_string());
+    full.push("hanzo wsp".to_string());
     full.extend_from_slice(argv);
     let cli = match WspCli::try_parse_from(full) {
         Ok(cli) => cli,

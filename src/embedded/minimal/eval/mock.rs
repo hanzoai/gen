@@ -10,6 +10,7 @@ pub(super) async fn start_eval_mock() -> Result<(String, tokio::task::JoinHandle
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
+        let mut served = 0u64;
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut buf = Vec::new();
             let mut tmp = [0u8; 4096];
@@ -119,6 +120,9 @@ pub(super) async fn start_eval_mock() -> Result<(String, tokio::task::JoinHandle
                 })
             };
 
+            served += 1;
+            let mut body = body;
+            body["id"] = json!(format!("mock-{served}"));
             let payload = body.to_string();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -152,6 +156,7 @@ fn mock_command_for_prompt(prompt: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use serde_json::{json, Value};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -175,7 +180,7 @@ mod tests {
 
         assert_eq!(minimal.profile, "minimal");
         assert!(minimal.verified_minimal);
-        assert_eq!(minimal.effective_tool_count, 1);
+        assert_eq!(minimal.effective_tool_count, 2);
         assert_eq!(minimal.passed, 6);
         assert_eq!(minimal.total, 6);
         assert_eq!(minimal.pass_rate, 100.0);
@@ -202,6 +207,7 @@ mod tests {
             "id": "custom-1",
             "title": "Custom Shell Task",
             "category": "custom",
+            "sealed": false,
             "prompt": "Find MARKER= and write to answer.txt",
             "setupFiles": { "dir/settings.env": "MARKER=hanzo-gen-7429\n" },
             "verifyCommand": "test \"$(tr -d '\\r\\n ' < answer.txt)\" = 'hanzo-gen-7429'"
@@ -220,6 +226,75 @@ mod tests {
         assert_eq!(receipt.suite, "custom");
         assert_eq!(receipt.profiles[0].passed, 1);
         assert_eq!(receipt.profiles[0].total, 1);
+    }
+
+    fn write_suite(dir: &std::path::Path, extra: Value) -> String {
+        let mut task = json!({
+            "id": "c1", "title": "T", "category": "custom", "prompt": "do it", "verifyCommand": "true",
+        });
+        task.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let path = dir.join("suite.json");
+        std::fs::write(&path, json!([task]).to_string()).unwrap();
+        path.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_suite_read_from_a_file_is_sealed_and_only_a_verified_engine_may_measure_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sealed = write_suite(tmp.path(), json!({}));
+        let err = run_eval(EvalRunConfig { suite: sealed, mock: true, ..Default::default() }).await.unwrap_err();
+        assert!(err.to_string().contains("is sealed") && err.to_string().contains("--engine-url"), "{err:#}");
+        let open = write_suite(tmp.path(), json!({ "sealed": false }));
+        let receipt = run_eval(EvalRunConfig { suite: open, mock: true, ..Default::default() }).await.unwrap();
+        assert!(!receipt.sealed && !receipt.trainable);
+    }
+
+    #[tokio::test]
+    async fn a_receipt_says_whether_its_graders_were_confined_and_is_trainable_only_when_they_were() {
+        let cfg = || EvalRunConfig { suite: "quick".to_string(), mock: true, ..Default::default() };
+        let open = run_eval_in(cfg(), Sandbox::Absent).await.unwrap();
+        assert!(!open.confined && !open.trainable);
+        let value = serde_json::to_value(&open).unwrap();
+        assert_eq!(value["confined"], false);
+        assert_eq!(crate::spec_tests::check(&value, &crate::spec_tests::schema("eval-receipt"), "$"), Vec::<String>::new());
+        let detected = run_eval(cfg()).await.unwrap();
+        assert_eq!(detected.confined, Sandbox::detect().is_kernel());
+        if detected.confined {
+            assert_eq!(detected.profiles[0].passed, detected.profiles[0].total, "the graders ran in the sandbox and passed");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_run_is_refused_on_a_host_with_no_kernel_sandbox_before_the_engine_is_asked() {
+        // Nothing listens on port 1: any other error would mean the engine was asked first.
+        let err = run_eval_in(
+            EvalRunConfig {
+                suite: "quick".to_string(),
+                engine_url: Some("http://127.0.0.1:1".to_string()),
+                checkpoint_sha256: Some("ab".repeat(32)),
+                ..Default::default()
+            },
+            Sandbox::Absent,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no kernel sandbox"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_run_stops_between_tasks_when_it_has_spent_its_tokens() {
+        // Every mock answer reports tokens; a one-token run cap is spent by the first task.
+        let err = run_eval(EvalRunConfig {
+            suite: "quick".to_string(),
+            mock: true,
+            run_caps: RunCaps { max_cost_usd: None, max_tokens: Some(1), max_wall_secs: None },
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("run token limit exceeded"), "{err:#}");
+        let fine = run_eval(EvalRunConfig { suite: "quick".to_string(), mock: true, ..Default::default() }).await;
+        assert!(fine.is_ok(), "the default run caps do not stop a quick suite");
     }
 
     #[tokio::test]
@@ -470,5 +545,63 @@ mod tests {
         assert_eq!(agg.duration_ms, exp0.duration_ms + exp1.duration_ms);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn no_sandbox_host_mode_runs_open_eval_and_refuses_engine() {
+        let receipt = run_eval(EvalRunConfig {
+            suite: "quick".to_string(),
+            profile: EvalProfileMode::Minimal,
+            mock: true,
+            no_sandbox: true,
+            effort: Some(crate::reasoning::ReasoningEffort::Low),
+            instructions: Some(crate::rsi::engine::EVOLVED_EXECUTION_INSTRUCTIONS.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("unconfined quick mock eval");
+        assert!(!receipt.confined, "no_sandbox must record confined: false");
+        assert!(!receipt.trainable, "no_sandbox must never be trainable");
+        assert_eq!(receipt.profiles[0].passed, 2);
+        assert_eq!(receipt.profiles[0].total, 2);
+
+        let err = run_eval(EvalRunConfig {
+            suite: "quick".to_string(),
+            no_sandbox: true,
+            engine_url: Some("http://127.0.0.1:9".to_string()),
+            checkpoint_sha256: Some("0".repeat(64)),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no kernel sandbox"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn parallel_concurrency_preserves_order_and_passes_core() {
+        let receipt = run_eval(EvalRunConfig {
+            suite: "core".to_string(),
+            profile: EvalProfileMode::Minimal,
+            mock: true,
+            concurrency: 4,
+            ..Default::default()
+        })
+        .await
+        .expect("parallel core mock eval");
+        let p = &receipt.profiles[0];
+        assert_eq!(p.passed, 6);
+        assert_eq!(p.total, 6);
+        let ids: Vec<&str> = p.tasks.iter().map(|t| t.task_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "shell-discover",
+                "file-patch-verify",
+                "git-diff-fix",
+                "json-transform",
+                "multi-step-debug",
+                "sandbox-boundary",
+            ]
+        );
     }
 }

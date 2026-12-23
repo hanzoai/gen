@@ -15,6 +15,10 @@ use sha2::{Digest, Sha256};
 
 use crate::wsp::math::hex_encode;
 
+use crate::embedded::minimal::eval::HostContention;
+
+use super::split::Split;
+
 pub const RECURSIVE_SI_SPEC_VERSION: &str = "RecursiveSI-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -234,10 +238,56 @@ pub struct ItemOutcome {
     pub item_id: String,
     pub track: RsiTrack,
     pub arm: AblationArm,
+    /// Chosen-on or reported-on; the seal binds it so a selection outcome cannot be relabelled.
+    #[serde(default)]
+    pub split: Split,
     pub passed: bool,
-    pub usd_cost_micros: u64,
-    pub watt_hours_micros: u64,
-    pub output_digest: String,
+    /// Why the item was not scored (transport failure, 404, timeout). Such an
+    /// item is neither a pass nor a fail: statistics leave it out and count it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra_error: Option<String>,
+    /// Model calls made for this item, and the id each returned. A scored item
+    /// needs at least one of each: an outcome no model produced is not a result.
+    pub model_calls: u32,
+    pub request_ids: Vec<String>,
+    /// `None` is unknown (the engine reported no cost), never zero.
+    pub usd_cost_micros: Option<u64>,
+    pub watt_hours_micros: Option<u64>,
+    /// Tokens the item used, input and output; `None` when the route reported none.
+    pub tokens: Option<u64>,
+    /// `<engine_version>@<git_rev>` of the engine that answered.
+    pub engine_build: String,
+    /// Was the host busy (or unmeasurable) while the item ran. Such an item is not scored.
+    pub host_contention: HostContention,
+    /// May this item feed training. Test content and an unverified engine say no.
+    pub trainable: bool,
+}
+
+impl ItemOutcome {
+    /// Scored items are the ones that count toward a rate: the model answered and the host was quiet.
+    pub fn scored(&self) -> bool {
+        self.infra_error.is_none() && !self.host_contention.invalidated
+    }
+
+    /// The model never answered (not: the host was busy).
+    pub fn infra(&self) -> bool {
+        self.infra_error.is_some()
+    }
+
+    /// An outcome that claims a result must carry the model call behind it.
+    pub fn check_evidence(&self) -> anyhow::Result<()> {
+        if !self.infra() && (self.model_calls == 0 || self.request_ids.is_empty()) {
+            anyhow::bail!(
+                "outcome for item `{}` ({} / {}) has no model call behind it (model_calls={}, request_ids={}); refusing to count it",
+                self.item_id,
+                self.track,
+                self.arm,
+                self.model_calls,
+                self.request_ids.len()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,14 +317,38 @@ impl AntiTamperSeal {
                 o.track.as_str(),
                 o.arm.as_str(),
                 o.item_id.as_str(),
-                o.output_digest.as_str(),
+                o.split.as_str(),
+                o.engine_build.as_str(),
+                o.host_contention.detail.as_str(),
             ] {
                 h.update((s.len() as u64).to_le_bytes());
                 h.update(s.as_bytes());
             }
             h.update([u8::from(o.passed)]);
-            h.update(o.usd_cost_micros.to_le_bytes());
-            h.update(o.watt_hours_micros.to_le_bytes());
+            match &o.infra_error {
+                Some(e) => {
+                    h.update([1u8]);
+                    h.update((e.len() as u64).to_le_bytes());
+                    h.update(e.as_bytes());
+                }
+                None => h.update([0u8]),
+            }
+            h.update(o.model_calls.to_le_bytes());
+            h.update((o.request_ids.len() as u64).to_le_bytes());
+            for id in &o.request_ids {
+                h.update((id.len() as u64).to_le_bytes());
+                h.update(id.as_bytes());
+            }
+            h.update([u8::from(o.host_contention.invalidated), u8::from(o.trainable)]);
+            for v in [o.usd_cost_micros, o.watt_hours_micros, o.tokens] {
+                match v {
+                    Some(n) => {
+                        h.update([1u8]);
+                        h.update(n.to_le_bytes());
+                    }
+                    None => h.update([0u8]),
+                }
+            }
         }
         hex_encode(&h.finalize())
     }

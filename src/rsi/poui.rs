@@ -24,7 +24,7 @@ use crate::learning::ttt::EphemeralActivation;
 use crate::wsp::math::hex_encode;
 
 use super::runner::{RecursiveSiReport, RsiRunConfig};
-use super::spec::{AblationArm, ItemOutcome};
+use super::spec::{AblationArm, AntiTamperSeal, ItemOutcome};
 
 /// Exact domain separation prefix matching `PouiSettlement.sol::POUI_RECEIPT_DOMAIN`
 /// and `si_at_home.rs::POUI_RECEIPT_DOMAIN`.
@@ -688,6 +688,9 @@ fn from_rsi_parts(
         bail!("RSI run_id and model_id must be non-empty to emit a PoUI receipt");
     }
 
+    // Fail-closed: require verified model-call evidence on scored outcomes.
+    outcome.check_evidence()?;
+
     let model_sha256 = resolve_model_sha256(model_id, checkpoint_sha256)?;
     let input_digest = domain_sha256(
         b"hanzo:gen:rsi:input:v1\0",
@@ -699,11 +702,13 @@ fn from_rsi_parts(
             harness_sha256.as_bytes(),
         ],
     );
+    let canonical_outcome_digest =
+        AntiTamperSeal::compute_outcomes_digest(std::slice::from_ref(outcome));
     let output_digest =
-        normalize_or_hash_digest(&outcome.output_digest, b"hanzo:gen:rsi:output:v1\0")?;
+        normalize_or_hash_digest(&canonical_outcome_digest, b"hanzo:gen:rsi:output:v1\0")?;
 
     let work_class = work_class_override.unwrap_or_else(|| work_class_for_rsi_arm(outcome.arm));
-    let spot_check_passed = outcome.passed && spot_check_ok;
+    let spot_check_passed = outcome.passed && outcome.scored() && spot_check_ok;
     let verified_rollouts_passed = u32::from(spot_check_passed);
 
     let resolved_seed = match spot_check_seed {
@@ -990,12 +995,14 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
+    use crate::embedded::minimal::eval::HostContention;
     use crate::learning::format::{ArtifactKind, EvalCheck, RevisionStatus};
     use crate::learning::policy::WeightScope;
     use crate::rsi::runner::{
-        run_recursive_si, run_recursive_si_with_poui, smoke_tasks_for_tracks, DryRunExecutor,
+        run_recursive_si, run_recursive_si_with_poui, GenHarnessExecutor, RsiTask,
     };
     use crate::rsi::spec::{RsiTrack, SandboxIsolationPolicy};
+    use crate::rsi::split::Split;
 
     use super::*;
 
@@ -1554,23 +1561,71 @@ mod tests {
             repeat_byte_hex(0x11),
             repeat_byte_hex(0x22),
         );
-        let tasks = smoke_tasks_for_tracks(&[RsiTrack::RsiCode]);
+        let tasks: Vec<RsiTask> = (0..4)
+            .map(|i| RsiTask {
+                item_id: format!("rsi-code-{i:02}"),
+                track: RsiTrack::RsiCode,
+                family: format!("fam-{i:02}"),
+                prompt: format!("Solve RSI-Code test task {i}"),
+                verifier_cmd: "true".into(),
+                split: Split::Report,
+                setup_files: BTreeMap::new(),
+                verifier_files: Vec::new(),
+                grader_files: BTreeMap::new(),
+                sealed: true,
+            })
+            .collect();
+
+        let executor = GenHarnessExecutor::new(|_cfg, task, arm| {
+            let passed = !matches!(arm, AblationArm::FrozenBaseline) || task.item_id.ends_with("00");
+            Ok(ItemOutcome {
+                item_id: task.item_id.clone(),
+                track: task.track,
+                arm,
+                split: task.split,
+                passed,
+                infra_error: None,
+                model_calls: 1,
+                request_ids: vec![format!("req-{}-{}", task.item_id, arm.as_str())],
+                usd_cost_micros: Some(12_000),
+                watt_hours_micros: Some(600_000),
+                tokens: Some(1_000),
+                engine_build: "1.7.110@abcdef0".into(),
+                host_contention: HostContention {
+                    invalidated: false,
+                    detail: "idle".into(),
+                },
+                trainable: false,
+            })
+        });
 
         // Direct single-outcome conversion
         let outcome = ItemOutcome {
             item_id: "rsi-code-00".into(),
             track: RsiTrack::RsiCode,
             arm: AblationArm::NeuralEdit,
+            split: Split::Report,
             passed: true,
-            usd_cost_micros: 12_000,
-            watt_hours_micros: 600_000,
-            output_digest: repeat_byte_hex(0x33),
+            infra_error: None,
+            model_calls: 1,
+            request_ids: vec!["req-rsi-code-00-neural_edit".into()],
+            usd_cost_micros: Some(12_000),
+            watt_hours_micros: Some(600_000),
+            tokens: Some(2_500),
+            engine_build: "1.7.110@abcdef0".into(),
+            host_contention: HostContention {
+                invalidated: false,
+                detail: "idle".into(),
+            },
+            trainable: false,
         };
+        let expected_output_digest =
+            AntiTamperSeal::compute_outcomes_digest(std::slice::from_ref(&outcome));
         let r_single =
             from_rsi_outcome(&identity, &cfg, &outcome, 2_500, None, None, true).unwrap();
         assert_eq!(r_single.work_class, PouiWorkClass::NullspaceDeltaStep);
         assert_eq!(r_single.model_sha256, repeat_byte_hex(0x11));
-        assert_eq!(r_single.output_digest, repeat_byte_hex(0x33));
+        assert_eq!(r_single.output_digest, expected_output_digest);
         assert!(r_single.verify_digest());
         // 2_500 * 4 + 1 * 10_000 = 20_000
         assert_eq!(r_single.compute_ai_coin_micro_units(), 20_000);
@@ -1585,7 +1640,7 @@ mod tests {
 
         // End-to-end runner wiring via `run_recursive_si_with_poui`
         let (mut report, receipts) =
-            run_recursive_si_with_poui(&cfg, &tasks, &DryRunExecutor, &identity, 1_000).unwrap();
+            run_recursive_si_with_poui(&cfg, &tasks, &executor, &identity, 1_000).unwrap();
         assert_eq!(receipts.len(), report.outcomes.len());
         assert!(!receipts.is_empty());
 
@@ -1626,7 +1681,7 @@ mod tests {
             .is_err());
 
         // Verify original run_recursive_si still works identically
-        let plain = run_recursive_si(&cfg, &tasks, &DryRunExecutor).unwrap();
+        let plain = run_recursive_si(&cfg, &tasks, &executor).unwrap();
         assert!(plain.verify_seal().is_ok());
     }
 

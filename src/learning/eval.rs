@@ -8,6 +8,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 
+use super::answer::{answer_contains_any, answer_matches_expected};
 use super::compiler::{
     resolve_engine_admin_token, resolve_engine_url, CompilerReceipt, EngineMemoryClient,
 };
@@ -987,21 +988,4 @@ impl WeightsManager {
             },
         ])
     }
-}
-
-fn answer_matches_expected(answer: &str, expected: &[String]) -> bool {
-    if expected.is_empty() {
-        return false;
-    }
-    let lower = answer.to_ascii_lowercase();
-    expected
-        .iter()
-        .all(|needle| lower.contains(&needle.to_ascii_lowercase()))
-}
-
-fn answer_contains_any(answer: &str, needles: &[String]) -> bool {
-    let lower = answer.to_ascii_lowercase();
-    needles
-        .iter()
-        .any(|needle| !needle.is_empty() && lower.contains(&needle.to_ascii_lowercase()))
 }

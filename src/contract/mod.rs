@@ -13,8 +13,9 @@ use crate::event::Usage;
 
 pub mod profile;
 pub use profile::{
-    extract_tool_names, is_platform_shell_tool, parse_cli_profile, serialized_tool_schema_bytes,
-    HarnessProfile, HarnessProfileStatus, HarnessVerificationStatus, PLATFORM_SHELL_TOOL_NAME,
+    extract_tool_names, is_minimal_tool_set, is_platform_repl_tool, is_platform_shell_tool,
+    parse_cli_profile, serialized_tool_schema_bytes, HarnessProfile, HarnessProfileStatus,
+    HarnessVerificationStatus, PLATFORM_REPL_TOOL_NAME, PLATFORM_SHELL_TOOL_NAME,
 };
 
 /// Conformance contract specification version implemented by this crate.

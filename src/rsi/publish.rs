@@ -732,7 +732,9 @@ impl PromotionGateProof {
         Ok(Self {
             run_id: report.run_id.clone(),
             mugen_passed,
-            eval_gate_passed: mcnemar.delta_pp > 0.0 && mcnemar.exact_p_value <= 0.05,
+            eval_gate_passed: !summary.inconclusive
+                && mcnemar.delta_pp > 0.0
+                && mcnemar.exact_p_value <= 0.05,
             artifact_verified: true,
             score_delta_pp: mcnemar.delta_pp,
             mcnemar_p_value: mcnemar.exact_p_value,
@@ -1360,11 +1362,16 @@ pub fn keccak256(input: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::embedded::minimal::budget::RunCaps;
+    use crate::embedded::minimal::eval::HostContention;
     use crate::rsi::runner::{
-        analyze_outcomes, run_recursive_si, smoke_tasks_for_tracks, DryRunExecutor, RsiRunConfig,
+        analyze_outcomes, run_recursive_si, GenHarnessExecutor, RsiRunConfig, RsiTask,
     };
     use crate::rsi::spec::ItemOutcome;
+    use crate::rsi::split::Split;
     use tempfile::TempDir;
 
     fn sha_hex(tag: &str) -> String {
@@ -1894,29 +1901,53 @@ mod tests {
             tracks: vec![RsiTrack::RsiCode],
             arms: vec![AblationArm::FrozenBaseline, AblationArm::NeuralEdit],
             sandbox: SandboxIsolationPolicy::default(),
+            max_steps: None,
+            caps: RunCaps::default(),
+            inference_policy: None,
         };
 
-        // 12 items: baseline passes 2, neural_edit passes 12 (0 regressions, +10 wins => p = 2^-9 < 0.002)
+        // 24 items (>= MIN_PAIRED_ITEMS): baseline passes 4, neural_edit passes 24
+        // (0 regressions, +20 wins => delta = +83.3 pp, exact p = 2^-19 < 0.00001)
         let mut outcomes = Vec::new();
-        for i in 0..12 {
+        for i in 0..24 {
             let item_id = format!("code-{i:02}");
             outcomes.push(ItemOutcome {
                 item_id: item_id.clone(),
                 track: RsiTrack::RsiCode,
                 arm: AblationArm::FrozenBaseline,
-                passed: i < 2,
-                usd_cost_micros: 10_000,
-                watt_hours_micros: 500_000,
-                output_digest: sha_hex(&format!("base-{i}")),
+                split: Split::Report,
+                passed: i < 4,
+                infra_error: None,
+                model_calls: 1,
+                request_ids: vec![format!("req-base-{i:02}")],
+                usd_cost_micros: Some(10_000),
+                watt_hours_micros: Some(500_000),
+                tokens: Some(128),
+                engine_build: "1.7.110@abcdef0".into(),
+                host_contention: HostContention {
+                    invalidated: false,
+                    detail: "idle".into(),
+                },
+                trainable: false,
             });
             outcomes.push(ItemOutcome {
                 item_id,
                 track: RsiTrack::RsiCode,
                 arm: AblationArm::NeuralEdit,
+                split: Split::Report,
                 passed: true,
-                usd_cost_micros: 12_000,
-                watt_hours_micros: 600_000,
-                output_digest: sha_hex(&format!("edit-{i}")),
+                infra_error: None,
+                model_calls: 1,
+                request_ids: vec![format!("req-edit-{i:02}")],
+                usd_cost_micros: Some(12_000),
+                watt_hours_micros: Some(600_000),
+                tokens: Some(128),
+                engine_build: "1.7.110@abcdef0".into(),
+                host_contention: HostContention {
+                    invalidated: false,
+                    detail: "idle".into(),
+                },
+                trainable: false,
             });
         }
         let mut report = analyze_outcomes(&cfg, outcomes).unwrap();
@@ -1953,15 +1984,52 @@ mod tests {
         )
         .is_err());
 
-        // Also ensure smoke dry-run report compiles and interacts cleanly.
+        // Also ensure end-to-end harness report compiles and seals cleanly.
         let smoke_cfg = RsiRunConfig::full_matrix(
             "smoke-check",
             "zen-32b",
             sha_hex("ckpt"),
             sha_hex("harness"),
         );
-        let smoke_tasks = smoke_tasks_for_tracks(&smoke_cfg.tracks);
-        let smoke_report = run_recursive_si(&smoke_cfg, &smoke_tasks, &DryRunExecutor).unwrap();
+        let smoke_tasks: Vec<RsiTask> = smoke_cfg
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, &track)| RsiTask {
+                item_id: format!("smoke-{i:02}"),
+                track,
+                family: format!("smoke-fam-{i:02}"),
+                prompt: format!("Smoke verify {track}"),
+                verifier_cmd: "true".into(),
+                split: Split::Report,
+                setup_files: BTreeMap::new(),
+                verifier_files: Vec::new(),
+                grader_files: BTreeMap::new(),
+                sealed: true,
+            })
+            .collect();
+        let smoke_exec = GenHarnessExecutor::new(|_cfg, task, arm| {
+            Ok(ItemOutcome {
+                item_id: task.item_id.clone(),
+                track: task.track,
+                arm,
+                split: task.split,
+                passed: true,
+                infra_error: None,
+                model_calls: 1,
+                request_ids: vec![format!("req-{}-{}", task.item_id, arm.as_str())],
+                usd_cost_micros: Some(1_000),
+                watt_hours_micros: Some(50_000),
+                tokens: Some(64),
+                engine_build: "1.7.110@abcdef0".into(),
+                host_contention: HostContention {
+                    invalidated: false,
+                    detail: "idle".into(),
+                },
+                trainable: false,
+            })
+        });
+        let smoke_report = run_recursive_si(&smoke_cfg, &smoke_tasks, &smoke_exec).unwrap();
         assert!(smoke_report.verify_seal().is_ok());
     }
 

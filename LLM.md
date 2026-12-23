@@ -16,7 +16,8 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 |---|---|
 | `src/lib.rs`, `lifecycle.rs`, `routing.rs`, `stream.rs`, `render.rs`, `supervise/` | `run(host, opts)`: resolve route, link the cloud session, equip MCP + kit, launch, stream, supervise, finalize, print the summary. `Options`, `warn`. |
 | `src/a2ui/` | Native Google A2UI 1.0 protocol types (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`), Hanzo catalog (`https://hanzo.ai/a2ui/catalog/v1`), zero-trust validator, `render_ui` agent tool + `gen __a2ui` stdio MCP server, fenced ```` ```a2ui ```` extraction, and incoming `a2ui.action` user actions. |
-| `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process harness driver for `hanzod`, Hanzo Desktop, and Mobile. |
+| `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process driver for `hanzod`, Hanzo Desktop, Mobile, and `hanzo eval` (`minimal/` single-tool `shell` loop: SSE streaming with `read_timeout(180s)`/`timeout(720s)` + truncated-stream retry, no default step limit (an opt-in `--max-steps` bounds a turn), a repeated-failure note to the model, per-task & once-per-step mid-task HTTP `401` IAM token refresh, and `hanzo-gen-results` eval dataset collector). |
+| `src/wsp/`, `src/autopilot/`, `src/rsi/` | Native Rust weight-space projection primitives (`wsp`), surgical autopilot + decontam (`autopilot`), and `RecursiveSI v1` runner (`rsi`). |
 | `src/args.rs` | `Args` (the clap flags), `Args::dev(command)` (tool is a flag), `Args::into_options`, `expand` (`--<agent>` → `--backend <agent>`). |
 | `src/host.rs` | `Host` trait, `Account`, `Profile`, `Provider`, `BRAND`, `token(brand)`, `claim` (THE owner/name validator, the CLI's too), and `host::Command` (the standalone host). |
 | `src/root.rs` | `Root`: every path Gen writes under a home, from one value the launcher picks (`Root::user()` / `Root::need()` in a `main`, `Root::at(dir)` in tests). Reads `$HOME` itself: an unset, empty or relative home is no home. |
@@ -35,6 +36,10 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | `src/summary.rs`, `savings.rs`, `ledger.rs` | end-of-session block; prices/tallies/meter rows/number formatting (the console uses them too); MCP tool-call ledger. |
 | `src/private.rs` | THE owner-only atomic file write (`write`, `create`). The CLI writes its credential store and config through it. |
 | `src/theme.rs`, `home.rs`, `tier.rs` | Claude theme + config home per route; model tiers. |
+| `src/embedded/minimal/` | the native minimal turn loop (`mod.rs`, `request.rs`) and its limits: `budget.rs` (opt-in step, cost, token, wall and run limits, `Limits` flags, repeat-failure note), `shell.rs` (the one tool, `strip_secrets`), `confined.rs` (`Sandbox`, `run_confined`: a setup or grader command under bwrap or sandbox-exec with a cleared environment), `reap.rs` (what a model command left running: found by an environment tag or its directory, stopped), `events.rs` (profile events), `protocol.rs` (SSE reassembly, `request_id`), `store.rs` (retry judge), `eval/` (suites, grading, receipts: `workspace.rs` (pristine grader copy, the grading marker), `graders/` (the built-in graders, Python), `provenance.rs`, `sealed.rs`, `suites.rs`, `structured.rs`, `mock.rs`). |
+| `src/rsi/` | RecursiveSI: `spec.rs` (tracks, arms, outcomes, seal), `split.rs` (select/report split), `stats.rs` (Wilson, exact McNemar, refusals), `runner.rs` (analysis), `engine.rs` (the live executor), `cli.rs` (`hanzo rsi`; the `gen` binary is the same code). `src/autopilot/`, `src/wsp/`: surgical autopilot and the WSP primitives. |
+| `src/learning/engine_identity.rs` | THE checkpoint gate: `verify` asks the engine `/v1/learning/identity`, `pin` refuses any digest that is not the expected one. |
+| `spec/`, `src/spec_tests/` | the language-neutral harness contract and the Rust tests that hold it (below). |
 | `src/testmock.rs`, `tests/filesize.rs`, `tests/signals.rs` | `#[cfg(test)]` hand-rolled cloud over TCP; `<= 1,000`-line file size gate; signal relay integration suite. |
 
 ## The Host
@@ -96,6 +101,14 @@ unchanged.
 
 ## Where state lives
 
+After a tool exchange, the native loop compacts working history when the
+latest response accounts for at least 90% of the gateway model's context
+window. The optional byte budget still defaults to zero. On overflow,
+retry only if compaction shortens the serialized history. Keep system
+and developer messages, the current request and the last tool call with
+all its results. Excerpts stay in the assistant role. The audit transcript
+is separate.
+
 One `Root` per session, in `Options.root`, chosen by the launcher (`gen`'s main,
 the CLI's `commands::dev::session`, the `__mcp` proxy's own entry). Everything
 under it: `~/.hanzo/settings.json`, `~/.hanzo/sessions/*.jsonl` (ledgers),
@@ -126,6 +139,145 @@ reaped puts each signal back as Gen started with it, so one that comes while the
 session closes out ends Gen at once. `tests/signals.rs` holds all of it against the
 built binary. On Windows only Ctrl-C is held.
 
+## The harness contract
+
+`spec/` is the one description of the harness that Rust and Python share: `schema/*.json`
+(eval task, eval receipt, RSI outcome, RSI seal) and `fixtures/*.json` (golden vectors for
+stats, step and run caps, retry and SSE, manifests and grading, sealed receipts and sample
+provenance, the select/report split, RSI seals and analysis, the autopilot cache key and
+decontamination, the checkpoint pin). `src/spec_tests/` runs every fixture through the Rust
+code (in-crate, because it reaches crate-private items). hanzoai/python-sdk `pkg/hanzo-gen`
+vendors a copy under `hanzo_gen/spec/` and passes the same fixtures; the `hanzo` CLI is the
+only user surface, Python is a sketch.
+
+`spec/DIGEST` is SHA-256 over `"<sha256>  <path>\n"` for every file under `spec/` but
+`DIGEST`, sorted by path. Changing a fixture or schema: change the Rust, change the
+fixture, write the new digest, copy `spec/` to python-sdk `pkg/hanzo-gen/hanzo_gen/spec/`
+(`spec/ORIGIN` there names this commit and is outside the digest), set `PINNED_DIGEST` in
+`hanzo_gen/spec.py` (`spec.digest(Path("spec"))` prints it), and make both suites pass.
+
+What the contract fixes, and the code enforces:
+
+- **Limits: none unless a caller sets one.** A turn, an eval task and an RSI task have no step
+  limit, no wall clock, no spend cap and no token cap by default, and nothing bounds any of
+  them from above; a long-horizon run may take a million steps. `--max-steps`,
+  `--max-wall-secs`, `--max-cost-usd`, `--max-tokens` or `-c max_steps=...` on `gen exec`, the
+  REPL and the app-server (`budget::Limits`), `maxSteps` in a manifest task, `--max-steps` on
+  `eval run` and `rsi run`, and `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
+  for a whole run (`RunCaps`) are opt-in: unset is unlimited, and one that is set is held only
+  to be at least 1 (a positive, finite number of dollars). An account's spend is bounded by the
+  platform's spend cap at the billing layer, not by the harness. The cost cap trips only when
+  the route reports a cost; an unknown cost is `None`, never zero. A run that stops on a limit
+  says which one. A command that keeps failing never ends a run: after the same command (as
+  `normalise_command` spells it: whitespace and trailing separators dropped) fails 5 times in
+  a row, and at every multiple of 5, the tool result carries a `note` to the model, and the
+  turn goes on. Receipts state the limits in force: an eval receipt has `limits` (`maxSteps`,
+  `runMaxCostUsd`, `runMaxTokens`, `runMaxWallSecs`) and a `maxSteps` on every task row, an
+  RSI report has `limits`; `null` is no limit. One command's own timeout is not a run limit
+  and stays (`HARD_MAX_COMMAND_TIMEOUT_SECS`).
+- **The grader is not the model's.** A manifest task may name `verifierFiles` (setup files
+  put back from `setupFiles` before grading; one with no setup text is refused) and
+  `graderFiles` (path to text, written only into the grading copy, never the model's
+  workspace). The grader (`eval/workspace.rs`) copies the workspace to a fresh directory,
+  restores and writes those files, and runs the check through `confined::run_confined`
+  with a random marker on stdin (`{marker}` in `expectedStdout` is that marker; stdout
+  must contain it). The built-in Python graders (`eval/graders/`: `common.py` plus one per
+  task) run as `python3 -I .grade/grade.py`: the file unlinks itself, turns off
+  `PR_SET_DUMPABLE` (Linux; `PT_DENY_ATTACH` on macOS) and refuses to grade, exit 75, when
+  that fails (`common.py`), runs the model's module only in a child (`python3 -I -c`, stdin and
+  stdout on `/dev/null`, a clean environment, the result over a private pipe, never the
+  marker), compares values against a reference with per-run random inputs, and the parent
+  alone prints `<TOKEN> <marker>`. A module that prints a success line and `os._exit(0)`s
+  at import, or shadows a stdlib module, passes nothing. RSI task checkers run the same way.
+  A grader that cannot run is not the model's failure: a first word of `verify_command` the
+  sandbox does not find (`command -v`), or exit 75 from a task with `graderFiles`, is
+  `NotMeasured`; the sample is an `infra_error` (`Verdict.not_measured`, the cause in
+  `error`), never a Fail. Exit 127 or 75 from a model's own command stays a plain fail.
+- **Nothing the model started outlives its turn.** The model shell runs in its own process
+  group, and under bwrap in a new pid namespace (`--unshare-pid`); after every command in a
+  confined mode the group is killed and `reap::sweep` stops anything else carrying the
+  command's tag, a `GEN_COMMAND_OF=<workspace>` variable in its environment (Linux:
+  `/proc/*/environ`; macOS: `KERN_PROCARGS2`, which the kernel hides for Apple's own
+  binaries) or, on macOS, a working directory inside the workspace (`proc_pidinfo`). A
+  process left that cannot be stopped fails the command. Grading sweeps again first
+  (`verdict`), and a process left there is `NotMeasured`. `danger-full-access` is the
+  policy's own choice: the command may leave things running and is swept afterwards. On
+  macOS there are no pid namespaces; a process that clears its environment and leaves the
+  workspace escapes the sweep, and the grader's `PT_DENY_ATTACH` is what remains.
+- **Confinement.** `Sandbox::detect()` is `Kernel` where a trial run works (bwrap with
+  unprivileged user namespaces on Linux: `--unshare-all`, read-only `/usr` and the few
+  files the loader needs, a private `/tmp`, the workspace the one writable bind, no network;
+  `sandbox-exec` on macOS: no network, writes only in the workspace, no reading of data
+  under `/Users`, root's home, `$HOME` and the temp dir except the workspace), else
+  `Absent`. The environment of every setup and grader command is cleared to `PATH`,
+  `HOME` (the workspace) and `LANG` (`exe::confined`); on Linux the directories of the
+  host's own `PATH` (a NixOS store path, `/run/current-system/sw/bin`) are bound read-only
+  and put after `/usr/local/bin:/usr/bin:/bin` (`host_tool_dirs`), so `python3` is found
+  where the host keeps it; the model's shell strips every
+  credential name instead (`shell::STRIPPED_SHELL_ENV`, including `HANZO_ENGINE_TOKEN`,
+  `HANZO_LOCAL_ENGINE_TOKEN`, `ENGINE_GATEWAY_SHARED_SECRET`,
+  `HANZO_GATEWAY_SHARED_SECRET`, one list). The receipt carries `confined`; a run against an
+  engine (`run_eval`, `EngineExecutor::connect`) is refused on a host with no kernel
+  sandbox before the engine is asked, and `trainable` and `engine.verified` need
+  `confined`. A mock run on such a host still runs, `confined: false`. The Linux recipe has
+  not run on any host without production load (nor `--unshare-pid`, the PATH binds or
+  `prctl`); the macOS profile has.
+- **Sealed and trainable.** A task is sealed unless it says `"sealed": false`; a suite
+  read from a file is sealed and runs only against a verified engine (`--engine-url`), and
+  a plaintext `--share` of a sealed suite is refused. A sealed task's receipt row says
+  `sealed` for the title, `exit=<code>` for the summary and `sealed` for the error.
+  `trainable` is true only when the run was live, the engine was verified, the suite is
+  built in (`core`, `quick`), every task is not sealed, and every sample is scored and
+  uncontended. Receipt `hanzo-gen-eval/v2` carries `engine {verified, checkpointSha256,
+  engineBuild}` (the digest is 64 hex, never all zero); every sample carries `outcome`
+  (`pass`, `fail`, `infra_error`), `requestIds`, `checkpointSha256`, `engineBuild`,
+  `hostContention` and `trainable`; a verified receipt carries the digest on every task; a
+  scored sample has at least one request id. A 404, a timeout or a refusal on any call of
+  a task, not only the first, is an `infra_error`, never a failed item; a run with more than
+  5% of them is refused. A sample taken while the host was contended is `invalidated`: it
+  is out of `passRate` and the Wilson interval, counted in `contended`, and a run with more
+  than 5% of them is refused. A receipt through the gateway alias or the mock is allowed
+  and is not trainable.
+- **Engine identity.** `--engine-url` plus `--checkpoint-sha256` make a run verify the
+  engine (`learning::engine_identity`): the real digests must match, the model must be
+  loaded, and an alias is never substituted; `--model` other than the engine's own model
+  is an error. The probe never follows a redirect. `VerifiedEngine::recheck` probes again
+  after every task and at the end; any difference is `Drift` and the run stops, and a
+  response whose `model` differs from the pinned one is refused
+  (`ensure_response_model`).
+- **RSI runs are live.** `hanzo rsi run` requires `--engine-url`, `--checkpoint-sha256` and
+  `--tasks`; each outcome comes from the turn loop on the verified engine and is graded
+  by the task's own checker. There is no dry, smoke or mock mode. Only `frozen_baseline`
+  has a live executor; the other five arms are refused before any call. A scored outcome
+  with no model call (`check_evidence`) is refused, and a test fails if one is produced.
+  An outcome carries `tokens`, `engine_build`, `host_contention` and `trainable` (never
+  true for an infra error or an invalidated sample) and no digest of the grader's output;
+  the seal needs a real 64-hex checkpoint and harness hash (the harness is the SHA-256 of
+  the running binary). A task id seen twice is refused. Infra errors and contended samples
+  are counted apart, and more than 5% of either refuses the report.
+- **Comparisons.** `stats::compare` refuses a self-paired run (the two arms share a run
+  id or a request id), fewer than 20 paired items and a baseline that passes nothing; those
+  arms are unlabelled and out of attribution. Fewer than `MIN_DISCORDANT_PAIRS` (6)
+  discordant pairs is `inconclusive`, not a refusal: the McNemar counts, the exact p and a
+  Newcombe (method 10, corrected phi: `B = ad - bc`, `B - n/2` above `n/2`, 0 within `[0, n/2]`; all
+  products in f64, so 12/0/0/12 is about +-7.58 pp and 130k+ pairs do not overflow) 95% interval on the paired difference (`delta_pp_lower`,
+  `delta_pp_upper`) are reported, the arm is unlabelled and out of attribution, and its
+  efficiency has no `delta_pp_vs_baseline` (an `Option`, `None` when there is no decided
+  comparison, never 0.0). A sealed task's `error` in an RSI outcome is concealed as in the
+  eval receipt (`sealed::conceal`).
+- **The split.** Select and report share no id, no family, no prompt digest and no near
+  duplicate. A prompt is `normalise`d (case folded, whitespace collapsed, digits masked)
+  before it is hashed, and two prompts whose word trigrams overlap at 0.8 or more
+  (Jaccard) are one prompt. A task names its `family`; a report item in a family with a
+  select item is a numeric twin and the split is refused (`assign` buckets a family, not an
+  item). The autopilot recomputes every prompt digest, takes held-out items and refuses an
+  overlap before it runs.
+- **Spec validator.** The mini JSON-Schema validator in both languages knows `type`,
+  `const`, `enum`, `required`, `properties`, `additionalProperties: false`, `items`,
+  `minimum`, `minLength`, `maxLength`, `minItems`, `not`, `allOf`, `if/then/else` and
+  `pattern` of the form `^[class]{n}$` only; any other pattern panics the Rust validator,
+  so a schema cannot ask for a check nothing makes.
+
 ## Rules
 
 - Gen depends on nothing in hanzo-cli. `hanzo-client` (the platform client) is
@@ -147,6 +299,31 @@ built binary. On Windows only Ctrl-C is held.
 - Shape multi-step changes into small, atomic `<type>(<scope>): <summary>` commits
   rather than monolithic dumps, keeping every commit green under `cargo test` and
   `cargo clippy --all-targets -- -D warnings`.
+- Never run 30-minute polling daemons or cron loops for agent coordination or evals:
+  use SSE streaming (`stream: true` on `/v1/chat/completions`, `hanzo team events`,
+  reactive completion) and coordinate across sibling agents via `hanzo team` channels
+  and the private Science Ledger (`hanzo-research` / `hanzo science`).
+- Always name eval outputs **Hanzo Gen results** (`hanzo-gen-results`, `hanzo eval run/results`) —
+  never "freehand" or "harness". There is no default step limit anywhere. First-class Harbor adapter lives in `hanzoai/harbor` (`AgentName.HANZO = "hanzo"`).
+- **Native Rust only for all benchmarks, RSI, and training runners:** never write ad-hoc Python
+  benchmark or RSI wrapper scripts. All suites, ablation arms, verification loops, and sealed
+  statistical reports live natively in Rust inside `hanzoai/gen` (`hanzo eval`, `hanzo rsi`,
+  `hanzo wsp`, `hanzo autopilot`).
+- **`gen bench code` rows must be re-gradable:** every private test is graded (a row graded on
+  fewer is `partial`, never a pass); each row keeps the candidate hash (source in
+  `<out>.candidates/<sha256>.py`), per-test verdicts, tool commit, executable SHA-256, endpoint-reported
+  model, and separate generation/grading limits and times. Problem choice is the full set or a seeded
+  platform x difficulty sample recorded in the summary. One extraction routine
+  (`solve::extract_code_block`) serves every arm; module prelude goes after the docstring and
+  `__future__` imports (`solve::with_python_preamble`). Functional (`class Solution`) problems are
+  graded with the public LiveCodeBench `grade_call_based` rules: one `json.loads` argument per input
+  line, a top-level tuple result becomes a list, then Python `==` against the decoded expected value
+  (no float tolerance); one subprocess per test. A functional problem with no `func_name` is recorded
+  as `ungradable_functional`.
+- `gen bench code --dataset` reads official LiveCodeBench rows directly (`bench_suite/official.rs`):
+  `public_test_cases`/`metadata` JSON strings, `private_test_cases` plain JSON or base64 -> zlib ->
+  pickled str, read by a decoder that accepts only a pickled string. No conversion step. Rows and the
+  summary carry private tests loaded vs graded.
 
 ## Work
 
@@ -204,3 +381,7 @@ it finds. The fix belongs in hanzoai/ci and the store (server-side per-repo
 scoping).
 
 After a release: bump hanzoai/cli's `hanzo-gen` rev to the tag's commit.
+
+## Eval receipts
+
+`feat/run-receipt` is superseded by `POST /v1/eval/runs` (the cloud picks the items, grades, and files the run) and must not merge. Clients here read the run; they never post a score.

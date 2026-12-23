@@ -34,8 +34,8 @@ pub struct Args {
     #[arg(long, group = "backend_name")]
     pub agy: bool,
 
-    /// Use Cursor's agent (same as `--backend cursor`). `--agent` is the same flag.
-    #[arg(long, visible_alias = "agent", group = "backend_name")]
+    /// Use Cursor's agent (same as `--backend cursor`).
+    #[arg(long, group = "backend_name")]
     pub cursor: bool,
 
     /// Force streaming this session to Hanzo cloud (mission-control) on. Already
@@ -62,6 +62,16 @@ pub struct Args {
     #[arg(long)]
     pub no_tools: bool,
 
+    #[command(flatten)]
+    pub limits: crate::embedded::minimal::Limits,
+
+    #[command(flatten)]
+    pub inference_policy: crate::policy::InferencePolicy,
+
+    /// Path to a Tier 1 Zen 8 / HMEM nonlinear TTT fast-state overlay artifact (`--zen8-overlay`).
+    #[arg(long, value_name = "FILE")]
+    pub zen8_overlay: Option<std::path::PathBuf>,
+
     /// Path to a JSON Schema file describing the expected final response shape.
     #[arg(long, value_name = "FILE")]
     pub output_schema: Option<std::path::PathBuf>,
@@ -72,14 +82,14 @@ pub struct Args {
     #[arg(long)]
     pub project_mcp: bool,
 
-    /// Ask before each action instead of auto-approving it (`--safe` is an alias).
+    /// Ask before each action instead of auto-approving it.
     /// Mutually exclusive with `--no-sandbox`.
-    #[arg(long, visible_alias = "safe", conflicts_with = "no_sandbox")]
+    #[arg(long, conflicts_with = "no_sandbox")]
     pub ask: bool,
 
     /// Escalate PAST auto-approve to run unconfined on bare metal (runc / native host)
     /// with direct GPU pass-through, dropping the sandbox.
-    #[arg(long, visible_alias = "runc", visible_alias = "bare")]
+    #[arg(long)]
     pub no_sandbox: bool,
 
     /// Container / sandbox isolation runtime: `runc` (bare-metal native GPU), `microvm`, `container`, or `host`
@@ -115,13 +125,12 @@ pub struct Args {
     pub learn: bool,
 
     /// Disable automatic project-local learning even when a local private AI is running.
-    #[arg(long, visible_alias = "skip-project-memory", conflicts_with = "learn")]
+    #[arg(long, conflicts_with = "learn")]
     pub no_learn: bool,
 
     /// Reasoning effort level: auto | off (none) | minimal | low | medium | high | xhigh | max
     #[arg(
         long,
-        visible_alias = "reasoning-effort",
         value_name = "LEVEL",
         value_parser = crate::reasoning::parse_cli_effort
     )]
@@ -134,6 +143,18 @@ pub struct Args {
         value_parser = crate::contract::parse_cli_profile
     )]
     pub profile: Option<crate::contract::HarnessProfile>,
+
+    /// Composable domain toolkit: solve (default) | rsi | factory | ops (composable with `+`, e.g. `rsi+ops`)
+    #[arg(
+        long,
+        value_name = "TOOLKIT",
+        value_parser = crate::embedded::minimal::parse_cli_toolkit
+    )]
+    pub toolkit: Option<crate::embedded::minimal::ToolkitSpec>,
+
+    /// Progressive lazy tool mounting: start with core `shell`+`repl` + compact `mount_tool` loader
+    #[arg(long)]
+    pub lazy: bool,
 
     /// The task to run headless. Omit it for an interactive session.
     #[arg(value_name = "TASK")]
@@ -240,6 +261,10 @@ impl Args {
             skip_project_memory: self.no_learn,
             effort: self.effort,
             profile: self.profile,
+            toolkit: self.toolkit.unwrap_or_default().with_lazy(self.lazy),
+            limits: self.limits,
+            inference_policy: self.inference_policy.validate()?,
+            zen8_overlay: self.zen8_overlay,
             task,
             passthrough: self.passthrough,
             root,
@@ -255,7 +280,7 @@ impl Args {
 pub fn expand(cmd: &clap::Command, mut argv: Vec<String>) -> Vec<String> {
     let known = |name: &str| {
         cmd.get_arguments()
-            .any(|a| a.get_long() == Some(name) || a.get_all_aliases().is_some_and(|al| al.contains(&name)))
+            .any(|a| a.get_long() == Some(name))
     };
     let mut i = 1;
     while i < argv.len() {
@@ -327,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_flag_accepts_full_expanded_ladder_and_alias() {
+    fn effort_flag_accepts_full_expanded_ladder() {
         use crate::reasoning::ReasoningEffort;
         for (raw, want) in [
             ("auto", ReasoningEffort::Auto),
@@ -346,11 +371,7 @@ mod tests {
                 .unwrap();
             assert_eq!(o.effort, Some(want), "--effort {raw}");
         }
-        let alias = parse(&["gen", "--reasoning-effort", "xhigh"])
-            .unwrap()
-            .into_options(crate::root::scratch())
-            .unwrap();
-        assert_eq!(alias.effort, Some(ReasoningEffort::XHigh));
+        assert!(parse(&["gen", "--reasoning-effort", "xhigh"]).is_err(), "`--effort` has no second spelling");
         assert!(parse(&["gen", "--effort", "extreme"]).is_err());
     }
 
@@ -385,10 +406,10 @@ mod tests {
             .unwrap();
         assert!(!default_opts.learn);
         assert!(!default_opts.skip_project_memory);
-        for flag in ["--skip-project-memory", "--no-learn"] {
-            let opts = parse(&["gen", flag]).unwrap().into_options(crate::root::scratch()).unwrap();
+        {
+            let opts = parse(&["gen", "--no-learn"]).unwrap().into_options(crate::root::scratch()).unwrap();
             assert!(opts.skip_project_memory);
-            assert!(parse(&["gen", flag, "--learn"]).is_err());
+            assert!(parse(&["gen", "--no-learn", "--learn"]).is_err());
         }
 
         let learning_opts = parse(&["gen", "--model", "zen7", "--learn"])
@@ -397,6 +418,17 @@ mod tests {
             .unwrap();
         assert!(learning_opts.learn);
         assert_eq!(learning_opts.model.as_deref(), Some("zen7"));
+    }
+
+    #[test]
+    fn turn_limits_flags_reach_the_options() {
+        let o = parse(&["gen", "--max-steps", "300", "--max-wall-secs", "7200", "--max-cost-usd", "50", "--max-tokens", "9000000", "review"])
+            .unwrap()
+            .into_options(crate::root::scratch())
+            .unwrap();
+        let l = o.limits;
+        assert_eq!((l.max_steps, l.max_wall_secs, l.max_cost_usd, l.max_tokens), (Some(300), Some(7200), Some(50.0), Some(9_000_000)));
+        assert!(parse(&["gen", "--max-steps", "many", "review"]).is_err());
     }
 
     #[test]

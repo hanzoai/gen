@@ -14,6 +14,10 @@ use sha2::{Digest, Sha256};
 
 use crate::event::Kind;
 
+use super::signals::{
+    extract_concise_error_line, first_non_empty_line, is_edit_tool, is_test_command,
+    is_test_or_build_command,
+};
 use super::policy::{ensure_hanzo_gitignore, LearningPolicy, WeightScope};
 use super::redact::{
     contains_secret, detect_policy_mutation, redact_secrets, reject_if_secret, LearningError,
@@ -901,105 +905,6 @@ fn recall_terms(text: &str) -> std::collections::HashSet<String> {
         terms.extend(super::corrections::token_set(&words));
     }
     terms
-}
-
-fn is_test_or_build_command(cmd: &str) -> bool {
-    if is_test_command(cmd) {
-        return true;
-    }
-    let lower = cmd.to_ascii_lowercase();
-    [
-        "cargo check",
-        "cargo build",
-        "cargo clippy",
-        "go build",
-        "go vet",
-        "npm run build",
-        "pnpm build",
-        "yarn build",
-        "bun build",
-        "tsc",
-        "mypy",
-        "cmake --build",
-        "make",
-        "ninja",
-        "bazel build",
-        "gradle",
-        "mvn",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn extract_concise_error_line(output: &str) -> Option<&str> {
-    const MARKERS: &[&str] = &[
-        "error[",
-        "error:",
-        "failed",
-        "panic",
-        "assertion",
-        "exception",
-        "traceback",
-        "syntaxerror",
-        "typeerror",
-        "valueerror",
-        "nameerror",
-        "importerror",
-        "modulenotfounderror",
-        "cannot find",
-        "undefined",
-    ];
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .find(|line| {
-            let lower = line.to_ascii_lowercase();
-            MARKERS.iter().any(|m| lower.contains(m))
-        })
-        .or_else(|| first_non_empty_line(output))
-}
-
-fn is_test_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    [
-        "cargo test",
-        "cargo nextest",
-        "pytest",
-        "npm test",
-        "pnpm test",
-        "yarn test",
-        "bun test",
-        "go test",
-        "jest",
-        "vitest",
-        "unittest",
-        "rspec",
-        "make test",
-        "ctest",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn is_edit_tool(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "edit"
-            | "write"
-            | "apply_patch"
-            | "applypatch"
-            | "str_replace"
-            | "str_replace_editor"
-            | "write_to_file"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "notebookedit"
-    )
-}
-
-fn first_non_empty_line(s: &str) -> Option<&str> {
-    s.lines().map(str::trim).find(|l| !l.is_empty())
 }
 
 fn clamp_str(s: &str, max_bytes: usize) -> String {

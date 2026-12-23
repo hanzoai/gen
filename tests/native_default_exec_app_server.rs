@@ -4,7 +4,7 @@
 //! - `gen exec --json` with `--output-schema`, `--no-tools`, served `model`
 //!   (`x-routed-model` / `x-hanzo-served` / body `model`), pre-flight JSON errors,
 //!   and bounded retries on bad schema & 5xx
-//! - `gen app-server` / `gen serve` JSON-RPC 2.0 lifecycle (`initialize`,
+//! - `gen app-server` JSON-RPC 2.0 lifecycle (`initialize`,
 //!   `account/read`, `config/read`, `model/list`, `thread/start`, `thread/resume`,
 //!   `turn/start`, `turn/interrupt`, `shutdown`)
 
@@ -381,7 +381,7 @@ async fn headless_project_recall_defaults_local_and_respects_skip() {
     assert!(invoke(&server.base_url, "").status.success());
     let pl = ProjectLearning::init(ws.path(), true).unwrap();
     pl.ingest_repo(IngestOptions { compile: false, ..Default::default() }).await.unwrap();
-    for flag in ["", "--skip-project-memory", "--project-memory"] {
+    for flag in ["", "--no-learn", "--project-memory"] {
         let out = invoke(&server.base_url, flag);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     }
@@ -752,11 +752,12 @@ async fn app_server_jsonrpc_lifecycle_model_list_turn_and_interrupt() {
 }
 
 #[test]
-fn cli_app_server_and_serve_alias_respond_over_stdio() {
+fn cli_app_server_responds_over_stdio() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    for subcmd in ["app-server", "serve"] {
+    {
+        let subcmd = "app-server";
         let mut child = base_gen_cmd(home.path(), ws.path())
             .args([subcmd, "-c", "thread_unload_delay_secs=0"])
             .stdin(Stdio::piped())
@@ -802,3 +803,28 @@ fn cli_app_server_and_serve_alias_respond_over_stdio() {
         assert_eq!(lines[2]["id"], 3);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_cut_at_the_token_limit_fails_the_turn() {
+    let server = MockLlmServer::start(vec![MockReply::ok(json!({
+        "model": "zen7",
+        "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "{}"}}]
+    }))])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let out = base_gen_cmd(home.path(), ws.path())
+        .args(["exec", "--json", "--no-tools", "--model", "zen7", "Answer"])
+        .env("HANZO_API_URL", &server.base_url)
+        .env("HANZO_API_KEY", "hk-test-truncated")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stdout} {stderr}");
+    assert!(!stdout.contains("turn.completed"), "{stdout}");
+    assert!(format!("{stdout}{stderr}").contains("truncated at the token limit"), "{stdout} {stderr}");
+    assert_eq!(server.requests().len(), 1);
+}
+

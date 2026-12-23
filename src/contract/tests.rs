@@ -129,6 +129,7 @@ fn usage_telemetry_converts_from_event_usage() {
         num_turns: Some(3),
         duration_ms: Some(900),
         served_model: None,
+        request_ids: Vec::new(),
     };
     let telemetry = UsageTelemetry::from_event_usage(&event_usage);
     assert_eq!(telemetry.input_tokens, 120);
@@ -408,7 +409,25 @@ fn harness_profile_status_wire_contract_and_invariants() {
     let decoded: HarnessProfileStatus = serde_json::from_value(wire).unwrap();
     assert_eq!(decoded, status);
 
-    // Multiple tools MUST NOT verify as minimal.
+    // Native minimal pair `[shell, repl]` also verifies as minimal.
+    let shell_repl = json!([
+        { "type": "function", "function": { "name": "shell", "parameters": { "type": "object" } } },
+        { "type": "function", "function": { "name": "repl", "parameters": { "type": "object" } } }
+    ]);
+    let pair_status = HarnessProfileStatus::from_serialized_native_tools(
+        HarnessProfile::Minimal,
+        &shell_repl,
+        "hanzo-native-minimal",
+        "workspace-write",
+        None,
+    );
+    assert!(pair_status.verified_minimal);
+    assert_eq!(pair_status.verification_status, HarnessVerificationStatus::VerifiedMinimal);
+    assert_eq!(pair_status.model_facing_tool_count, 2);
+    assert_eq!(pair_status.tool_names, vec!["shell", "repl"]);
+    assert!(pair_status.validate().passed);
+
+    // Non-minimal multi-tool sets MUST NOT verify as minimal.
     let multi = json!([
         { "type": "function", "function": { "name": "shell" } },
         { "type": "function", "function": { "name": "file_edit" } }

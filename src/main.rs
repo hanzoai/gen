@@ -15,9 +15,13 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 ///   gen                  native in-process agent (interactive REPL, the default)
 ///   gen "fix the test"   native headless task run
 ///   gen exec --json ...  native headless JSONL execution (`ThreadEvent` stream)
-///   gen app-server       native JSON-RPC 2.0 stdio server (`gen serve` alias)
+///   gen app-server       native JSON-RPC 2.0 stdio server
+///   gen solve ...        native K-way parallel coding solver
+///   gen doc-solve ...    native zero-truncation doc/table/exact-math solver
+///   gen bench ...        native benchmark runner (code, lcr, qa, omniscience, ifbench, tb, reward, stats, sync)
+///   gen zoo <cmd>        query the Zoo Intelligence Network (/v1/zoo/*)
 ///   gen --claude         gen --codex     gen --cursor     gen --agy
-///   gen --runc           (bare metal host with GPU pass-through)
+///   gen --no-sandbox     (bare metal host with GPU pass-through)
 ///   gen --claude -- -c   (args after `--` go to the tool)
 ///
 /// A trailing task runs headless (`gen "fix the failing test"`); omit it for an
@@ -52,6 +56,18 @@ async fn main() -> Result<()> {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::learning::cli::run_argv(&argv[2..], &cwd).await;
     }
+    if argv.get(1).map(String::as_str) == Some("corpus") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::learning::corpus::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("distill") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::learning::distill::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("memory") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::memory::cli::run_argv(&argv[2..], &cwd).await;
+    }
     if argv.get(1).map(String::as_str) == Some("wsp") {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::wsp::cli::run_argv(&argv[2..], &cwd).await;
@@ -64,12 +80,28 @@ async fn main() -> Result<()> {
         let cwd = std::env::current_dir()?;
         return hanzo_gen::rsi::cli::run_argv(&argv[2..], &cwd).await;
     }
+    if argv.get(1).map(String::as_str) == Some("zoo") {
+        return hanzo_gen::zoo::cli::run_argv(&argv[2..]).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("gate") {
+        let cwd = std::env::current_dir()?;
+        return hanzo_gen::mugen::cli::run_argv(&argv[2..], &cwd).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("solve") {
+        return hanzo_gen::solve::run_argv(&argv[2..]).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("doc-solve") {
+        return hanzo_gen::doc_solve::run_argv(&argv[2..]).await;
+    }
+    if argv.get(1).map(String::as_str) == Some("bench") {
+        return hanzo_gen::bench_suite::run_argv(&argv[2..], hanzo_gen::Root::user()).await;
+    }
     if argv.get(1).map(String::as_str) == Some("exec") {
         let root = hanzo_gen::Root::need()?;
         let host = Arc::new(hanzo_gen::host::Command::found().await);
         return hanzo_gen::exec::run_argv(&argv[2..], root, host).await;
     }
-    if matches!(argv.get(1).map(String::as_str), Some("app-server" | "serve")) {
+    if matches!(argv.get(1).map(String::as_str), Some("app-server")) {
         let root = hanzo_gen::Root::need()?;
         let host = Arc::new(hanzo_gen::host::Command::found().await);
         return hanzo_gen::app_server::run_argv(&argv[2..], root, host).await;

@@ -7,6 +7,12 @@
 //! 4. Commit or atomically roll back on miss / negative-control regression.
 //! 5. Every `K = 5` accepted edits, run full `T_dev` watermark check (rollback on drop).
 //! 6. Submit sealed digest to unreadable `P_reserved` gate (`SUBMIT` / `WITHDRAW`).
+//!
+//! `T_dev` and the negative controls are the SELECTION side: they pick the item,
+//! accept or roll back the edit, and drive the watermark. The held-out items are
+//! the REPORT side: scored once before the loop and once after, never looked at in
+//! it, and disjoint from the selection side by id and by prompt. The selection
+//! scores are in-sample and say so; the held-out scores are the result.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,6 +24,8 @@ use crate::wsp::guard::{
     inspect_delta_patch, AtomicRollbackStore, DeltaPatch, DeltaPatchPolicy,
 };
 use crate::wsp::math::{sha256_hex_bytes, Matrix};
+
+use crate::rsi::split::{ensure_disjoint, Entry};
 
 use super::cache::{EvalCache, EvalCacheKey};
 use super::client::{
@@ -72,16 +80,20 @@ impl AutopilotConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevItem {
     pub item_id: String,
+    /// Items built from one template or law (parameter-perturbed twins) share a
+    /// family; a family is never split across the selection and held-out sides.
+    pub family: String,
     pub prompt: String,
     pub prompt_digest: String,
 }
 
 impl DevItem {
-    pub fn new(item_id: impl Into<String>, prompt: impl Into<String>) -> Self {
+    pub fn new(item_id: impl Into<String>, family: impl Into<String>, prompt: impl Into<String>) -> Self {
         let prompt_str = prompt.into();
         let prompt_digest = sha256_hex_bytes(prompt_str.as_bytes());
         Self {
             item_id: item_id.into(),
+            family: family.into(),
             prompt: prompt_str,
             prompt_digest,
         }
@@ -151,8 +163,14 @@ pub struct AutopilotReport {
     pub baseline_sha256: String,
     pub final_revision: String,
     pub final_sha256: String,
-    pub baseline_dev_score: f64,
-    pub final_dev_score: f64,
+    /// In-sample: `T_dev` is what the loop chose on. Not a result.
+    pub baseline_selection_score: f64,
+    /// In-sample: `T_dev` is what the loop chose on. Not a result.
+    pub final_selection_score: f64,
+    /// Held-out items scored before the first edit.
+    pub baseline_heldout_score: f64,
+    /// Held-out items scored after the last edit (after a WITHDRAW rollback, if any).
+    pub final_heldout_score: f64,
     pub accepted_edits: usize,
     pub rejected_edits: usize,
     pub rollbacks: usize,
@@ -198,6 +216,7 @@ pub async fn run_surgical_autopilot(
     cache: &mut EvalCache,
     dev_items: &[DevItem],
     negative_control_items: &[DevItem],
+    heldout_items: &[DevItem],
     evaluator: &dyn DevEvaluator,
     proposer: &dyn PatchProposer,
     reserved_oracle: &dyn ReservedGateOracle,
@@ -207,6 +226,17 @@ pub async fn run_surgical_autopilot(
     if dev_items.is_empty() {
         bail!("dev_items (T_dev) must be non-empty");
     }
+    // The prompt digest in an item is read from a file; it is never trusted. Both the split and
+    // the cache key are built from the prompt itself.
+    for item in dev_items.iter().chain(negative_control_items).chain(heldout_items) {
+        if item.prompt_digest != sha256_hex_bytes(item.prompt.as_bytes()) {
+            bail!("item `{}` carries a prompt_digest that is not the digest of its prompt; refusing to run", item.item_id);
+        }
+    }
+    let entry = |i: &DevItem| Entry::new(i.item_id.as_str(), i.family.as_str(), &i.prompt);
+    let selection: Vec<Entry> = dev_items.iter().chain(negative_control_items).map(entry).collect();
+    let reported: Vec<Entry> = heldout_items.iter().map(entry).collect();
+    ensure_disjoint(&selection, &reported)?;
 
     let baseline_revision = store.active_revision().to_string();
     let baseline_sha256 = store.active_sha256();
@@ -243,8 +273,10 @@ pub async fn run_surgical_autopilot(
     }
 
     // Evaluate baseline T_dev score & negative control baselines (7-tuple cached).
-    let (baseline_dev_score, mut failing_queue) =
+    let (baseline_selection_score, mut failing_queue) =
         evaluate_full_split(cfg, store, cache, dev_items, evaluator)?;
+    let (baseline_heldout_score, _) =
+        evaluate_full_split(cfg, store, cache, heldout_items, evaluator)?;
     let mut control_baselines: BTreeMap<String, bool> = BTreeMap::new();
     for ctrl in negative_control_items {
         let res = eval_cached(cfg, store, cache, ctrl, evaluator)?;
@@ -252,7 +284,7 @@ pub async fn run_surgical_autopilot(
     }
 
     let mut watermark_revision = baseline_revision.clone();
-    let mut watermark_score = baseline_dev_score;
+    let mut watermark_score = baseline_selection_score;
     let mut accepted_edits = 0usize;
     let mut rejected_edits = 0usize;
     let mut rollbacks = 0usize;
@@ -379,7 +411,7 @@ pub async fn run_surgical_autopilot(
         if accepted_edits.is_multiple_of(cfg.watermark_interval_k) {
             let (full_score, remaining_fails) =
                 evaluate_full_split(cfg, store, cache, dev_items, evaluator)?;
-            let regressed = full_score + 1e-12 < watermark_score;
+            let regressed = watermark_regressed(watermark_score, full_score);
             if regressed {
                 store.rollback_to(&watermark_revision)?;
                 rollbacks += 1;
@@ -410,7 +442,8 @@ pub async fn run_surgical_autopilot(
         rollbacks += 1;
     }
 
-    let (final_dev_score, _) = evaluate_full_split(cfg, store, cache, dev_items, evaluator)?;
+    let (final_selection_score, _) = evaluate_full_split(cfg, store, cache, dev_items, evaluator)?;
+    let (final_heldout_score, _) = evaluate_full_split(cfg, store, cache, heldout_items, evaluator)?;
     let mut report = AutopilotReport {
         protocol: AUTOPILOT_PROTOCOL_VERSION.to_string(),
         run_id: cfg.run_id.clone(),
@@ -418,8 +451,10 @@ pub async fn run_surgical_autopilot(
         baseline_sha256,
         final_revision: store.active_revision().to_string(),
         final_sha256: store.active_sha256(),
-        baseline_dev_score,
-        final_dev_score,
+        baseline_selection_score,
+        final_selection_score,
+        baseline_heldout_score,
+        final_heldout_score,
         accepted_edits,
         rejected_edits,
         rollbacks,
@@ -446,6 +481,12 @@ pub async fn run_surgical_autopilot(
     }
 
     Ok(report)
+}
+
+/// Whether a periodic watermark check lost ground: the full-split score fell
+/// below the last watermark by more than rounding. `spec/fixtures/autopilot.json`.
+pub fn watermark_regressed(previous: f64, observed: f64) -> bool {
+    observed + 1e-12 < previous
 }
 
 fn eval_cached(

@@ -923,6 +923,7 @@ use git::*;
 pub mod program;
 pub use program::{DirectTool, SUPPORTED_TOOLS, UNKNOWN_TOOL};
 pub(crate) mod readonly;
+pub use readonly::supported as readonly_supported;
 
 fn failure_report(branch: &str, err: String) -> RunReport {
     RunReport {

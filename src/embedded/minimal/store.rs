@@ -42,22 +42,32 @@ impl WorkingContext {
             .unwrap_or(0)
     }
 
-    /// Compact older non-system messages into a deterministic summary checkpoint
-    /// while preserving index 0 (the stable system prompt prefix for prefix caching)
-    /// and the most recent message(s). Does NOT touch the immutable audit transcript.
+    /// Keep instructions, the active request and the last tool exchange intact.
+    /// Each successful retry must reduce the serialized working context.
     pub fn compact(&mut self) -> bool {
-        if self.messages.len() <= 2 {
+        let Some(task) = self.messages.iter().rposition(|m| m["role"] == "user") else {
             return false;
-        }
-        let system = self.messages[0].clone();
-        let tail_keep = if self.messages.len() >= 4 { 2 } else { 1 };
-        let split_at = self.messages.len().saturating_sub(tail_keep);
-        if split_at <= 1 {
-            return false;
-        }
-        let dropped = &self.messages[1..split_at];
+        };
+        let tail = self.messages.iter().rposition(|m| m["role"] != "tool").unwrap_or(task);
+        let keep = |i: usize, m: &Value| {
+            i == task || i >= tail || matches!(m["role"].as_str(), Some("system" | "developer"))
+        };
+        let mut dropped = 0;
+        let mut bytes = 0;
+        let mut insert = 0;
         let mut bullets = Vec::new();
-        for msg in dropped {
+        for (i, msg) in self.messages.iter().enumerate() {
+            if keep(i, msg) {
+                continue;
+            }
+            if dropped == 0 {
+                insert = i;
+            }
+            dropped += 1;
+            bytes += msg.to_string().len();
+            if bullets.len() >= 8 {
+                continue;
+            }
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");
             let content = msg
                 .get("content")
@@ -70,26 +80,25 @@ impl WorkingContext {
             } else if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
                 bullets.push(format!("- [{role}] invoked {} tool call(s)", tcs.len()));
             }
-            if bullets.len() >= 8 {
-                break;
-            }
+        }
+        if dropped == 0 {
+            return false;
+        }
+        let mut i = 0;
+        self.messages.retain(|msg| {
+            let preserve = keep(i, msg);
+            i += 1;
+            preserve
+        });
+        // Quoted tool output must never become a new user instruction.
+        let summary = json!({
+            "role": "assistant",
+            "content": format!("Earlier context ({dropped} messages, excerpts only)\n{}", bullets.join("\n")),
+        });
+        if dropped > 1 && summary.to_string().len() < bytes {
+            self.messages.insert(insert, summary);
         }
         self.compactions += 1;
-        let summary = format!(
-            "[compacted working context #{}: summarized {} earlier message(s); immutable audit log preserved]\n{}",
-            self.compactions,
-            dropped.len(),
-            bullets.join("\n")
-        );
-        let tail = self.messages[split_at..].to_vec();
-        let mut next = Vec::with_capacity(2 + tail.len());
-        next.push(system);
-        next.push(json!({
-            "role": "user",
-            "content": summary,
-        }));
-        next.extend(tail);
-        self.messages = next;
         true
     }
 }
@@ -188,41 +197,37 @@ impl SessionStore {
         Ok(bytes)
     }
 
-    /// If the model edited `$GEN_HISTORY_FILE` during a shell call (accepting
-    /// either a `WorkingContext` object or a plain JSON message array), reload
-    /// `ctx.messages` while keeping index 0's static system prompt intact for
-    /// prefix-cache stability. Returns `true` if modified.
-    pub fn sync_model_history_edit(&self, ctx: &mut WorkingContext, before: &[u8]) -> bool {
+    /// Reload `$GEN_HISTORY_FILE` if the model edited it; revert and return Err if malformed.
+    pub fn sync_model_history_edit(&self, ctx: &mut WorkingContext, before: &[u8]) -> std::result::Result<bool, String> {
         let Ok(after) = std::fs::read(&self.working_context_path) else {
-            return false;
+            return Ok(false);
         };
         if after == before {
-            return false;
+            return Ok(false);
         }
         let parsed: Option<Vec<Value>> = serde_json::from_slice::<WorkingContext>(&after)
             .ok()
             .map(|wc| wc.messages)
             .or_else(|| serde_json::from_slice::<Vec<Value>>(&after).ok());
-        let Some(mut msgs) = parsed else {
-            return false;
+        let Some(mut msgs) = parsed.filter(|m| !m.is_empty()) else {
+            let _ = crate::private::write(&self.working_context_path, before);
+            return Err("invalid JSON or empty message array; reverted $GEN_HISTORY_FILE".into());
         };
-        if msgs.is_empty() {
-            return false;
-        }
-        let sys = ctx.messages.first().cloned();
-        if let Some(s) = sys {
-            let keeps_sys = msgs.first().is_some_and(|m| m == &s);
-            if !keeps_sys {
+        if let Some(s) = ctx.messages.first().cloned() {
+            if msgs.first() != Some(&s) {
                 msgs.insert(0, s);
             }
         }
         ctx.messages = msgs;
-        true
+        Ok(true)
     }
 }
 
 /// Exponential backoff schedule for transient HTTP retries (500ms, 1s, 2s, 4s).
+/// Must stay synchronized with `spec/fixtures/retry.json`.
 pub const HTTP_RETRY_BACKOFFS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
+/// Extended rolling-deploy backoff (~60.5s) used for non-loopback remote gateways.
+pub const REMOTE_RETRY_BACKOFFS_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 
 /// Whether an HTTP status code represents a transient upstream fault that
 /// should be retried with bounded exponential backoff (never 400/401/403/404).
@@ -232,7 +237,7 @@ pub fn is_retryable_http_status(code: u16) -> bool {
 
 // Some proxies return a JSON error with a successful HTTP status. Only
 // replay explicit transient failures without output or reported usage.
-fn embedded_failure(body: &str) -> Option<u16> {
+pub(crate) fn embedded_failure(body: &str) -> Option<u16> {
     let v: Value = serde_json::from_str(body).ok()?;
     if v.get("usage").is_some_and(|u| !u.is_null())
         || v.get("choices").is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|a| !a.is_empty()))
@@ -277,9 +282,9 @@ pub fn is_retryable_malformed_json_body(code: u16, body: &str) -> bool {
 }
 
 /// Whether a `reqwest` transport error is transient (connection reset, timeout,
-/// broken body, or transient connect/request failure).
+/// broken/decoded body, or transient connect/request failure).
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
+    err.is_timeout() || err.is_connect() || err.is_body() || err.is_decode() || err.is_request()
 }
 
 #[tokio::test]
@@ -314,8 +319,8 @@ async fn gateway_status_in_success_envelope_uses_existing_retry_budget() {
 }
 
 /// Send an HTTP POST JSON request with up to 4 bounded exponential-backoff
-/// retries (`500ms, 1s, 2s, 4s`) on transient HTTP `429`/`502`/`503`/`504` and
-/// transport errors. Non-retryable client errors (`400`/`401`/`403`/`404`)
+/// retries (`500ms, 1s, 2s, 4s`) on transient HTTP `429`/`500`/`502`/`503`/`504`
+/// and transport errors. Non-retryable client errors (`400`/`401`/`403`/`404`)
 /// return immediately on the first attempt.
 pub(super) async fn send_http_with_retry(
     http: &reqwest::Client,
@@ -368,6 +373,7 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
     let mut tool_calls: BTreeMap<usize, ToolCallAcc> = BTreeMap::new();
     let mut usage: Option<Value> = None;
     let mut chunks_seen = 0usize;
+    let mut saw_done = false;
 
     for raw_line in sse.lines() {
         let line = raw_line.trim_end_matches('\r').trim();
@@ -382,6 +388,7 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
             continue;
         }
         if data == "[DONE]" {
+            saw_done = true;
             break;
         }
         let chunk: Value =
@@ -474,6 +481,9 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
     if chunks_seen == 0 {
         bail!("empty SSE chat completion stream (0 data chunks)");
     }
+    if !saw_done && finish_reason.is_none() {
+        bail!("truncated SSE chat completion stream (missing finish_reason and [DONE])");
+    }
 
     let mut message = serde_json::Map::new();
     message.insert("role".to_string(), json!("assistant"));
@@ -531,12 +541,82 @@ pub fn reassemble_sse_chat_completion(sse: &str) -> Result<Value> {
     Ok(Value::Object(out))
 }
 
+/// The verdict on one HTTP response from the model endpoint.
+///
+/// `transient` says the response is a fault worth sending again; `reply` is what
+/// the caller gets when it is not retried, either because it is final or because
+/// the backoff schedule ran out. An SSE stream arrives reassembled into one chat
+/// completion. `spec/fixtures/retry.json` is the contract; the Python mirror
+/// (`hanzo_gen.retry.judge`) must agree.
+pub(crate) struct Judged {
+    pub transient: bool,
+    pub reply: Result<(u16, String)>,
+}
+
+pub(crate) fn judge_response(code: u16, headers: &[(String, String)], text: &str) -> Judged {
+    let is_ok = (200..300).contains(&code);
+    let is_sse = is_ok && is_sse_response(headers, text);
+    let code = if is_ok && !is_sse {
+        embedded_failure(text).unwrap_or(code)
+    } else {
+        code
+    };
+    if is_retryable_http_status(code) {
+        return Judged { transient: true, reply: Ok((code, text.to_string())) };
+    }
+    if is_sse {
+        return match reassemble_sse_chat_completion(text) {
+            Ok(assembled) => Judged {
+                transient: false,
+                reply: serde_json::to_string(&assembled)
+                    .context("serializing reassembled SSE completion")
+                    .map(|body| (code, body)),
+            },
+            Err(err) => Judged { transient: true, reply: Err(err) },
+        };
+    }
+    Judged {
+        transient: is_retryable_malformed_json_body(code, text),
+        reply: Ok((code, text.to_string())),
+    }
+}
+
 async fn read_response_body_streaming(mut resp: reqwest::Response) -> std::result::Result<String, reqwest::Error> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// What a stream thrown away for a retry still told us: the id the server gave it and the usage
+/// it had already reported. The model was called, so the turn that paid for it must show it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Abandoned {
+    pub request_id: Option<String>,
+    pub usage: Option<Value>,
+}
+
+/// The id and the last usage of a successful (2xx) event stream that was cut off, read from the
+/// chunks that arrived. `None` when it is no event stream or no chunk arrived: nothing was called.
+pub(crate) fn abandoned_stream(code: u16, headers: &[(String, String)], text: &str) -> Option<Abandoned> {
+    if !(200..300).contains(&code) || !is_sse_response(headers, text) {
+        return None;
+    }
+    let chunks: Vec<Value> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|d| *d != "[DONE]")
+        .filter_map(|d| serde_json::from_str(d).ok())
+        .collect();
+    let first = chunks.first()?;
+    let id = chunks.iter().find_map(|c| c.get("id").filter(|v| v.is_string()).cloned());
+    let usage = chunks.iter().rev().find_map(|c| c.get("usage").filter(|u| !u.is_null()).cloned());
+    Some(Abandoned {
+        request_id: super::protocol::request_id(headers, &serde_json::json!({ "id": id.unwrap_or_else(|| first["id"].clone()) })),
+        usage,
+    })
 }
 
 pub(super) async fn send_http_with_backoff_headers(
@@ -548,7 +628,23 @@ pub(super) async fn send_http_with_backoff_headers(
     body_json: &str,
     backoffs_ms: &[u64],
 ) -> Result<(u16, String, Vec<(String, String)>)> {
+    let (code, body, headers, _) =
+        send_http_attempts(http, url, token, org, extra_headers, body_json, backoffs_ms).await?;
+    Ok((code, body, headers))
+}
+
+/// As [`send_http_with_backoff_headers`], and the id and usage of every cut-off stream it retried past.
+pub(super) async fn send_http_attempts(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    org: Option<&str>,
+    extra_headers: &[(String, String)],
+    body_json: &str,
+    backoffs_ms: &[u64],
+) -> Result<(u16, String, Vec<(String, String)>, Vec<Abandoned>)> {
     let mut attempt = 0usize;
+    let mut abandoned: Vec<Abandoned> = Vec::new();
     let extra_has_org = extra_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("x-org-id"));
@@ -585,14 +681,9 @@ pub(super) async fn send_http_with_backoff_headers(
                     .collect();
                 match read_response_body_streaming(resp).await {
                     Ok(text) => {
-                        let is_sse = (200..300).contains(&code)
-                            && is_sse_response(&resp_headers, &text);
-                        let code = if (200..300).contains(&code) && !is_sse {
-                            embedded_failure(&text).unwrap_or(code)
-                        } else {
-                            code
-                        };
-                        if is_retryable_http_status(code) && attempt < backoffs_ms.len() {
+                        let judged = judge_response(code, &resp_headers, &text);
+                        if judged.transient && attempt < backoffs_ms.len() {
+                            abandoned.extend(abandoned_stream(code, &resp_headers, &text));
                             tokio::time::sleep(std::time::Duration::from_millis(
                                 backoffs_ms[attempt],
                             ))
@@ -600,43 +691,21 @@ pub(super) async fn send_http_with_backoff_headers(
                             attempt += 1;
                             continue;
                         }
-                        if is_sse {
-                            match reassemble_sse_chat_completion(&text) {
-                                Ok(assembled) => {
-                                    let assembled_json = serde_json::to_string(&assembled)
-                                        .context("serializing reassembled SSE completion")?;
-                                    return Ok((code, assembled_json, resp_headers));
-                                }
-                                Err(_) if attempt < backoffs_ms.len() => {
-                                    tokio::time::sleep(std::time::Duration::from_millis(
-                                        backoffs_ms[attempt],
-                                    ))
-                                    .await;
-                                    attempt += 1;
-                                    continue;
-                                }
-                                Err(err) => return Err(err),
-                            }
-                        }
-                        if is_retryable_malformed_json_body(code, &text)
-                            && attempt < backoffs_ms.len()
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                backoffs_ms[attempt],
-                            ))
-                            .await;
-                            attempt += 1;
-                            continue;
-                        }
-                        return Ok((code, text, resp_headers));
+                        let (code, body) = judged.reply?;
+                        return Ok((code, body, resp_headers, abandoned));
                     }
-                    Err(err) if is_retryable_transport_error(&err) && attempt < backoffs_ms.len() => {
+                    Err(_) if attempt < backoffs_ms.len() => {
                         tokio::time::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]))
                             .await;
                         attempt += 1;
                     }
                     Err(err) => {
-                        return Err(err).context("reading model response body");
+                        return Err(err).with_context(|| {
+                            format!(
+                                "reading model response body after {} attempt(s) from {url}",
+                                attempt + 1
+                            )
+                        });
                     }
                 }
             }
@@ -653,8 +722,7 @@ pub(super) async fn send_http_with_backoff_headers(
     }
 }
 
-/// Format the concise Hanzo Gen 1-line execution meter appended after tool output:
-/// `[meter] turn=N in=X out=Y [cached=C] ctx=P% elapsed=Zs`.
+/// Format the 1-line execution meter (`ctx=P%` when budgeted, else `ctx=~NKt`).
 pub fn format_live_meter(
     turn: u64,
     input_tokens: u64,
@@ -664,19 +732,16 @@ pub fn format_live_meter(
     context_budget_bytes: usize,
     elapsed_secs: u64,
 ) -> String {
-    let ctx_pct = context_bytes
-        .saturating_mul(100)
-        .checked_div(context_budget_bytes)
-        .unwrap_or(0)
-        .min(100);
-    if cached_tokens > 0 {
-        format!(
-            "[meter] turn={turn} in={input_tokens} out={output_tokens} cached={cached_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
-        )
+    let ctx = if context_budget_bytes > 0 {
+        format!("{}%", context_bytes.saturating_mul(100).checked_div(context_budget_bytes).unwrap_or(0).min(100))
     } else {
-        format!(
-            "[meter] turn={turn} in={input_tokens} out={output_tokens} ctx={ctx_pct}% elapsed={elapsed_secs}s"
-        )
+        let est = context_bytes / 4;
+        if est >= 1000 { format!("~{:.1}kt", est as f64 / 1000.0) } else { format!("~{est}t") }
+    };
+    if cached_tokens > 0 {
+        format!("[meter] turn={turn} in={input_tokens} out={output_tokens} cached={cached_tokens} ctx={ctx} elapsed={elapsed_secs}s")
+    } else {
+        format!("[meter] turn={turn} in={input_tokens} out={output_tokens} ctx={ctx} elapsed={elapsed_secs}s")
     }
 }
 
@@ -819,6 +884,106 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["choices"][0]["message"]["content"], "hi");
+        srv.abort();
+    }
+
+    #[test]
+    fn reassemble_sse_rejects_truncated_stream_without_done_or_finish_reason() {
+        let partial = "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n\n";
+        let err = reassemble_sse_chat_completion(partial)
+            .expect_err("truncated SSE stream should trigger retry");
+        assert!(err.to_string().contains("truncated SSE"));
+    }
+
+    #[tokio::test]
+    async fn send_http_retries_truncated_sse_stream_until_complete() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let sse = if n == 0 {
+                    "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":null}]}\n\n"
+                } else {
+                    "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let (code, text, _) = send_http_with_backoff_headers(
+            &client,
+            &url,
+            "tok",
+            None,
+            &[],
+            "{\"model\":\"zen7\",\"stream\":true}",
+            &[1, 1],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], "recovered");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a_retried_cut_off_stream_reports_the_id_and_usage_it_had_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let (extra, sse) = if hits_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        "X-Request-Id: req-cut\r\n",
+                        "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":7}}\n\n",
+                    )
+                } else {
+                    ("", "data: {\"id\":\"s2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let (code, _, _, gone) =
+            send_http_attempts(&client, &url, "tok", None, &[], "{\"stream\":true}", &[1, 1]).await.unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(
+            gone,
+            vec![Abandoned {
+                request_id: Some("req-cut".to_string()),
+                usage: Some(serde_json::json!({ "prompt_tokens": 40, "completion_tokens": 7 })),
+            }]
+        );
         srv.abort();
     }
 }

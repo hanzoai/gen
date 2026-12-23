@@ -1,4 +1,4 @@
-//! Native `gen app-server` (and `gen serve`) JSON-RPC 2.0 over stdio server.
+//! Native `gen app-server` JSON-RPC 2.0 over stdio server.
 //!
 //! Enables `hanzoai/dev` (t3.codes UI) and any JSON-RPC client to drive the
 //! native in-process `hanzo-gen` engine directly without requiring an external
@@ -24,7 +24,7 @@ use crate::settings::Settings;
 
 mod turn;
 
-/// Parsed CLI options for `gen app-server` / `gen serve`.
+/// Parsed CLI options for `gen app-server`.
 #[derive(Debug, Clone)]
 pub struct AppServerConfig {
     pub default_cwd: PathBuf,
@@ -49,11 +49,10 @@ impl Default for AppServerConfig {
 fn print_help() {
     println!(
         "\
-gen app-server / gen serve — native JSON-RPC 2.0 stdio server backed by hanzo-gen
+gen app-server — native JSON-RPC 2.0 stdio server backed by hanzo-gen
 
 USAGE:
   gen app-server [OPTIONS]
-  gen serve [OPTIONS]
 
 OPTIONS:
   -C, --cwd <DIR>            Default workspace directory for new threads
@@ -65,7 +64,7 @@ OPTIONS:
     );
 }
 
-/// Parse `gen app-server` / `gen serve` CLI arguments.
+/// Parse `gen app-server` CLI arguments.
 pub fn parse_args(args: &[String]) -> Result<Option<AppServerConfig>> {
     let mut cfg = AppServerConfig::default();
     let mut i = 0;
@@ -298,7 +297,7 @@ pub(super) fn extract_prompt_from_params(params: &Value) -> Result<String> {
     bail!("turn/start requires non-empty `input` or `prompt`")
 }
 
-/// CLI entrypoint for `gen app-server` / `gen serve` using stdio.
+/// CLI entrypoint for `gen app-server` using stdio.
 pub async fn run_argv(args: &[String], root: Root, host: Arc<dyn Host>) -> Result<()> {
     let Some(cfg) = parse_args(args)? else {
         return Ok(());
@@ -334,7 +333,8 @@ where
         }
     });
 
-    let overrides = parse_config_overrides(&cfg.config_overrides);
+    let overrides = parse_config_overrides(&cfg.config_overrides)?;
+    overrides.limits.apply(&mut crate::embedded::minimal::MinimalPolicy::default())?;
     let state = Arc::new(ServerState {
         root,
         host,
