@@ -4,6 +4,7 @@
 //! weight-vs-system attribution, and SHA-256 `AntiTamperSeal`.
 
 pub mod cli;
+pub mod publish;
 pub mod runner;
 pub mod spec;
 pub mod stats;
