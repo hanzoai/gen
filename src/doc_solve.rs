@@ -1597,10 +1597,59 @@ fn normalize_newlines(text: &str) -> String {
     out
 }
 
+/// Normalize text for search, tokenization, anchor scanning, and table-row matching while
+/// keeping raw document text untouched for verbatim citations:
+/// - Folds Unicode smart single/double quotes & apostrophes (`’`/`‘` -> `'`, `“`/`”` -> `"`)
+/// - Folds Unicode dashes/minus (`–`/`—`/`−`/hyphens -> `-`)
+/// - Folds Unicode non-breaking/figure/thin spaces (`\u{00A0}`, etc. -> `' '`) and drops zero-width chars
+/// - Strips Markdown bold/emphasis wrappers (`**` and `__`) while preserving `\n` 1-to-1.
+pub fn normalize_search_text(s: &str) -> String {
+    if s.is_ascii() && !s.contains("**") && !s.contains("__") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.peek() == Some(&'*') => {
+                chars.next();
+            }
+            '_' if chars.peek() == Some(&'_') => {
+                chars.next();
+            }
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' | '\u{02BC}'
+            | '\u{FF07}' => {
+                out.push('\'');
+            }
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' | '\u{FF02}' => {
+                out.push('"');
+            }
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => {
+                out.push('-');
+            }
+            '\u{00A0}' | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}'
+            | '\u{205F}' | '\u{3000}' => {
+                out.push(' ');
+            }
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Domain-aware tokenizer retaining compound IDs (`kst-904`, `2.1`), numbers, and sub-parts.
 fn tokenize_bm25(text: &str) -> Vec<String> {
+    let owned: String;
+    let src: &str = if text.is_ascii() && !text.contains("**") && !text.contains("__") {
+        text
+    } else {
+        owned = normalize_search_text(text);
+        &owned
+    };
     let mut toks = Vec::new();
-    let bytes = text.as_bytes();
+    let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0;
     while i < n {
@@ -1624,7 +1673,7 @@ fn tokenize_bm25(text: &str) -> Vec<String> {
                 break;
             }
         }
-        let raw = &text[start..i];
+        let raw = &src[start..i];
         let tok = raw.to_ascii_lowercase();
         if (tok.len() > 1 || tok.bytes().all(|b| b.is_ascii_digit())) && !is_stopword(&tok) {
             toks.push(tok.clone());
@@ -1656,7 +1705,7 @@ fn tokenize_keywords_unique(text: &str) -> Vec<String> {
 
 /// Detect unit scale hints in table captions/headers/lines (`in millions`, `($ in thousands)`, etc.).
 pub fn detect_unit_scale(text: &str) -> (ExactRat, &'static str) {
-    let low = text.to_ascii_lowercase();
+    let low = normalize_search_text(text).to_ascii_lowercase();
     if low.contains("trillion") || low.contains("($t)") || low.contains("(t)") {
         return (ExactRat::from_i128(1_000_000_000_000), "trillions");
     }
@@ -1715,7 +1764,13 @@ pub fn parse_exact_cell(
     raw: &str,
     table_scale: ExactRat,
 ) -> Option<(ExactRat, ExactRat, String, bool, bool)> {
-    let mut s = raw.trim();
+    let owned: String;
+    let mut s: &str = if raw.is_ascii() && !raw.contains("**") && !raw.contains("__") {
+        raw.trim()
+    } else {
+        owned = normalize_search_text(raw);
+        owned.trim()
+    };
     if s.is_empty() {
         return None;
     }
@@ -1766,12 +1821,17 @@ pub fn parse_exact_cell(
     }
 
     let mut currency = String::new();
-    for cur in ["US$", "A$", "C$", "HK$", "NZ$", "S$", "$", "€", "£", "¥"] {
+    for cur in ["US$", "A$", "C$", "HK$", "NZ$", "S$", "[$]", "$", "€", "£", "¥"] {
         if let Some(rest) = s.strip_prefix(cur) {
-            currency = cur.to_string();
+            currency = if cur == "[$]" { "$".to_string() } else { cur.to_string() };
             s = rest.trim_start();
             break;
         }
+    }
+    // Handle currency-before-paren accounting negatives such as `$(61,468)` or `$ (61,468)`
+    if !is_neg_paren && s.starts_with('(') && s.ends_with(')') && s.len() >= 3 {
+        is_neg_paren = true;
+        s = s[1..s.len() - 1].trim();
     }
     // Also handle `-$18.50` vs `$-18.50`
     if let Some(rest) = s.strip_prefix('-') {
@@ -1840,8 +1900,14 @@ pub fn parse_exact_cell(
         }
     }
 
-    // Validate digits/commas/single decimal point
-    if s.is_empty() {
+    // Validate digits/commas/single decimal point (reject leading/trailing commas like `30,` in dates)
+    if s.is_empty()
+        || s.starts_with(',')
+        || s.ends_with(',')
+        || s.contains(",,")
+        || s.contains(",.")
+        || s.contains(".,")
+    {
         return None;
     }
     let mut cleaned = String::with_capacity(s.len());
@@ -1907,14 +1973,15 @@ fn extract_numerics_from_lines(
             continue;
         }
         let ln_no = base_line_no + offset;
-        let (ln_scale, _) = detect_unit_scale(ln);
+        let norm_ln = normalize_search_text(ln);
+        let (ln_scale, _) = detect_unit_scale(&norm_ln);
         let eff_scale = if ln_scale != ExactRat::ONE {
             ln_scale
         } else {
             default_scale
         };
         // Fast token scan over whitespace-separated words (plus optional surrounding parens)
-        for raw_tok in ln.split_whitespace() {
+        for raw_tok in norm_ln.split_whitespace() {
             let trimmed = raw_tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '.'));
             if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_digit()) {
                 continue;
@@ -2059,12 +2126,11 @@ fn clean_edge_punct(tok: &str) -> &str {
 fn extract_identifiers_from_lines(lines: &[&str], base_line_no: usize) -> Vec<ExtractedIdentifier> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, usize)> = HashSet::new();
-    let mut words: Vec<&str> = Vec::with_capacity(32);
 
     for (offset, ln) in lines.iter().enumerate() {
         let ln_no = base_line_no + offset;
-        words.clear();
-        words.extend(ln.split_whitespace());
+        let norm_ln = normalize_search_text(ln);
+        let words: Vec<&str> = norm_ln.split_whitespace().collect();
         let mut wi = 0usize;
         while wi < words.len() {
             let raw_w = words[wi];
@@ -2213,11 +2279,18 @@ fn extract_identifiers_from_lines(lines: &[&str], base_line_no: usize) -> Vec<Ex
 /// Extract proper-noun entities (e.g. `Equinix`, `Project Kestrel`, `EU AI Act`) cleanly,
 /// stripping leading stopwords/interrogatives so `"Does EU AI Act"` yields `"EU AI Act"`.
 pub fn extract_entities(text: &str) -> Vec<String> {
+    let owned: String;
+    let src: &str = if text.is_ascii() && !text.contains("**") && !text.contains("__") {
+        text
+    } else {
+        owned = normalize_search_text(text);
+        &owned
+    };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut words: Vec<&str> = Vec::with_capacity(32);
 
-    for segment in text.split(|c: char| matches!(c, '\n' | '.' | '?' | '!' | ';' | ':' | ',' | '|' | '(' | ')')) {
+    for segment in src.split(|c: char| matches!(c, '\n' | '.' | '?' | '!' | ';' | ':' | ',' | '|' | '(' | ')')) {
         if !segment.bytes().any(|b| b.is_ascii_uppercase()) {
             continue;
         }
@@ -2774,11 +2847,16 @@ pub struct ParsedTable {
     pub byte_start: usize,
     pub byte_end: usize,
     pub raw_lines: Vec<String>,
+    pub row_line_numbers: Vec<usize>,
 }
 
 impl ParsedTable {
     fn row_citation(&self, row_idx: usize) -> Citation {
-        let ln_no = self.line_start + row_idx + usize::from(!self.headers.is_empty());
+        let ln_no = self
+            .row_line_numbers
+            .get(row_idx)
+            .copied()
+            .unwrap_or_else(|| self.line_start + row_idx + usize::from(!self.headers.is_empty()));
         let quote = self
             .raw_lines
             .get(row_idx)
@@ -2909,6 +2987,7 @@ fn build_parsed_table(
     byte_start: usize,
     byte_end: usize,
     raw_lines: Vec<String>,
+    row_line_numbers: Vec<usize>,
 ) -> ParsedTable {
     let scale_hint = format!("{caption} {}", headers.join(" "));
     let (unit_scale, unit_label) = detect_unit_scale(&scale_hint);
@@ -2962,7 +3041,348 @@ fn build_parsed_table(
         byte_start,
         byte_end,
         raw_lines,
+        row_line_numbers,
     }
+}
+
+fn is_horizontal_divider_line(line: &str) -> bool {
+    let s = line.trim();
+    s.len() >= 3
+        && (s.bytes().all(|b| b == b'-')
+            || s.bytes().all(|b| b == b'=')
+            || s.bytes().all(|b| b == b'_')
+            || s.bytes().all(|b| b == b'*'))
+}
+
+fn is_currency_prefix_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "$" | "[$]" | "US$" | "A$" | "C$" | "HK$" | "NZ$" | "S$" | "€" | "£" | "¥"
+    )
+}
+
+fn is_placeholder_cell_token(tok: &str) -> bool {
+    matches!(tok, "-" | "--" | "N/A" | "n/a" | "NA" | "NM" | "N/M" | "nil")
+}
+
+fn is_bare_calendar_year_cell(tok: &str) -> bool {
+    tok.len() == 4
+        && tok.bytes().all(|b| b.is_ascii_digit())
+        && (tok.starts_with("19") || tok.starts_with("20"))
+}
+
+fn is_strict_table_numeric_token(tok: &str) -> bool {
+    if tok.is_empty() || tok.ends_with(',') || tok.starts_with(',') {
+        return false;
+    }
+    // Reject trailing sentence period on plain integers like `2023.` unless decimal like `0.19`
+    if tok.ends_with('.') {
+        return false;
+    }
+    // Reject plain footnote brackets `[1]` or pure alphabetic tokens
+    if tok.starts_with('[') && tok.ends_with(']') {
+        return false;
+    }
+    parse_exact_cell(tok, ExactRat::ONE).is_some()
+}
+
+/// Parse a single PDF-extracted financial/numeric table row (no `|` pipes, optional `**` bolding)
+/// into `(clean_label, data_cells, real_numeric_count)`.
+/// Guards against prose paragraphs (>220 chars, bullets, URLs, multi-sentence labels, year-only headers).
+fn parse_pdf_numeric_row(raw_line: &str) -> Option<(String, Vec<String>, usize)> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || trimmed.len() > 220 || trimmed.contains('|') {
+        return None;
+    }
+    if is_horizontal_divider_line(trimmed) {
+        return None;
+    }
+    let norm = normalize_search_text(trimmed);
+    let norm_trim = norm.trim();
+    if norm_trim.is_empty()
+        || norm_trim.starts_with("- ")
+        || norm_trim.starts_with("* ")
+        || norm_trim.starts_with('•')
+        || norm_trim.starts_with('◦')
+        || norm_trim.contains("http://")
+        || norm_trim.contains("https://")
+        || norm_trim.contains("](")
+    {
+        return None;
+    }
+
+    let toks: Vec<&str> = norm_trim.split_whitespace().collect();
+    if toks.len() < 3 {
+        return None;
+    }
+
+    let mut cells_rev: Vec<String> = Vec::new();
+    let mut num_count = 0usize;
+    let mut non_year_num_count = 0usize;
+    let mut idx = toks.len();
+
+    while idx > 0 {
+        let t = toks[idx - 1];
+        // Handle split percentage token `45 %`
+        if t == "%" && idx >= 2 && is_strict_table_numeric_token(toks[idx - 2]) {
+            let num_t = toks[idx - 2];
+            cells_rev.push(format!("{num_t}%"));
+            num_count += 1;
+            non_year_num_count += 1;
+            idx -= 2;
+            continue;
+        }
+        if is_strict_table_numeric_token(t) {
+            let is_bare_yr = is_bare_calendar_year_cell(t);
+            if idx >= 2 && is_currency_prefix_token(toks[idx - 2]) {
+                let cur = if toks[idx - 2] == "[$]" {
+                    "$"
+                } else {
+                    toks[idx - 2]
+                };
+                cells_rev.push(format!("{cur}{t}"));
+                num_count += 1;
+                non_year_num_count += 1;
+                idx -= 2;
+            } else {
+                cells_rev.push(t.to_string());
+                num_count += 1;
+                if !is_bare_yr {
+                    non_year_num_count += 1;
+                }
+                idx -= 1;
+            }
+            continue;
+        }
+        if is_placeholder_cell_token(t) {
+            cells_rev.push("-".to_string());
+            idx -= 1;
+            continue;
+        }
+        break;
+    }
+
+    // Must have >= 2 cells, >= 1 real numeric cell, and not ALL bare 4-digit calendar years
+    if cells_rev.len() < 2 || num_count == 0 || non_year_num_count == 0 {
+        return None;
+    }
+    // Must have a descriptive label prefix before the cells
+    if idx == 0 {
+        return None;
+    }
+    let label = toks[..idx].join(" ");
+    let alpha_count = label.bytes().filter(u8::is_ascii_alphabetic).count();
+    if alpha_count < 2
+        || label.len() > 110
+        || label.contains(". ")
+        || label.contains("? ")
+        || label.contains("! ")
+    {
+        return None;
+    }
+
+    cells_rev.reverse();
+    Some((label, cells_rev, num_count))
+}
+
+fn is_month_prefix_line(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    let first = low.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "jan"
+            | "jan."
+            | "january"
+            | "feb"
+            | "feb."
+            | "february"
+            | "mar"
+            | "mar."
+            | "march"
+            | "apr"
+            | "apr."
+            | "april"
+            | "may"
+            | "jun"
+            | "jun."
+            | "june"
+            | "jul"
+            | "jul."
+            | "july"
+            | "aug"
+            | "aug."
+            | "august"
+            | "sep"
+            | "sep."
+            | "sept"
+            | "sept."
+            | "september"
+            | "oct"
+            | "oct."
+            | "october"
+            | "nov"
+            | "nov."
+            | "november"
+            | "dec"
+            | "dec."
+            | "december"
+    )
+}
+
+fn split_bold_or_aligned_header_cells(raw_line: &str) -> Vec<String> {
+    let trimmed = raw_line.trim();
+    // 1. Bold-group separated headers like `**June 30, 2023** **December 31, 2022**`
+    if trimmed.contains("** **") || trimmed.contains("**  **") {
+        let parts: Vec<String> = trimmed
+            .split("**")
+            .map(|p| normalize_search_text(p).trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 2 {
+            return parts;
+        }
+    }
+    // 2. Whitespace-aligned header cells
+    let aligned = split_aligned_cols(&normalize_search_text(trimmed));
+    if aligned.len() >= 2 {
+        return aligned;
+    }
+    Vec::new()
+}
+
+/// Extract caption (including `(in thousands)` / statement title) and column headers from the
+/// preceding 3–8 non-empty lines before a PDF-extracted financial table.
+fn extract_pdf_table_headers_and_caption(
+    lines: &[&str],
+    used: &[bool],
+    first_row_idx: usize,
+    n_val_cols: usize,
+    cur_section: &str,
+) -> (Vec<String>, String) {
+    // Collect up to 16 non-empty preceding lines (stopping at horizontal dividers or already-used lines)
+    let mut prev_raw: Vec<&str> = Vec::new();
+    let mut prev_norm: Vec<String> = Vec::new();
+    let mut k = first_row_idx;
+    let mut lines_walked = 0usize;
+    while k > 0 && lines_walked < 40 && prev_raw.len() < 16 {
+        k -= 1;
+        lines_walked += 1;
+        if used[k] {
+            break;
+        }
+        let t = lines[k].trim();
+        if t.is_empty() {
+            continue;
+        }
+        if is_horizontal_divider_line(t) {
+            break;
+        }
+        // Stop if we hit a long prose paragraph
+        if t.len() > 160 {
+            break;
+        }
+        prev_raw.push(t);
+        prev_norm.push(normalize_search_text(t).trim().to_string());
+    }
+    prev_raw.reverse();
+    prev_norm.reverse();
+
+    // Strategy 1a: Nearest 1–3 non-empty lines splitting cleanly into `n_val_cols` segments
+    // (e.g. `**June 30, 2023** **December 31, 2022**` directly above `**Assets**` or row 0)
+    let mut col_headers: Option<Vec<String>> = None;
+    for raw in prev_raw.iter().rev().take(3) {
+        let segs = split_bold_or_aligned_header_cells(raw);
+        if segs.len() == n_val_cols {
+            col_headers = Some(segs);
+            break;
+        }
+    }
+
+    // Strategy 2: Stacked date/period header lines (e.g. `June 30,` / `2023` x N columns),
+    // checked BEFORE higher spanning period headers like `Three Months Ended | Six Months Ended`
+    if col_headers.is_none() && prev_norm.len() >= n_val_cols {
+        let mut stacked: Vec<String> = Vec::new();
+        let mut idx = 0usize;
+        while idx < prev_norm.len() {
+            let cur = prev_norm[idx].as_str();
+            if is_month_prefix_line(cur) && cur.len() <= 24 {
+                if idx + 1 < prev_norm.len() && is_bare_calendar_year_cell(prev_norm[idx + 1].as_str()) {
+                    stacked.push(format!("{cur} {}", prev_norm[idx + 1]));
+                    idx += 2;
+                    continue;
+                } else if cur.split_whitespace().any(is_bare_calendar_year_cell) {
+                    stacked.push(cur.to_string());
+                    idx += 1;
+                    continue;
+                }
+            } else if is_bare_calendar_year_cell(cur) || is_fy_token(cur) || is_quarter_token(cur) {
+                stacked.push(cur.to_string());
+                idx += 1;
+                continue;
+            }
+            idx += 1;
+        }
+        if stacked.len() == n_val_cols {
+            col_headers = Some(stacked);
+        } else if stacked.len() > n_val_cols {
+            col_headers = Some(stacked[stacked.len() - n_val_cols..].to_vec());
+        }
+    }
+
+    // Strategy 1b: Higher multi-column header lines (4–6 non-empty lines above row 0) if stacked dates didn't match
+    if col_headers.is_none() {
+        for raw in prev_raw.iter().rev().skip(3).take(3) {
+            let segs = split_bold_or_aligned_header_cells(raw);
+            if segs.len() == n_val_cols {
+                col_headers = Some(segs);
+                break;
+            }
+        }
+    }
+
+    let mut headers = Vec::with_capacity(n_val_cols + 1);
+    headers.push("Metric".to_string());
+    if let Some(ch) = col_headers {
+        headers.extend(ch);
+    } else {
+        for c in 1..=n_val_cols {
+            headers.push(format!("Col_{c}"));
+        }
+    }
+
+    // Build caption prioritizing title/unit-scale lines from the preceding non-empty lines
+    let mut cap_parts: Vec<String> = Vec::new();
+    for norm in &prev_norm {
+        if norm.is_empty() || is_bare_calendar_year_cell(norm) || (is_month_prefix_line(norm) && norm.len() <= 16) {
+            continue;
+        }
+        if !cap_parts.contains(norm) {
+            cap_parts.push(norm.clone());
+        }
+    }
+    // Keep up to 8 title/unit lines (ensuring unit scale hints are never dropped)
+    if cap_parts.len() > 8 {
+        let mut kept: Vec<String> = cap_parts
+            .iter()
+            .filter(|s| detect_unit_scale(s).0 != ExactRat::ONE)
+            .cloned()
+            .collect();
+        for s in &cap_parts {
+            if kept.len() >= 8 {
+                break;
+            }
+            if !kept.contains(s) {
+                kept.push(s.clone());
+            }
+        }
+        cap_parts = kept;
+    }
+    let caption = if cap_parts.is_empty() {
+        cur_section.to_string()
+    } else {
+        truncate_str(&cap_parts.join(" | "), 320)
+    };
+    (headers, caption)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3003,6 +3423,13 @@ fn extract_tables_from_page(
             let headers = parsed[0].0.clone();
             let rows: Vec<Vec<String>> = parsed[1..].iter().map(|(r, _)| r.clone()).collect();
             let raw_lines: Vec<String> = parsed[1..].iter().map(|(_, l)| (*l).to_string()).collect();
+            let row_line_numbers: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, ln)| !ln.trim().is_empty())
+                .skip(1)
+                .map(|(li, _)| line_offset + li + 1)
+                .collect();
             tables.push(build_parsed_table(
                 format!("{doc_id}:p{page}:t{t_idx}"),
                 doc_id,
@@ -3018,6 +3445,7 @@ fn extract_tables_from_page(
                 byte_offset,
                 byte_offset + page_text.len(),
                 raw_lines,
+                row_line_numbers,
             ));
             return tables;
         }
@@ -3062,6 +3490,7 @@ fn extract_tables_from_page(
                 };
                 let b_start = line_byte_starts[i];
                 let b_end = line_byte_starts[j - 1] + lines[j - 1].len();
+                let row_line_numbers: Vec<usize> = ((i + 2)..j).map(|li| line_offset + li + 1).collect();
                 tables.push(build_parsed_table(
                     format!("{doc_id}:p{page}:t{t_idx}"),
                     doc_id,
@@ -3077,6 +3506,7 @@ fn extract_tables_from_page(
                     b_start,
                     b_end,
                     raw_data,
+                    row_line_numbers,
                 ));
                 t_idx += 1;
                 for u in &mut used[i..j] {
@@ -3170,6 +3600,10 @@ fn extract_tables_from_page(
                     let b_start = line_byte_starts[block_indices[0]];
                     let last_bi = *block_indices.last().unwrap();
                     let b_end = line_byte_starts[last_bi] + lines[last_bi].len();
+                    let row_line_numbers: Vec<usize> = block_indices[1..]
+                        .iter()
+                        .map(|&bi| line_offset + bi + 1)
+                        .collect();
                     tables.push(build_parsed_table(
                         format!("{doc_id}:p{page}:t{t_idx}"),
                         doc_id,
@@ -3185,6 +3619,7 @@ fn extract_tables_from_page(
                         b_start,
                         b_end,
                         raw_data,
+                        row_line_numbers,
                     ));
                     t_idx += 1;
                     for &bi in &block_indices {
@@ -3194,6 +3629,172 @@ fn extract_tables_from_page(
                     continue;
                 }
             }
+        }
+        i += 1;
+    }
+
+    // 4. PDF-extracted blank-line financial / numeric tables (`\n\n` between rows, optional `**` bolding, no `|` pipes)
+    cur_section.clear();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if used[i] {
+            i += 1;
+            continue;
+        }
+        let ln = lines[i];
+        if is_heading_line(ln) {
+            cur_section = normalize_search_text(ln)
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .to_string();
+        }
+        let Some((first_label, first_cells, first_num_cnt)) = parse_pdf_numeric_row(ln) else {
+            i += 1;
+            continue;
+        };
+        // Start blocks on rows with >= 2 real numeric cells (or >= 2 total cells with >= 1 numeric cell)
+        let expected_val_cols = first_cells.len();
+        let mut block_rows: Vec<(usize, String, Vec<String>, usize)> =
+            vec![(i, first_label, first_cells, first_num_cnt)];
+        let mut j = i + 1;
+        let mut pending_label_prefix: Option<String> = None;
+
+        while j < lines.len() && !used[j] {
+            // Skip at most 1 blank line between consecutive table rows
+            let mut k = j;
+            let mut blanks = 0usize;
+            while k < lines.len() && !used[k] && lines[k].trim().is_empty() {
+                blanks += 1;
+                k += 1;
+            }
+            if blanks > 1 || k >= lines.len() || used[k] {
+                break;
+            }
+            if is_horizontal_divider_line(lines[k]) {
+                break;
+            }
+
+            if let Some((mut lbl, cells, ncnt)) = parse_pdf_numeric_row(lines[k]) {
+                let compat = cells.len().abs_diff(expected_val_cols) <= 2
+                    && (ncnt >= 2 || cells.len() == expected_val_cols);
+                if compat {
+                    if let Some(prefix) = pending_label_prefix.take() {
+                        // Prepend wrapped label continuation (e.g. `Net (income) loss attributable to non-controlling` + `interests`)
+                        let starts_lower = lbl
+                            .bytes()
+                            .next()
+                            .is_some_and(|b| b.is_ascii_lowercase());
+                        let prefix_continues = !prefix.ends_with(':')
+                            && (prefix.ends_with(" and")
+                                || prefix.ends_with(" of")
+                                || prefix.ends_with(" to")
+                                || prefix.ends_with(" for")
+                                || prefix.ends_with(" on")
+                                || prefix.ends_with(" in")
+                                || prefix.ends_with('-')
+                                || prefix.ends_with(','));
+                        if starts_lower || prefix_continues {
+                            lbl = format!("{prefix} {lbl}");
+                        }
+                    }
+                    block_rows.push((k, lbl, cells, ncnt));
+                    j = k + 1;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+
+            // Allow a single short subheading / wrapped-label line inside the same financial table
+            // (e.g. `Operating expenses:`, `**Equinix stockholders’ equity:**`, or a wrapped line item)
+            let mid_trim = lines[k].trim();
+            let mid_norm = normalize_search_text(mid_trim);
+            let mid_clean = mid_norm.trim();
+            if !mid_clean.is_empty()
+                && mid_clean.len() <= 90
+                && !mid_clean.contains('|')
+                && !mid_clean.bytes().any(|b| b.is_ascii_digit())
+            {
+                // Peek ahead (skipping at most 1 blank line) for a compatible numeric row
+                let mut m = k + 1;
+                let mut m_blanks = 0usize;
+                while m < lines.len() && !used[m] && lines[m].trim().is_empty() {
+                    m_blanks += 1;
+                    m += 1;
+                }
+                if m_blanks <= 1 && m < lines.len() && !used[m] && !is_horizontal_divider_line(lines[m]) {
+                    if let Some((_, nxt_cells, nxt_ncnt)) = parse_pdf_numeric_row(lines[m]) {
+                        let compat = nxt_cells.len().abs_diff(expected_val_cols) <= 2
+                            && (nxt_ncnt >= 2 || nxt_cells.len() == expected_val_cols);
+                        if compat {
+                            pending_label_prefix = Some(mid_clean.to_string());
+                            j = m;
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        let multi_num_rows = block_rows.iter().filter(|(_, _, _, nc)| *nc >= 2).count();
+        if multi_num_rows >= 3 {
+            let max_val_cols = block_rows
+                .iter()
+                .map(|(_, _, c, _)| c.len())
+                .max()
+                .unwrap_or(2);
+            let max_cols = max_val_cols + 1;
+            let first_bi = block_rows[0].0;
+            let last_bi = block_rows.last().unwrap().0;
+            let (mut headers, caption) = extract_pdf_table_headers_and_caption(
+                &lines,
+                &used,
+                first_bi,
+                max_val_cols,
+                &cur_section,
+            );
+            headers.truncate(max_cols);
+
+            let mut data_rows = Vec::with_capacity(block_rows.len());
+            let mut raw_data = Vec::with_capacity(block_rows.len());
+            let mut row_line_numbers = Vec::with_capacity(block_rows.len());
+            for (bi, lbl, cells, _) in &block_rows {
+                let mut row = Vec::with_capacity(max_cols);
+                row.push(lbl.clone());
+                row.extend(cells.iter().cloned());
+                row.resize(max_cols, String::new());
+                data_rows.push(row);
+                raw_data.push(lines[*bi].to_string());
+                row_line_numbers.push(line_offset + *bi + 1);
+            }
+
+            let b_start = line_byte_starts[first_bi];
+            let b_end = line_byte_starts[last_bi] + lines[last_bi].len();
+            tables.push(build_parsed_table(
+                format!("{doc_id}:p{page}:t{t_idx}"),
+                doc_id,
+                source_name,
+                page,
+                &cur_section,
+                &caption,
+                "pdf_numeric",
+                headers,
+                data_rows,
+                line_offset + first_bi + 1,
+                line_offset + last_bi + 1,
+                b_start,
+                b_end,
+                raw_data,
+                row_line_numbers,
+            ));
+            t_idx += 1;
+            for (bi, _, _, _) in &block_rows {
+                used[*bi] = true;
+            }
+            i = last_bi + 1;
+            continue;
         }
         i += 1;
     }
@@ -3214,6 +3815,7 @@ pub struct DocumentChunk {
     pub byte_start: usize,
     pub byte_end: usize,
     pub text: String,
+    pub text_search_low: String,
     pub table_ids: Vec<String>,
     pub extracted_numbers: Vec<ExtractedNumeric>,
     pub extracted_identifiers: Vec<ExtractedIdentifier>,
@@ -3754,6 +4356,7 @@ impl DocumentIndex {
             }
         }
 
+        let text_search_low = normalize_search_text(&text).to_ascii_lowercase();
         self.chunks.push(DocumentChunk {
             chunk_id,
             doc_id: doc_id.to_string(),
@@ -3766,6 +4369,7 @@ impl DocumentIndex {
             byte_start,
             byte_end,
             text,
+            text_search_low,
             table_ids,
             extracted_numbers,
             extracted_identifiers,
@@ -4229,6 +4833,8 @@ fn extract_numeric_anchor_token(raw_tok: &str) -> Option<String> {
 /// quoted phrases, alphanumeric codes/sections (`133BXF`, `KST-904`), currency/decimal/percent
 /// figures (`886.96`, `13.5%`, `1.2%`), legal refs, and capitalized proper-noun targets.
 pub fn extract_corpus_scan_anchors(query: &str) -> Vec<(String, &'static str)> {
+    let q_norm = normalize_search_text(query);
+    let query = q_norm.as_str();
     let mut anchors: Vec<(String, &'static str)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -4418,7 +5024,7 @@ pub fn scan_corpus_for_term(
     max_snippets_per_doc: usize,
 ) -> AnchorScanEntry {
     let clean_term = term.trim();
-    let term_low = clean_term.to_ascii_lowercase();
+    let term_low = normalize_search_text(clean_term).to_ascii_lowercase();
     let total_docs_scanned = index.documents.len();
     let mut matched_docs = Vec::new();
 
@@ -4441,19 +5047,28 @@ pub fn scan_corpus_for_term(
 
         for &ci in c_indices {
             let ch = &index.chunks[ci];
-            for (offset, line) in ch.text.split('\n').enumerate() {
+            for (offset, (line, line_low)) in ch
+                .text
+                .split('\n')
+                .zip(ch.text_search_low.split('\n'))
+                .enumerate()
+            {
                 let line_no = ch.line_start + offset;
                 if !seen_lines.insert((ch.page, line_no)) {
                     continue;
                 }
-                let line_low = line.to_ascii_lowercase();
-                let positions = match_positions_for_scan_term(&line_low, &term_low);
+                let positions = match_positions_for_scan_term(line_low, &term_low);
                 if positions.is_empty() {
                     continue;
                 }
                 hit_count += positions.len();
                 if snippets.len() < max_snippets_per_doc {
-                    let snip = extract_centered_line_snippet(line, positions[0], 150);
+                    let approx_pos = if line_low.is_empty() {
+                        0
+                    } else {
+                        (positions[0].saturating_mul(line.len())) / line_low.len().max(1)
+                    };
+                    let snip = extract_centered_line_snippet(line, approx_pos, 150);
                     snippets.push(format!(
                         "[{} | p.{} | L{}] \"{}\"",
                         ch.doc_id, ch.page, line_no, snip
@@ -4610,6 +5225,8 @@ pub struct RetrievalResult {
 
 /// Extract quoted phrases, rare codes, legal references, and footnotes from a query.
 pub fn extract_query_exact_needles(query: &str) -> Vec<String> {
+    let q_norm = normalize_search_text(query);
+    let query = q_norm.as_str();
     let mut needles = Vec::new();
     let mut seen = HashSet::new();
 
@@ -4678,11 +5295,22 @@ fn extract_verbatim_snippet(
     if chunk.text.len() <= max_chars || lines.len() <= 4 {
         return chunk.text.trim().to_string();
     }
-    let needles_low: Vec<String> = exact_needles.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let needles_low: Vec<String> = exact_needles
+        .iter()
+        .map(|s| normalize_search_text(s).to_ascii_lowercase())
+        .collect();
+    let norm_lines: Vec<&str> = chunk.text_search_low.split('\n').collect();
     let mut best_i = 0usize;
     let mut best_score = -1.0f64;
     for (i, &ln) in lines.iter().enumerate() {
-        let low = ln.to_ascii_lowercase();
+        let low_owned;
+        let low: &str = match norm_lines.get(i) {
+            Some(&nl) => nl,
+            None => {
+                low_owned = normalize_search_text(ln).to_ascii_lowercase();
+                &low_owned
+            }
+        };
         let mut sc = 0.0f64;
         for nd in &needles_low {
             if low.contains(nd.as_str()) {
@@ -4757,7 +5385,7 @@ impl<'a> HybridRetriever<'a> {
         let mut reasons: HashMap<usize, Vec<String>> = HashMap::new();
 
         for nd in needles {
-            let nd_low = nd.to_ascii_lowercase();
+            let nd_low = normalize_search_text(nd).to_ascii_lowercase();
             let mut matched_for_nd: HashSet<usize> = HashSet::new();
             if let Some(hits) = self.index.id_to_chunks.get(&nd_low) {
                 for &c_idx in hits {
@@ -4770,12 +5398,10 @@ impl<'a> HybridRetriever<'a> {
                     }
                 }
             }
-            // Always also scan substring occurrences so prefixed/suffixed forms like `s133BXF`,
-            // `sections 133BXF`, or `subsection 133BXF(4)` are never missed across documents.
+            // Always also scan normalized substring occurrences so prefixed/suffixed forms like `s133BXF`,
+            // smart quotes (`stockholders’ equity`), or bold wrappers (`**Net income**`) never miss!
             for (c_idx, ch) in self.index.chunks.iter().enumerate() {
-                if !matched_for_nd.contains(&c_idx)
-                    && ch.text.to_ascii_lowercase().contains(&nd_low)
-                {
+                if !matched_for_nd.contains(&c_idx) && ch.text_search_low.contains(&nd_low) {
                     matched_for_nd.insert(c_idx);
                     *scores.entry(c_idx).or_insert(0.0) += 10.0;
                     reasons
@@ -4806,10 +5432,10 @@ impl<'a> HybridRetriever<'a> {
 
     pub fn search_tables(&self, query: &str, top_k: usize) -> Vec<TableLookupHit> {
         let q_toks: HashSet<String> = tokenize_keywords_unique(query).into_iter().collect();
-        if q_toks.is_empty() || self.index.tables.is_empty() {
+        if q_toks.is_empty() || self.index.tables.is_empty() || top_k == 0 {
             return Vec::new();
         }
-        let q_low = query.to_ascii_lowercase();
+        let q_low = normalize_search_text(query).to_ascii_lowercase();
         let mut scored: Vec<(f64, TableLookupHit)> = Vec::new();
 
         for tb in &self.index.tables {
@@ -4821,7 +5447,7 @@ impl<'a> HybridRetriever<'a> {
 
             for (ci, hdr) in tb.headers.iter().enumerate() {
                 let hdr_toks: HashSet<String> = tokenize_keywords_unique(hdr).into_iter().collect();
-                let hdr_low = hdr.trim().to_ascii_lowercase();
+                let hdr_low = normalize_search_text(hdr.trim()).to_ascii_lowercase();
                 let col_overlap = q_toks.intersection(&hdr_toks).count() as f64
                     + if !hdr_low.is_empty() && q_low.contains(&hdr_low) {
                         2.0
@@ -4835,7 +5461,7 @@ impl<'a> HybridRetriever<'a> {
                     let row_label = row.first().map(|s| s.trim()).unwrap_or("");
                     let row_toks: HashSet<String> =
                         tokenize_keywords_unique(row_label).into_iter().collect();
-                    let row_low = row_label.to_ascii_lowercase();
+                    let row_low = normalize_search_text(row_label).to_ascii_lowercase();
                     let row_overlap = q_toks.intersection(&row_toks).count() as f64
                         + if !row_low.is_empty() && q_low.contains(&row_low) {
                             2.0
@@ -4886,18 +5512,71 @@ impl<'a> HybridRetriever<'a> {
         }
 
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut out = Vec::new();
+        let mut deduped: Vec<TableLookupHit> = Vec::new();
         let mut seen = HashSet::new();
         for (_, hit) in scored {
             let key = (hit.table_id.clone(), hit.row_index, hit.col_index);
             if seen.insert(key) {
-                out.push(hit);
-                if out.len() >= top_k {
-                    break;
+                deduped.push(hit);
+            }
+        }
+
+        // Apply proportional per-document diversity floor across all documents with matching tables
+        // so a single verbose filing never starves other filings' top matching financial tables.
+        let mut doc_order: Vec<String> = Vec::new();
+        let mut per_doc: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, hit) in deduped.iter().enumerate() {
+            let entry = per_doc.entry(hit.doc_id.clone()).or_insert_with(|| {
+                doc_order.push(hit.doc_id.clone());
+                Vec::new()
+            });
+            entry.push(idx);
+        }
+
+        if doc_order.len() <= 1 {
+            deduped.truncate(top_k);
+            return deduped;
+        }
+
+        let n_hit_docs = doc_order.len();
+        let table_min_per_doc = (top_k / n_hit_docs.max(1)).clamp(1, 6);
+        let mut picked_indices: Vec<usize> = Vec::with_capacity(top_k.min(deduped.len()));
+        let mut picked_set: HashSet<usize> = HashSet::new();
+
+        // Phase 1: Round-robin top `table_min_per_doc` table hits per matching document
+        for round in 0..table_min_per_doc {
+            for did in &doc_order {
+                if let Some(&idx) = per_doc.get(did).and_then(|v| v.get(round)) {
+                    if picked_set.insert(idx) {
+                        picked_indices.push(idx);
+                        if picked_indices.len() >= top_k {
+                            break;
+                        }
+                    }
+                }
+            }
+            if picked_indices.len() >= top_k {
+                break;
+            }
+        }
+
+        // Phase 2: Fill remaining slots up to `top_k` by global score order
+        if picked_indices.len() < top_k {
+            for idx in 0..deduped.len() {
+                if picked_set.insert(idx) {
+                    picked_indices.push(idx);
+                    if picked_indices.len() >= top_k {
+                        break;
+                    }
                 }
             }
         }
-        out
+
+        let mut slots: Vec<Option<TableLookupHit>> = deduped.into_iter().map(Some).collect();
+        picked_indices
+            .into_iter()
+            .filter_map(|idx| slots[idx].take())
+            .collect()
     }
 
     /// Dedicated legal/policy carveout & exception scan (e.g. surfacing EU AI Act Article 2(4)
@@ -4937,7 +5616,7 @@ impl<'a> HybridRetriever<'a> {
 
         let mut scored: Vec<(f64, usize, Vec<String>)> = Vec::new();
         for (c_idx, ch) in self.index.chunks.iter().enumerate() {
-            let low = ch.text.to_ascii_lowercase();
+            let low = ch.text_search_low.as_str();
             let cue_hits = CARVEOUT_CUES.iter().filter(|&&c| low.contains(c)).count();
             if cue_hits == 0 {
                 continue;
@@ -5320,11 +5999,17 @@ impl<'a> HybridRetriever<'a> {
             }
         }
 
-        // Guaranteed per-document coverage floor so NO document in a multi-doc bundle (up to 32 docs)
-        // is silently dropped, even when `top_k < n_docs`!
+        // Guaranteed proportional per-document coverage floor so NO document in a multi-doc bundle
+        // (up to 32 docs) is starved by a larger/more verbose document.
         let n_docs = self.index.doc_chunk_indices.len();
-        if n_docs > 1 && n_docs <= 32 {
-            let min_per_doc = if top_k >= n_docs * 3 { 2 } else { 1 };
+        let min_per_doc = if n_docs > 1 && n_docs <= 32 {
+            (top_k / n_docs.max(1))
+                .clamp(1, 8)
+                .max(if top_k >= n_docs * 3 { 2 } else { 1 })
+        } else {
+            0
+        };
+        if min_per_doc > 0 {
             let mut per_doc_counts: HashMap<&str, usize> = HashMap::new();
             for &(ci, _, _, _) in &selected {
                 *per_doc_counts
@@ -5340,6 +6025,7 @@ impl<'a> HybridRetriever<'a> {
                 }
                 let need = min_per_doc - have;
                 if let Some(cidxs) = self.index.doc_chunk_indices.get(did) {
+                    let num_w = if is_quant { 1.0 } else { 0.5 };
                     let mut doc_scored: Vec<(f64, usize)> = cidxs
                         .iter()
                         .copied()
@@ -5347,7 +6033,7 @@ impl<'a> HybridRetriever<'a> {
                         .map(|ci| {
                             let sc = bm25_map.get(&ci).copied().unwrap_or(0.0)
                                 + exact_map.get(&ci).copied().unwrap_or(0.0) * 1.5
-                                + numeric_map.get(&ci).copied().unwrap_or(0.0) * 0.5;
+                                + numeric_map.get(&ci).copied().unwrap_or(0.0) * num_w;
                             (sc, ci)
                         })
                         .collect();
@@ -5358,6 +6044,25 @@ impl<'a> HybridRetriever<'a> {
                     }
                 }
             }
+
+            // Promote up to `min_per_doc` spans per document ahead of overflow spans from already-saturated
+            // documents so neither the span cap nor a tight `context_chars` budget truncates smaller docs.
+            let mut core_counts: HashMap<&str, usize> = HashMap::new();
+            let mut core_spans: Vec<(usize, f64, u8, Vec<String>)> = Vec::new();
+            let mut overflow_spans: Vec<(usize, f64, u8, Vec<String>)> = Vec::new();
+            for item in selected {
+                let did = self.index.chunks[item.0].doc_id.as_str();
+                let cnt = core_counts.entry(did).or_insert(0);
+                if *cnt < min_per_doc {
+                    *cnt += 1;
+                    core_spans.push(item);
+                } else {
+                    overflow_spans.push(item);
+                }
+            }
+            core_spans.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            core_spans.extend(overflow_spans);
+            selected = core_spans;
         }
 
         // Assemble final spans
@@ -5370,8 +6075,9 @@ impl<'a> HybridRetriever<'a> {
         let mut all_needles = needles.clone();
         all_needles.extend(hop2_terms.iter().cloned());
 
+        let final_cap = top_k.max(selected.len().min(top_k + n_docs * 6));
         let mut spans = Vec::new();
-        for (c_idx, sc, hop, reasons) in selected.into_iter().take(top_k + n_docs * 2) {
+        for (c_idx, sc, hop, reasons) in selected.into_iter().take(final_cap) {
             let ch = &self.index.chunks[c_idx];
             let tf_map = &self.index.chunk_term_counts[c_idx];
             let matched_terms: Vec<String> = all_q_toks
@@ -5510,30 +6216,30 @@ impl KaiAbstentionGate {
             corpus_retrieved_low.push(' ');
             corpus_retrieved_low.push_str(&ch.doc_id.replace(['_', '-', '.'], " ").to_ascii_lowercase());
             corpus_retrieved_low.push(' ');
-            corpus_retrieved_low.push_str(&ch.section.to_ascii_lowercase());
+            corpus_retrieved_low.push_str(&normalize_search_text(&ch.section).to_ascii_lowercase());
             corpus_retrieved_low.push('\n');
-            corpus_retrieved_low.push_str(&ch.text.to_ascii_lowercase());
+            corpus_retrieved_low.push_str(&ch.text_search_low);
             corpus_retrieved_low.push('\n');
         }
         for sp in &retrieval.carveout_spans {
             let ch = &index.chunks[sp.chunk_idx];
             corpus_retrieved_low.push_str(&ch.source_name.replace(['_', '-', '.'], " ").to_ascii_lowercase());
             corpus_retrieved_low.push('\n');
-            corpus_retrieved_low.push_str(&ch.text.to_ascii_lowercase());
+            corpus_retrieved_low.push_str(&ch.text_search_low);
             corpus_retrieved_low.push('\n');
         }
         for th in &retrieval.table_hits {
-            corpus_retrieved_low.push_str(&th.row_label.to_ascii_lowercase());
+            corpus_retrieved_low.push_str(&normalize_search_text(&th.row_label).to_ascii_lowercase());
             corpus_retrieved_low.push(' ');
-            corpus_retrieved_low.push_str(&th.col_header.to_ascii_lowercase());
+            corpus_retrieved_low.push_str(&normalize_search_text(&th.col_header).to_ascii_lowercase());
             corpus_retrieved_low.push(' ');
-            corpus_retrieved_low.push_str(&th.raw_value.to_ascii_lowercase());
+            corpus_retrieved_low.push_str(&normalize_search_text(&th.raw_value).to_ascii_lowercase());
             corpus_retrieved_low.push('\n');
         }
 
         // 1. Required rare codes / legal refs / quoted phrases
         for nd in extract_query_exact_needles(query) {
-            let nd_low = nd.to_ascii_lowercase();
+            let nd_low = normalize_search_text(&nd).to_ascii_lowercase();
             if corpus_retrieved_low.contains(&nd_low) || index.id_to_chunks.contains_key(&nd_low) {
                 grounded.push(nd);
             } else {
@@ -5748,7 +6454,7 @@ pub fn build_evidence_context(
 
     if !retrieval.table_hits.is_empty() {
         parts.push("\n=== STRUCTURED TABLE CELLS (EXACT RATIONAL) ===".to_string());
-        for th in retrieval.table_hits.iter().take(12) {
+        for th in retrieval.table_hits.iter().take(18) {
             parts.push(format!(
                 "- {} row={:?} | col={:?} | raw={:?} | scaled={} (scale={})",
                 th.citation.format_tag(),
@@ -8504,5 +9210,258 @@ Article 2(4) This Regulation shall not apply to public authorities in a third co
         assert_eq!(rep.calc_results[1].decimal_value.as_deref(), Some("91.37"));
         assert!(rep.answer.contains("$91,366 thousand ($91.37 million)"));
         assert!(!has_tool_tags(&rep.answer));
+    }
+
+    #[test]
+    fn test_v7_normalize_search_text_smart_quotes_dashes_and_bold_matching() {
+        let raw = "**Total stockholders’ equity** **12,024,000** **11,505,832**\n\
+                   “Non–GAAP” — margin\u{00A0}45% and __Adjusted EBITDA__ minus −109";
+        let norm = normalize_search_text(raw);
+        assert!(norm.contains("Total stockholders' equity 12,024,000 11,505,832"));
+        assert!(norm.contains("\"Non-GAAP\" - margin 45% and Adjusted EBITDA minus -109"));
+        assert_eq!(
+            raw.matches('\n').count(),
+            norm.matches('\n').count(),
+            "normalize_search_text must preserve newlines 1-to-1"
+        );
+        // Single underscore identifiers must remain intact
+        assert_eq!(normalize_search_text("aa_lcr_6 and __bold__"), "aa_lcr_6 and bold");
+
+        let mut idx = DocumentIndex::default();
+        idx.add_text_document(
+            "eqix_q2",
+            "Equinix Q2 2023.txt",
+            Some("txt"),
+            "**EQUINIX, INC.**\n\n\
+             **Condensed Consolidated Balance Sheets**\n\n\
+             **(in thousands)**\n\n\
+             **June 30, 2023** **December 31, 2022**\n\n\
+             Common stock 94 93\n\n\
+             Retained earnings 3,430,654 2,964,838\n\n\
+             Non-controlling interests (109) (134)\n\n\
+             **Total stockholders’ equity** **12,024,000** **11,505,832**\n",
+            None,
+        );
+
+        let ret = HybridRetriever::new(&idx);
+        let q = "What was \"stockholders' equity\" at June 30, 2023?";
+        let res = ret.retrieve(q, 8, true, false);
+        assert!(
+            res.spans.iter().any(|sp| sp.match_reasons.iter().any(|r| r.starts_with("exact_phrase:"))),
+            "ASCII quoted phrase \"stockholders' equity\" must exact-match smart-apostrophe bold line: {:?}",
+            res.spans
+        );
+        assert!(
+            res.table_hits
+                .iter()
+                .any(|h| h.raw_value == "12,024,000" && h.unit_label == "thousands"),
+            "search_tables must match smart-quote bold row label with exact value 12,024,000: {:?}",
+            res.table_hits
+        );
+
+        let scan = scan_corpus_for_term(&idx, "stockholders' equity", "tool_scan", 2);
+        assert_eq!(scan.matched_docs.len(), 1, "SCAN_DOCS must match smart-apostrophe bold text");
+        assert!(
+            scan.matched_docs[0].snippets[0].contains("**Total stockholders’ equity**"),
+            "verbatim citation snippet must preserve raw source text: {:?}",
+            scan.matched_docs[0].snippets
+        );
+    }
+
+    #[test]
+    fn test_v7_pdf_blank_line_financial_table_extraction_and_false_positive_guard() {
+        let doc = "\
+**EQUINIX, INC.**\n\n\
+- Quarterly revenues increased 11% over the same quarter last year, to $2.0 billion, or 14% on a normalized basis.\n\n\
+This is a long narrative prose paragraph exceeding two hundred and twenty characters that talks about historical revenues from 2022 and 2023 as well as capital expenditures of $1,338,724 and operating margins of 45% and diluted EPS of 0.19 across multiple regions without being a table at all.\n\n\
+-----\n\n\
+**EQUINIX, INC.**\n\n\
+**Condensed Consolidated Balance Sheets**\n\n\
+**(in thousands)**\n\n\
+**(unaudited)**\n\n\
+**June 30, 2023** **December 31, 2022**\n\n\
+**Assets**\n\n\
+Cash and cash equivalents $ 2,342,177 $ 1,906,421\n\n\
+Assets held for sale — 84,316\n\n\
+**Total assets** **$** **31,566,945** **$** **30,310,742**\n\n\
+**Equinix stockholders’ equity:**\n\
+Common stock 94 93\n\n\
+Non-controlling interests (109) (134)\n\n\
+**Total stockholders’ equity** **12,024,000** **11,505,832**\n\n\
+-----\n\n\
+**EQUINIX, INC.**\n\n\
+**Condensed Consolidated Statements of Operations**\n\n\
+**(in thousands, except per share data)**\n\n\
+**Three Months Ended** **Six Months Ended**\n\n\
+**June 30,**\n\n\
+**2023**\n\n\
+**March 31,**\n\n\
+**2023**\n\n\
+**Revenues** **2,018,408** **1,998,209**\n\n\
+**Income from operations** **332,386** **384,121**\n\n\
+**Net income** **207,013** **258,730**\n\n\
+Diluted net income per share $ 2.21 $ 2.77\n\n\
+Adjusted EBITDA margin 45% 44%\n";
+
+        let mut idx = DocumentIndex::default();
+        idx.add_text_document("eqix_test", "Equinix_Q2_2023.txt", Some("txt"), doc, None);
+        assert_eq!(
+            idx.tables.len(),
+            2,
+            "should extract exactly 2 PDF financial tables and 0 prose false positives; got {:?}",
+            idx.tables.iter().map(|t| (&t.table_id, &t.caption, t.rows.len())).collect::<Vec<_>>()
+        );
+
+        let bs = &idx.tables[0];
+        assert_eq!(bs.table_format, "pdf_numeric");
+        assert_eq!(bs.unit_label, "thousands");
+        assert_eq!(bs.headers, vec!["Metric", "June 30, 2023", "December 31, 2022"]);
+        let eq_row_idx = bs
+            .rows
+            .iter()
+            .position(|r| r[0] == "Total stockholders' equity")
+            .expect("balance sheet must contain Total stockholders' equity row");
+        assert_eq!(bs.rows[eq_row_idx][1], "12,024,000");
+        assert_eq!(
+            bs.numeric_rows[eq_row_idx][1].unwrap().to_decimal_string(2),
+            "12024000"
+        );
+        assert_eq!(
+            bs.scaled_rows[eq_row_idx][1].unwrap().to_decimal_string(2),
+            "12024000000"
+        );
+        assert!(
+            bs.raw_lines[eq_row_idx].contains("**Total stockholders’ equity**"),
+            "raw_lines must preserve verbatim source line"
+        );
+        // Verify exact 1-based line number matches raw line in source document
+        let cit = bs.row_citation(eq_row_idx);
+        let src_line = doc.split('\n').nth(cit.line_start - 1).unwrap();
+        assert_eq!(src_line, bs.raw_lines[eq_row_idx]);
+
+        let ops = &idx.tables[1];
+        assert_eq!(ops.unit_label, "thousands");
+        assert_eq!(ops.headers, vec!["Metric", "June 30, 2023", "March 31, 2023"]);
+        assert!(ops.rows.iter().any(|r| r[0] == "Net income" && r[1] == "207,013"));
+    }
+
+    #[test]
+    fn test_v7_asymmetric_multidoc_bundle_proportional_chunk_and_table_floor() {
+        let mut idx = DocumentIndex::new(500, 80);
+
+        // Two verbose documents with many matching chunks & tables
+        for (doc_id, company) in [("dlr_press", "Digital Realty Press"), ("dlr_supp", "Digital Realty Supp")] {
+            let mut body = String::new();
+            for sec in 1..=12 {
+                body.push_str(&format!(
+                    "# {company} Section {sec} (in thousands)\n\
+                     Total stockholders' equity at June 30, 2023 for {company} section {sec} was reported cleanly.\n\
+                     | Metric | June 30, 2023 | Dec 31, 2022 |\n\
+                     | --- | --- | --- |\n\
+                     | Total stockholders' equity | 17,621,{sec:03} | 16,500,{sec:03} |\n\
+                     | Net income | 115,{sec:03} | 63,{sec:03} |\n\n"
+                ));
+            }
+            idx.add_text_document(doc_id, &format!("{doc_id}.txt"), Some("txt"), &body, None);
+        }
+
+        // One smaller 3rd document with PDF-style blank-line tables & smart apostrophes
+        let mut small_doc = String::new();
+        for p in 1..=8 {
+            small_doc.push_str(&format!(
+                "**Equinix Q2 2023 Highlights Part {p}**\n\n\
+                 Equinix (Nasdaq: EQIX) reported strong second quarter 2023 growth and $207 million net income in part {p} with consistent data center expansion across Americas, EMEA, and Asia-Pacific regions.\n\n"
+            ));
+        }
+        small_doc.push_str(
+            "**EQUINIX, INC.**\n\n\
+             **Condensed Consolidated Balance Sheets**\n\n\
+             **(in thousands)**\n\n\
+             **June 30, 2023** **December 31, 2022**\n\n\
+             Cash and cash equivalents $ 2,342,177 $ 1,906,421\n\n\
+             **Total assets** **$** **31,566,945** **$** **30,310,742**\n\n\
+             Non-controlling interests (109) (134)\n\n\
+             **Total stockholders’ equity** **12,024,000** **11,505,832**\n",
+        );
+        idx.add_text_document("eqix_small", "Equinix_Q2_2023.txt", Some("txt"), &small_doc, None);
+
+        let ret = HybridRetriever::new(&idx);
+        let q = "What is the difference in total stockholders' equity at June 30, 2023 in thousands?";
+        let res = ret.retrieve(q, 30, true, false);
+
+        let eqix_chunks = res.spans.iter().filter(|s| s.doc_id == "eqix_small").count();
+        assert!(
+            eqix_chunks >= 6,
+            "smaller 3rd doc must receive proportional floor chunks (not starved to 2); got {eqix_chunks}"
+        );
+        let eqix_table_hits = res.table_hits.iter().filter(|h| h.doc_id == "eqix_small").count();
+        assert!(
+            eqix_table_hits >= 1,
+            "search_tables must include balanced table hits from smaller 3rd doc; got 0"
+        );
+        assert!(
+            res.table_hits
+                .iter()
+                .take(12)
+                .any(|h| h.doc_id == "eqix_small" && h.raw_value == "12,024,000"),
+            "smaller 3rd doc's matching table row must appear near top of table_hits: {:?}",
+            res.table_hits.iter().take(12).map(|h| (&h.doc_id, &h.row_label, &h.raw_value)).collect::<Vec<_>>()
+        );
+
+        // Even under a tight context budget, core-span promotion keeps smaller doc's evidence present
+        let ctx = build_evidence_context(&idx, &res, &[], 12_000);
+        assert!(
+            ctx.contains("12,024,000"),
+            "round-0 evidence packet must surface Equinix's 12,024,000 even under tight budget"
+        );
+    }
+
+    #[test]
+    fn test_v7_real_aa_lcr_equinix_offline_retrieval_if_present() {
+        let dir = Path::new("/tmp/aa_lcr_extracted_data/extracted/lcr/Company_Documents/co_dc_2Q23");
+        if !dir.exists() {
+            return;
+        }
+        let mut idx = DocumentIndex::default();
+        idx.add_path(dir).expect("index co_dc_2Q23");
+
+        let eqix_doc = idx
+            .documents
+            .values()
+            .find(|d| d.source_name.contains("Equinix"))
+            .expect("Equinix doc must be indexed");
+        assert!(
+            eqix_doc.table_count >= 3,
+            "Equinix Q2 2023 filing must parse >= 3 tables (was 0); got {}",
+            eqix_doc.table_count
+        );
+
+        let ret = HybridRetriever::new(&idx);
+
+        // aa_lcr_6: total stockholders' equity difference at June 30, 2023
+        let q6 = "What is the difference in total stockholders' equity for the Nasdaq and NYSE listed company that are the primary focus of the documents, at June 30, 2023? Report your answer in thousands of dollars";
+        let r6 = ret.retrieve(q6, 36, true, true);
+        let ctx6 = build_evidence_context(&idx, &r6, &[], 120_000);
+        assert!(
+            r6.table_hits.iter().any(|h| h.source_name.contains("Equinix") && h.raw_value == "12,024,000"),
+            "aa_lcr_6 table_hits must contain Equinix 12,024,000"
+        );
+        assert!(
+            ctx6.contains("12,024,000"),
+            "aa_lcr_6 round-0 evidence packet must contain Equinix 12,024,000"
+        );
+
+        // aa_lcr_9: Q2 2023 profit difference
+        let q9 = "How much more profit did the more profitable company make in the second quarter of 2023? Report your answer in thousands of dollars";
+        let r9 = ret.retrieve(q9, 36, true, true);
+        let ctx9 = build_evidence_context(&idx, &r9, &[], 120_000);
+        assert!(
+            ctx9.contains("207,013") || ctx9.contains("$207 million"),
+            "aa_lcr_9 round-0 evidence packet must contain Equinix 207,013 or $207 million"
+        );
+        assert!(
+            ctx9.contains("207,013") && ctx9.contains("$207 million"),
+            "aa_lcr_9 round-0 evidence packet should surface BOTH Equinix 207,013 and $207 million"
+        );
     }
 }
