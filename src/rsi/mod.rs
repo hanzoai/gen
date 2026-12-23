@@ -11,6 +11,7 @@ pub mod runner;
 pub mod spec;
 pub mod split;
 pub mod stats;
+pub mod zap_wire;
 
 #[cfg(test)]
 mod engine_tests;
