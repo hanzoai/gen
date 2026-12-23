@@ -43,6 +43,7 @@ pub mod enso;
 // so anything that can hold a session — `hanzo link` as much as `hanzo dev` —
 // must be able to name the value it is setting.
 pub mod event;
+pub mod evo;
 pub mod exe;
 pub mod exec;
 pub mod harbor;

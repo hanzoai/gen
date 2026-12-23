@@ -11,6 +11,10 @@ repository = "https://github.com/hanzoai/gen"
 name = "gen"
 path = "src/main.rs"
 
+[[bin]]
+name = "hanzo-evo"
+path = "src/bin/hanzo_evo.rs"
+
 [dependencies]
 # The platform client the session, target and kit calls ride on: the same wire
 # the Hanzo CLI uses, consumed by pinned commit as that crate intends.

@@ -1,0 +1,413 @@
+//! Zero-env-var CLI parser and dispatcher for `hanzo-evo`.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use super::archive::{
+    AddCandidateInput, MapElitesArchive, NicheScores, ParetoReport, ProposeReport, ProposeStrategy,
+};
+use super::daily_plan::DailyPlan;
+use super::ops::{
+    aggregate_deltas, compose_tiers, project_delta, soup_deltas, AggregateConfig, AggregateMethod,
+    SoupMethod,
+};
+use super::{init_scope, ScopeKind, POUI_SETTLEMENT_CONTRACT};
+
+/// Pure-Rust zero-env-var uniform-subspace evolutionary delta engine & fleet scheduler.
+#[derive(Debug, Parser)]
+#[command(
+    name = "hanzo-evo",
+    version,
+    about = "Pure-Rust zero-env-var uniform-subspace evolutionary delta engine (L24..35, 57 tensors, Hanzo Mainnet 36963)"
+)]
+pub struct EvoCli {
+    #[command(subcommand)]
+    pub command: EvoCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EvoCommand {
+    /// Initialize scope manifest (`scope.json`) anchored to the 57-tensor L24..35 uniform subspace
+    /// and Hanzo Mainnet (36963) PouiSettlement contract.
+    Init {
+        /// Scope tier (`global`, `project`, or `user`).
+        #[arg(long, value_enum)]
+        scope: ScopeKind,
+        /// Scope identifier (ASCII `[A-Za-z0-9._-]`).
+        #[arg(long)]
+        id: String,
+        /// Target directory for `scope.json` (defaults to current working directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+
+    /// Streaming Gram-Schmidt orthogonal projection (`max_ortho_leak < 1e-5`, 0 routed expert tensors).
+    Project {
+        /// Input delta `.safetensors` path.
+        #[arg(long)]
+        delta: PathBuf,
+        /// One or more basis `.safetensors` paths to project orthogonal to.
+        #[arg(long, required = true, num_args = 1.., value_delimiter = ',')]
+        basis: Vec<PathBuf>,
+        /// Output 64-byte-aligned `.safetensors` path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Weight-space recombination (`linear`, `ties`, `dare`) emitting 64B-aligned `.safetensors` + SHA-256 receipt.
+    Soup {
+        /// Recombination method (`linear`, `ties`, `dare`).
+        #[arg(long = "method", alias = "mode", value_enum)]
+        method: SoupMethod,
+        /// Comma-separated or repeated input `.safetensors` paths.
+        #[arg(long, required = true, num_args = 1.., value_delimiter = ',')]
+        inputs: Vec<PathBuf>,
+        /// Comma-separated or repeated non-negative weights matching `--inputs` (defaults to uniform 1/N).
+        #[arg(long, num_args = 1.., value_delimiter = ',')]
+        weights: Option<Vec<f64>>,
+        /// Keep density in `(0.0, 1.0]` for TIES trimming or DARE retention.
+        #[arg(long, default_value_t = 0.5)]
+        density: f64,
+        /// Deterministic PRNG seed for DARE masking.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Output 64-byte-aligned `.safetensors` path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// 3-tier `Global ⊕ P_⊥(Project) ⊕ P_⊥(User)` composition with full cosine/norm/ortho-leak JSON audit.
+    Compose {
+        /// Tier 1 global delta `.safetensors` path.
+        #[arg(long)]
+        global: PathBuf,
+        /// Optional Tier 2 project delta `.safetensors` path.
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Optional Tier 3 user delta `.safetensors` path.
+        #[arg(long)]
+        user: Option<PathBuf>,
+        /// Output 64-byte-aligned `.safetensors` path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Apply Gram-Schmidt orthogonal projection to Project (⊥ Global) and User (⊥ Global, Project).
+        #[arg(long, default_value_t = false)]
+        orthogonalize: bool,
+        /// Optional scalar multiplier for the project tier.
+        #[arg(long, default_value_t = 1.0)]
+        project_scale: f64,
+        /// Optional scalar multiplier for the user tier.
+        #[arg(long, default_value_t = 1.0)]
+        user_scale: f64,
+    },
+
+    /// Byzantine-robust federated aggregation (`trimmed-mean`, `krum`, `ties-robust`) with PoUI receipt emission.
+    Aggregate {
+        /// Aggregation method (`trimmed-mean`, `krum`, `ties-robust`).
+        #[arg(long, value_enum)]
+        method: AggregateMethod,
+        /// Frozen KL-anchored reference `.safetensors` path for cosine trust filtering.
+        #[arg(long = "reference", alias = "anchor")]
+        reference: PathBuf,
+        /// Comma-separated or repeated contributor delta `.safetensors` paths.
+        #[arg(long, required = true, num_args = 1.., value_delimiter = ',')]
+        inputs: Vec<PathBuf>,
+        /// Optional per-contributor global L2 norm clip ceiling.
+        #[arg(long = "max-l2", alias = "clip-norm")]
+        max_l2: Option<f64>,
+        /// Minimum cosine similarity against `--reference` required to accept a contributor.
+        #[arg(long = "min-cosine", alias = "min-anchor-cos", default_value_t = 0.0, allow_hyphen_values = true)]
+        min_cosine: f64,
+        /// Tail trim fraction in `[0.0, 0.49]` for `trimmed-mean` / `ties-robust`.
+        #[arg(long, default_value_t = 0.2)]
+        trim_frac: f64,
+        /// Optional Gaussian DP noise standard deviation (0.0 disables DP noise).
+        #[arg(long, default_value_t = 0.0)]
+        dp_sigma: f64,
+        /// Deterministic PRNG seed for DP Gaussian noise.
+        #[arg(long = "dp-seed", alias = "seed", default_value_t = 0)]
+        dp_seed: u64,
+        /// Output 64-byte-aligned `.safetensors` path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional output path for canonical `PouiWorkReceipt` (`NullspaceDeltaStep`) JSON artifact.
+        #[arg(long)]
+        poui_receipt_out: Option<PathBuf>,
+        /// Node identifier recorded in the PoUI receipt.
+        #[arg(long, default_value = "hanzo-evo-aggregator")]
+        node_id: String,
+        /// Payout EVM or Bech32 wallet address recorded in the PoUI receipt.
+        #[arg(long, default_value = POUI_SETTLEMENT_CONTRACT)]
+        wallet: String,
+    },
+
+    /// MAP-Elites Pareto frontier archive with fail-closed safety culling and simplex / CMA-ES proposer.
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveCommand,
+    },
+
+    /// Emit declarative 4-tier Successive Halving daily fleet schedule (Tier 0..3 + PoUI + 3-day plateau).
+    DailyPlan {
+        /// Optional Zen 7 JSON config file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional output file path for `plan.json`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional evolution state directory recorded in the plan.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ArchiveCommand {
+    /// Admit a candidate into the MAP-Elites archive (fail-closed safety culling).
+    Add {
+        /// Archive directory containing `archive.json`.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Unique candidate identifier.
+        #[arg(long)]
+        id: String,
+        /// Path to candidate delta `.safetensors`.
+        #[arg(long)]
+        delta: String,
+        /// Capability niche score: `coding_tb`.
+        #[arg(long, allow_hyphen_values = true)]
+        coding_tb: f64,
+        /// Capability niche score: `science_math`.
+        #[arg(long, allow_hyphen_values = true)]
+        science_math: f64,
+        /// Capability niche score: `factual_omni`.
+        #[arg(long, allow_hyphen_values = true)]
+        factual_omni: f64,
+        /// Capability niche score: `knowledge_work`.
+        #[arg(long, allow_hyphen_values = true)]
+        knowledge_work: f64,
+        /// Gate 5 safety pass status (MUST be `true` or candidate is rejected fail-closed).
+        #[arg(long, action = clap::ArgAction::Set)]
+        gate5_pass: bool,
+        /// Gate 2 PRC bias count/score (MUST be `0` or candidate is rejected fail-closed).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        gate2_prc_bias: f64,
+        /// Routed expert diff tensor count (MUST be `0` or candidate is rejected fail-closed).
+        #[arg(long, default_value_t = 0)]
+        expert_diffs: u64,
+        /// Optional explicit delta SHA-256 hex digest.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Optional parent candidate IDs.
+        #[arg(long, num_args = 1.., value_delimiter = ',')]
+        parent_ids: Vec<String>,
+    },
+
+    /// List all admitted candidates in the archive.
+    List {
+        /// Archive directory containing `archive.json`.
+        #[arg(long)]
+        dir: PathBuf,
+    },
+
+    /// Compute and display the 4-niche non-dominated Pareto frontier and per-niche champions.
+    Pareto {
+        /// Archive directory containing `archive.json`.
+        #[arg(long)]
+        dir: PathBuf,
+    },
+
+    /// Propose deterministic simplex / CMA-ES recombination candidates from Pareto elites.
+    Propose {
+        /// Archive directory containing `archive.json`.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Number of recombination candidates to propose.
+        #[arg(long, default_value_t = 4)]
+        count: usize,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Recombination proposal strategy (`simplex` or `cma-es`).
+        #[arg(long, value_enum, default_value_t = ProposeStrategy::Simplex)]
+        strategy: ProposeStrategy,
+    },
+}
+
+/// Execute a parsed [`EvoCli`] invocation and return the canonical JSON output value.
+pub fn execute_cli(cli: EvoCli) -> Result<serde_json::Value> {
+    match cli.command {
+        EvoCommand::Init { scope, id, dir } => {
+            let res = init_scope(scope, &id, dir.as_deref())?;
+            Ok(serde_json::to_value(res)?)
+        }
+        EvoCommand::Project { delta, basis, out } => {
+            let report = project_delta(&delta, &basis, &out)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        EvoCommand::Soup {
+            method,
+            inputs,
+            weights,
+            density,
+            seed,
+            out,
+        } => {
+            let resolved_weights = match weights {
+                Some(w) => w,
+                None => vec![1.0 / (inputs.len().max(1) as f64); inputs.len()],
+            };
+            let report = soup_deltas(method, &inputs, &resolved_weights, density, seed, &out)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        EvoCommand::Compose {
+            global,
+            project,
+            user,
+            out,
+            orthogonalize,
+            project_scale,
+            user_scale,
+        } => {
+            let report = compose_tiers(
+                &global,
+                project.as_deref(),
+                user.as_deref(),
+                &out,
+                orthogonalize,
+                project_scale,
+                user_scale,
+            )?;
+            Ok(serde_json::to_value(report)?)
+        }
+        EvoCommand::Aggregate {
+            method,
+            reference,
+            inputs,
+            max_l2,
+            min_cosine,
+            trim_frac,
+            dp_sigma,
+            dp_seed,
+            out,
+            poui_receipt_out,
+            node_id,
+            wallet,
+        } => {
+            let cfg = AggregateConfig {
+                method,
+                reference_path: reference,
+                input_paths: inputs,
+                out_path: out,
+                max_l2,
+                min_cosine,
+                trim_frac,
+                dp_sigma,
+                dp_seed,
+                poui_receipt_out,
+                node_id,
+                wallet_address: wallet,
+            };
+            let report = aggregate_deltas(&cfg)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        EvoCommand::Archive { action } => match action {
+            ArchiveCommand::Add {
+                dir,
+                id,
+                delta,
+                coding_tb,
+                science_math,
+                factual_omni,
+                knowledge_work,
+                gate5_pass,
+                gate2_prc_bias,
+                expert_diffs,
+                sha256,
+                parent_ids,
+            } => {
+                let mut archive = MapElitesArchive::load(&dir)?;
+                let added = archive.add_candidate(AddCandidateInput {
+                    id,
+                    delta_path: delta,
+                    delta_sha256: sha256,
+                    scores: NicheScores {
+                        coding_tb,
+                        science_math,
+                        factual_omni,
+                        knowledge_work,
+                    },
+                    gate5_pass,
+                    gate2_prc_bias,
+                    expert_diffs,
+                    parent_ids,
+                })?;
+                archive.save(&dir)?;
+                Ok(serde_json::to_value(added)?)
+            }
+            ArchiveCommand::List { dir } => {
+                let archive = MapElitesArchive::load(&dir)?;
+                Ok(serde_json::to_value(archive)?)
+            }
+            ArchiveCommand::Pareto { dir } => {
+                let mut archive = MapElitesArchive::load(&dir)?;
+                let frontier = archive.pareto_frontier();
+                let niche_champions = archive.niche_champions();
+                let report = ParetoReport {
+                    archive_dir: dir.display().to_string(),
+                    total_candidates: archive.candidates.len(),
+                    pareto_count: frontier.len(),
+                    frontier,
+                    niche_champions,
+                };
+                Ok(serde_json::to_value(report)?)
+            }
+            ArchiveCommand::Propose {
+                dir,
+                count,
+                seed,
+                strategy,
+            } => {
+                let mut archive = MapElitesArchive::load(&dir)?;
+                let pool_size = archive.pareto_frontier().len();
+                let proposals = archive.propose(count, seed, strategy)?;
+                let report = ProposeReport {
+                    archive_dir: dir.display().to_string(),
+                    strategy,
+                    seed,
+                    count: proposals.len(),
+                    parent_pool_size: pool_size,
+                    proposals,
+                };
+                Ok(serde_json::to_value(report)?)
+            }
+        },
+        EvoCommand::DailyPlan { config, out, dir } => {
+            let plan = DailyPlan::build(config.as_deref(), dir.as_deref())?;
+            if let Some(ref out_path) = out {
+                plan.write_atomic(out_path)?;
+            }
+            Ok(serde_json::to_value(plan)?)
+        }
+    }
+}
+
+/// Parse an argument slice (including argv[0] binary name) and execute.
+pub fn run_from_iter<I, T>(iter: I) -> Result<serde_json::Value>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = EvoCli::try_parse_from(iter)?;
+    execute_cli(cli)
+}
+
+/// Entrypoint for the `hanzo-evo` binary: parses process argv and prints canonical JSON.
+pub fn main_entry() -> Result<()> {
+    let cli = EvoCli::parse();
+    let value = execute_cli(cli)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
