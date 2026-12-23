@@ -6,6 +6,7 @@ pub mod cli;
 pub mod diagnostics;
 pub mod guard;
 pub mod math;
+pub mod mugen_guard;
 pub mod primitives;
 #[cfg(test)]
 mod tests;
