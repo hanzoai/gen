@@ -431,13 +431,19 @@ pub async fn execute_science_sync(
     let surface = match op_kind {
         "observe" => "/v1/o11y",
         "score" => "/v1/eval",
-        "execute" => "/v1/workflow",
+        "execute" => "/v1/flows",
         _ => "/v1/research",
     };
     let upstream_ref = remote_artifact_id
         .as_deref()
         .map(|id| format!("/v1/research/artifacts/{id}"))
         .unwrap_or_else(|| format!("/v1/research/artifacts/sha256:{artifact_sha256}"));
+    let summary_text = format!(
+        "{title} ({}, artifact={}, sha256={})",
+        args.kind,
+        artifact_name,
+        &artifact_sha256[..12.min(artifact_sha256.len())]
+    );
     let operation_payload = json!({
         "schema": "hanzo.science.operation.v1",
         "kind": op_kind,
@@ -457,7 +463,8 @@ pub async fn execute_science_sync(
         "summary_sha256": summary_sha256,
         "receipt_sha256": receipt_sha256,
         "tags": args.tags,
-        "summary": summary_val,
+        "summary": summary_text,
+        "summary_data": summary_val,
     });
 
     let (op_resp, attempts_operation) = post_json_with_retry(
