@@ -5,9 +5,11 @@
 
 pub mod cli;
 pub mod poui;
+pub mod publish;
 pub mod runner;
 pub mod spec;
 pub mod stats;
+
 #[cfg(test)]
 mod tests;
 
