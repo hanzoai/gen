@@ -7,6 +7,8 @@
 pub mod archive;
 pub mod cli;
 pub mod daily_plan;
+pub mod fleet;
+pub mod ingest;
 pub mod ops;
 pub mod safetensors;
 pub mod zap_commit;

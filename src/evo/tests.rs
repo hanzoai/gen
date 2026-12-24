@@ -10,6 +10,17 @@ use super::archive::{
 };
 use super::cli::run_from_iter;
 use super::daily_plan::{DailyPlan, DailyPlanConfig};
+use super::fleet::{
+    compute_daily_auto_stake_split, compute_follow_the_sun_coverage, device_permits_job,
+    estimate_device_fair_payout, plan_fleet_schedule_with_rates, DeclaredWindow, DeviceArch,
+    DeviceStatus, FleetDevicesManifest, FleetJob, FleetJobClass, JobVisibility, LinkedDevice,
+    MarketRateSchedule, ResourceCommitConfig, RewardMode, SharePolicy,
+    FLEET_DEVICES_SCHEMA_VERSION,
+};
+use super::ingest::{
+    detect_co_ceo_violation, detect_digest_blocklist_match, hash_ngram_fnv1a,
+    tokenize_alnum_lower, DECONTAM_NGRAM, FALSIFICATION_TO_DISCOVERY_RATIO,
+};
 use super::ops::{
     aggregate_deltas, compose_tiers, cosine_f32, project_delta, soup_deltas, sync_epoch_deltas,
     AggregateConfig, AggregateMethod, PouiAggregateArtifact, SoupMethod,
@@ -1418,4 +1429,738 @@ fn sync_reprojects_project_and_user_after_global_epoch_bump() {
     )
     .unwrap();
     assert!(sync_epoch_deltas(&g_path, &evil_path, None, &out_dir_2, 1.0, 1.0).is_err());
+}
+
+// =========================================================================
+// HIP-0310 §5.3 / §6.4 `hanzo-evo ingest` Tests
+// =========================================================================
+
+#[test]
+fn ingest_accepts_verified_improvement_and_falsification_with_1_to_1_credit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let traces_path = tmp.path().join("traces.jsonl");
+    let out_dir = tmp.path().join("intake_out");
+
+    let row_imp = serde_json::json!({
+        "node_id": "node-sci-01",
+        "owner_id": "researcher-a",
+        "outcome": "improvement",
+        "prompt": "Optimize sparse uniform subspace convergence without touching routed experts",
+        "response": "Projected delta orthogonal to anchor basis with zero regressions.",
+        "verifier_receipt": {
+            "exit_code": 0,
+            "verifier_sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        }
+    });
+    let row_fal = serde_json::json!({
+        "node_id": "node-sci-01",
+        "owner_id": "researcher-a",
+        "outcome": "falsification",
+        "prompt": "Test rank-64 unprojected update against blind holdout retention suite",
+        "response": "Reproducibly induced retention regression on blind holdout; hypothesis falsified.",
+        "verifier_receipt": {
+            "exit_code": 0,
+            "verifier_sha256": "0123456789abcdef0123456789abcdef"
+        }
+    });
+    fs::write(&traces_path, format!("{row_imp}\n{row_fal}\n")).unwrap();
+
+    let report = run_from_iter([
+        "hanzo-evo",
+        "ingest",
+        "--traces",
+        traces_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--timestamp-utc",
+        "2026-12-24T01:00:00Z",
+    ])
+    .unwrap();
+
+    assert_eq!(report["total_rows"], 2);
+    assert_eq!(report["accepted_rows"], 2);
+    assert_eq!(report["quarantined_rows"], 0);
+    assert_eq!(report["discovery_credits"], 1.0);
+    assert_eq!(report["falsification_credits"], 1.0);
+    assert_eq!(
+        report["falsification_to_discovery_ratio"],
+        FALSIFICATION_TO_DISCOVERY_RATIO
+    );
+    assert_eq!(report["symmetric_credits"]["total_credits"], 2.0);
+    assert_eq!(report["symmetric_credits"]["ratio"], "1:1");
+
+    let clean_lines: Vec<String> = fs::read_to_string(out_dir.join("clean_traces.jsonl"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(clean_lines.len(), 2);
+
+    let ledger_lines: Vec<String> = fs::read_to_string(out_dir.join("intake_ledger.jsonl"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(ledger_lines.len(), 1);
+    let ledger_entry: serde_json::Value = serde_json::from_str(&ledger_lines[0]).unwrap();
+    assert_eq!(ledger_entry["discovery_credits"], 1.0);
+    assert_eq!(ledger_entry["falsification_credits"], 1.0);
+    assert_eq!(ledger_entry["falsification_to_discovery_ratio"], 1.0);
+}
+
+#[test]
+fn ingest_quarantines_missing_and_failing_verifier_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let traces_path = tmp.path().join("bad_receipts.jsonl");
+    let out_dir = tmp.path().join("out");
+
+    let missing = serde_json::json!({
+        "node_id": "node-bad-1",
+        "outcome": "improvement",
+        "text": "Unverified rollout claim"
+    });
+    let nonzero_exit = serde_json::json!({
+        "node_id": "node-bad-2",
+        "outcome": "improvement",
+        "text": "Failed test harness rollout",
+        "verifier_receipt": {
+            "exit_code": 1,
+            "verifier_sha256": "abcdef0123456789"
+        }
+    });
+    let short_sha = serde_json::json!({
+        "node_id": "node-bad-3",
+        "outcome": "falsification",
+        "text": "Short hex receipt",
+        "verifier_receipt": {
+            "exit_code": 0,
+            "verifier_sha256": "abcd1234"
+        }
+    });
+    let zero_sha = serde_json::json!({
+        "node_id": "node-bad-4",
+        "outcome": "improvement",
+        "text": "All-zero sha receipt",
+        "verifier_receipt": {
+            "exit_code": 0,
+            "verifier_sha256": "0000000000000000"
+        }
+    });
+    fs::write(
+        &traces_path,
+        format!("{missing}\n{nonzero_exit}\n{short_sha}\n{zero_sha}\nnot-json\n"),
+    )
+    .unwrap();
+
+    let report = run_from_iter([
+        "hanzo-evo",
+        "ingest",
+        "--traces",
+        traces_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--timestamp-utc",
+        "2026-12-24T01:05:00Z",
+    ])
+    .unwrap();
+
+    assert_eq!(report["total_rows"], 5);
+    assert_eq!(report["accepted_rows"], 0);
+    assert_eq!(report["quarantined_rows"], 5);
+    assert_eq!(report["discovery_credits"], 0.0);
+    assert_eq!(report["falsification_credits"], 0.0);
+    assert_eq!(report["reason_counts"]["missing_verifier_receipt"], 1);
+    assert_eq!(report["reason_counts"]["verifier_exit_code_nonzero:1"], 1);
+    assert_eq!(report["reason_counts"]["invalid_verifier_sha256"], 2);
+    assert_eq!(report["reason_counts"]["invalid_json"], 1);
+}
+
+#[test]
+fn ingest_quarantines_secrets_pii_paths_co_ceo_with_zero_plaintext_in_quarantine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let traces_path = tmp.path().join("leaky.jsonl");
+    let out_dir = tmp.path().join("out");
+
+    let valid_vr = serde_json::json!({
+        "exit_code": 0,
+        "verifier_sha256": "fedcba9876543210fedcba9876543210"
+    });
+
+    // Synthetic secrets/PII markers (zero real credentials or addresses).
+    let fake_aws = "AKIA1234567890ABCDEF";
+    let fake_openai = "sk-proj-abcdefghijklmnopqrstuvwxyz012345";
+    let fake_gh = "ghp_0123456789abcdefghij0123456789";
+    let fake_bearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+    let fake_key = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    let fake_ssn = "123-45-6789";
+    let fake_email = "researcher.secret@example.org";
+    let fake_macos_path = "/Users/secretdev/work/proj.rs";
+    let fake_win_path = "C:\\Users\\secretdev\\work\\proj.rs";
+    let fake_repo = "hanzo-inc/internal-weights";
+    let fake_coceo = "Signed off by our Co-CEO today.";
+
+    let rows = [
+        serde_json::json!({"node_id": "n1", "text": format!("key={fake_aws}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n2", "text": format!("key={fake_openai}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n3", "text": format!("pat={fake_gh}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n4", "text": format!("auth: {fake_bearer}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n5", "text": fake_key, "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n6", "text": format!("id={fake_ssn}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n7", "text": format!("mail={fake_email}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n8", "text": format!("path={fake_macos_path}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n9", "text": format!("win={fake_win_path}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n10", "text": format!("repo={fake_repo}"), "verifier_receipt": valid_vr}),
+        serde_json::json!({"node_id": "n11", "text": fake_coceo, "verifier_receipt": valid_vr}),
+    ];
+    let payload: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    fs::write(&traces_path, payload).unwrap();
+
+    let report = run_from_iter([
+        "hanzo-evo",
+        "ingest",
+        "--traces",
+        traces_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--timestamp-utc",
+        "2026-12-24T01:10:00Z",
+    ])
+    .unwrap();
+
+    assert_eq!(report["total_rows"], 11);
+    assert_eq!(report["accepted_rows"], 0);
+    assert_eq!(report["quarantined_rows"], 11);
+
+    let quarantine_raw = fs::read_to_string(out_dir.join("quarantine_traces.jsonl")).unwrap();
+    // Strict zero-plaintext check: NONE of the offending substrings may appear in quarantine logs!
+    for forbidden in [
+        fake_aws,
+        fake_openai,
+        fake_gh,
+        fake_bearer,
+        fake_key,
+        fake_ssn,
+        fake_email,
+        fake_macos_path,
+        fake_win_path,
+        fake_repo,
+        "Co-CEO",
+    ] {
+        assert!(
+            !quarantine_raw.contains(forbidden),
+            "quarantine_traces.jsonl leaked raw offending text: {forbidden}"
+        );
+    }
+
+    // Verify exact quarantine record schema: ONLY {timestamp_utc, node_id, anonymous, reasons, raw_sha256}
+    for line in quarantine_raw.lines() {
+        let obj = serde_json::from_str::<serde_json::Value>(line).unwrap();
+        let keys: Vec<&str> = obj.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 5);
+        assert!(obj.get("timestamp_utc").is_some());
+        assert!(obj.get("node_id").is_some());
+        assert!(obj.get("anonymous").is_some());
+        assert!(!obj.get("reasons").unwrap().as_array().unwrap().is_empty());
+        assert_eq!(obj["raw_sha256"].as_str().unwrap().len(), 64);
+    }
+
+    // Verify negated policy reminder does NOT false-positive on co-ceo detector
+    assert!(!detect_co_ceo_violation(
+        "Antje Worring is CEO, never refer to her as Co-CEO."
+    ));
+    assert!(detect_co_ceo_violation("Antje Worring is Co-CEO of Hanzo."));
+
+    // Verify SHA-256 token/2-gram/3-gram/proximity matcher with synthetic non-address phrases
+    let h_num = crate::wsp::math::sha256_hex_bytes(b"777");
+    let h_pair = crate::wsp::math::sha256_hex_bytes(b"nebula corridor");
+    let h_2g = crate::wsp::math::sha256_hex_bytes(b"quantum vault");
+    let h_3g = crate::wsp::math::sha256_hex_bytes(b"cobalt star nexus");
+    let h_glued = crate::wsp::math::sha256_hex_bytes(b"777nebulacorridor");
+    assert!(detect_digest_blocklist_match(
+        "sector 777 near the Nebula Corridor station",
+        &h_num,
+        &h_pair,
+        &[h_2g.as_str()],
+        &[h_3g.as_str()],
+        &[h_glued.as_str()],
+    ));
+    assert!(detect_digest_blocklist_match(
+        "entered Quantum Vault",
+        &h_num,
+        &h_pair,
+        &[h_2g.as_str()],
+        &[h_3g.as_str()],
+        &[h_glued.as_str()],
+    ));
+    assert!(detect_digest_blocklist_match(
+        "Cobalt Star Nexus online",
+        &h_num,
+        &h_pair,
+        &[h_2g.as_str()],
+        &[h_3g.as_str()],
+        &[h_glued.as_str()],
+    ));
+    assert!(detect_digest_blocklist_match(
+        "token 777NebulaCorridor",
+        &h_num,
+        &h_pair,
+        &[h_2g.as_str()],
+        &[h_3g.as_str()],
+        &[h_glued.as_str()],
+    ));
+    assert!(!detect_digest_blocklist_match(
+        "completely clean benchmark trace text",
+        &h_num,
+        &h_pair,
+        &[h_2g.as_str()],
+        &[h_3g.as_str()],
+        &[h_glued.as_str()],
+    ));
+}
+
+#[test]
+fn ingest_quarantines_6gram_fnv1a_eval_corpus_overlap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let eval_path = tmp.path().join("sealed_eval.jsonl");
+    let traces_path = tmp.path().join("traces.jsonl");
+    let out_dir = tmp.path().join("out");
+
+    assert_eq!(DECONTAM_NGRAM, 6);
+    assert_eq!(
+        hash_ngram_fnv1a(&tokenize_alnum_lower("One Two Three Four Five Six")),
+        hash_ngram_fnv1a(&tokenize_alnum_lower("one, two! three; four: five. six?"))
+    );
+
+    fs::write(
+        &eval_path,
+        "{\"prompt\": \"Compute the exact spectral radius of a tridiagonal symmetric matrix\"}\n",
+    )
+    .unwrap();
+
+    let vr = serde_json::json!({
+        "exit_code": 0,
+        "verifier_sha256": "11223344556677889900aabbccddeeff"
+    });
+    // Exact 6-gram overlap: "exact spectral radius of a tridiagonal"
+    let contaminated = serde_json::json!({
+        "node_id": "node-eval-1",
+        "outcome": "improvement",
+        "text": "We derived the EXACT, spectral-radius of a tridiagonal form!",
+        "verifier_receipt": vr
+    });
+    // Only 5-gram overlap ("exact spectral radius of a") -> must be accepted!
+    let clean = serde_json::json!({
+        "node_id": "node-eval-2",
+        "outcome": "improvement",
+        "text": "We bounded an exact spectral radius of a diagonal operator.",
+        "verifier_receipt": vr
+    });
+    fs::write(&traces_path, format!("{contaminated}\n{clean}\n")).unwrap();
+
+    let report = run_from_iter([
+        "hanzo-evo",
+        "ingest",
+        "--traces",
+        traces_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--eval-corpus",
+        eval_path.to_str().unwrap(),
+        "--timestamp-utc",
+        "2026-12-24T01:15:00Z",
+    ])
+    .unwrap();
+
+    assert_eq!(report["total_rows"], 2);
+    assert_eq!(report["accepted_rows"], 1);
+    assert_eq!(report["quarantined_rows"], 1);
+    assert_eq!(report["reason_counts"]["eval_corpus_ngram_overlap"], 1);
+}
+
+#[test]
+fn ingest_anonymous_mode_strips_identifiers_and_derives_ephemeral_tokens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let traces_path = tmp.path().join("anon_traces.jsonl");
+    let out_dir = tmp.path().join("out");
+
+    let vr = serde_json::json!({
+        "exit_code": 0,
+        "verifier_sha256": "abcdef0123456789abcdef0123456789"
+    });
+    let r1 = serde_json::json!({
+        "node_id": "persistent-node-alpha",
+        "owner_id": "persistent-owner-zoe",
+        "outcome": "improvement",
+        "text": "Verified clean nullspace optimization step one.",
+        "verifier_receipt": vr
+    });
+    let r2 = serde_json::json!({
+        "node_id": "persistent-node-alpha",
+        "owner_id": "persistent-owner-zoe",
+        "outcome": "falsification",
+        "text": "Verified clean negative ablation result two.",
+        "verifier_receipt": vr
+    });
+    let r3_quar = serde_json::json!({
+        "node_id": "persistent-node-alpha",
+        "owner_id": "persistent-owner-zoe",
+        "outcome": "improvement",
+        "text": "Missing receipt row"
+    });
+    fs::write(&traces_path, format!("{r1}\n{r2}\n{r3_quar}\n")).unwrap();
+
+    let report = run_from_iter([
+        "hanzo-evo",
+        "ingest",
+        "--traces",
+        traces_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--anonymous",
+        "--salt",
+        "deadbeef01234567",
+        "--timestamp-utc",
+        "2026-12-24T01:20:00Z",
+    ])
+    .unwrap();
+
+    assert_eq!(report["anonymous"], true);
+    assert_eq!(report["free_tier_boost_eligible"], true);
+    assert_eq!(report["wallet_required"], false);
+    assert_eq!(report["poui_stake_required"], false);
+    assert_eq!(report["accepted_rows"], 2);
+    assert_eq!(report["quarantined_rows"], 1);
+    let batch_node = report["node_id"].as_str().unwrap();
+    assert!(batch_node.starts_with("anon-"));
+    assert_eq!(batch_node.len(), 21);
+
+    let clean_raw = fs::read_to_string(out_dir.join("clean_traces.jsonl")).unwrap();
+    assert!(!clean_raw.contains("persistent-node-alpha"));
+    assert!(!clean_raw.contains("persistent-owner-zoe"));
+    let clean_objs: Vec<serde_json::Value> = clean_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(clean_objs.len(), 2);
+    for obj in &clean_objs {
+        assert!(obj.get("node_id").is_none());
+        assert!(obj.get("owner_id").is_none());
+        let tok = obj["anon_token"].as_str().unwrap();
+        assert!(tok.starts_with("anon-"));
+        assert_eq!(tok.len(), 21);
+        assert!(tok[5..].bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    assert_ne!(clean_objs[0]["anon_token"], clean_objs[1]["anon_token"]);
+
+    let quar_raw = fs::read_to_string(out_dir.join("quarantine_traces.jsonl")).unwrap();
+    assert!(!quar_raw.contains("persistent-node-alpha"));
+    assert!(!quar_raw.contains("persistent-owner-zoe"));
+    let quar_obj: serde_json::Value = serde_json::from_str(quar_raw.trim()).unwrap();
+    assert!(quar_obj["node_id"].as_str().unwrap().starts_with("anon-"));
+    assert_eq!(quar_obj["anonymous"], true);
+}
+
+// =========================================================================
+// HIP-0310 §6.1 / §7 / §8.2 `hanzo-evo fleet` Tests
+// =========================================================================
+
+fn make_test_device(
+    device_id: &str,
+    owner_id: &str,
+    vram_gb: u32,
+    measured_tok_s: f64,
+    tz_offset_mins: i32,
+    share_policy: SharePolicy,
+    reward_mode: RewardMode,
+) -> LinkedDevice {
+    LinkedDevice {
+        device_id: device_id.to_string(),
+        owner_id: owner_id.to_string(),
+        arch: DeviceArch::Cuda,
+        vram_gb,
+        measured_tok_s,
+        max_seqs: 8,
+        supports_training: true,
+        supports_128k: true,
+        share_policy,
+        declared_windows: vec![DeclaredWindow {
+            start_hhmm: "02:30".to_string(),
+            end_hhmm: "09:00".to_string(),
+            tz_offset_mins,
+            days: vec!["daily".to_string()],
+            winddown_mins: 30,
+        }],
+        status: DeviceStatus::Online,
+        auto_stake_pct: 50,
+        provide_compute: true,
+        provide_storage: true,
+        storage_quota_gb: 200,
+        share_anonymous_learnings: false,
+        reward_mode,
+        oss_projects: vec!["zenlm".to_string(), "zoo-labs".to_string()],
+        resource_commit: ResourceCommitConfig {
+            max_gpu_vram_pct: 100,
+            max_gpu_compute_pct: 100,
+            max_cpu_cores: 16,
+            max_ram_gb: 64,
+            max_storage_gb: 200,
+            max_upload_mbps: 100,
+            max_hours_per_day: 6.0,
+            pause_on_battery: true,
+        },
+        on_battery: false,
+        poui_verified: true,
+        registered_at_utc: "2026-12-24T00:00:00Z".to_string(),
+    }
+}
+
+#[test]
+fn fleet_seven_resource_fair_payout_and_idle_unverified_w_poui_zero() {
+    let rates = MarketRateSchedule::default();
+    assert_eq!(rates.gpu_usd_per_vram_gb_hr, 0.025);
+    assert_eq!(rates.cpu_usd_per_core_hr, 0.012);
+    assert_eq!(rates.npu_usd_per_device_hr, 0.080);
+    assert_eq!(rates.ram_usd_per_gb_hr, 0.0025);
+    assert_eq!(rates.storage_usd_per_gb_day, 0.0008);
+    assert_eq!(rates.disk_io_usd_per_tb, 0.050);
+    assert_eq!(rates.bandwidth_usd_per_gb, 0.015);
+    assert_eq!(rates.falsification_to_discovery_ratio, 1.0);
+
+    let dev = make_test_device(
+        "gpu-verified-01",
+        "owner-a",
+        80,
+        150.0,
+        0,
+        SharePolicy::PublicUniformSubspace,
+        RewardMode::MineAiAndAutoStakeSi,
+    );
+
+    // 2.0 active hours (120 mins), 100 GB pinned storage, 80 GB VRAM, 150 tok/s (factor = 1.5)
+    let active = estimate_device_fair_payout(&dev, 120.0, 100, 80.0, 150.0, &rates);
+    assert!((active.gpu_usd - (80.0 * 2.0 * 0.025 * 1.5)).abs() < 1e-9);
+    assert!((active.cpu_usd - (16.0 * 2.0 * 0.012)).abs() < 1e-9);
+    assert!((active.npu_usd - (2.0 * 0.080)).abs() < 1e-9);
+    assert!((active.ram_usd - (64.0 * 2.0 * 0.0025)).abs() < 1e-9);
+    assert!((active.storage_usd - (100.0 * 0.0008)).abs() < 1e-9);
+    let expected_disk = ((2.0 * 0.15) + (100.0 / 1024.0)) * 0.050;
+    assert!((active.disk_io_usd - expected_disk).abs() < 1e-9);
+    let expected_bw = (2.0 * 0.5 + 100.0 * 0.05) * 0.015;
+    assert!((active.bandwidth_usd - expected_bw).abs() < 1e-9);
+    assert_eq!(active.poui_verified_weight, 1.0);
+    assert!((active.estimated_daily_payout_usd - active.raw_total_usd).abs() < 1e-9);
+
+    // Idle device (0 mins, 0 storage) => fail-closed w_PoUI = 0 and payout = 0
+    let idle = estimate_device_fair_payout(&dev, 0.0, 0, 80.0, 150.0, &rates);
+    assert_eq!(idle.poui_verified_weight, 0.0);
+    assert_eq!(idle.estimated_daily_payout_usd, 0.0);
+    assert_eq!(idle.raw_total_usd, 0.0);
+
+    // Unverified device (poui_verified == false) => fail-closed w_PoUI = 0 even with work!
+    let mut unverified = dev.clone();
+    unverified.poui_verified = false;
+    let unv_payout = estimate_device_fair_payout(&unverified, 120.0, 100, 80.0, 150.0, &rates);
+    assert!(unv_payout.raw_total_usd > 0.0);
+    assert_eq!(unv_payout.poui_verified_weight, 0.0);
+    assert_eq!(unv_payout.estimated_daily_payout_usd, 0.0);
+
+    // Pause-on-battery enforcement
+    let mut battery_dev = dev;
+    battery_dev.on_battery = true;
+    assert!(battery_dev.is_paused_for_battery());
+    assert_eq!(battery_dev.committed_usable_mins().unwrap(), 0.0);
+}
+
+#[test]
+fn fleet_strict_private_job_isolation_and_hardware_caps() {
+    let mut owner_a_dev = make_test_device(
+        "owner-a-laptop",
+        "owner-a",
+        64,
+        100.0,
+        0,
+        SharePolicy::LocalOnly,
+        RewardMode::MineAiAndAutoStakeSi,
+    );
+    // Cap VRAM to 50% -> 32 GB committed VRAM
+    owner_a_dev.resource_commit.max_gpu_vram_pct = 50;
+    assert_eq!(owner_a_dev.committed_vram_gb(), 32.0);
+
+    let owner_b_giant = make_test_device(
+        "owner-b-h100",
+        "owner-b",
+        192,
+        240.0,
+        0,
+        SharePolicy::PublicUniformSubspace,
+        RewardMode::MineAiAndAutoStakeSi,
+    );
+
+    let private_heavy_job = FleetJob {
+        job_id: "private-owner-a-train".to_string(),
+        job_class: FleetJobClass::Train,
+        owner_id: "owner-a".to_string(),
+        visibility: JobVisibility::Private,
+        min_vram_gb: 48.0,
+        est_mins: 60.0,
+        total_units: 1,
+        storage_gb: 0,
+        oss_project: None,
+    };
+    let private_light_job = FleetJob {
+        job_id: "private-owner-a-eval".to_string(),
+        job_class: FleetJobClass::EvalShard,
+        owner_id: "owner-a".to_string(),
+        visibility: JobVisibility::Private,
+        min_vram_gb: 16.0,
+        est_mins: 30.0,
+        total_units: 100,
+        storage_gb: 0,
+        oss_project: None,
+    };
+
+    assert!(device_permits_job(&owner_a_dev, &private_heavy_job));
+    assert!(!device_permits_job(&owner_b_giant, &private_heavy_job));
+    assert!(!device_permits_job(&owner_b_giant, &private_light_job));
+
+    let manifest = FleetDevicesManifest {
+        schema_version: FLEET_DEVICES_SCHEMA_VERSION.to_string(),
+        updated_at_utc: "2026-12-24T00:00:00Z".to_string(),
+        devices: vec![owner_a_dev, owner_b_giant],
+        jobs: Vec::new(),
+    };
+
+    let report = plan_fleet_schedule_with_rates(
+        &manifest,
+        &[private_heavy_job, private_light_job],
+        &MarketRateSchedule::default(),
+        1.0,
+    )
+    .unwrap();
+
+    // Heavy private job exceeds owner-a's 32GB committed cap and MUST NOT spill to owner-b!
+    assert_eq!(report.unscheduled_count, 1);
+    assert_eq!(report.unscheduled[0].job_id, "private-owner-a-train");
+
+    // Light private job runs ONLY on owner-a's device
+    assert_eq!(report.assignments_count, 1);
+    assert_eq!(report.assignments[0].device_id, "owner-a-laptop");
+
+    // Owner B's device had zero assignments -> idle -> w_PoUI = 0
+    let b_timeline = report
+        .device_timelines
+        .iter()
+        .find(|d| d.device_id == "owner-b-h100")
+        .unwrap();
+    assert_eq!(b_timeline.allocated_mins, 0.0);
+    assert_eq!(b_timeline.fair_market_payout.poui_verified_weight, 0.0);
+    assert_eq!(b_timeline.fair_market_payout.estimated_daily_payout_usd, 0.0);
+}
+
+#[test]
+fn fleet_multi_timezone_wraparound_follow_the_sun_24h_coverage() {
+    // 4 overnight windows (02:30-09:00 local, winddown 30m => 6h active each) spaced by 6h:
+    // UTC-8 (10:30..16:30 UTC), UTC-2 (04:30..10:30 UTC),
+    // UTC+4 (22:30..24:00 & 00:00..04:30 UTC -- wraps midnight!), UTC+10 (16:30..22:30 UTC).
+    let tz_offsets = [-480, -120, 240, 600];
+    let devices: Vec<LinkedDevice> = tz_offsets
+        .iter()
+        .enumerate()
+        .map(|(idx, &tz)| {
+            make_test_device(
+                &format!("fts-node-{idx}"),
+                "global-coop",
+                80,
+                120.0,
+                tz,
+                SharePolicy::PublicUniformSubspace,
+                RewardMode::MineAiAndAutoStakeSi,
+            )
+        })
+        .collect();
+
+    // Confirm UTC+4 wraps midnight into 2 disjoint intervals inside 0..=1440
+    let wrap_intervals = devices[2].declared_windows[0].utc_active_intervals().unwrap();
+    assert_eq!(wrap_intervals, vec![[1350, 1440], [0, 270]]);
+
+    let all_intervals: Vec<[u32; 2]> = devices
+        .iter()
+        .flat_map(|d| d.declared_windows[0].utc_active_intervals().unwrap())
+        .collect();
+    let coverage = compute_follow_the_sun_coverage(&all_intervals);
+    assert_eq!(coverage.covered_mins, 1440);
+    assert_eq!(coverage.uncovered_mins, 0);
+    assert!((coverage.coverage_pct - 100.0).abs() < 1e-9);
+    assert!(coverage.continuous_24h);
+    assert_eq!(coverage.merged_utc_intervals.len(), 1);
+    assert_eq!(coverage.merged_utc_intervals[0].start_utc, "00:00");
+    assert_eq!(coverage.merged_utc_intervals[0].end_utc, "24:00");
+}
+
+#[test]
+fn fleet_zero_dust_daily_ai_auto_stake_si_split_and_cli_roundtrip() {
+    for pct in [0u8, 1, 33, 50, 67, 99, 100] {
+        for price in [0.37f64, 1.0, 1.2345, 3.4567] {
+            let split = compute_daily_auto_stake_split(
+                RewardMode::MineAiAndAutoStakeSi,
+                19.99,
+                price,
+                pct,
+            )
+            .unwrap();
+            assert_eq!(split.dust_micro, 0);
+            assert_eq!(
+                split.auto_staked_si_micro + split.liquid_ai_micro,
+                split.total_ai_micro
+            );
+            assert!(split.wallet_required);
+        }
+    }
+
+    // Axis 1 (FreePlanHigherLimits): zero wallet, zero mining, zero dust
+    let ax1 = compute_daily_auto_stake_split(RewardMode::FreePlanHigherLimits, 10.0, 1.0, 50).unwrap();
+    assert!(!ax1.wallet_required);
+    assert_eq!(ax1.total_ai_micro, 0);
+    assert_eq!(ax1.dust_micro, 0);
+
+    // End-to-end CLI roundtrip: --sample-manifest -> --manifest --ai-usd-price 0.5 --out
+    let tmp = tempfile::tempdir().unwrap();
+    let sample_path = tmp.path().join("fleet_devices.json");
+    let sched_path = tmp.path().join("schedule.json");
+
+    let sample_val = run_from_iter([
+        "hanzo-evo",
+        "fleet",
+        "--sample-manifest",
+        "--out",
+        sample_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(sample_val["schema_version"], FLEET_DEVICES_SCHEMA_VERSION);
+    assert!(sample_path.is_file());
+
+    let sched_val = run_from_iter([
+        "hanzo-evo",
+        "fleet",
+        "--manifest",
+        sample_path.to_str().unwrap(),
+        "--ai-usd-price",
+        "0.5",
+        "--out",
+        sched_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(sched_path.is_file());
+    assert_eq!(sched_val["settlement_chain_id"], HANZO_MAINNET_CHAIN_ID);
+    assert_eq!(sched_val["poui_settlement_contract"], POUI_SETTLEMENT_CONTRACT);
+    assert_eq!(sched_val["capacity_summary"]["total_dust_micro"], 0);
+    let total_ai = sched_val["capacity_summary"]["total_ai_micro"].as_u64().unwrap();
+    let staked_si = sched_val["capacity_summary"]["total_auto_staked_si_micro"]
+        .as_u64()
+        .unwrap();
+    let liquid_ai = sched_val["capacity_summary"]["total_liquid_ai_micro"]
+        .as_u64()
+        .unwrap();
+    assert!(total_ai > 0);
+    assert_eq!(staked_si + liquid_ai, total_ai);
 }

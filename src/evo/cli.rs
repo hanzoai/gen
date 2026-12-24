@@ -9,6 +9,8 @@ use super::archive::{
     AddCandidateInput, MapElitesArchive, NicheScores, ParetoReport, ProposeReport, ProposeStrategy,
 };
 use super::daily_plan::DailyPlan;
+use super::fleet::run_fleet;
+use super::ingest::{run_ingest_traces, IngestConfig};
 use super::ops::{
     aggregate_deltas, compose_tiers, project_delta, soup_deltas, sync_epoch_deltas,
     AggregateConfig, AggregateMethod, SoupMethod,
@@ -233,6 +235,46 @@ pub enum EvoCommand {
         /// Optional scalar multiplier applied to the re-projected user tier.
         #[arg(long, default_value_t = 1.0)]
         user_scale: f64,
+    },
+
+    /// Fail-closed HIP-0310 §5.3 trace intake: verifier receipt check, zero-plaintext PII/secret quarantine,
+    /// 6-gram FNV-1a eval decontamination, Axis-1 `--anonymous` mode, and 1:1 discovery/falsification credit ledger.
+    Ingest {
+        /// Input execution traces `.jsonl` file.
+        #[arg(long)]
+        traces: PathBuf,
+        /// Output directory for `clean_traces.jsonl`, `quarantine_traces.jsonl`, and `intake_ledger.jsonl`.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Optional evaluation corpus file or directory for 6-gram FNV-1a decontamination.
+        #[arg(long)]
+        eval_corpus: Option<PathBuf>,
+        /// Axis-1 anonymous opt-in mode: strips `node_id`/`owner_id` and derives one-way `anon-<16-hex>` tokens.
+        #[arg(long, default_value_t = false)]
+        anonymous: bool,
+        /// Optional hex salt for deterministic Axis-1 anonymous token derivation.
+        #[arg(long)]
+        salt: Option<String>,
+        /// Optional ISO-8601 UTC timestamp override for deterministic ledger/quarantine records.
+        #[arg(long)]
+        timestamp_utc: Option<String>,
+    },
+
+    /// HIP-0310 §6.1 / §7 / §8.2 7-resource fair market-rate fleet scheduler, multi-timezone
+    /// follow-the-sun UTC coverage, private job isolation, and zero-dust `AI -> Auto-Stake -> SI` split.
+    Fleet {
+        /// Path to `hanzo-evo-fleet-devices/v1` JSON manifest (required unless `--sample-manifest` is passed).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Reference USD price per `$AI` token for daily `AI -> Auto-Stake -> SI` settlement conversion.
+        #[arg(long, default_value_t = 1.0)]
+        ai_usd_price: f64,
+        /// Optional output JSON file path (`schedule.json` or sample manifest).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit a valid starter `hanzo-evo-fleet-devices/v1` manifest.
+        #[arg(long, default_value_t = false)]
+        sample_manifest: bool,
     },
 }
 
@@ -519,6 +561,31 @@ pub fn execute_cli(cli: EvoCli) -> Result<serde_json::Value> {
             )?;
             Ok(serde_json::to_value(report)?)
         }
+        EvoCommand::Ingest {
+            traces,
+            out_dir,
+            eval_corpus,
+            anonymous,
+            salt,
+            timestamp_utc,
+        } => {
+            let cfg = IngestConfig {
+                traces_path: traces,
+                out_dir,
+                eval_corpus,
+                anonymous,
+                salt,
+                timestamp_utc,
+            };
+            let report = run_ingest_traces(&cfg)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        EvoCommand::Fleet {
+            manifest,
+            ai_usd_price,
+            out,
+            sample_manifest,
+        } => run_fleet(manifest.as_deref(), ai_usd_price, out.as_deref(), sample_manifest),
     }
 }
 
