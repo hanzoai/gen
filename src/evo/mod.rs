@@ -49,7 +49,7 @@ pub const MAX_ORTHO_LEAK_CEILING: f64 = 1e-5;
 pub const SCOPE_MANIFEST_SCHEMA_VERSION: &str = "hanzo.evo.scope.v1";
 
 /// Deterministic SplitMix64 PRNG — pure Rust, zero external RNG version drift.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct SplitMix64 {
     state: u64,
 }
@@ -57,6 +57,16 @@ pub struct SplitMix64 {
 impl SplitMix64 {
     pub const fn new(seed: u64) -> Self {
         Self { state: seed }
+    }
+
+    /// Advance the PRNG state by `steps` calls to [`Self::next_u64`] in O(1) time.
+    #[inline]
+    pub const fn jump(&self, steps: u64) -> Self {
+        Self {
+            state: self
+                .state
+                .wrapping_add(steps.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        }
     }
 
     #[inline]
