@@ -11,11 +11,16 @@ use super::archive::{
 use super::cli::run_from_iter;
 use super::daily_plan::{DailyPlan, DailyPlanConfig};
 use super::ops::{
-    aggregate_deltas, compose_tiers, cosine_f32, project_delta, soup_deltas, AggregateConfig,
-    AggregateMethod, PouiAggregateArtifact, SoupMethod,
+    aggregate_deltas, compose_tiers, cosine_f32, project_delta, soup_deltas, sync_epoch_deltas,
+    AggregateConfig, AggregateMethod, PouiAggregateArtifact, SoupMethod,
 };
 use super::safetensors::{
     is_routed_expert_tensor, verify_64b_alignment, SafetensorsFile, TensorF32,
+};
+use super::zap_commit::{
+    decode_zap_frame, read_stream_frame, write_stream_frame, EvoCommitRequest, EvoCommitResponse,
+    EVO_EPOCH_REGISTRY_CONTRACT, OP_EVO_COMMIT_REQ, OP_EVO_COMMIT_RESP, STATUS_INVALID_INPUT,
+    STATUS_OK, ZAP_ENVELOPE_SIZE, ZAP_HEADER_SIZE, ZAP_MAGIC, ZAP_WIRE_VERSION_2,
 };
 use super::{
     init_scope, uniform_subspace_l24_35_tensors, ScopeKind, HANZO_MAINNET_CHAIN_ID,
@@ -864,4 +869,553 @@ fn cli_end_to_end_all_seven_subcommands() {
     // 7. daily-plan
     let plan_val = run_from_iter(["hanzo-evo", "daily-plan"]).unwrap();
     assert_eq!(plan_val["tiers"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn zap_commit_0x5c_0x5d_binary_codec_and_exact_byte_offsets() {
+    let req = EvoCommitRequest {
+        parent_epoch_id: 0x0102_0304_0506_0708,
+        tensor_count: 57,
+        expert_diff_count: 0,
+        ortho_leak_ppm: 7,
+        cosine_trust_bps: -321,
+        aggregation_method: AggregateMethod::TiesRobust.to_wire(),
+        verified_tokens: 0x1122_3344_5566_7788,
+        verified_rollouts_passed: 0xAABB_CCDD,
+        base_backbone_sha256: [0x11; 32],
+        parent_delta_sha256: [0x22; 32],
+        delta_sha256: [0x33; 32],
+        verifier_receipt_hash: [0x44; 32],
+        pq_attestation_hash: [0x55; 32],
+        node_id: "miner-bc250-01".to_string(),
+        wallet_address: "0x1111111111111111111111111111111111111111".to_string(),
+    };
+
+    // Exact payload byte layout matching hanzoai/node/daemon/src/si_at_home_zap.rs:1153
+    let payload = req.encode().unwrap();
+    assert_eq!(
+        payload.len(),
+        EvoCommitRequest::FIXED_PAYLOAD_BYTES + req.node_id.len() + req.wallet_address.len()
+    );
+    assert_eq!(&payload[0..8], &0x0102_0304_0506_0708u64.to_be_bytes());
+    assert_eq!(&payload[8..10], &57u16.to_be_bytes());
+    assert_eq!(&payload[10..14], &0u32.to_be_bytes());
+    assert_eq!(&payload[14..18], &7u32.to_be_bytes());
+    assert_eq!(&payload[18..20], &(-321i16).to_be_bytes());
+    assert_eq!(payload[20], 2u8);
+    assert_eq!(&payload[21..29], &0x1122_3344_5566_7788u64.to_be_bytes());
+    assert_eq!(&payload[29..33], &0xAABB_CCDDu32.to_be_bytes());
+    assert_eq!(&payload[33..65], &[0x11; 32]);
+    assert_eq!(&payload[65..97], &[0x22; 32]);
+    assert_eq!(&payload[97..129], &[0x33; 32]);
+    assert_eq!(&payload[129..161], &[0x44; 32]);
+    assert_eq!(&payload[161..193], &[0x55; 32]);
+    let nid_end = 195 + req.node_id.len();
+    assert_eq!(&payload[193..195], &(req.node_id.len() as u16).to_be_bytes());
+    assert_eq!(&payload[195..nid_end], req.node_id.as_bytes());
+    assert_eq!(
+        &payload[nid_end..nid_end + 2],
+        &(req.wallet_address.len() as u16).to_be_bytes()
+    );
+    assert_eq!(&payload[nid_end + 2..], req.wallet_address.as_bytes());
+
+    // Exact 24-byte ZAP\0 v2 frame header matching si_at_home_zap.rs::encode_frame
+    let frame = req.to_frame().unwrap();
+    assert_eq!(frame.len(), ZAP_ENVELOPE_SIZE + payload.len());
+    assert_eq!(&frame[0..4], ZAP_MAGIC);
+    assert_eq!(&frame[4..6], &ZAP_WIRE_VERSION_2.to_le_bytes());
+    assert_eq!(&frame[6..8], &(OP_EVO_COMMIT_REQ << 8).to_le_bytes());
+    assert_eq!(&frame[8..12], &(ZAP_HEADER_SIZE as u32).to_le_bytes());
+    assert_eq!(&frame[12..16], &(frame.len() as u32).to_le_bytes());
+    assert_eq!(&frame[16..20], &8u32.to_le_bytes());
+    assert_eq!(&frame[20..24], &(payload.len() as u32).to_le_bytes());
+    assert_eq!(&frame[24..], payload.as_slice());
+
+    // Pure binary wire guarantee: zero JSON/HTTP framing markers on the wire
+    for forbidden in [
+        b"HTTP/".as_slice(),
+        b"POST ".as_slice(),
+        b"Content-Type".as_slice(),
+        b"{\"".as_slice(),
+        b"\"}".as_slice(),
+        b"\"node_id\"".as_slice(),
+        b"\"wallet".as_slice(),
+    ] {
+        assert!(
+            !frame.windows(forbidden.len()).any(|w| w == forbidden),
+            "pure binary ZAP frame must not contain JSON/HTTP marker {:?}",
+            std::str::from_utf8(forbidden)
+        );
+    }
+
+    let (op, dec_payload) = decode_zap_frame(&frame).unwrap();
+    assert_eq!(op, OP_EVO_COMMIT_REQ);
+    assert_eq!(dec_payload, payload.as_slice());
+    assert_eq!(EvoCommitRequest::from_frame(&frame).unwrap(), req);
+
+    // Exact 0x5D response byte layout matching hanzoai/node/daemon/src/si_at_home_zap.rs:1249
+    let resp = EvoCommitResponse {
+        status: STATUS_OK,
+        accepted: true,
+        contribution_digest: req.canonical_digest(),
+        receipt_digest: [0xAB; 32],
+        reward_micro_units: 12_345_678,
+        reject_reason: String::new(),
+    };
+    let resp_payload = resp.encode().unwrap();
+    assert_eq!(resp_payload.len(), EvoCommitResponse::FIXED_PAYLOAD_BYTES);
+    assert_eq!(resp_payload[0], STATUS_OK);
+    assert_eq!(resp_payload[1], 1u8);
+    assert_eq!(&resp_payload[2..34], &resp.contribution_digest);
+    assert_eq!(&resp_payload[34..66], &[0xAB; 32]);
+    assert_eq!(&resp_payload[66..74], &12_345_678u64.to_be_bytes());
+    assert_eq!(&resp_payload[74..76], &0u16.to_be_bytes());
+
+    let resp_frame = resp.to_frame().unwrap();
+    assert_eq!(&resp_frame[6..8], &(OP_EVO_COMMIT_RESP << 8).to_le_bytes());
+    assert_eq!(EvoCommitResponse::from_frame(&resp_frame).unwrap(), resp);
+
+    // Fail-closed checks on malformed payloads & wrong opcodes
+    assert!(EvoCommitRequest::from_frame(&resp_frame).is_err());
+    assert!(EvoCommitResponse::from_frame(&frame).is_err());
+
+    let mut bad_bool = resp_payload.clone();
+    bad_bool[1] = 2;
+    assert!(EvoCommitResponse::decode(&bad_bool).is_err());
+
+    let mut trailing = resp_payload.clone();
+    trailing.push(0xFF);
+    assert!(EvoCommitResponse::decode(&trailing).is_err());
+
+    assert!(EvoCommitRequest::decode(&payload[..payload.len() - 1]).is_err());
+    assert!(EvoCommitResponse::decode(&resp_payload[..75]).is_err());
+
+    // Wire code round-trip for AggregateMethod
+    assert_eq!(AggregateMethod::from_wire(AggregateMethod::TrimmedMean.to_wire()), Some(AggregateMethod::TrimmedMean));
+    assert_eq!(AggregateMethod::from_wire(AggregateMethod::Krum.to_wire()), Some(AggregateMethod::Krum));
+    assert_eq!(AggregateMethod::from_wire(AggregateMethod::TiesRobust.to_wire()), Some(AggregateMethod::TiesRobust));
+    assert_eq!(AggregateMethod::from_wire(3), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn zap_commit_unix_socket_roundtrip_accepted_and_rejected_fail_closed() {
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Build a full 57-tensor L24..35 64B-aligned uniform-subspace delta (0 routed experts).
+    let mut st = SafetensorsFile::new();
+    for (idx, name) in uniform_subspace_l24_35_tensors().into_iter().enumerate() {
+        let vals = vec![(idx as f32 + 1.0) * 0.01, -0.02, 0.03, 0.04];
+        st.insert_tensor(name, TensorF32::new(vec![4], vals).unwrap())
+            .unwrap();
+    }
+    let delta_path = tmp.path().join("delta_l24_35.safetensors");
+    let delta_sha_hex = st.write_file_atomic(&delta_path).unwrap();
+    assert!(verify_64b_alignment(&fs::read(&delta_path).unwrap()).unwrap());
+
+    // Start in-process mock pure-binary ZAP server handling 2 sequential requests (accept, then reject).
+    let sock_path = tmp.path().join("mock_hanzod.zap.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut conn, _) = listener.accept().unwrap();
+            let raw_req = read_stream_frame(&mut conn).unwrap();
+            let req = EvoCommitRequest::from_frame(&raw_req).unwrap();
+            let digest = req.canonical_digest();
+            let resp = if req.expert_diff_count == 0
+                && usize::from(req.tensor_count) == UNIFORM_SUBSPACE_TENSOR_COUNT
+                && req.ortho_leak_ppm <= 10
+                && req.cosine_trust_bps >= 2500
+                && AggregateMethod::from_wire(req.aggregation_method).is_some()
+            {
+                EvoCommitResponse {
+                    status: STATUS_OK,
+                    accepted: true,
+                    contribution_digest: digest,
+                    receipt_digest: [0x99; 32],
+                    reward_micro_units: 42_500_000,
+                    reject_reason: String::new(),
+                }
+            } else {
+                EvoCommitResponse::rejected(
+                    STATUS_INVALID_INPUT,
+                    digest,
+                    format!(
+                        "cosine_trust_bps={} below minimum trust threshold (2500)",
+                        req.cosine_trust_bps
+                    ),
+                )
+            };
+            let raw_resp = resp.to_frame().unwrap();
+            write_stream_frame(&mut conn, &raw_resp).unwrap();
+        }
+    });
+
+    let base_sha = "11".repeat(32);
+    let parent_sha = "22".repeat(32);
+    let verifier_sha = "44".repeat(32);
+    let pq_sha = "55".repeat(32);
+    let wallet = "0x1111111111111111111111111111111111111111";
+    let frame_dump = tmp.path().join("commit_req.zap");
+
+    // 1. Accepted commit over Unix socket (+ simultaneous frame dump)
+    let ok_val = run_from_iter([
+        "hanzo-evo",
+        "commit",
+        "--delta",
+        delta_path.to_str().unwrap(),
+        "--node-id",
+        "miner-zen7-01",
+        "--wallet",
+        wallet,
+        "--parent-epoch",
+        "7",
+        "--base-sha",
+        &base_sha,
+        "--parent-sha",
+        &parent_sha,
+        "--ortho-leak-ppm",
+        "4",
+        "--cosine-trust-bps",
+        "8450",
+        "--method",
+        "trimmed-mean",
+        "--verified-tokens",
+        "100000",
+        "--verified-rollouts",
+        "12",
+        "--verifier-receipt-sha",
+        &verifier_sha,
+        "--pq-attestation-sha",
+        &pq_sha,
+        "--socket",
+        sock_path.to_str().unwrap(),
+        "--dry-run-frame-out",
+        frame_dump.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    assert_eq!(ok_val["accepted"], true);
+    assert_eq!(ok_val["status"], STATUS_OK);
+    assert_eq!(ok_val["reward_micro_units"], 42_500_000);
+    assert_eq!(ok_val["reject_reason"], "");
+    assert_eq!(ok_val["receipt_digest"], "99".repeat(32));
+    assert_eq!(ok_val["delta_sha256"], delta_sha_hex);
+    assert_eq!(ok_val["tensor_count"], 57);
+    assert_eq!(ok_val["expert_diff_count"], 0);
+    assert_eq!(ok_val["settlement_contract"], POUI_SETTLEMENT_CONTRACT);
+    assert_eq!(ok_val["evo_epoch_registry"], EVO_EPOCH_REGISTRY_CONTRACT);
+    assert_eq!(
+        ok_val["evo_epoch_registry"],
+        "0xb5A54Dd0488906Ea8214822d2110d29bB3a348Ac"
+    );
+    let dumped_bytes = fs::read(&frame_dump).unwrap();
+    let decoded_dump = EvoCommitRequest::from_frame(&dumped_bytes).unwrap();
+    assert_eq!(decoded_dump.parent_epoch_id, 7);
+    assert_eq!(decoded_dump.tensor_count, 57);
+    assert_eq!(decoded_dump.verified_tokens, 100_000);
+    assert_eq!(decoded_dump.verified_rollouts_passed, 12);
+
+    // 2. Rejected fail-closed commit over Unix socket (low cosine_trust_bps = 1000 < 2500)
+    let rej_val = run_from_iter([
+        "hanzo-evo",
+        "commit",
+        "--delta",
+        delta_path.to_str().unwrap(),
+        "--node-id",
+        "miner-zen7-01",
+        "--wallet",
+        wallet,
+        "--parent-epoch",
+        "7",
+        "--base-sha",
+        &base_sha,
+        "--parent-sha",
+        &parent_sha,
+        "--ortho-leak-ppm",
+        "2",
+        "--cosine-trust-bps",
+        "1000",
+        "--method",
+        "krum",
+        "--verified-tokens",
+        "50000",
+        "--verified-rollouts",
+        "4",
+        "--verifier-receipt-sha",
+        &verifier_sha,
+        "--pq-attestation-sha",
+        &pq_sha,
+        "--socket",
+        sock_path.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    assert_eq!(rej_val["accepted"], false);
+    assert_eq!(rej_val["status"], STATUS_INVALID_INPUT);
+    assert_eq!(rej_val["reward_micro_units"], 0);
+    assert!(rej_val["reject_reason"]
+        .as_str()
+        .unwrap()
+        .contains("cosine_trust_bps=1000"));
+    assert_eq!(rej_val["evo_epoch_registry"], EVO_EPOCH_REGISTRY_CONTRACT);
+
+    server.join().unwrap();
+
+    // 3. Offline dry-run mode without --socket emits valid 0x5C frame
+    let offline_frame = tmp.path().join("offline.zap");
+    let dry_val = run_from_iter([
+        "hanzo-evo",
+        "commit",
+        "--delta",
+        delta_path.to_str().unwrap(),
+        "--node-id",
+        "miner-offline-02",
+        "--wallet",
+        wallet,
+        "--parent-epoch",
+        "8",
+        "--base-sha",
+        &base_sha,
+        "--parent-sha",
+        &parent_sha,
+        "--ortho-leak-ppm",
+        "0",
+        "--cosine-trust-bps",
+        "9000",
+        "--method",
+        "ties-robust",
+        "--verifier-receipt-sha",
+        &verifier_sha,
+        "--pq-attestation-sha",
+        &pq_sha,
+        "--dry-run-frame-out",
+        offline_frame.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(dry_val["dry_run"], true);
+    assert_eq!(dry_val["accepted"], false);
+    assert_eq!(
+        EvoCommitRequest::from_frame(&fs::read(&offline_frame).unwrap())
+            .unwrap()
+            .aggregation_method,
+        AggregateMethod::TiesRobust.to_wire()
+    );
+
+    // 4. Client-side fail-closed guards
+    // 4a. ortho_leak_ppm > 10 rejected
+    assert!(run_from_iter([
+        "hanzo-evo",
+        "commit",
+        "--delta",
+        delta_path.to_str().unwrap(),
+        "--node-id",
+        "miner-zen7-01",
+        "--wallet",
+        wallet,
+        "--base-sha",
+        &base_sha,
+        "--parent-sha",
+        &parent_sha,
+        "--ortho-leak-ppm",
+        "11",
+        "--verifier-receipt-sha",
+        &verifier_sha,
+        "--pq-attestation-sha",
+        &pq_sha,
+        "--dry-run-frame-out",
+        offline_frame.to_str().unwrap(),
+    ])
+    .is_err());
+
+    // 4b. Unaligned / routed-expert safetensors rejected
+    let unaligned_path = tmp.path().join("unaligned.safetensors");
+    fs::write(
+        &unaligned_path,
+        craft_raw_safetensors("model.layers.24.linear_attn.out_proj.weight", &[1.0, 2.0]),
+    )
+    .unwrap();
+    assert!(run_from_iter([
+        "hanzo-evo",
+        "commit",
+        "--delta",
+        unaligned_path.to_str().unwrap(),
+        "--node-id",
+        "miner-zen7-01",
+        "--wallet",
+        wallet,
+        "--base-sha",
+        &base_sha,
+        "--parent-sha",
+        &parent_sha,
+        "--verifier-receipt-sha",
+        &verifier_sha,
+        "--pq-attestation-sha",
+        &pq_sha,
+        "--dry-run-frame-out",
+        offline_frame.to_str().unwrap(),
+    ])
+    .is_err());
+
+    // 4c. Zero --base-sha rejected
+    let zero_sha = "00".repeat(32);
+    assert!(run_from_iter([
+        "hanzo-evo",
+        "commit",
+        "--delta",
+        delta_path.to_str().unwrap(),
+        "--node-id",
+        "miner-zen7-01",
+        "--wallet",
+        wallet,
+        "--base-sha",
+        &zero_sha,
+        "--parent-sha",
+        &parent_sha,
+        "--verifier-receipt-sha",
+        &verifier_sha,
+        "--pq-attestation-sha",
+        &pq_sha,
+        "--dry-run-frame-out",
+        offline_frame.to_str().unwrap(),
+    ])
+    .is_err());
+}
+
+#[test]
+fn sync_reprojects_project_and_user_after_global_epoch_bump() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t1 = "model.layers.24.linear_attn.out_proj.weight";
+    let t2 = "model.layers.27.self_attn.q_proj.weight";
+
+    // Epoch 0: project & user deltas initially orthogonal to global_e0,
+    // then global bumps to global_e1 which heavily overlaps both!
+    let g_e1_t1: Vec<f32> = (0..16).map(|i| ((i as f32) * 0.4 + 0.5).sin() + 0.3).collect();
+    let g_e1_t2: Vec<f32> = (0..16).map(|i| ((i as f32) * 0.7 - 0.2).cos() - 0.1).collect();
+
+    // Project delta contains a large 1.8x component along the new global_e1!
+    let p_t1: Vec<f32> = (0..16)
+        .map(|i| 1.8 * g_e1_t1[i] + ((i as f32) * 1.1).cos() * 0.6)
+        .collect();
+    let p_t2: Vec<f32> = (0..16)
+        .map(|i| -1.4 * g_e1_t2[i] + ((i as f32) * 0.9 + 0.4).sin() * 0.7)
+        .collect();
+
+    // User delta contains components along BOTH global_e1 and project!
+    let u_t1: Vec<f32> = (0..16)
+        .map(|i| -0.9 * g_e1_t1[i] + 0.75 * p_t1[i] + ((i as f32) * 2.3).sin() * 0.5)
+        .collect();
+    let u_t2: Vec<f32> = (0..16)
+        .map(|i| 1.1 * g_e1_t2[i] - 0.6 * p_t2[i] + ((i as f32) * 1.7).cos() * 0.5)
+        .collect();
+
+    let mut g_st = SafetensorsFile::new();
+    g_st.insert_tensor(t1, TensorF32::new(vec![4, 4], g_e1_t1.clone()).unwrap())
+        .unwrap();
+    g_st.insert_tensor(t2, TensorF32::new(vec![4, 4], g_e1_t2.clone()).unwrap())
+        .unwrap();
+    let g_path = tmp.path().join("global_e1.safetensors");
+    g_st.write_file_atomic(&g_path).unwrap();
+
+    let mut p_st = SafetensorsFile::new();
+    p_st.insert_tensor(t1, TensorF32::new(vec![4, 4], p_t1).unwrap())
+        .unwrap();
+    p_st.insert_tensor(t2, TensorF32::new(vec![4, 4], p_t2).unwrap())
+        .unwrap();
+    let p_path = tmp.path().join("project_e0.safetensors");
+    p_st.write_file_atomic(&p_path).unwrap();
+
+    let mut u_st = SafetensorsFile::new();
+    u_st.insert_tensor(t1, TensorF32::new(vec![4, 4], u_t1).unwrap())
+        .unwrap();
+    u_st.insert_tensor(t2, TensorF32::new(vec![4, 4], u_t2).unwrap())
+        .unwrap();
+    let u_path = tmp.path().join("user_e0.safetensors");
+    u_st.write_file_atomic(&u_path).unwrap();
+
+    // Run `hanzo-evo sync` via CLI
+    let out_dir = tmp.path().join("synced_epoch1");
+    let sync_val = run_from_iter([
+        "hanzo-evo",
+        "sync",
+        "--global-delta",
+        g_path.to_str().unwrap(),
+        "--project",
+        p_path.to_str().unwrap(),
+        "--user",
+        u_path.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    assert_eq!(sync_val["op"], "sync");
+    assert_eq!(sync_val["ortho_passed"], true);
+    assert_eq!(sync_val["routed_expert_tensors"], 0);
+    assert_eq!(sync_val["tensor_count"], 2);
+    let max_leak = sync_val["max_ortho_leak"].as_f64().unwrap();
+    assert!(
+        max_leak < MAX_ORTHO_LEAK_CEILING,
+        "expected sync max_ortho_leak < 1e-5, got {max_leak:.3e}"
+    );
+    // Confirm pre-sync leakage was genuinely large before re-projection!
+    assert!(sync_val["cosines"]["global_vs_project_raw"].as_f64().unwrap().abs() > 0.2);
+    assert!(sync_val["cosines"]["global_vs_project_effective"].as_f64().unwrap().abs() < 1e-5);
+    assert!(sync_val["cosines"]["global_vs_user_effective"].as_f64().unwrap().abs() < 1e-5);
+    assert!(sync_val["cosines"]["project_vs_user_effective"].as_f64().unwrap().abs() < 1e-5);
+
+    // Verify all 4 output files exist and all 3 safetensors are 64B-aligned
+    let p_out = out_dir.join("project_synced.safetensors");
+    let u_out = out_dir.join("user_synced.safetensors");
+    let c_out = out_dir.join("composed_synced.safetensors");
+    let audit_out = out_dir.join("sync_audit.json");
+    assert!(p_out.is_file());
+    assert!(u_out.is_file());
+    assert!(c_out.is_file());
+    assert!(audit_out.is_file());
+
+    assert!(verify_64b_alignment(&fs::read(&p_out).unwrap()).unwrap());
+    assert!(verify_64b_alignment(&fs::read(&u_out).unwrap()).unwrap());
+    assert!(verify_64b_alignment(&fs::read(&c_out).unwrap()).unwrap());
+
+    let (p_synced, _) = SafetensorsFile::read_file(&p_out).unwrap();
+    let (u_synced, _) = SafetensorsFile::read_file(&u_out).unwrap();
+    let (c_synced, _) = SafetensorsFile::read_file(&c_out).unwrap();
+
+    for (tname, g_ref) in [(t1, &g_e1_t1), (t2, &g_e1_t2)] {
+        let ps = &p_synced.tensors[tname].data;
+        let us = &u_synced.tensors[tname].data;
+        let cs = &c_synced.tensors[tname].data;
+        assert!(cosine_f32(ps, g_ref).abs() < 1e-5);
+        assert!(cosine_f32(us, g_ref).abs() < 1e-5);
+        assert!(cosine_f32(us, ps).abs() < 1e-5);
+        for i in 0..g_ref.len() {
+            let expected = g_ref[i] + ps[i] + us[i];
+            assert!((cs[i] - expected).abs() < 1e-5);
+        }
+    }
+
+    // 2-tier sync (without --user) writes project_synced + composed_synced and omits user_synced
+    let out_dir_2 = tmp.path().join("synced_2tier");
+    let rep_2 = sync_epoch_deltas(&g_path, &p_path, None, &out_dir_2, 1.0, 1.0).unwrap();
+    assert!(rep_2.ortho_passed);
+    assert!(rep_2.max_ortho_leak < MAX_ORTHO_LEAK_CEILING);
+    assert_eq!(rep_2.routed_expert_tensors, 0);
+    assert!(rep_2.user_synced_path.is_none());
+    assert!(out_dir_2.join("project_synced.safetensors").is_file());
+    assert!(!out_dir_2.join("user_synced.safetensors").exists());
+    assert!(out_dir_2.join("composed_synced.safetensors").is_file());
+    assert!(out_dir_2.join("sync_audit.json").is_file());
+
+    // Routed-expert input fails closed on sync
+    let evil_path = tmp.path().join("evil_sync.safetensors");
+    fs::write(
+        &evil_path,
+        craft_raw_safetensors("model.layers.25.mlp.experts.2.up_proj.weight", &[1.0, 2.0]),
+    )
+    .unwrap();
+    assert!(sync_epoch_deltas(&g_path, &evil_path, None, &out_dir_2, 1.0, 1.0).is_err());
 }

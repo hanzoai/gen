@@ -830,6 +830,26 @@ impl AggregateMethod {
             Self::TiesRobust => "ties-robust",
         }
     }
+
+    /// Canonical pure-binary ZAP wire code (`0..=2`), matching
+    /// `hanzoai/node/daemon/src/evo_mining.rs::AggregationMethod::to_wire`.
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::TrimmedMean => 0,
+            Self::Krum => 1,
+            Self::TiesRobust => 2,
+        }
+    }
+
+    /// Decode from canonical pure-binary ZAP wire code (`0..=2`).
+    pub const fn from_wire(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::TrimmedMean),
+            1 => Some(Self::Krum),
+            2 => Some(Self::TiesRobust),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1288,4 +1308,295 @@ pub fn aggregate_deltas(cfg: &AggregateConfig) -> Result<AggregateReport> {
         poui_receipt,
         poui_receipt_path,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 5. `sync` — Automatic Δ_global Epoch Bump Re-Projection & 3-Tier Audit
+// ---------------------------------------------------------------------------
+
+/// Canonical JSON audit emitted by `hanzo-evo sync` after re-projecting local tiers
+/// (`Δ_project`, optional `Δ_user`) strictly orthogonal to a new `Δ_global` epoch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub op: String,
+    pub global_delta_path: String,
+    pub global_delta_sha256: String,
+    pub project_in_path: String,
+    pub project_in_sha256: String,
+    pub user_in_path: Option<String>,
+    pub user_in_sha256: Option<String>,
+    pub out_dir: String,
+    pub project_synced_path: String,
+    pub project_synced_sha256: String,
+    pub user_synced_path: Option<String>,
+    pub user_synced_sha256: Option<String>,
+    pub composed_synced_path: String,
+    pub composed_synced_sha256: String,
+    pub audit_json_path: String,
+    pub project_scale: f64,
+    pub user_scale: f64,
+    pub tensor_count: usize,
+    pub routed_expert_tensors: usize,
+    pub norms: ComposeNormAudit,
+    pub cosines: ComposeCosineAudit,
+    pub max_ortho_leak: f64,
+    pub ortho_leak_ppm: u32,
+    pub ortho_leak_ceiling: f64,
+    pub ortho_passed: bool,
+}
+
+/// Automatically re-project `Δ_project` strictly orthogonal to a new `Δ_global` epoch
+/// (`P_⊥^{global}(Δ_project)`) and optional `Δ_user` strictly orthogonal to
+/// `span(Δ_global, P_⊥(Δ_project))`, atomically writing 64B-aligned
+/// `project_synced.safetensors`, optional `user_synced.safetensors`,
+/// `composed_synced.safetensors`, and `sync_audit.json` into `out_dir`.
+///
+/// Fail-closed on routed-expert tensors, non-finite values, shape mismatches, or
+/// `max_ortho_leak >= 1e-5`.
+pub fn sync_epoch_deltas(
+    global_delta_path: &Path,
+    project_path: &Path,
+    user_path: Option<&Path>,
+    out_dir: &Path,
+    project_scale: f64,
+    user_scale: f64,
+) -> Result<SyncReport> {
+    if !project_scale.is_finite() || !user_scale.is_finite() {
+        bail!("project_scale and user_scale must be finite");
+    }
+
+    let (global, global_delta_sha256) = SafetensorsFile::read_file(global_delta_path)?;
+    let (project, project_in_sha256) = SafetensorsFile::read_file(project_path)?;
+    let (user, user_in_sha256) = match user_path {
+        Some(u) => {
+            let (st, sha) = SafetensorsFile::read_file(u)?;
+            (Some(st), Some(sha))
+        }
+        None => (None, None),
+    };
+
+    let mut all_refs = vec![&global, &project];
+    if let Some(ref u) = user {
+        all_refs.push(u);
+    }
+    let shapes = unified_tensor_shapes(&all_refs)?;
+
+    let mut project_synced = SafetensorsFile::new();
+    let mut user_synced = SafetensorsFile::new();
+    let mut composed_synced = SafetensorsFile::new();
+    let mut max_ortho_leak = 0.0f64;
+
+    for (name, shape) in &shapes {
+        let numel: usize = shape.iter().product();
+        let g_vec: Vec<f32> = global
+            .tensors
+            .get(name)
+            .map(|t| t.data.clone())
+            .unwrap_or_else(|| vec![0.0f32; numel]);
+        let p_raw: Vec<f32> = project
+            .tensors
+            .get(name)
+            .map(|t| t.data.clone())
+            .unwrap_or_else(|| vec![0.0f32; numel]);
+
+        // Tier 2: P_⊥^{global}(Δ_project)
+        let (p_orth, leak_p) = project_vector_orthogonal(&p_raw, &[g_vec.as_slice()]);
+        max_ortho_leak = max_ortho_leak.max(leak_p);
+        let p_eff: Vec<f32> = if (project_scale - 1.0).abs() > 0.0 {
+            let scaled: Vec<f32> = p_orth
+                .iter()
+                .map(|&v| (f64::from(v) * project_scale) as f32)
+                .collect();
+            max_ortho_leak = max_ortho_leak.max(cosine_f32(&scaled, &g_vec).abs());
+            scaled
+        } else {
+            p_orth
+        };
+        project_synced.insert_tensor(name.clone(), TensorF32::new(shape.clone(), p_eff.clone())?)?;
+
+        // Optional Tier 3: P_⊥^{span(global, P_⊥(project))}(Δ_user)
+        let u_eff_opt: Option<Vec<f32>> = match &user {
+            Some(uf) => {
+                let u_raw: Vec<f32> = uf
+                    .tensors
+                    .get(name)
+                    .map(|t| t.data.clone())
+                    .unwrap_or_else(|| vec![0.0f32; numel]);
+                let basis: [&[f32]; 2] = [g_vec.as_slice(), p_eff.as_slice()];
+                let (u_orth, leak_u) = project_vector_orthogonal(&u_raw, &basis);
+                max_ortho_leak = max_ortho_leak.max(leak_u);
+                let u_eff: Vec<f32> = if (user_scale - 1.0).abs() > 0.0 {
+                    let scaled: Vec<f32> = u_orth
+                        .iter()
+                        .map(|&v| (f64::from(v) * user_scale) as f32)
+                        .collect();
+                    for b in &basis {
+                        max_ortho_leak = max_ortho_leak.max(cosine_f32(&scaled, b).abs());
+                    }
+                    scaled
+                } else {
+                    u_orth
+                };
+                user_synced
+                    .insert_tensor(name.clone(), TensorF32::new(shape.clone(), u_eff.clone())?)?;
+                Some(u_eff)
+            }
+            None => None,
+        };
+
+        // Composed effective delta: Δ_global + P_⊥(Δ_project) + P_⊥(Δ_user)
+        let mut sum = vec![0.0f64; numel];
+        for (acc, &v) in sum.iter_mut().zip(g_vec.iter()) {
+            *acc += f64::from(v);
+        }
+        for (acc, &v) in sum.iter_mut().zip(p_eff.iter()) {
+            *acc += f64::from(v);
+        }
+        if let Some(ref ue) = u_eff_opt {
+            for (acc, &v) in sum.iter_mut().zip(ue.iter()) {
+                *acc += f64::from(v);
+            }
+        }
+        composed_synced.insert_tensor(
+            name.clone(),
+            TensorF32::new(shape.clone(), f64_to_f32_vec(&sum))?,
+        )?;
+    }
+
+    // Compute global flattened cosines before & after re-projection.
+    let global_vs_project_raw = Some(global_cosine_safetensors(&global, &project)?);
+    let global_vs_project_effective = Some(global_cosine_safetensors(&global, &project_synced)?);
+    if let Some(c) = global_vs_project_effective {
+        max_ortho_leak = max_ortho_leak.max(c.abs());
+    }
+    let global_vs_user_raw = match &user {
+        Some(u) => Some(global_cosine_safetensors(&global, u)?),
+        None => None,
+    };
+    let global_vs_user_effective = if user.is_some() {
+        let c = global_cosine_safetensors(&global, &user_synced)?;
+        max_ortho_leak = max_ortho_leak.max(c.abs());
+        Some(c)
+    } else {
+        None
+    };
+    let project_vs_user_raw = match &user {
+        Some(u) => Some(global_cosine_safetensors(&project, u)?),
+        None => None,
+    };
+    let project_vs_user_effective = if user.is_some() {
+        let c = global_cosine_safetensors(&project_synced, &user_synced)?;
+        max_ortho_leak = max_ortho_leak.max(c.abs());
+        Some(c)
+    } else {
+        None
+    };
+
+    if !max_ortho_leak.is_finite() || max_ortho_leak >= MAX_ORTHO_LEAK_CEILING {
+        bail!(
+            "fail-closed: epoch sync orthogonal leak {:.3e} exceeded ceiling {:.3e}",
+            max_ortho_leak,
+            MAX_ORTHO_LEAK_CEILING
+        );
+    }
+
+    let leak_str = format!("{max_ortho_leak:.6e}");
+    for (st, tier) in [
+        (&mut project_synced, "project_synced"),
+        (&mut composed_synced, "composed_synced"),
+    ] {
+        st.metadata
+            .insert("hanzo_evo_op".to_string(), "sync".to_string());
+        st.metadata
+            .insert("hanzo_evo_tier".to_string(), tier.to_string());
+        st.metadata.insert(
+            "hanzo_evo_global_delta_sha256".to_string(),
+            global_delta_sha256.clone(),
+        );
+        st.metadata
+            .insert("hanzo_evo_max_ortho_leak".to_string(), leak_str.clone());
+        st.metadata
+            .insert("hanzo_evo_routed_expert_tensors".to_string(), "0".to_string());
+    }
+
+    let project_synced_file = out_dir.join("project_synced.safetensors");
+    let project_synced_sha256 = project_synced.write_file_atomic(&project_synced_file)?;
+
+    let (user_synced_path, user_synced_sha256) = if user.is_some() {
+        user_synced
+            .metadata
+            .insert("hanzo_evo_op".to_string(), "sync".to_string());
+        user_synced
+            .metadata
+            .insert("hanzo_evo_tier".to_string(), "user_synced".to_string());
+        user_synced.metadata.insert(
+            "hanzo_evo_global_delta_sha256".to_string(),
+            global_delta_sha256.clone(),
+        );
+        user_synced
+            .metadata
+            .insert("hanzo_evo_max_ortho_leak".to_string(), leak_str);
+        user_synced
+            .metadata
+            .insert("hanzo_evo_routed_expert_tensors".to_string(), "0".to_string());
+        let p = out_dir.join("user_synced.safetensors");
+        let sha = user_synced.write_file_atomic(&p)?;
+        (Some(p.display().to_string()), Some(sha))
+    } else {
+        (None, None)
+    };
+
+    let composed_synced_file = out_dir.join("composed_synced.safetensors");
+    let composed_synced_sha256 = composed_synced.write_file_atomic(&composed_synced_file)?;
+
+    let audit_json_file = out_dir.join("sync_audit.json");
+    let ortho_leak_ppm = (max_ortho_leak * 1_000_000.0)
+        .round()
+        .clamp(0.0, f64::from(u32::MAX)) as u32;
+
+    let report = SyncReport {
+        op: "sync".to_string(),
+        global_delta_path: global_delta_path.display().to_string(),
+        global_delta_sha256,
+        project_in_path: project_path.display().to_string(),
+        project_in_sha256,
+        user_in_path: user_path.map(|p| p.display().to_string()),
+        user_in_sha256,
+        out_dir: out_dir.display().to_string(),
+        project_synced_path: project_synced_file.display().to_string(),
+        project_synced_sha256,
+        user_synced_path,
+        user_synced_sha256,
+        composed_synced_path: composed_synced_file.display().to_string(),
+        composed_synced_sha256,
+        audit_json_path: audit_json_file.display().to_string(),
+        project_scale,
+        user_scale,
+        tensor_count: composed_synced.tensors.len(),
+        routed_expert_tensors: 0,
+        norms: ComposeNormAudit {
+            global: global.total_l2_norm(),
+            project_raw: project.total_l2_norm(),
+            project_effective: project_synced.total_l2_norm(),
+            user_raw: user.as_ref().map_or(0.0, SafetensorsFile::total_l2_norm),
+            user_effective: user_synced.total_l2_norm(),
+            composed: composed_synced.total_l2_norm(),
+        },
+        cosines: ComposeCosineAudit {
+            global_vs_project_raw,
+            global_vs_project_effective,
+            global_vs_user_raw,
+            global_vs_user_effective,
+            project_vs_user_raw,
+            project_vs_user_effective,
+        },
+        max_ortho_leak,
+        ortho_leak_ppm,
+        ortho_leak_ceiling: MAX_ORTHO_LEAK_CEILING,
+        ortho_passed: true,
+    };
+
+    let audit_bytes = serde_json::to_vec_pretty(&report)?;
+    write_bytes_atomic(&audit_json_file, &audit_bytes)?;
+    Ok(report)
 }

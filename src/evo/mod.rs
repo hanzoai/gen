@@ -9,6 +9,7 @@ pub mod cli;
 pub mod daily_plan;
 pub mod ops;
 pub mod safetensors;
+pub mod zap_commit;
 #[cfg(test)]
 mod tests;
 

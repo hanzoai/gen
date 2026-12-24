@@ -10,9 +10,10 @@ use super::archive::{
 };
 use super::daily_plan::DailyPlan;
 use super::ops::{
-    aggregate_deltas, compose_tiers, project_delta, soup_deltas, AggregateConfig, AggregateMethod,
-    SoupMethod,
+    aggregate_deltas, compose_tiers, project_delta, soup_deltas, sync_epoch_deltas,
+    AggregateConfig, AggregateMethod, SoupMethod,
 };
+use super::zap_commit::{commit_delta, EvoCommitConfig, DEFAULT_MIN_COSINE_TRUST_BPS};
 use super::{init_scope, ScopeKind, POUI_SETTLEMENT_CONTRACT};
 
 /// Pure-Rust zero-env-var uniform-subspace evolutionary delta engine & fleet scheduler.
@@ -160,6 +161,78 @@ pub enum EvoCommand {
         /// Optional evolution state directory recorded in the plan.
         #[arg(long)]
         dir: Option<PathBuf>,
+    },
+
+    /// Commit a verified uniform-subspace delta to `hanzod` over pure-binary ZAP v2 (`0x5C` -> `0x5D`).
+    Commit {
+        /// Verified 64B-aligned uniform-subspace delta `.safetensors` path (0 routed experts).
+        #[arg(long)]
+        delta: PathBuf,
+        /// Miner node identifier (`[A-Za-z0-9._-]`, <= 128 bytes).
+        #[arg(long)]
+        node_id: String,
+        /// Payout EVM (`0x...`) or Bech32 wallet address.
+        #[arg(long)]
+        wallet: String,
+        /// Parent global epoch ID being extended.
+        #[arg(long, default_value_t = 0)]
+        parent_epoch: u64,
+        /// 32-byte hex SHA-256 of the frozen base backbone model (non-zero).
+        #[arg(long)]
+        base_sha: String,
+        /// 32-byte hex SHA-256 of the parent global delta (non-zero).
+        #[arg(long)]
+        parent_sha: String,
+        /// Orthogonal projection leakage in parts-per-million (MUST be <= 10).
+        #[arg(long, default_value_t = 0)]
+        ortho_leak_ppm: u32,
+        /// Cosine similarity trust score in basis points (`[-10000, 10000]`).
+        #[arg(long, default_value_t = DEFAULT_MIN_COSINE_TRUST_BPS, allow_hyphen_values = true)]
+        cosine_trust_bps: i16,
+        /// Federated aggregation method (`trimmed-mean`, `krum`, or `ties-robust`).
+        #[arg(long, value_enum, default_value_t = AggregateMethod::TrimmedMean)]
+        method: AggregateMethod,
+        /// Verified token count (defaults to delta parameter count when omitted).
+        #[arg(long)]
+        verified_tokens: Option<u64>,
+        /// Verified RLVR/eval rollout pass count.
+        #[arg(long, default_value_t = 1)]
+        verified_rollouts: u32,
+        /// 32-byte hex SHA-256 of the verifier receipt / spot-check commitment.
+        #[arg(long)]
+        verifier_receipt_sha: String,
+        /// 32-byte hex SHA-256 of the post-quantum attestation.
+        #[arg(long)]
+        pq_attestation_sha: String,
+        /// Path to `hanzod.zap.sock` Unix domain socket for live `0x5C -> 0x5D` exchange.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Optional path to emit the raw binary ZAP v2 `0x5C` frame for offline inspection/testing.
+        #[arg(long)]
+        dry_run_frame_out: Option<PathBuf>,
+    },
+
+    /// Automatically re-project `Δ_project` (and optional `Δ_user`) orthogonal to a new `Δ_global` epoch.
+    Sync {
+        /// New Tier 1 `Δ_global` `.safetensors` path.
+        #[arg(long = "global-delta", alias = "global")]
+        global_delta: PathBuf,
+        /// Tier 2 `Δ_project` `.safetensors` path to re-project orthogonal to `Δ_global`.
+        #[arg(long)]
+        project: PathBuf,
+        /// Optional Tier 3 `Δ_user` `.safetensors` path to re-project orthogonal to `span(Δ_global, P_⊥(Δ_project))`.
+        #[arg(long)]
+        user: Option<PathBuf>,
+        /// Output directory for `project_synced.safetensors`, optional `user_synced.safetensors`,
+        /// `composed_synced.safetensors`, and `sync_audit.json`.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Optional scalar multiplier applied to the re-projected project tier.
+        #[arg(long, default_value_t = 1.0)]
+        project_scale: f64,
+        /// Optional scalar multiplier applied to the re-projected user tier.
+        #[arg(long, default_value_t = 1.0)]
+        user_scale: f64,
     },
 }
 
@@ -390,6 +463,61 @@ pub fn execute_cli(cli: EvoCli) -> Result<serde_json::Value> {
                 plan.write_atomic(out_path)?;
             }
             Ok(serde_json::to_value(plan)?)
+        }
+        EvoCommand::Commit {
+            delta,
+            node_id,
+            wallet,
+            parent_epoch,
+            base_sha,
+            parent_sha,
+            ortho_leak_ppm,
+            cosine_trust_bps,
+            method,
+            verified_tokens,
+            verified_rollouts,
+            verifier_receipt_sha,
+            pq_attestation_sha,
+            socket,
+            dry_run_frame_out,
+        } => {
+            let cfg = EvoCommitConfig {
+                delta_path: delta,
+                node_id,
+                wallet,
+                parent_epoch,
+                base_sha,
+                parent_sha,
+                ortho_leak_ppm,
+                cosine_trust_bps,
+                method,
+                verified_tokens,
+                verified_rollouts,
+                verifier_receipt_sha,
+                pq_attestation_sha,
+                socket,
+                dry_run_frame_out,
+            };
+            let report = commit_delta(&cfg)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        EvoCommand::Sync {
+            global_delta,
+            project,
+            user,
+            out_dir,
+            project_scale,
+            user_scale,
+        } => {
+            let report = sync_epoch_deltas(
+                &global_delta,
+                &project,
+                user.as_deref(),
+                &out_dir,
+                project_scale,
+                user_scale,
+            )?;
+            Ok(serde_json::to_value(report)?)
         }
     }
 }
