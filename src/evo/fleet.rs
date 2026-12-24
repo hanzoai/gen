@@ -5,7 +5,7 @@
 //!
 //! Pure Rust, zero external dependencies beyond workspace crates, zero env var reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -29,36 +29,50 @@ pub const FLEET_SCHEDULE_SCHEMA_VERSION: &str = "hanzo-evo-fleet-plan/v1";
 pub const AI_MICRO_UNITS_PER_AI: u64 = 1_000_000;
 
 /// Parse `"HH:MM"` into minutes from midnight (`0..=1440`, permitting `"24:00"` as `1440`).
+#[inline]
 pub fn parse_hhmm(s: &str) -> Result<u32> {
     let trimmed = s.trim();
-    let Some((hh_str, mm_str)) = trimmed.split_once(':') else {
+    let b = trimmed.as_bytes();
+    if b.len() == 5 && b[2] == b':' {
+        let (d0, d1, d3, d4) = (b[0], b[1], b[3], b[4]);
+        if d0.is_ascii_digit()
+            && d1.is_ascii_digit()
+            && d3.is_ascii_digit()
+            && d4.is_ascii_digit()
+        {
+            let hh = u32::from(d0 - b'0') * 10 + u32::from(d1 - b'0');
+            let mm = u32::from(d3 - b'0') * 10 + u32::from(d4 - b'0');
+            if hh == 24 && mm == 0 {
+                return Ok(1440);
+            }
+            if hh > 23 || mm > 59 {
+                bail!("out-of-range HH:MM time '{s}'");
+            }
+            return Ok(hh * 60 + mm);
+        }
+    }
+    if !b.contains(&b':') {
         bail!("invalid HH:MM time '{s}' (missing ':')");
-    };
-    if hh_str.len() != 2
-        || mm_str.len() != 2
-        || !hh_str.bytes().all(|b| b.is_ascii_digit())
-        || !mm_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        bail!("invalid HH:MM time '{s}'");
     }
-    let hh: u32 = hh_str.parse()?;
-    let mm: u32 = mm_str.parse()?;
-    if hh == 24 && mm == 0 {
-        return Ok(1440);
-    }
-    if hh > 23 || mm > 59 {
-        bail!("out-of-range HH:MM time '{s}'");
-    }
-    Ok(hh * 60 + mm)
+    bail!("invalid HH:MM time '{s}'")
 }
 
 /// Format minutes from midnight (`0..=1440`) into `"HH:MM"` (`1440` -> `"24:00"`).
+#[inline]
 pub fn format_hhmm(mins: u32) -> String {
     if mins == 1440 {
-        return "24:00".to_string();
+        return String::from("24:00");
     }
     let m = mins % 1440;
-    format!("{:02}:{:02}", m / 60, m % 60)
+    let hh = (m / 60) as u8;
+    let mm = (m % 60) as u8;
+    let mut out = String::with_capacity(5);
+    out.push((b'0' + (hh / 10)) as char);
+    out.push((b'0' + (hh % 10)) as char);
+    out.push(':');
+    out.push((b'0' + (mm / 10)) as char);
+    out.push((b'0' + (mm % 10)) as char);
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +164,7 @@ pub struct DeclaredWindow {
 }
 
 impl DeclaredWindow {
+    #[inline]
     pub fn raw_duration_mins(&self) -> Result<u32> {
         let s = parse_hhmm(&self.start_hhmm)?;
         let e = parse_hhmm(&self.end_hhmm)?;
@@ -166,51 +181,131 @@ impl DeclaredWindow {
         }
     }
 
+    #[inline]
     pub fn usable_mins(&self) -> Result<u32> {
         let dur = self.raw_duration_mins()?;
         Ok(dur.saturating_sub(self.winddown_mins))
     }
 
-    /// Converts the active compute window (excluding winddown) into 1 or 2 `[start_utc, end_utc]`
-    /// intervals within `0..=1440` UTC minutes, handling timezone & midnight wraps cleanly.
-    pub fn utc_active_intervals(&self) -> Result<Vec<[u32; 2]>> {
-        let usable = self.usable_mins()?;
+    /// Single-pass parse returning `(usable_mins, interval_count, intervals)` with
+    /// zero heap allocations and no repeated `parse_hhmm` calls.
+    #[inline]
+    fn parse_usable_and_utc(&self) -> Result<(u32, usize, [[u32; 2]; 2])> {
+        let s = parse_hhmm(&self.start_hhmm)?;
+        let e = parse_hhmm(&self.end_hhmm)?;
+        let dur = if e > s {
+            e - s
+        } else if e < s {
+            (1440 - s) + e
+        } else {
+            bail!(
+                "declared window {}-{} has zero duration",
+                self.start_hhmm,
+                self.end_hhmm
+            );
+        };
+        let usable = dur.saturating_sub(self.winddown_mins);
         if usable == 0 {
-            return Ok(Vec::new());
+            return Ok((0, 0, [[0, 0]; 2]));
         }
-        let s_local = parse_hhmm(&self.start_hhmm)? as i32;
-        let s_utc = (s_local - self.tz_offset_mins).rem_euclid(1440) as u32;
+        let s_utc = (s as i32 - self.tz_offset_mins).rem_euclid(1440) as u32;
         let usable_clamped = usable.min(1440);
         let e_utc_unwrapped = s_utc + usable_clamped;
         if e_utc_unwrapped <= 1440 {
-            Ok(vec![[s_utc, e_utc_unwrapped]])
+            Ok((usable, 1, [[s_utc, e_utc_unwrapped], [0, 0]]))
         } else {
-            Ok(vec![[s_utc, 1440], [0, e_utc_unwrapped - 1440]])
+            Ok((usable, 2, [[s_utc, 1440], [0, e_utc_unwrapped - 1440]]))
         }
+    }
+
+    /// Converts the active compute window (excluding winddown) into 1 or 2 `[start_utc, end_utc]`
+    /// intervals within `0..=1440` UTC minutes, handling timezone & midnight wraps cleanly.
+    pub fn utc_active_intervals(&self) -> Result<Vec<[u32; 2]>> {
+        let (_, count, ivs) = self.parse_usable_and_utc()?;
+        let mut out = Vec::with_capacity(count);
+        for iv in &ivs[..count] {
+            out.push(*iv);
+        }
+        Ok(out)
     }
 }
 
 /// Merge arbitrary `[start_min, end_min]` intervals in `0..=1440` UTC into sorted,
 /// disjoint, coalesced intervals.
 pub fn merge_utc_intervals(intervals: &[[u32; 2]]) -> Vec<[u32; 2]> {
-    let mut cleaned: Vec<[u32; 2]> = intervals
-        .iter()
-        .filter_map(|&[s, e]| {
+    if intervals.len() <= 16 {
+        let mut cleaned: Vec<[u32; 2]> = Vec::with_capacity(intervals.len());
+        for &[s, e] in intervals {
             let cs = s.min(1440);
             let ce = e.min(1440);
-            (cs < ce).then_some([cs, ce])
-        })
-        .collect();
-    cleaned.sort_by_key(|&[s, e]| (s, e));
-    let mut merged: Vec<[u32; 2]> = Vec::new();
-    for [s, e] in cleaned {
-        if let Some(last) = merged.last_mut() {
-            if s <= last[1] {
-                last[1] = last[1].max(e);
-                continue;
+            if cs < ce {
+                cleaned.push([cs, ce]);
             }
         }
-        merged.push([s, e]);
+        if cleaned.len() <= 1 {
+            return cleaned;
+        }
+        cleaned.sort_unstable_by_key(|&[s, e]| (s, e));
+        let mut write = 0usize;
+        for read in 1..cleaned.len() {
+            let [s, e] = cleaned[read];
+            if s <= cleaned[write][1] {
+                if e > cleaned[write][1] {
+                    cleaned[write][1] = e;
+                }
+            } else {
+                write += 1;
+                cleaned[write] = [s, e];
+            }
+        }
+        cleaned.truncate(write + 1);
+        return cleaned;
+    }
+
+    // O(M + 1440) zero-sort stack difference-array sweep over 0..=1440 UTC minutes.
+    let mut diff = [0i32; 1441];
+    let mut min_s = 1440usize;
+    let mut max_e = 0usize;
+    for &[s, e] in intervals {
+        let cs = (s.min(1440)) as usize;
+        let ce = (e.min(1440)) as usize;
+        if cs < ce {
+            diff[cs] += 1;
+            diff[ce] -= 1;
+            if cs < min_s {
+                min_s = cs;
+            }
+            if ce > max_e {
+                max_e = ce;
+            }
+        }
+    }
+    merge_utc_diff(&diff, min_s, max_e)
+}
+
+#[inline]
+fn merge_utc_diff(diff: &[i32; 1441], min_s: usize, max_e: usize) -> Vec<[u32; 2]> {
+    if min_s >= max_e {
+        return Vec::new();
+    }
+    let mut merged: Vec<[u32; 2]> = Vec::with_capacity(4);
+    let mut active: i32 = 0;
+    let mut in_run = false;
+    let mut run_start = 0u32;
+    for (m, &d) in diff.iter().enumerate().take(max_e).skip(min_s) {
+        active += d;
+        if active > 0 {
+            if !in_run {
+                in_run = true;
+                run_start = m as u32;
+            }
+        } else if in_run {
+            merged.push([run_start, m as u32]);
+            in_run = false;
+        }
+    }
+    if in_run {
+        merged.push([run_start, max_e as u32]);
     }
     merged
 }
@@ -235,20 +330,23 @@ pub struct FollowTheSunCoverage {
 }
 
 pub fn compute_follow_the_sun_coverage(intervals: &[[u32; 2]]) -> FollowTheSunCoverage {
-    let merged = merge_utc_intervals(intervals);
+    compute_follow_the_sun_coverage_from_merged(merge_utc_intervals(intervals))
+}
+
+fn compute_follow_the_sun_coverage_from_merged(merged: Vec<[u32; 2]>) -> FollowTheSunCoverage {
     let covered_mins: u32 = merged.iter().map(|&[s, e]| e - s).sum::<u32>().min(1440);
     let uncovered_mins = 1440u32.saturating_sub(covered_mins);
     let coverage_pct = (f64::from(covered_mins) / 1440.0) * 100.0;
-    let merged_utc_intervals = merged
-        .into_iter()
-        .map(|[s, e]| UtcWindowSummary {
+    let mut merged_utc_intervals = Vec::with_capacity(merged.len());
+    for [s, e] in merged {
+        merged_utc_intervals.push(UtcWindowSummary {
             start_utc: format_hhmm(s),
             end_utc: format_hhmm(e),
             start_utc_min: s,
             end_utc_min: e,
             active_mins: e - s,
-        })
-        .collect();
+        });
+    }
     FollowTheSunCoverage {
         merged_utc_intervals,
         covered_mins,
@@ -310,7 +408,10 @@ fn default_max_seqs() -> u32 {
 }
 
 impl LinkedDevice {
-    pub fn validate(&self) -> Result<()> {
+    /// Validate scalar device metadata (excluding `declared_windows`, which callers
+    /// can validate in the same pass as UTC interval extraction).
+    #[inline]
+    fn validate_scalars(&self) -> Result<()> {
         if self.device_id.trim().is_empty() {
             bail!("device_id must be non-empty");
         }
@@ -346,6 +447,11 @@ impl LinkedDevice {
                 self.device_id
             );
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_scalars()?;
         for w in &self.declared_windows {
             let _ = w.usable_mins()?;
         }
@@ -1067,87 +1173,207 @@ pub fn plan_fleet_schedule_with_rates(
     rates: &MarketRateSchedule,
     ai_usd_price: f64,
 ) -> Result<FleetScheduleReport> {
-    manifest.validate()?;
+    if manifest.schema_version != FLEET_DEVICES_SCHEMA_VERSION {
+        bail!(
+            "unsupported fleet manifest schema_version '{}' (expected '{}')",
+            manifest.schema_version,
+            FLEET_DEVICES_SCHEMA_VERSION
+        );
+    }
     if !ai_usd_price.is_finite() || ai_usd_price <= 0.0 {
         bail!("--ai-usd-price must be finite and > 0.0, got {ai_usd_price}");
     }
 
-    struct DevState {
-        dev: LinkedDevice,
+    struct DevCap {
+        owner_idx: u32,
+        share_policy: SharePolicy,
         committed_vram: f64,
         committed_tok_s: f64,
+        vram_x_tok_s: f64,
         committed_mins: f64,
         remaining_mins: f64,
         committed_storage_gb: u32,
         remaining_storage_gb: u32,
-        utc_timeline: Vec<UtcWindowSummary>,
-        assignments: Vec<ShardAssignment>,
+        assign_count: u32,
     }
 
-    let mut states: Vec<DevState> = Vec::with_capacity(manifest.devices.len());
-    let mut active_compute_utc_intervals: Vec<[u32; 2]> = Vec::new();
+    #[derive(Clone, Copy)]
+    struct CompactAssignment {
+        job_idx: u32,
+        dev_idx: u32,
+        assigned_units: u64,
+        fraction: f64,
+        allocated_mins: f64,
+        allocated_storage_gb: u32,
+    }
 
-    for dev in &manifest.devices {
-        let committed_mins = dev.committed_usable_mins()?;
-        let committed_storage = dev.committed_storage_gb();
-        let utc_timeline = dev.utc_timeline_summaries()?;
-        if dev.status.is_schedulable() && dev.provide_compute && !dev.is_paused_for_battery() {
-            for w in &utc_timeline {
-                active_compute_utc_intervals.push([w.start_utc_min, w.end_utc_min]);
+    let n_devs = manifest.devices.len();
+    let mut caps: Vec<DevCap> = Vec::with_capacity(n_devs);
+    // Compact flat storage for per-device UTC intervals `(start_offset, len)` so
+    // `format_hhmm` String allocations are deferred to the parallel materializer.
+    let mut utc_spans: Vec<(u32, u16)> = Vec::with_capacity(n_devs);
+    let mut utc_raw_intervals: Vec<[u32; 2]> = Vec::with_capacity(n_devs * 2);
+    let mut owner_intern: HashMap<&str, u32> = HashMap::with_capacity(16);
+
+    // Pre-filtered ascending-order device index lists eliminate redundant checks
+    // while preserving exact floating-point accumulation and tie-break order.
+    let mut compute_devs: Vec<usize> = Vec::with_capacity(n_devs);
+    let mut train_devs: Vec<usize> = Vec::with_capacity(n_devs / 2);
+    let mut longctx_devs: Vec<usize> = Vec::with_capacity(n_devs / 2);
+    let mut storage_devs: Vec<usize> = Vec::with_capacity(n_devs);
+
+    // Direct O(M + 1440) follow-the-sun UTC coverage accumulator.
+    let mut fts_diff = [0i32; 1441];
+    let mut fts_min_s = 1440usize;
+    let mut fts_max_e = 0usize;
+    let mut devices_schedulable: usize = 0;
+
+    // Single pass: validate devices, parse windows once, compute numeric capacities,
+    // record raw UTC intervals and follow-the-sun diff array — zero String/LinkedDevice clones.
+    for (idx, dev) in manifest.devices.iter().enumerate() {
+        dev.validate_scalars()?;
+
+        let paused_battery = dev.is_paused_for_battery();
+        let schedulable = dev.status.is_schedulable();
+        if schedulable {
+            devices_schedulable += 1;
+        }
+        let active_fts = schedulable && dev.provide_compute && !paused_battery;
+
+        let mut raw_usable: u32 = 0;
+        let span_start = utc_raw_intervals.len() as u32;
+        for w in &dev.declared_windows {
+            let (usable, count, ivs) = w.parse_usable_and_utc()?;
+            raw_usable = raw_usable.saturating_add(usable);
+            for &[s, e] in &ivs[..count] {
+                if active_fts {
+                    let cs = (s.min(1440)) as usize;
+                    let ce = (e.min(1440)) as usize;
+                    if cs < ce {
+                        fts_diff[cs] += 1;
+                        fts_diff[ce] -= 1;
+                        if cs < fts_min_s {
+                            fts_min_s = cs;
+                        }
+                        if ce > fts_max_e {
+                            fts_max_e = ce;
+                        }
+                    }
+                }
+                utc_raw_intervals.push([s, e]);
             }
         }
-        states.push(DevState {
-            committed_vram: dev.committed_vram_gb(),
-            committed_tok_s: dev.committed_tok_s(),
+        let span_len = (utc_raw_intervals.len() as u32 - span_start) as u16;
+        utc_spans.push((span_start, span_len));
+
+        let committed_mins = if paused_battery {
+            0.0
+        } else {
+            let daily_cap_mins = dev.resource_commit.max_hours_per_day.clamp(0.0, 24.0) * 60.0;
+            f64::from(raw_usable).min(daily_cap_mins)
+        };
+        let committed_vram = dev.committed_vram_gb();
+        let committed_tok_s = dev.committed_tok_s();
+        let committed_storage = dev.committed_storage_gb();
+
+        let next_owner_id = owner_intern.len() as u32;
+        let owner_idx = *owner_intern
+            .entry(dev.owner_id.as_str())
+            .or_insert(next_owner_id);
+
+        if active_fts {
+            if committed_mins > 0.0 && committed_tok_s > 0.0 {
+                compute_devs.push(idx);
+            }
+            if dev.supports_training {
+                train_devs.push(idx);
+            }
+            if dev.supports_128k {
+                longctx_devs.push(idx);
+            }
+        }
+        if schedulable && dev.provide_storage {
+            storage_devs.push(idx);
+        }
+
+        caps.push(DevCap {
+            owner_idx,
+            share_policy: dev.share_policy,
+            committed_vram,
+            committed_tok_s,
+            vram_x_tok_s: committed_vram * committed_tok_s,
             committed_mins,
             remaining_mins: committed_mins,
             committed_storage_gb: committed_storage,
             remaining_storage_gb: committed_storage,
-            utc_timeline,
-            assignments: Vec::new(),
-            dev: dev.clone(),
+            assign_count: 0,
         });
     }
 
-    let mut all_assignments: Vec<ShardAssignment> = Vec::new();
+    let mut compact_assignments: Vec<CompactAssignment> = Vec::with_capacity(jobs.len() * 16);
     let mut unscheduled: Vec<UnscheduledJob> = Vec::new();
+    let mut eligible: Vec<(usize, f64)> = Vec::with_capacity(compute_devs.len());
 
-    for job in jobs {
+    #[inline(always)]
+    fn policy_permits(cap: &DevCap, job_owner_idx: u32, vis: JobVisibility) -> bool {
+        let same_owner = cap.owner_idx == job_owner_idx;
+        match vis {
+            JobVisibility::Private => same_owner,
+            JobVisibility::OrgProject => same_owner || cap.share_policy != SharePolicy::LocalOnly,
+            JobVisibility::Public => {
+                same_owner || cap.share_policy == SharePolicy::PublicUniformSubspace
+            }
+        }
+    }
+
+    for (job_idx, job) in jobs.iter().enumerate() {
+        let job_idx_u32 = job_idx as u32;
+        let job_owner_idx = owner_intern
+            .get(job.owner_id.as_str())
+            .copied()
+            .unwrap_or(u32::MAX);
+
         match job.job_class {
             FleetJobClass::Train => {
-                let best = states
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, st)| {
-                        device_permits_job(&st.dev, job)
-                            && st.dev.provide_compute
-                            && st.dev.supports_training
-                            && st.committed_vram + 1e-9 >= job.min_vram_gb
-                            && st.remaining_mins + 1e-9 >= job.est_mins
-                    })
-                    .max_by(|(_, a), (_, b)| {
-                        (a.committed_vram * a.committed_tok_s)
-                            .total_cmp(&(b.committed_vram * b.committed_tok_s))
-                            .then_with(|| b.dev.device_id.cmp(&a.dev.device_id))
-                    })
-                    .map(|(i, _)| i);
+                let mut best: Option<(usize, f64)> = None;
+                for &idx in &train_devs {
+                    let cap = &caps[idx];
+                    if !policy_permits(cap, job_owner_idx, job.visibility)
+                        || cap.committed_vram + 1e-9 < job.min_vram_gb
+                        || cap.remaining_mins + 1e-9 < job.est_mins
+                    {
+                        continue;
+                    }
+                    let score = cap.vram_x_tok_s;
+                    let is_better = match best {
+                        None => true,
+                        Some((best_idx, best_score)) => match score.total_cmp(&best_score) {
+                            std::cmp::Ordering::Greater => true,
+                            std::cmp::Ordering::Less => false,
+                            std::cmp::Ordering::Equal => {
+                                manifest.devices[best_idx].device_id
+                                    >= manifest.devices[idx].device_id
+                            }
+                        },
+                    };
+                    if is_better {
+                        best = Some((idx, score));
+                    }
+                }
 
-                if let Some(idx) = best {
-                    let st = &mut states[idx];
-                    let alloc = job.est_mins.min(st.remaining_mins);
-                    st.remaining_mins = (st.remaining_mins - alloc).max(0.0);
-                    let a = ShardAssignment {
-                        job_id: job.job_id.clone(),
-                        job_class: job.job_class,
-                        device_id: st.dev.device_id.clone(),
+                if let Some((idx, _)) = best {
+                    let cap = &mut caps[idx];
+                    let alloc = job.est_mins.min(cap.remaining_mins);
+                    cap.remaining_mins = (cap.remaining_mins - alloc).max(0.0);
+                    cap.assign_count += 1;
+                    compact_assignments.push(CompactAssignment {
+                        job_idx: job_idx_u32,
+                        dev_idx: idx as u32,
                         assigned_units: job.total_units.max(1),
                         fraction: 1.0,
                         allocated_mins: alloc,
                         allocated_storage_gb: 0,
-                        predicted_completion_mins: alloc,
-                    };
-                    st.assignments.push(a.clone());
-                    all_assignments.push(a);
+                    });
                 } else {
                     unscheduled.push(UnscheduledJob {
                         job_id: job.job_id.clone(),
@@ -1160,40 +1386,50 @@ pub fn plan_fleet_schedule_with_rates(
                 }
             }
             FleetJobClass::LongCtx128k => {
-                let best = states
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, st)| {
-                        device_permits_job(&st.dev, job)
-                            && st.dev.provide_compute
-                            && st.dev.supports_128k
-                            && st.committed_vram + 1e-9 >= job.min_vram_gb
-                            && st.remaining_mins + 1e-9 >= job.est_mins
-                    })
-                    .max_by(|(_, a), (_, b)| {
-                        a.committed_tok_s
-                            .total_cmp(&b.committed_tok_s)
-                            .then_with(|| a.committed_vram.total_cmp(&b.committed_vram))
-                            .then_with(|| b.dev.device_id.cmp(&a.dev.device_id))
-                    })
-                    .map(|(i, _)| i);
+                let mut best: Option<(usize, f64, f64)> = None;
+                for &idx in &longctx_devs {
+                    let cap = &caps[idx];
+                    if !policy_permits(cap, job_owner_idx, job.visibility)
+                        || cap.committed_vram + 1e-9 < job.min_vram_gb
+                        || cap.remaining_mins + 1e-9 < job.est_mins
+                    {
+                        continue;
+                    }
+                    let is_better = match best {
+                        None => true,
+                        Some((best_idx, best_tok, best_vram)) => {
+                            match cap
+                                .committed_tok_s
+                                .total_cmp(&best_tok)
+                                .then_with(|| cap.committed_vram.total_cmp(&best_vram))
+                            {
+                                std::cmp::Ordering::Greater => true,
+                                std::cmp::Ordering::Less => false,
+                                std::cmp::Ordering::Equal => {
+                                    manifest.devices[best_idx].device_id
+                                        >= manifest.devices[idx].device_id
+                                }
+                            }
+                        }
+                    };
+                    if is_better {
+                        best = Some((idx, cap.committed_tok_s, cap.committed_vram));
+                    }
+                }
 
-                if let Some(idx) = best {
-                    let st = &mut states[idx];
-                    let alloc = job.est_mins.min(st.remaining_mins);
-                    st.remaining_mins = (st.remaining_mins - alloc).max(0.0);
-                    let a = ShardAssignment {
-                        job_id: job.job_id.clone(),
-                        job_class: job.job_class,
-                        device_id: st.dev.device_id.clone(),
+                if let Some((idx, _, _)) = best {
+                    let cap = &mut caps[idx];
+                    let alloc = job.est_mins.min(cap.remaining_mins);
+                    cap.remaining_mins = (cap.remaining_mins - alloc).max(0.0);
+                    cap.assign_count += 1;
+                    compact_assignments.push(CompactAssignment {
+                        job_idx: job_idx_u32,
+                        dev_idx: idx as u32,
                         assigned_units: job.total_units.max(1),
                         fraction: 1.0,
                         allocated_mins: alloc,
                         allocated_storage_gb: 0,
-                        predicted_completion_mins: alloc,
-                    };
-                    st.assignments.push(a.clone());
-                    all_assignments.push(a);
+                    });
                 } else {
                     unscheduled.push(UnscheduledJob {
                         job_id: job.job_id.clone(),
@@ -1208,20 +1444,54 @@ pub fn plan_fleet_schedule_with_rates(
             FleetJobClass::EvalShard
             | FleetJobClass::RolloutShard
             | FleetJobClass::CmaEsTier1 => {
-                let eligible: Vec<(usize, f64)> = states
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, st)| {
-                        device_permits_job(&st.dev, job)
-                            && st.dev.provide_compute
-                            && st.committed_vram + 1e-9 >= job.min_vram_gb
-                            && st.remaining_mins > 0.0
-                            && st.committed_tok_s > 0.0
-                    })
-                    .map(|(i, st)| (i, st.committed_tok_s * st.remaining_mins))
-                    .collect();
+                eligible.clear();
+                let mut total_cap = 0.0f64;
+                let min_vram = job.min_vram_gb;
 
-                let total_cap: f64 = eligible.iter().map(|(_, c)| *c).sum();
+                match job.visibility {
+                    JobVisibility::Private => {
+                        for &idx in &compute_devs {
+                            let cap = &caps[idx];
+                            if cap.owner_idx == job_owner_idx
+                                && cap.committed_vram + 1e-9 >= min_vram
+                                && cap.remaining_mins > 0.0
+                            {
+                                let c = cap.committed_tok_s * cap.remaining_mins;
+                                total_cap += c;
+                                eligible.push((idx, c));
+                            }
+                        }
+                    }
+                    JobVisibility::OrgProject => {
+                        for &idx in &compute_devs {
+                            let cap = &caps[idx];
+                            if (cap.owner_idx == job_owner_idx
+                                || cap.share_policy != SharePolicy::LocalOnly)
+                                && cap.committed_vram + 1e-9 >= min_vram
+                                && cap.remaining_mins > 0.0
+                            {
+                                let c = cap.committed_tok_s * cap.remaining_mins;
+                                total_cap += c;
+                                eligible.push((idx, c));
+                            }
+                        }
+                    }
+                    JobVisibility::Public => {
+                        for &idx in &compute_devs {
+                            let cap = &caps[idx];
+                            if (cap.owner_idx == job_owner_idx
+                                || cap.share_policy == SharePolicy::PublicUniformSubspace)
+                                && cap.committed_vram + 1e-9 >= min_vram
+                                && cap.remaining_mins > 0.0
+                            {
+                                let c = cap.committed_tok_s * cap.remaining_mins;
+                                total_cap += c;
+                                eligible.push((idx, c));
+                            }
+                        }
+                    }
+                }
+
                 if eligible.is_empty() || total_cap <= 0.0 {
                     unscheduled.push(UnscheduledJob {
                         job_id: job.job_id.clone(),
@@ -1235,70 +1505,79 @@ pub fn plan_fleet_schedule_with_rates(
                 }
 
                 let units_total = job.total_units.max(1);
+                let units_total_f64 = units_total as f64;
+                let elig_len = eligible.len();
+                let last_pos = elig_len - 1;
                 let mut assigned_so_far: u64 = 0;
-                for (pos, &(dev_idx, cap)) in eligible.iter().enumerate() {
-                    let frac = cap / total_cap;
-                    let units = if pos + 1 == eligible.len() {
+                compact_assignments.reserve(elig_len);
+                for (pos, &(dev_idx, cap_val)) in eligible.iter().enumerate() {
+                    let frac = cap_val / total_cap;
+                    let units = if pos == last_pos {
                         units_total.saturating_sub(assigned_so_far)
                     } else {
-                        ((units_total as f64) * frac).round() as u64
+                        (units_total_f64 * frac).round() as u64
                     };
                     assigned_so_far = assigned_so_far.saturating_add(units);
 
-                    let st = &mut states[dev_idx];
-                    let need_mins = (job.est_mins * frac).min(st.remaining_mins);
-                    st.remaining_mins = (st.remaining_mins - need_mins).max(0.0);
-                    let a = ShardAssignment {
-                        job_id: job.job_id.clone(),
-                        job_class: job.job_class,
-                        device_id: st.dev.device_id.clone(),
+                    let cap = &mut caps[dev_idx];
+                    let need_mins = (job.est_mins * frac).min(cap.remaining_mins);
+                    cap.remaining_mins = (cap.remaining_mins - need_mins).max(0.0);
+                    cap.assign_count += 1;
+                    compact_assignments.push(CompactAssignment {
+                        job_idx: job_idx_u32,
+                        dev_idx: dev_idx as u32,
                         assigned_units: units,
                         fraction: frac,
                         allocated_mins: need_mins,
                         allocated_storage_gb: 0,
-                        predicted_completion_mins: need_mins,
-                    };
-                    st.assignments.push(a.clone());
-                    all_assignments.push(a);
+                    });
                 }
             }
             FleetJobClass::StoragePin => {
-                let best = states
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, st)| {
-                        device_permits_job(&st.dev, job)
-                            && st.dev.provide_storage
-                            && st.remaining_storage_gb >= job.storage_gb
-                            && match &job.oss_project {
-                                Some(p) if !st.dev.oss_projects.is_empty() => {
-                                    st.dev.oss_projects.iter().any(|x| x == p)
+                let mut best: Option<(usize, u32)> = None;
+                for &idx in &storage_devs {
+                    let cap = &caps[idx];
+                    if !policy_permits(cap, job_owner_idx, job.visibility)
+                        || cap.remaining_storage_gb < job.storage_gb
+                    {
+                        continue;
+                    }
+                    if let Some(ref p) = job.oss_project {
+                        let dev_oss = &manifest.devices[idx].oss_projects;
+                        if !dev_oss.is_empty() && !dev_oss.iter().any(|x| x == p) {
+                            continue;
+                        }
+                    }
+                    let is_better = match best {
+                        None => true,
+                        Some((best_idx, best_storage)) => {
+                            match cap.remaining_storage_gb.cmp(&best_storage) {
+                                std::cmp::Ordering::Greater => true,
+                                std::cmp::Ordering::Less => false,
+                                std::cmp::Ordering::Equal => {
+                                    manifest.devices[best_idx].device_id
+                                        >= manifest.devices[idx].device_id
                                 }
-                                _ => true,
                             }
-                    })
-                    .max_by(|(_, a), (_, b)| {
-                        a.remaining_storage_gb
-                            .cmp(&b.remaining_storage_gb)
-                            .then_with(|| b.dev.device_id.cmp(&a.dev.device_id))
-                    })
-                    .map(|(i, _)| i);
+                        }
+                    };
+                    if is_better {
+                        best = Some((idx, cap.remaining_storage_gb));
+                    }
+                }
 
-                if let Some(idx) = best {
-                    let st = &mut states[idx];
-                    st.remaining_storage_gb -= job.storage_gb;
-                    let a = ShardAssignment {
-                        job_id: job.job_id.clone(),
-                        job_class: job.job_class,
-                        device_id: st.dev.device_id.clone(),
+                if let Some((idx, _)) = best {
+                    let cap = &mut caps[idx];
+                    cap.remaining_storage_gb -= job.storage_gb;
+                    cap.assign_count += 1;
+                    compact_assignments.push(CompactAssignment {
+                        job_idx: job_idx_u32,
+                        dev_idx: idx as u32,
                         assigned_units: job.total_units.max(1),
                         fraction: 1.0,
                         allocated_mins: 0.0,
                         allocated_storage_gb: job.storage_gb,
-                        predicted_completion_mins: 0.0,
-                    };
-                    st.assignments.push(a.clone());
-                    all_assignments.push(a);
+                    });
                 } else {
                     unscheduled.push(UnscheduledJob {
                         job_id: job.job_id.clone(),
@@ -1313,22 +1592,202 @@ pub fn plan_fleet_schedule_with_rates(
         }
     }
 
-    let total_committed_mins: f64 = states.iter().map(|s| s.committed_mins).sum();
-    let total_used_mins: f64 = states
-        .iter()
-        .map(|s| (s.committed_mins - s.remaining_mins).max(0.0))
-        .sum();
+    let mut total_committed_mins = 0.0f64;
+    let mut total_used_mins = 0.0f64;
+    let mut predicted_makespan_mins = 0.0f64;
+    for c in &caps {
+        total_committed_mins += c.committed_mins;
+        let used = (c.committed_mins - c.remaining_mins).max(0.0);
+        total_used_mins += used;
+        if used > predicted_makespan_mins {
+            predicted_makespan_mins = used;
+        }
+    }
     let utilization_pct = if total_committed_mins > 0.0 {
         (total_used_mins / total_committed_mins) * 100.0
     } else {
         0.0
     };
-    let predicted_makespan_mins = states
-        .iter()
-        .map(|s| (s.committed_mins - s.remaining_mins).max(0.0))
-        .fold(0.0f64, f64::max);
 
-    let mut reward_tier_counts: BTreeMap<String, usize> = BTreeMap::new();
+    // Build CSR index mapping each device `d` -> slice of `compact_assignments` indices
+    // in exact scheduling order, enabling zero-contention parallel materialization.
+    let mut dev_offsets: Vec<usize> = Vec::with_capacity(n_devs + 1);
+    let mut running_offset = 0usize;
+    dev_offsets.push(0);
+    for c in &caps {
+        running_offset += c.assign_count as usize;
+        dev_offsets.push(running_offset);
+    }
+    let mut dev_cursors: Vec<usize> = dev_offsets[..n_devs].to_vec();
+    let mut dev_ca_indices: Vec<u32> = vec![0u32; compact_assignments.len()];
+    for (ca_idx, ca) in compact_assignments.iter().enumerate() {
+        let d = ca.dev_idx as usize;
+        let slot = dev_cursors[d];
+        dev_ca_indices[slot] = ca_idx as u32;
+        dev_cursors[d] = slot + 1;
+    }
+
+    let build_assign_chunk = |slice: &[CompactAssignment]| -> Vec<ShardAssignment> {
+        let mut out = Vec::with_capacity(slice.len());
+        for ca in slice {
+            let job = &jobs[ca.job_idx as usize];
+            let dev = &manifest.devices[ca.dev_idx as usize];
+            out.push(ShardAssignment {
+                job_id: job.job_id.clone(),
+                job_class: job.job_class,
+                device_id: dev.device_id.clone(),
+                assigned_units: ca.assigned_units,
+                fraction: ca.fraction,
+                allocated_mins: ca.allocated_mins,
+                allocated_storage_gb: ca.allocated_storage_gb,
+                predicted_completion_mins: ca.allocated_mins,
+            });
+        }
+        out
+    };
+
+    let build_dev_chunk = |range: std::ops::Range<usize>| -> Result<Vec<DeviceScheduleReport>> {
+        let mut out = Vec::with_capacity(range.len());
+        for idx in range {
+            let dev = &manifest.devices[idx];
+            let cap = &caps[idx];
+            let alloc_storage_gb = cap.committed_storage_gb - cap.remaining_storage_gb;
+            let used_mins = (cap.committed_mins - cap.remaining_mins).max(0.0);
+            let dev_util = if cap.committed_mins > 0.0 {
+                (used_mins / cap.committed_mins) * 100.0
+            } else {
+                0.0
+            };
+            let payout = estimate_device_fair_payout(
+                dev,
+                used_mins,
+                alloc_storage_gb,
+                cap.committed_vram,
+                cap.committed_tok_s,
+                rates,
+            );
+            let split = compute_daily_auto_stake_split(
+                dev.reward_mode,
+                payout.estimated_daily_payout_usd,
+                ai_usd_price,
+                dev.auto_stake_pct,
+            )?;
+
+            let (u_start, u_len) = utc_spans[idx];
+            let u_slice = &utc_raw_intervals[u_start as usize..(u_start as usize + u_len as usize)];
+            let mut utc_24h_windows = Vec::with_capacity(u_slice.len());
+            for &[s, e] in u_slice {
+                utc_24h_windows.push(UtcWindowSummary {
+                    start_utc: format_hhmm(s),
+                    end_utc: format_hhmm(e),
+                    start_utc_min: s,
+                    end_utc_min: e,
+                    active_mins: e - s,
+                });
+            }
+
+            let ca_slice = &dev_ca_indices[dev_offsets[idx]..dev_offsets[idx + 1]];
+            let mut dev_assignments = Vec::with_capacity(ca_slice.len());
+            for &ca_idx in ca_slice {
+                let ca = &compact_assignments[ca_idx as usize];
+                let job = &jobs[ca.job_idx as usize];
+                dev_assignments.push(ShardAssignment {
+                    job_id: job.job_id.clone(),
+                    job_class: job.job_class,
+                    device_id: dev.device_id.clone(),
+                    assigned_units: ca.assigned_units,
+                    fraction: ca.fraction,
+                    allocated_mins: ca.allocated_mins,
+                    allocated_storage_gb: ca.allocated_storage_gb,
+                    predicted_completion_mins: ca.allocated_mins,
+                });
+            }
+
+            out.push(DeviceScheduleReport {
+                device_id: dev.device_id.clone(),
+                owner_id: dev.owner_id.clone(),
+                arch: dev.arch,
+                status: dev.status,
+                share_policy: dev.share_policy,
+                reward_mode: dev.reward_mode,
+                share_anonymous_learnings: dev.share_anonymous_learnings,
+                provide_compute: dev.provide_compute,
+                provide_storage: dev.provide_storage,
+                paused_for_battery: dev.is_paused_for_battery(),
+                poui_verified: dev.poui_verified,
+                oss_projects: dev.oss_projects.clone(),
+                auto_stake_pct: dev.auto_stake_pct,
+                supports_training: dev.supports_training,
+                supports_128k: dev.supports_128k,
+                raw_vram_gb: dev.vram_gb,
+                committed_vram_gb: cap.committed_vram,
+                raw_tok_s: dev.measured_tok_s,
+                committed_tok_s: cap.committed_tok_s,
+                committed_usable_mins: cap.committed_mins,
+                allocated_mins: used_mins,
+                remaining_mins: cap.remaining_mins,
+                utilization_pct: dev_util,
+                committed_storage_gb: cap.committed_storage_gb,
+                allocated_storage_gb: alloc_storage_gb,
+                remaining_storage_gb: cap.remaining_storage_gb,
+                resource_commit: dev.resource_commit.clone(),
+                fair_market_payout: payout,
+                daily_auto_stake_split: split,
+                utc_24h_windows,
+                assignments: dev_assignments,
+            });
+        }
+        Ok(out)
+    };
+
+    let (all_assignments, device_timelines) =
+        if compact_assignments.len() >= 4096 || n_devs >= 1024 {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(2, 8);
+            let assign_threads = (threads / 2).max(1);
+            let dev_threads = (threads - assign_threads).max(1);
+            let assign_chunk_len = compact_assignments.len().div_ceil(assign_threads).max(1);
+            let dev_chunk_len = n_devs.div_ceil(dev_threads).max(1);
+
+            std::thread::scope(|s| -> Result<(Vec<ShardAssignment>, Vec<DeviceScheduleReport>)> {
+                let mut assign_handles = Vec::with_capacity(assign_threads);
+                for chunk in compact_assignments.chunks(assign_chunk_len) {
+                    assign_handles.push(s.spawn(move || build_assign_chunk(chunk)));
+                }
+                let mut dev_handles = Vec::with_capacity(dev_threads);
+                let mut start = 0usize;
+                while start < n_devs {
+                    let end = (start + dev_chunk_len).min(n_devs);
+                    dev_handles.push(s.spawn(move || build_dev_chunk(start..end)));
+                    start = end;
+                }
+
+                let mut all_assignments = Vec::with_capacity(compact_assignments.len());
+                for h in assign_handles {
+                    all_assignments.extend(
+                        h.join()
+                            .expect("fleet assignment builder thread panicked"),
+                    );
+                }
+                let mut device_timelines = Vec::with_capacity(n_devs);
+                for h in dev_handles {
+                    device_timelines.extend(
+                        h.join()
+                            .expect("fleet device timeline builder thread panicked")?,
+                    );
+                }
+                Ok((all_assignments, device_timelines))
+            })?
+        } else {
+            let all = build_assign_chunk(&compact_assignments);
+            let devs = build_dev_chunk(0..n_devs)?;
+            (all, devs)
+        };
+
+    // Deterministic exact left-to-right summary accumulation in canonical 0..n_devs order.
+    let mut tier_counts = [0usize; 4];
     let mut free_plan_oss_storage_gb: u32 = 0;
     let mut anonymous_learning_contributors: usize = 0;
     let mut free_plan_higher_limits_devices: usize = 0;
@@ -1343,91 +1802,74 @@ pub fn plan_fleet_schedule_with_rates(
     let mut total_dust_micro: u64 = 0;
     let mut total_platform_credits_usd: f64 = 0.0;
 
-    let mut device_timelines = Vec::with_capacity(states.len());
-    for st in states {
-        let tier_key = format!("{:?}", st.dev.reward_mode);
-        *reward_tier_counts.entry(tier_key).or_insert(0) += 1;
-        if st.dev.reward_mode == RewardMode::FreePlanCredits {
-            free_plan_oss_storage_gb =
-                free_plan_oss_storage_gb.saturating_add(st.committed_storage_gb);
+    for dt in &device_timelines {
+        match dt.reward_mode {
+            RewardMode::FreePlanCredits => {
+                tier_counts[0] += 1;
+                free_plan_oss_storage_gb =
+                    free_plan_oss_storage_gb.saturating_add(dt.committed_storage_gb);
+            }
+            RewardMode::FreePlanHigherLimits => {
+                tier_counts[1] += 1;
+                free_plan_higher_limits_devices += 1;
+            }
+            RewardMode::MineAiAndAutoStakeSi => tier_counts[2] += 1,
+            RewardMode::SplitCreditsAndAi => tier_counts[3] += 1,
         }
-        if st.dev.reward_mode == RewardMode::FreePlanHigherLimits {
-            free_plan_higher_limits_devices += 1;
-        }
-        if st.dev.share_anonymous_learnings {
+        if dt.share_anonymous_learnings {
             anonymous_learning_contributors += 1;
         }
         total_committed_storage_gb =
-            total_committed_storage_gb.saturating_add(st.committed_storage_gb);
-        let alloc_storage_gb = st.committed_storage_gb - st.remaining_storage_gb;
-        total_allocated_storage_gb = total_allocated_storage_gb.saturating_add(alloc_storage_gb);
-        total_committed_vram_gb += st.committed_vram;
-        total_committed_tok_s += st.committed_tok_s;
-
-        let used_mins = (st.committed_mins - st.remaining_mins).max(0.0);
-        let dev_util = if st.committed_mins > 0.0 {
-            (used_mins / st.committed_mins) * 100.0
-        } else {
-            0.0
-        };
-        let payout = estimate_device_fair_payout(
-            &st.dev,
-            used_mins,
-            alloc_storage_gb,
-            st.committed_vram,
-            st.committed_tok_s,
-            rates,
-        );
-        let split = compute_daily_auto_stake_split(
-            st.dev.reward_mode,
-            payout.estimated_daily_payout_usd,
-            ai_usd_price,
-            st.dev.auto_stake_pct,
-        )?;
-        total_estimated_daily_payout_usd += payout.estimated_daily_payout_usd;
-        total_ai_micro = total_ai_micro.saturating_add(split.total_ai_micro);
-        total_auto_staked_si_micro =
-            total_auto_staked_si_micro.saturating_add(split.auto_staked_si_micro);
-        total_liquid_ai_micro = total_liquid_ai_micro.saturating_add(split.liquid_ai_micro);
-        total_dust_micro = total_dust_micro.saturating_add(split.dust_micro);
-        total_platform_credits_usd += split.platform_credits_usd;
-
-        device_timelines.push(DeviceScheduleReport {
-            device_id: st.dev.device_id.clone(),
-            owner_id: st.dev.owner_id.clone(),
-            arch: st.dev.arch,
-            status: st.dev.status,
-            share_policy: st.dev.share_policy,
-            reward_mode: st.dev.reward_mode,
-            share_anonymous_learnings: st.dev.share_anonymous_learnings,
-            provide_compute: st.dev.provide_compute,
-            provide_storage: st.dev.provide_storage,
-            paused_for_battery: st.dev.is_paused_for_battery(),
-            poui_verified: st.dev.poui_verified,
-            oss_projects: st.dev.oss_projects.clone(),
-            auto_stake_pct: st.dev.auto_stake_pct,
-            supports_training: st.dev.supports_training,
-            supports_128k: st.dev.supports_128k,
-            raw_vram_gb: st.dev.vram_gb,
-            committed_vram_gb: st.committed_vram,
-            raw_tok_s: st.dev.measured_tok_s,
-            committed_tok_s: st.committed_tok_s,
-            committed_usable_mins: st.committed_mins,
-            allocated_mins: used_mins,
-            remaining_mins: st.remaining_mins,
-            utilization_pct: dev_util,
-            committed_storage_gb: st.committed_storage_gb,
-            allocated_storage_gb: alloc_storage_gb,
-            remaining_storage_gb: st.remaining_storage_gb,
-            resource_commit: st.dev.resource_commit,
-            fair_market_payout: payout,
-            daily_auto_stake_split: split,
-            utc_24h_windows: st.utc_timeline,
-            assignments: st.assignments,
-        });
+            total_committed_storage_gb.saturating_add(dt.committed_storage_gb);
+        total_allocated_storage_gb =
+            total_allocated_storage_gb.saturating_add(dt.allocated_storage_gb);
+        total_committed_vram_gb += dt.committed_vram_gb;
+        total_committed_tok_s += dt.committed_tok_s;
+        total_estimated_daily_payout_usd += dt.fair_market_payout.estimated_daily_payout_usd;
+        total_ai_micro = total_ai_micro.saturating_add(dt.daily_auto_stake_split.total_ai_micro);
+        total_auto_staked_si_micro = total_auto_staked_si_micro
+            .saturating_add(dt.daily_auto_stake_split.auto_staked_si_micro);
+        total_liquid_ai_micro =
+            total_liquid_ai_micro.saturating_add(dt.daily_auto_stake_split.liquid_ai_micro);
+        total_dust_micro =
+            total_dust_micro.saturating_add(dt.daily_auto_stake_split.dust_micro);
+        total_platform_credits_usd += dt.daily_auto_stake_split.platform_credits_usd;
     }
 
-    let follow_the_sun_utc = compute_follow_the_sun_coverage(&active_compute_utc_intervals);
+    const TIER_NAMES: [&str; 4] = [
+        "FreePlanCredits",
+        "FreePlanHigherLimits",
+        "MineAiAndAutoStakeSi",
+        "SplitCreditsAndAi",
+    ];
+    let mut reward_tier_counts = BTreeMap::new();
+    for (i, &cnt) in tier_counts.iter().enumerate() {
+        if cnt > 0 {
+            reward_tier_counts.insert(TIER_NAMES[i].to_string(), cnt);
+        }
+    }
+
+    let capacity_summary = FleetCapacitySummary {
+        total_committed_vram_gb,
+        total_committed_tok_s,
+        total_committed_mins,
+        total_allocated_mins: total_used_mins,
+        total_committed_storage_gb,
+        total_allocated_storage_gb,
+        free_plan_oss_storage_gb,
+        anonymous_learning_contributors,
+        free_plan_higher_limits_devices,
+        total_estimated_daily_payout_usd,
+        total_ai_micro,
+        total_auto_staked_si_micro,
+        total_liquid_ai_micro,
+        total_dust_micro,
+        total_platform_credits_usd,
+        reward_tier_counts,
+    };
+
+    let follow_the_sun_utc =
+        compute_follow_the_sun_coverage_from_merged(merge_utc_diff(&fts_diff, fts_min_s, fts_max_e));
 
     Ok(FleetScheduleReport {
         schema_version: FLEET_SCHEDULE_SCHEMA_VERSION.to_string(),
@@ -1435,12 +1877,8 @@ pub fn plan_fleet_schedule_with_rates(
         settlement_chain_id: HANZO_MAINNET_CHAIN_ID,
         poui_settlement_contract: POUI_SETTLEMENT_CONTRACT.to_string(),
         ai_usd_price,
-        devices_total: manifest.devices.len(),
-        devices_schedulable: manifest
-            .devices
-            .iter()
-            .filter(|d| d.status.is_schedulable())
-            .count(),
+        devices_total: n_devs,
+        devices_schedulable,
         jobs_requested: jobs.len(),
         assignments_count: all_assignments.len(),
         unscheduled_count: unscheduled.len(),
@@ -1448,24 +1886,7 @@ pub fn plan_fleet_schedule_with_rates(
         predicted_completion_mins: predicted_makespan_mins,
         follow_the_sun_utc,
         market_rate_schedule: rates.clone(),
-        capacity_summary: FleetCapacitySummary {
-            total_committed_vram_gb,
-            total_committed_tok_s,
-            total_committed_mins,
-            total_allocated_mins: total_used_mins,
-            total_committed_storage_gb,
-            total_allocated_storage_gb,
-            free_plan_oss_storage_gb,
-            anonymous_learning_contributors,
-            free_plan_higher_limits_devices,
-            total_estimated_daily_payout_usd,
-            total_ai_micro,
-            total_auto_staked_si_micro,
-            total_liquid_ai_micro,
-            total_dust_micro,
-            total_platform_credits_usd,
-            reward_tier_counts,
-        },
+        capacity_summary,
         device_timelines,
         assignments: all_assignments,
         unscheduled,

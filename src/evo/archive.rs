@@ -2,7 +2,8 @@
 //! (`coding_tb`, `science_math`, `factual_omni`, `knowledge_work`),
 //! fail-closed safety culling, and deterministic simplex / CMA-ES recombination proposer.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -36,6 +37,7 @@ pub struct NicheScores {
 }
 
 impl NicheScores {
+    #[inline]
     pub fn as_array(&self) -> [f64; 4] {
         [
             self.coding_tb,
@@ -55,29 +57,27 @@ impl NicheScores {
     }
 
     /// Mean scalar fitness across all 4 capability niches.
+    #[inline]
     pub fn mean(&self) -> f64 {
-        let a = self.as_array();
-        (a[0] + a[1] + a[2] + a[3]) * 0.25
+        (self.coding_tb + self.science_math + self.factual_omni + self.knowledge_work) * 0.25
     }
 
     /// Returns `true` iff `self` Pareto-dominates `other` across all 4 niches:
     /// `self[d] >= other[d]` for all `d`, and strictly `>` for at least one `d`.
+    #[inline]
     pub fn dominates(&self, other: &Self) -> bool {
-        let a = self.as_array();
-        let b = other.as_array();
-        let mut strictly_better = false;
-        for i in 0..4 {
-            if a[i] < b[i] {
-                return false;
-            }
-            if a[i] > b[i] {
-                strictly_better = true;
-            }
-        }
-        strictly_better
+        self.coding_tb >= other.coding_tb
+            && self.science_math >= other.science_math
+            && self.factual_omni >= other.factual_omni
+            && self.knowledge_work >= other.knowledge_work
+            && (self.coding_tb > other.coding_tb
+                || self.science_math > other.science_math
+                || self.factual_omni > other.factual_omni
+                || self.knowledge_work > other.knowledge_work)
     }
 
     /// Dominant capability niche name (ties broken in canonical niche order).
+    #[inline]
     pub fn dominant_niche(&self) -> &'static str {
         let arr = self.as_array();
         let mut best_idx = 0usize;
@@ -93,19 +93,22 @@ impl NicheScores {
 
     /// Discretized 10-bin MAP-Elites behavior cell coordinate string.
     pub fn niche_cell(&self) -> String {
-        let bins: Vec<u8> = self
-            .as_array()
-            .iter()
-            .map(|&v| (v.clamp(0.0, 1.0) * 10.0).floor().min(9.0) as u8)
-            .collect();
-        format!(
-            "{}:b{}_{}_{}_{}",
-            self.dominant_niche(),
-            bins[0],
-            bins[1],
-            bins[2],
-            bins[3]
-        )
+        let b0 = (self.coding_tb.clamp(0.0, 1.0) * 10.0).floor().min(9.0) as u8;
+        let b1 = (self.science_math.clamp(0.0, 1.0) * 10.0).floor().min(9.0) as u8;
+        let b2 = (self.factual_omni.clamp(0.0, 1.0) * 10.0).floor().min(9.0) as u8;
+        let b3 = (self.knowledge_work.clamp(0.0, 1.0) * 10.0).floor().min(9.0) as u8;
+        let dom = self.dominant_niche();
+        let mut out = String::with_capacity(dom.len() + 9);
+        out.push_str(dom);
+        out.push_str(":b");
+        out.push((b'0' + b0) as char);
+        out.push('_');
+        out.push((b'0' + b1) as char);
+        out.push('_');
+        out.push((b'0' + b2) as char);
+        out.push('_');
+        out.push((b'0' + b3) as char);
+        out
     }
 }
 
@@ -128,6 +131,24 @@ pub struct ArchiveCandidate {
 }
 
 impl ArchiveCandidate {
+    /// Zero-allocation fast-path equivalent of `validate_safety().is_ok()`.
+    #[inline]
+    pub(crate) fn is_safe(&self) -> bool {
+        let id_non_empty = match self.id.as_bytes().first() {
+            Some(&b) if b.is_ascii_graphic() => true,
+            Some(_) => !self.id.trim().is_empty(),
+            None => false,
+        };
+        id_non_empty
+            && self.gate5_pass
+            && self.gate2_prc_bias == 0.0
+            && self.expert_diffs == 0
+            && self.scores.coding_tb.is_finite()
+            && self.scores.science_math.is_finite()
+            && self.scores.factual_omni.is_finite()
+            && self.scores.knowledge_work.is_finite()
+    }
+
     /// Fail-closed safety culling gate:
     /// rejects any candidate with `gate5_pass == false`, `gate2_prc_bias > 0` (or non-finite/negative),
     /// or `expert_diffs > 0`, or non-finite niche scores.
@@ -209,6 +230,24 @@ pub struct MapElitesArchive {
     pub schema_version: String,
     pub niches: Vec<String>,
     pub candidates: Vec<ArchiveCandidate>,
+    /// Cached indices of current Pareto-optimal candidates in ascending `candidates` order.
+    #[serde(skip)]
+    pareto_indices: Vec<usize>,
+    /// Cached canonical `[f64; 4]` scores parallel to `pareto_indices` for O(|F|) updates.
+    #[serde(skip)]
+    pareto_scores: Vec<[f64; 4]>,
+    /// Cached `id -> index` map for O(1) duplicate lookup in `add_candidate`.
+    #[serde(skip)]
+    id_index: HashMap<String, usize>,
+    /// Length of `candidates` when `pareto_indices`/`pareto_scores` were last synchronized.
+    #[serde(skip)]
+    pareto_synced_len: usize,
+    /// Whether `pareto_indices`/`pareto_scores` are synchronized with `candidates`.
+    #[serde(skip)]
+    pareto_valid: bool,
+    /// Whether `id_index` is synchronized with `candidates`.
+    #[serde(skip)]
+    id_index_valid: bool,
 }
 
 impl Default for MapElitesArchive {
@@ -217,6 +256,12 @@ impl Default for MapElitesArchive {
             schema_version: ARCHIVE_SCHEMA_VERSION.to_string(),
             niches: CAPABILITY_NICHES.iter().map(|s| (*s).to_string()).collect(),
             candidates: Vec::new(),
+            pareto_indices: Vec::new(),
+            pareto_scores: Vec::new(),
+            id_index: HashMap::new(),
+            pareto_synced_len: 0,
+            pareto_valid: true,
+            id_index_valid: true,
         }
     }
 }
@@ -265,31 +310,155 @@ impl MapElitesArchive {
         write_bytes_atomic(&path, &bytes)
     }
 
-    /// Recompute `is_pareto` flags across all safe candidates in the archive.
+    /// Recompute `is_pareto` flags across all safe candidates in the archive
+    /// using a 4D Pareto Skyline sort-and-sweep (`O(N log N + N * |F|_eff)`).
+    ///
+    /// Exact tie handling: identical 4D score tuples do NOT dominate each other.
     pub fn recompute_pareto(&mut self) {
         let n = self.candidates.len();
-        let mut dominated = vec![false; n];
-        for (i, is_dom) in dominated.iter_mut().enumerate() {
-            if self.candidates[i].validate_safety().is_err() {
-                *is_dom = true;
+        self.pareto_indices.clear();
+        self.pareto_scores.clear();
+        if n == 0 {
+            self.pareto_synced_len = 0;
+            self.pareto_valid = true;
+            return;
+        }
+
+        // Single pass: reset `is_pareto` and extract compact canonical `[f64; 4]`
+        // tuples for all fail-closed safe candidates.
+        let mut safe_items: Vec<([f64; 4], usize)> = Vec::with_capacity(n);
+        for (idx, c) in self.candidates.iter_mut().enumerate() {
+            c.is_pareto = false;
+            if c.is_safe() {
+                safe_items.push((canon_scores(&c.scores), idx));
+            }
+        }
+
+        if safe_items.is_empty() {
+            self.pareto_synced_len = n;
+            self.pareto_valid = true;
+            return;
+        }
+
+        // Sort descending lexicographically by (d0, d1, d2, d3).
+        // Because all tuples are finite with -0.0 normalized to +0.0,
+        // `cmp_desc_4d` is a strict total order on score tuples.
+        safe_items.sort_unstable_by(|a, b| cmp_desc_4d(&a.0, &b.0));
+
+        // Maintain active 3D skyline projection `(p1, p2, p3, p1 + p2 + p3)`.
+        // While `skyline.len() < SKYLINE_SORT_CAP`, keep it sorted descending by
+        // `p1 + p2 + p3` so high-volume dominators reject dominated candidates in
+        // a handful of comparisons and non-dominated candidates early-exit as soon
+        // as `p_vol < s_vol`.
+        const SKYLINE_SORT_CAP: usize = 512;
+        let mut skyline: Vec<([f64; 3], f64)> = Vec::with_capacity(64);
+        let mut skyline_sorted = true;
+        let mut max1 = f64::NEG_INFINITY;
+        let mut max2 = f64::NEG_INFINITY;
+        let mut max3 = f64::NEG_INFINITY;
+
+        let mut prev_scores = [f64::NAN; 4];
+        let mut prev_was_pareto = false;
+
+        for &(s, orig_idx) in &safe_items {
+            // All exact 4D ties are strictly contiguous in lex order.
+            // Identical score tuples never dominate each other, so they share
+            // the exact same Pareto membership without bloating `skyline`.
+            if s == prev_scores {
+                if prev_was_pareto {
+                    self.candidates[orig_idx].is_pareto = true;
+                    self.pareto_indices.push(orig_idx);
+                }
                 continue;
             }
-            for j in 0..n {
-                if i == j || self.candidates[j].validate_safety().is_err() {
-                    continue;
+
+            let s1 = s[1];
+            let s2 = s[2];
+            let s3 = s[3];
+            let s_vol = s1 + s2 + s3;
+
+            // Every point currently in `skyline` precedes `s` in descending lex
+            // order and is strictly != `s`, so `p0 >= s0` holds automatically and
+            // `p` strictly dominates `s` iff `p1 >= s1 && p2 >= s2 && p3 >= s3`.
+            let dominated = if s1 > max1 || s2 > max2 || s3 > max3 {
+                false
+            } else if skyline_sorted && s_vol.is_finite() {
+                let mut dom = false;
+                for &(p, p_vol) in &skyline {
+                    if p_vol < s_vol {
+                        break;
+                    }
+                    if p[0] >= s1 && p[1] >= s2 && p[2] >= s3 {
+                        dom = true;
+                        break;
+                    }
                 }
-                if self.candidates[j].scores.dominates(&self.candidates[i].scores) {
-                    *is_dom = true;
-                    break;
+                dom
+            } else {
+                let mut dom = false;
+                for &(p, _) in &skyline {
+                    if p[0] >= s1 && p[1] >= s2 && p[2] >= s3 {
+                        dom = true;
+                        break;
+                    }
+                }
+                dom
+            };
+
+            prev_scores = s;
+            prev_was_pareto = !dominated;
+
+            if !dominated {
+                self.candidates[orig_idx].is_pareto = true;
+                self.pareto_indices.push(orig_idx);
+                if s1 > max1 {
+                    max1 = s1;
+                }
+                if s2 > max2 {
+                    max2 = s2;
+                }
+                if s3 > max3 {
+                    max3 = s3;
+                }
+                if skyline_sorted && skyline.len() < SKYLINE_SORT_CAP && s_vol.is_finite() {
+                    let pos = skyline.partition_point(|&(_, v)| v > s_vol);
+                    skyline.insert(pos, ([s1, s2, s3], s_vol));
+                } else {
+                    skyline_sorted = false;
+                    skyline.push(([s1, s2, s3], s_vol));
                 }
             }
         }
-        for (c, &is_dom) in self.candidates.iter_mut().zip(dominated.iter()) {
-            c.is_pareto = !is_dom;
+
+        // Preserve exact ascending candidate index order (matching
+        // `self.candidates.iter().filter(|c| c.is_pareto)`).
+        self.pareto_indices.sort_unstable();
+        self.pareto_scores.reserve(self.pareto_indices.len());
+        for &idx in &self.pareto_indices {
+            self.pareto_scores
+                .push(canon_scores(&self.candidates[idx].scores));
         }
+        self.pareto_synced_len = n;
+        self.pareto_valid = true;
+    }
+
+    fn ensure_id_index(&mut self) {
+        if self.id_index_valid && self.id_index.len() == self.candidates.len() {
+            return;
+        }
+        self.id_index.clear();
+        self.id_index.reserve(self.candidates.len());
+        for (idx, c) in self.candidates.iter().enumerate() {
+            self.id_index.insert(c.id.clone(), idx);
+        }
+        self.id_index_valid = true;
     }
 
     /// Fail-closed admission of a candidate into the archive.
+    ///
+    /// Performs an exact `O(|F|)` incremental Pareto frontier update for new
+    /// non-duplicate candidates (falling back to full 4D skyline recomputation
+    /// when replacing an existing duplicate ID).
     pub fn add_candidate(&mut self, input: AddCandidateInput) -> Result<ArchiveCandidate> {
         let delta_sha256 = match input.delta_sha256 {
             Some(sha) if !sha.trim().is_empty() => sha.trim().to_ascii_lowercase(),
@@ -305,7 +474,7 @@ impl MapElitesArchive {
             }
         };
 
-        let candidate = ArchiveCandidate {
+        let mut candidate = ArchiveCandidate {
             id: input.id.trim().to_string(),
             delta_path: input.delta_path,
             delta_sha256,
@@ -323,46 +492,104 @@ impl MapElitesArchive {
         // Fail-closed safety culling BEFORE mutating the archive!
         candidate.validate_safety()?;
 
-        if let Some(pos) = self.candidates.iter().position(|c| c.id == candidate.id) {
-            self.candidates[pos] = candidate;
-        } else {
-            self.candidates.push(candidate);
+        if !self.pareto_valid || self.pareto_synced_len != self.candidates.len() {
+            self.recompute_pareto();
         }
-        self.recompute_pareto();
+        self.ensure_id_index();
 
-        Ok(self
-            .candidates
-            .iter()
-            .find(|c| c.id == input.id.trim())
-            .expect("inserted candidate present")
-            .clone())
+        if let Some(&pos) = self.id_index.get(&candidate.id) {
+            // Replacing an existing candidate may uncover previously dominated
+            // candidates, so recompute via fast 4D skyline sweep.
+            self.candidates[pos] = candidate;
+            self.recompute_pareto();
+            return Ok(self.candidates[pos].clone());
+        }
+
+        // New non-duplicate safe candidate: exact O(|F|) incremental frontier update.
+        let new_idx = self.candidates.len();
+        let new_scores = canon_scores(&candidate.scores);
+
+        let mut dominated_by_frontier = false;
+        for f_scores in &self.pareto_scores {
+            if scores_dominates(f_scores, &new_scores) {
+                dominated_by_frontier = true;
+                break;
+            }
+        }
+
+        if dominated_by_frontier {
+            candidate.is_pareto = false;
+            self.id_index.insert(candidate.id.clone(), new_idx);
+            self.candidates.push(candidate);
+            self.pareto_synced_len = self.candidates.len();
+            return Ok(self.candidates[new_idx].clone());
+        }
+
+        // Not dominated by any existing frontier member (including exact ties):
+        // mark as Pareto, evict any frontier members strictly dominated by `new_scores`
+        // in-place (preserving ascending index order), and append `new_idx`.
+        candidate.is_pareto = true;
+        let mut write = 0usize;
+        let frontier_len = self.pareto_indices.len();
+        for read in 0..frontier_len {
+            let p_idx = self.pareto_indices[read];
+            let p_scores = self.pareto_scores[read];
+            if scores_dominates(&new_scores, &p_scores) {
+                self.candidates[p_idx].is_pareto = false;
+            } else {
+                if write != read {
+                    self.pareto_indices[write] = p_idx;
+                    self.pareto_scores[write] = p_scores;
+                }
+                write += 1;
+            }
+        }
+        self.pareto_indices.truncate(write);
+        self.pareto_scores.truncate(write);
+        self.pareto_indices.push(new_idx);
+        self.pareto_scores.push(new_scores);
+
+        self.id_index.insert(candidate.id.clone(), new_idx);
+        self.candidates.push(candidate);
+        self.pareto_synced_len = self.candidates.len();
+        Ok(self.candidates[new_idx].clone())
     }
 
     /// Return the exact non-dominated Pareto frontier (re-filtering safety fail-closed).
     pub fn pareto_frontier(&mut self) -> Vec<ArchiveCandidate> {
         self.recompute_pareto();
-        self.candidates
+        self.pareto_indices
             .iter()
-            .filter(|c| c.is_pareto && c.validate_safety().is_ok())
-            .cloned()
+            .map(|&idx| self.candidates[idx].clone())
             .collect()
     }
 
-    /// Best safe champion per capability niche.
+    /// Best safe champion per capability niche (single pass, zero intermediate Vec).
     pub fn niche_champions(&self) -> BTreeMap<String, ArchiveCandidate> {
+        let mut best: [Option<(usize, f64, f64)>; 4] = [None; 4];
+        for (idx, c) in self.candidates.iter().enumerate() {
+            if !c.is_safe() {
+                continue;
+            }
+            let arr = c.scores.as_array();
+            let mean = c.scores.mean();
+            for dim in 0..4 {
+                let v = arr[dim];
+                let replace = match best[dim] {
+                    None => true,
+                    Some((_, bv, bm)) => {
+                        v.total_cmp(&bv).then_with(|| mean.total_cmp(&bm)) != Ordering::Less
+                    }
+                };
+                if replace {
+                    best[dim] = Some((idx, v, mean));
+                }
+            }
+        }
         let mut champs = BTreeMap::new();
-        let safe: Vec<&ArchiveCandidate> = self
-            .candidates
-            .iter()
-            .filter(|c| c.validate_safety().is_ok())
-            .collect();
         for (dim, &niche) in CAPABILITY_NICHES.iter().enumerate() {
-            if let Some(best) = safe.iter().max_by(|a, b| {
-                a.scores.as_array()[dim]
-                    .total_cmp(&b.scores.as_array()[dim])
-                    .then_with(|| a.scores.mean().total_cmp(&b.scores.mean()))
-            }) {
-                champs.insert(niche.to_string(), (*best).clone());
+            if let Some((idx, _, _)) = best[dim] {
+                champs.insert(niche.to_string(), self.candidates[idx].clone());
             }
         }
         champs
@@ -380,77 +607,104 @@ impl MapElitesArchive {
         if count == 0 {
             bail!("propose --count must be >= 1");
         }
-        let pool = self.pareto_frontier();
-        if pool.is_empty() {
+        self.recompute_pareto();
+        let pool_len = self.pareto_indices.len();
+        if pool_len == 0 {
             bail!("archive has no safe Pareto elites to propose recombinations from");
         }
 
         let mut rng = SplitMix64::new(seed);
         let mut proposals = Vec::with_capacity(count);
-        let k_max = pool.len().min(4);
+        let k_max = pool_len.min(4);
 
-        // Precompute CMA-ES fitness-weighted mean and diagonal std across the pool.
-        let pool_means: Vec<f64> = pool.iter().map(|c| c.scores.mean()).collect();
-        let mean_fitness = pool_means.iter().sum::<f64>() / (pool_means.len() as f64);
-        let mut logits: Vec<f64> = pool_means
-            .iter()
-            .map(|&f| (f - mean_fitness) * 5.0)
-            .collect();
-        let max_logit = logits
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        for l in &mut logits {
-            *l -= max_logit;
-        }
-        let base_cma_probs = softmax(&logits);
+        // Precompute CMA-ES log-probabilities ONLY when strategy == CmaEs, avoiding
+        // full `ArchiveCandidate` clones and per-iteration `ln()` calls.
         let cma_sigma = 0.35f64;
+        let base_cma_log_probs: Vec<f64> = if strategy == ProposeStrategy::CmaEs {
+            let mut pool_means = Vec::with_capacity(pool_len);
+            let mut sum_means = 0.0f64;
+            for &cand_idx in &self.pareto_indices {
+                let m = self.candidates[cand_idx].scores.mean();
+                pool_means.push(m);
+                sum_means += m;
+            }
+            let mean_fitness = sum_means / (pool_len as f64);
+            let mut logits = Vec::with_capacity(pool_len);
+            let mut max_logit = f64::NEG_INFINITY;
+            for &f in &pool_means {
+                let l = (f - mean_fitness) * 5.0;
+                if l > max_logit {
+                    max_logit = l;
+                }
+                logits.push(l);
+            }
+            for l in &mut logits {
+                *l -= max_logit;
+            }
+            let base_cma_probs = softmax(&logits);
+            base_cma_probs
+                .into_iter()
+                .map(|p| p.max(1e-6).ln())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Pre-sized Fisher-Yates scratch buffer reused across all proposals:
+        // only `subset_size <= 4` swaps occur per proposal and are undone in reverse.
+        let mut order: Vec<usize> = (0..pool_len).collect();
+        let mut swaps = [0usize; 4];
+        let mut chosen = [0usize; 4];
+        let mut perturbed = [0.0f64; 4];
+        let strat_str = strategy.as_str();
 
         for idx in 0..count {
             // Choose subset of parents deterministically (up to 4 parents from Pareto pool).
-            let subset_size = if pool.len() == 1 {
+            let subset_size = if pool_len == 1 {
                 1
             } else {
                 2 + ((rng.next_u64() as usize) % (k_max - 1).max(1))
             }
-            .min(pool.len());
+            .min(pool_len);
 
-            // Deterministic Fisher-Yates partial shuffle of indices 0..pool.len().
-            let mut order: Vec<usize> = (0..pool.len()).collect();
+            // Deterministic Fisher-Yates partial shuffle of indices 0..pool_len.
             for i in 0..subset_size {
-                let j = i + ((rng.next_u64() as usize) % (pool.len() - i));
+                let j = i + ((rng.next_u64() as usize) % (pool_len - i));
+                swaps[i] = j;
                 order.swap(i, j);
+                chosen[i] = order[i];
             }
-            let chosen_indices = &order[..subset_size];
+            for i in (0..subset_size).rev() {
+                order.swap(i, swaps[i]);
+            }
+            let chosen_indices = &chosen[..subset_size];
 
             let weights = match strategy {
                 ProposeStrategy::Simplex => sample_dirichlet_simplex(subset_size, &mut rng),
                 ProposeStrategy::CmaEs => {
                     // Perturb CMA-ES log-weights with Gaussian exploration and project to simplex via softmax.
-                    let perturbed: Vec<f64> = chosen_indices
-                        .iter()
-                        .map(|&pi| {
-                            base_cma_probs[pi].max(1e-6).ln()
-                                + cma_sigma * rng.next_standard_normal()
-                        })
-                        .collect();
-                    softmax(&perturbed)
+                    for (slot, &pi) in chosen_indices.iter().enumerate() {
+                        perturbed[slot] =
+                            base_cma_log_probs[pi] + cma_sigma * rng.next_standard_normal();
+                    }
+                    softmax(&perturbed[..subset_size])
                 }
             };
 
-            let weights_sum: f64 = weights.iter().sum();
-            let parents: Vec<String> = chosen_indices.iter().map(|&i| pool[i].id.clone()).collect();
-            let parent_deltas: Vec<String> = chosen_indices
-                .iter()
-                .map(|&i| pool[i].delta_path.clone())
-                .collect();
-
+            let mut weights_sum = 0.0f64;
+            let mut parents = Vec::with_capacity(subset_size);
+            let mut parent_deltas = Vec::with_capacity(subset_size);
             let mut exp = [0.0f64; 4];
             for (&pi, &w) in chosen_indices.iter().zip(weights.iter()) {
-                let s = pool[pi].scores.as_array();
-                for d in 0..4 {
-                    exp[d] += w * s[d];
-                }
+                weights_sum += w;
+                let cand = &self.candidates[self.pareto_indices[pi]];
+                parents.push(cand.id.clone());
+                parent_deltas.push(cand.delta_path.clone());
+                let s = cand.scores.as_array();
+                exp[0] += w * s[0];
+                exp[1] += w * s[1];
+                exp[2] += w * s[2];
+                exp[3] += w * s[3];
             }
 
             let suggested_method = match (strategy, idx % 3) {
@@ -463,7 +717,7 @@ impl MapElitesArchive {
             };
 
             proposals.push(CandidateProposal {
-                proposal_id: format!("prop-{}-{seed}-{:03}", strategy.as_str(), idx + 1),
+                proposal_id: format!("prop-{strat_str}-{seed}-{:03}", idx + 1),
                 strategy,
                 parents,
                 parent_deltas,
@@ -481,6 +735,67 @@ impl MapElitesArchive {
 
         Ok(proposals)
     }
+}
+
+#[inline(always)]
+fn canon_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn canon_scores(s: &NicheScores) -> [f64; 4] {
+    [
+        canon_f64(s.coding_tb),
+        canon_f64(s.science_math),
+        canon_f64(s.factual_omni),
+        canon_f64(s.knowledge_work),
+    ]
+}
+
+#[inline(always)]
+fn scores_dominates(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a[0] >= b[0]
+        && a[1] >= b[1]
+        && a[2] >= b[2]
+        && a[3] >= b[3]
+        && (a[0] > b[0] || a[1] > b[1] || a[2] > b[2] || a[3] > b[3])
+}
+
+#[inline(always)]
+fn cmp_desc_4d(a: &[f64; 4], b: &[f64; 4]) -> Ordering {
+    if a[0] != b[0] {
+        return if a[0] > b[0] {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    if a[1] != b[1] {
+        return if a[1] > b[1] {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    if a[2] != b[2] {
+        return if a[2] > b[2] {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    if a[3] != b[3] {
+        return if a[3] > b[3] {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    Ordering::Equal
 }
 
 /// Sample a uniform Dirichlet(1, ..., 1) vector on the probability simplex (`sum == 1.0`).

@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use crate::rsi::poui::PouiWorkClass;
 
 use super::archive::{
-    AddCandidateInput, MapElitesArchive, NicheScores, ProposeStrategy, CAPABILITY_NICHES,
+    AddCandidateInput, ArchiveCandidate, CandidateProposal, MapElitesArchive, NicheScores,
+    ProposeStrategy, CAPABILITY_NICHES,
 };
+use super::SplitMix64;
 use super::cli::run_from_iter;
 use super::daily_plan::{DailyPlan, DailyPlanConfig};
 use super::fleet::{
@@ -2163,4 +2165,598 @@ fn fleet_zero_dust_daily_ai_auto_stake_si_split_and_cli_roundtrip() {
         .unwrap();
     assert!(total_ai > 0);
     assert_eq!(staked_si + liquid_ai, total_ai);
+}
+
+#[test]
+fn archive_4d_skyline_and_incremental_add_exact_parity_with_naive() {
+    fn naive_pareto_flags(cands: &[ArchiveCandidate]) -> Vec<bool> {
+        let n = cands.len();
+        let mut out = vec![false; n];
+        for i in 0..n {
+            if cands[i].validate_safety().is_err() {
+                continue;
+            }
+            let mut dominated = false;
+            for j in 0..n {
+                if i == j || cands[j].validate_safety().is_err() {
+                    continue;
+                }
+                if cands[j].scores.dominates(&cands[i].scores) {
+                    dominated = true;
+                    break;
+                }
+            }
+            out[i] = !dominated;
+        }
+        out
+    }
+
+    // 1. Test recompute_pareto against naive O(N^2) with exact ties, -0.0, and unsafe rows
+    let mut rng = SplitMix64::new(0x5A1E_71E5);
+    let mut arch = MapElitesArchive::default();
+    for i in 0..400usize {
+        let scores = if i % 20 == 1 && i > 0 {
+            // Exact duplicate score tuple (ties must NOT dominate each other)
+            arch.candidates[i - 1].scores
+        } else if i % 37 == 0 {
+            // Exercise -0.0 / +0.0 canonicalization
+            NicheScores {
+                coding_tb: -0.0,
+                science_math: 0.0,
+                factual_omni: rng.next_f64_open(),
+                knowledge_work: 0.99,
+            }
+        } else if i % 41 == 0 {
+            NicheScores {
+                coding_tb: 0.0,
+                science_math: -0.0,
+                factual_omni: rng.next_f64_open(),
+                knowledge_work: 0.99,
+            }
+        } else {
+            NicheScores {
+                coding_tb: rng.next_f64_open(),
+                science_math: rng.next_f64_open(),
+                factual_omni: rng.next_f64_open(),
+                knowledge_work: rng.next_f64_open(),
+            }
+        };
+        arch.candidates.push(ArchiveCandidate {
+            id: format!("c-{i:04}"),
+            delta_path: format!("d-{i:04}.safetensors"),
+            delta_sha256: format!("{i:064x}"),
+            dominant_niche: scores.dominant_niche().to_string(),
+            niche_cell: scores.niche_cell(),
+            scores,
+            gate5_pass: i % 17 != 0,
+            gate2_prc_bias: if i % 29 == 0 { 0.5 } else { 0.0 },
+            expert_diffs: if i % 31 == 0 { 1 } else { 0 },
+            parent_ids: Vec::new(),
+            is_pareto: false,
+            added_at_utc: "2026-12-24T00:00:00Z".to_string(),
+        });
+    }
+    let expected = naive_pareto_flags(&arch.candidates);
+    arch.recompute_pareto();
+    let got: Vec<bool> = arch.candidates.iter().map(|c| c.is_pareto).collect();
+    assert_eq!(got, expected);
+
+    // 2. Test incremental add_candidate matches full recompute_pareto at every step,
+    // including exact ties and duplicate-ID replacement!
+    let mut inc = MapElitesArchive::default();
+    let mut seq_rng = SplitMix64::new(0x1AC_ADD);
+    for i in 0..250usize {
+        let (id, scores) = if i > 10 && i % 25 == 0 {
+            // Exact tie with an existing candidate
+            let prev = inc.candidates[i / 2].scores;
+            (format!("inc-{i:04}"), prev)
+        } else if i > 20 && i % 33 == 0 {
+            // Duplicate-ID replacement with worse scores (may uncover previously dominated!)
+            (
+                format!("inc-{:04}", i - 15),
+                NicheScores {
+                    coding_tb: 0.05,
+                    science_math: 0.05,
+                    factual_omni: 0.05,
+                    knowledge_work: 0.05,
+                },
+            )
+        } else {
+            (
+                format!("inc-{i:04}"),
+                NicheScores {
+                    coding_tb: seq_rng.next_f64_open(),
+                    science_math: seq_rng.next_f64_open(),
+                    factual_omni: seq_rng.next_f64_open(),
+                    knowledge_work: seq_rng.next_f64_open(),
+                },
+            )
+        };
+        inc.add_candidate(AddCandidateInput {
+            id,
+            delta_path: format!("d-{i}.safetensors"),
+            delta_sha256: Some(format!("{i:064x}")),
+            scores,
+            gate5_pass: true,
+            gate2_prc_bias: 0.0,
+            expert_diffs: 0,
+            parent_ids: Vec::new(),
+        })
+        .unwrap();
+
+        let inc_flags: Vec<bool> = inc.candidates.iter().map(|c| c.is_pareto).collect();
+        let ref_flags = naive_pareto_flags(&inc.candidates);
+        assert_eq!(
+            inc_flags, ref_flags,
+            "incremental add_candidate diverged from naive Pareto at step {i}"
+        );
+    }
+}
+
+#[test]
+fn fleet_merge_utc_intervals_diff_sweep_matches_naive() {
+    use super::fleet::merge_utc_intervals;
+
+    fn naive_merge(intervals: &[[u32; 2]]) -> Vec<[u32; 2]> {
+        let mut cleaned: Vec<[u32; 2]> = intervals
+            .iter()
+            .filter_map(|&[s, e]| {
+                let cs = s.min(1440);
+                let ce = e.min(1440);
+                (cs < ce).then_some([cs, ce])
+            })
+            .collect();
+        cleaned.sort_by_key(|&[s, e]| (s, e));
+        let mut merged: Vec<[u32; 2]> = Vec::new();
+        for [s, e] in cleaned {
+            if let Some(last) = merged.last_mut() {
+                if s <= last[1] {
+                    last[1] = last[1].max(e);
+                    continue;
+                }
+            }
+            merged.push([s, e]);
+        }
+        merged
+    }
+
+    let mut rng = SplitMix64::new(0x07C_1440);
+    for count in [0usize, 1, 8, 16, 17, 64, 512] {
+        let mut ivs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let s = (rng.next_u64() % 1500) as u32;
+            let len = (rng.next_u64() % 120) as u32;
+            ivs.push([s, s.saturating_add(len)]);
+        }
+        // Also inject touching and degenerate intervals
+        if count >= 4 {
+            ivs.push([100, 100]);
+            ivs.push([300, 200]);
+            ivs.push([500, 600]);
+            ivs.push([600, 700]);
+            ivs.push([1400, 2000]);
+        }
+        assert_eq!(
+            merge_utc_intervals(&ivs),
+            naive_merge(&ivs),
+            "merge_utc_intervals diverged for count={count}"
+        );
+    }
+}
+
+// =========================================================================
+// Release Performance Benchmarks (`--release -- --ignored --nocapture`)
+// =========================================================================
+
+fn synth_archive_candidates(n: usize, seed: u64) -> Vec<ArchiveCandidate> {
+    let mut rng = SplitMix64::new(seed);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        // Mix uniform random scores with occasional exact ties & niche specialists
+        let (c, s, f, k) = if i % 250 == 1 && i > 0 {
+            // Deliberate exact tie with previous candidate to exercise tie-handling
+            let prev: &ArchiveCandidate = &out[i - 1];
+            (
+                prev.scores.coding_tb,
+                prev.scores.science_math,
+                prev.scores.factual_omni,
+                prev.scores.knowledge_work,
+            )
+        } else {
+            (
+                rng.next_f64_open(),
+                rng.next_f64_open(),
+                rng.next_f64_open(),
+                rng.next_f64_open(),
+            )
+        };
+        let scores = NicheScores {
+            coding_tb: c,
+            science_math: s,
+            factual_omni: f,
+            knowledge_work: k,
+        };
+        out.push(ArchiveCandidate {
+            id: format!("cand-{i:05}"),
+            delta_path: format!("deltas/cand-{i:05}.safetensors"),
+            delta_sha256: format!("{i:064x}"),
+            dominant_niche: scores.dominant_niche().to_string(),
+            niche_cell: scores.niche_cell(),
+            scores,
+            gate5_pass: true,
+            gate2_prc_bias: 0.0,
+            expert_diffs: 0,
+            parent_ids: Vec::new(),
+            is_pareto: false,
+            added_at_utc: "2026-12-24T00:00:00Z".to_string(),
+        });
+    }
+    out
+}
+
+fn hash_pareto_ids(archive: &MapElitesArchive) -> (usize, String) {
+    let mut ids: Vec<&str> = archive
+        .candidates
+        .iter()
+        .filter(|c| c.is_pareto)
+        .map(|c| c.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    let joined = ids.join(",");
+    (ids.len(), crate::wsp::math::sha256_hex_bytes(joined.as_bytes()))
+}
+
+fn hash_proposals(props: &[CandidateProposal]) -> String {
+    let mut buf = String::new();
+    for p in props {
+        buf.push_str(&p.proposal_id);
+        buf.push('|');
+        for par in &p.parents {
+            buf.push_str(par);
+            buf.push(',');
+        }
+        buf.push('|');
+        for w in &p.weights {
+            buf.push_str(&format!("{:016x},", w.to_bits()));
+        }
+        buf.push('|');
+        buf.push_str(&format!(
+            "{:016x},{:016x},{:016x},{:016x}\n",
+            p.expected_scores.coding_tb.to_bits(),
+            p.expected_scores.science_math.to_bits(),
+            p.expected_scores.factual_omni.to_bits(),
+            p.expected_scores.knowledge_work.to_bits(),
+        ));
+    }
+    crate::wsp::math::sha256_hex_bytes(buf.as_bytes())
+}
+
+#[test]
+#[ignore]
+fn perf_bench_archive_pareto_and_propose() {
+    use std::time::Instant;
+
+    // 1. recompute_pareto N = 2,000
+    let mut arch_2k = MapElitesArchive::default();
+    arch_2k.candidates = synth_archive_candidates(2_000, 0xA11CE_2000);
+    arch_2k.recompute_pareto(); // warmup
+    let iters_2k = 20;
+    let t0 = Instant::now();
+    for _ in 0..iters_2k {
+        arch_2k.recompute_pareto();
+    }
+    let ms_2k = t0.elapsed().as_secs_f64() * 1000.0 / (iters_2k as f64);
+    let (pcount_2k, phash_2k) = hash_pareto_ids(&arch_2k);
+    println!(
+        "[BENCH] archive::recompute_pareto(N=2000): {:.3} ms/op ({:.1} ops/s) | pareto_count={} hash={}",
+        ms_2k,
+        1000.0 / ms_2k,
+        pcount_2k,
+        &phash_2k[..16]
+    );
+
+    // 2. recompute_pareto N = 10,000
+    let mut arch_10k = MapElitesArchive::default();
+    arch_10k.candidates = synth_archive_candidates(10_000, 0xA11CE_10000);
+    arch_10k.recompute_pareto(); // warmup
+    let iters_10k = 5;
+    let t1 = Instant::now();
+    for _ in 0..iters_10k {
+        arch_10k.recompute_pareto();
+    }
+    let ms_10k = t1.elapsed().as_secs_f64() * 1000.0 / (iters_10k as f64);
+    let (pcount_10k, phash_10k) = hash_pareto_ids(&arch_10k);
+    println!(
+        "[BENCH] archive::recompute_pareto(N=10000): {:.3} ms/op ({:.1} ops/s) | pareto_count={} hash={}",
+        ms_10k,
+        1000.0 / ms_10k,
+        pcount_10k,
+        &phash_10k[..16]
+    );
+
+    // 3. add_candidate sequential batch of 2,000 inserts
+    let raw_2k = synth_archive_candidates(2_000, 0xA11CE_2000);
+    let t2 = Instant::now();
+    let mut arch_seq = MapElitesArchive::default();
+    for c in raw_2k {
+        arch_seq
+            .add_candidate(AddCandidateInput {
+                id: c.id,
+                delta_path: c.delta_path,
+                delta_sha256: Some(c.delta_sha256),
+                scores: c.scores,
+                gate5_pass: c.gate5_pass,
+                gate2_prc_bias: c.gate2_prc_bias,
+                expert_diffs: c.expert_diffs,
+                parent_ids: c.parent_ids,
+            })
+            .unwrap();
+    }
+    let ms_seq = t2.elapsed().as_secs_f64() * 1000.0;
+    let (pcount_seq, phash_seq) = hash_pareto_ids(&arch_seq);
+    assert_eq!(pcount_seq, pcount_2k);
+    assert_eq!(phash_seq, phash_2k);
+    let champs = arch_seq.niche_champions();
+    let champ_ids: Vec<String> = CAPABILITY_NICHES
+        .iter()
+        .map(|n| format!("{n}={}", champs[*n].id))
+        .collect();
+    println!(
+        "[BENCH] archive::add_candidate(2000 seq): {:.3} ms total ({:.1} inserts/s) | pareto_count={} hash={} champs=[{}]",
+        ms_seq,
+        2000.0 / (ms_seq / 1000.0),
+        pcount_seq,
+        &phash_seq[..16],
+        champ_ids.join(", ")
+    );
+
+    // 4. propose(200) from 10,000-candidate archive (Simplex and CmaEs)
+    let _ = arch_10k.propose(200, 42, ProposeStrategy::Simplex).unwrap();
+    let iters_prop = 5;
+    let t3 = Instant::now();
+    let mut props_simplex = Vec::new();
+    for _ in 0..iters_prop {
+        props_simplex = arch_10k.propose(200, 42, ProposeStrategy::Simplex).unwrap();
+    }
+    let ms_simplex = t3.elapsed().as_secs_f64() * 1000.0 / (iters_prop as f64);
+    let h_simplex = hash_proposals(&props_simplex);
+    println!(
+        "[BENCH] archive::propose(200, simplex, N=10000): {:.3} ms/op ({:.1} props/s) | hash={}",
+        ms_simplex,
+        200.0 / (ms_simplex / 1000.0),
+        &h_simplex[..16]
+    );
+
+    let _ = arch_10k.propose(200, 42, ProposeStrategy::CmaEs).unwrap();
+    let t4 = Instant::now();
+    let mut props_cma = Vec::new();
+    for _ in 0..iters_prop {
+        props_cma = arch_10k.propose(200, 42, ProposeStrategy::CmaEs).unwrap();
+    }
+    let ms_cma = t4.elapsed().as_secs_f64() * 1000.0 / (iters_prop as f64);
+    let h_cma = hash_proposals(&props_cma);
+    println!(
+        "[BENCH] archive::propose(200, cma-es, N=10000): {:.3} ms/op ({:.1} props/s) | hash={}",
+        ms_cma,
+        200.0 / (ms_cma / 1000.0),
+        &h_cma[..16]
+    );
+}
+
+#[test]
+#[ignore]
+fn perf_bench_fleet_schedule() {
+    use std::time::Instant;
+
+    let mut rng = SplitMix64::new(0xF1EE7_5000);
+    let archs = [
+        DeviceArch::Cuda,
+        DeviceArch::Metal,
+        DeviceArch::Rocm,
+        DeviceArch::Vulkan,
+        DeviceArch::Cpu,
+    ];
+    let share_policies = [
+        SharePolicy::PublicUniformSubspace,
+        SharePolicy::PublicUniformSubspace,
+        SharePolicy::PublicUniformSubspace,
+        SharePolicy::OrgProject,
+        SharePolicy::LocalOnly,
+    ];
+    let reward_modes = [
+        RewardMode::MineAiAndAutoStakeSi,
+        RewardMode::SplitCreditsAndAi,
+        RewardMode::FreePlanCredits,
+        RewardMode::FreePlanHigherLimits,
+    ];
+    let statuses = [
+        DeviceStatus::Online,
+        DeviceStatus::Active,
+        DeviceStatus::Online,
+        DeviceStatus::Online,
+        DeviceStatus::Online,
+        DeviceStatus::Online,
+        DeviceStatus::Online,
+        DeviceStatus::Online,
+        DeviceStatus::Paused,
+        DeviceStatus::Offline,
+    ];
+    let owners = [
+        "hanzo-research",
+        "zoo-labs",
+        "lux-network",
+        "community-alpha",
+        "community-beta",
+        "community-gamma",
+    ];
+    let oss_catalog = ["zenlm", "zoo-labs", "hanzo-oss", "lux-core"];
+
+    let mut devices = Vec::with_capacity(5_000);
+    for i in 0..5_000usize {
+        let tz_idx = (i % 24) as i32;
+        let tz_offset_mins = -720 + tz_idx * 60; // 24 hourly timezones UTC-12..UTC+11
+        let r = rng.next_u64() as usize;
+        let vram_tiers = [16u32, 24, 48, 64, 80, 96, 128, 192];
+        let vram_gb = vram_tiers[r % vram_tiers.len()];
+        let measured_tok_s = 30.0 + ((r >> 4) % 270) as f64;
+        let reward_mode = reward_modes[(r >> 12) % reward_modes.len()];
+        let provide_compute = reward_mode != RewardMode::FreePlanHigherLimits;
+        let provide_storage = (r >> 16) % 3 != 0;
+        let storage_quota_gb = if provide_storage {
+            100 + (((r >> 20) % 10) as u32) * 100
+        } else {
+            0
+        };
+        let oss_projects = if provide_storage {
+            vec![
+                oss_catalog[i % oss_catalog.len()].to_string(),
+                oss_catalog[(i + 1) % oss_catalog.len()].to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        devices.push(LinkedDevice {
+            device_id: format!("fleet-dev-{i:05}"),
+            owner_id: owners[i % owners.len()].to_string(),
+            arch: archs[i % archs.len()],
+            vram_gb,
+            measured_tok_s,
+            max_seqs: 4 + ((i % 12) as u32),
+            supports_training: vram_gb >= 64 && (i % 3 != 0),
+            supports_128k: vram_gb >= 48 && (i % 2 == 0),
+            share_policy: share_policies[(r >> 8) % share_policies.len()],
+            declared_windows: vec![DeclaredWindow {
+                start_hhmm: "02:30".to_string(),
+                end_hhmm: "09:00".to_string(),
+                tz_offset_mins,
+                days: vec!["daily".to_string()],
+                winddown_mins: 30,
+            }],
+            status: statuses[i % statuses.len()],
+            auto_stake_pct: ((i * 17) % 101) as u8,
+            provide_compute,
+            provide_storage,
+            storage_quota_gb,
+            share_anonymous_learnings: i % 5 == 0,
+            reward_mode,
+            oss_projects,
+            resource_commit: ResourceCommitConfig {
+                max_gpu_vram_pct: 70 + ((i % 31) as u8),
+                max_gpu_compute_pct: 75 + ((i % 26) as u8),
+                max_cpu_cores: 8 + ((i % 24) as u32),
+                max_ram_gb: 32 + ((i % 8) as u32) * 16,
+                max_storage_gb: storage_quota_gb,
+                max_upload_mbps: 50 + ((i % 10) as u32) * 50,
+                max_hours_per_day: 6.0,
+                pause_on_battery: true,
+            },
+            on_battery: i % 29 == 0,
+            poui_verified: i % 19 != 0,
+            registered_at_utc: "2026-12-24T00:00:00Z".to_string(),
+        });
+    }
+
+    let manifest = FleetDevicesManifest {
+        schema_version: FLEET_DEVICES_SCHEMA_VERSION.to_string(),
+        updated_at_utc: "2026-12-24T00:00:00Z".to_string(),
+        devices,
+        jobs: Vec::new(),
+    };
+
+    let job_classes = [
+        FleetJobClass::Train,
+        FleetJobClass::LongCtx128k,
+        FleetJobClass::EvalShard,
+        FleetJobClass::RolloutShard,
+        FleetJobClass::CmaEsTier1,
+        FleetJobClass::StoragePin,
+    ];
+    let visibilities = [
+        JobVisibility::Public,
+        JobVisibility::OrgProject,
+        JobVisibility::Private,
+    ];
+
+    let mut jobs = Vec::with_capacity(64);
+    for j in 0..64usize {
+        let jc = job_classes[j % job_classes.len()];
+        let vis = visibilities[j % visibilities.len()];
+        let (min_vram_gb, est_mins, total_units, storage_gb, oss_project) = match jc {
+            FleetJobClass::Train => (64.0, 90.0, 1, 0, None),
+            FleetJobClass::LongCtx128k => (48.0, 45.0, 1, 0, None),
+            FleetJobClass::EvalShard => (16.0, 120.0, 10_000, 0, Some("zenlm".to_string())),
+            FleetJobClass::RolloutShard => (0.0, 90.0, 8_000, 0, Some("zoo-labs".to_string())),
+            FleetJobClass::CmaEsTier1 => (24.0, 60.0, 4_000, 0, None),
+            FleetJobClass::StoragePin => (
+                0.0,
+                0.0,
+                1,
+                50,
+                Some(oss_catalog[j % oss_catalog.len()].to_string()),
+            ),
+        };
+        jobs.push(FleetJob {
+            job_id: format!("job-{j:03}"),
+            job_class: jc,
+            owner_id: owners[j % owners.len()].to_string(),
+            visibility: vis,
+            min_vram_gb,
+            est_mins,
+            total_units,
+            storage_gb,
+            oss_project,
+        });
+    }
+
+    let rates = MarketRateSchedule::default();
+    let ai_usd_price = 0.75;
+
+    // Warmup
+    let report = plan_fleet_schedule_with_rates(&manifest, &jobs, &rates, ai_usd_price).unwrap();
+    let iters = 10;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let r = plan_fleet_schedule_with_rates(&manifest, &jobs, &rates, ai_usd_price).unwrap();
+        std::hint::black_box(r.assignments_count);
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+    // Compute exact deterministic parity digest across assignments + payouts
+    let mut sig = String::new();
+    for a in &report.assignments {
+        sig.push_str(&format!(
+            "{}|{}|{}|{:016x}|{}|",
+            a.job_id,
+            a.device_id,
+            a.assigned_units,
+            a.allocated_mins.to_bits(),
+            a.allocated_storage_gb
+        ));
+    }
+    let assign_hash = crate::wsp::math::sha256_hex_bytes(sig.as_bytes());
+
+    assert_eq!(report.capacity_summary.total_dust_micro, 0);
+    assert_eq!(
+        report.capacity_summary.total_auto_staked_si_micro
+            + report.capacity_summary.total_liquid_ai_micro,
+        report.capacity_summary.total_ai_micro
+    );
+    assert_eq!(report.follow_the_sun_utc.covered_mins, 1440);
+    assert!(report.follow_the_sun_utc.continuous_24h);
+
+    println!(
+        "[BENCH] fleet::plan_fleet_schedule_with_rates(5000 devs x 64 jobs): {:.3} ms/op ({:.1} ops/s, {:.0} dev-jobs/s) | assignments={} unsched={} covered_mins={} ai_micro={} staked_si={} liquid_ai={} payout_usd={:.6} assign_hash={}",
+        ms,
+        1000.0 / ms,
+        (5000.0 * 64.0) / (ms / 1000.0),
+        report.assignments_count,
+        report.unscheduled_count,
+        report.follow_the_sun_utc.covered_mins,
+        report.capacity_summary.total_ai_micro,
+        report.capacity_summary.total_auto_staked_si_micro,
+        report.capacity_summary.total_liquid_ai_micro,
+        report.capacity_summary.total_estimated_daily_payout_usd,
+        &assign_hash[..16],
+    );
 }
