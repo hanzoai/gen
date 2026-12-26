@@ -438,7 +438,7 @@ pub async fn execute_science_sync(
     let surface = match op_kind {
         "observe" => "/v1/o11y",
         "score" => "/v1/eval",
-        "execute" => "/v1/workflow",
+        "execute" => "/v1/flow",
         _ => "/v1/research",
     };
     let upstream_ref = remote_artifact_id

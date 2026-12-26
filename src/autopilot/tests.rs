@@ -306,7 +306,7 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
                 "/v1/research/expected-runs" => {
                     json!({"run_id": "run-withdraw-1", "accepted": true, "server_ref": "er-1"})
                 }
-                "/v1/workflow/namespaces/gpu-jobs/activities" => {
+                "/v1/flow/namespaces/gpu-jobs/activities" => {
                     json!({"activity_id": "act-1", "queued": true, "when_idle_only": true})
                 }
                 "/v1/research/artifacts" => {
@@ -376,7 +376,7 @@ async fn autopilot_withdraw_rolls_back_to_baseline_and_wires_control_plane_http(
     let calls = seen_paths.lock().unwrap();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].0, "/v1/research/expected-runs");
-    assert_eq!(calls[1].0, "/v1/workflow/namespaces/gpu-jobs/activities");
+    assert_eq!(calls[1].0, "/v1/flow/namespaces/gpu-jobs/activities");
     assert_eq!(calls[1].1["when_idle_only"], json!(true));
     assert_eq!(calls[2].0, "/v1/research/artifacts");
     assert_eq!(calls[2].1["encoding"], json!("base64"));
