@@ -1,6 +1,6 @@
 //! Offline mock-HTTP integration tests for Lane 1 Native Hanzo Gen cutover:
 //! - Native in-process default backend with ZERO external `dev`/`codex` binary
-//! - Native interactive REPL (`/model`, `/clear`, `/exit`)
+//! - Interactive sessions run `dev` against the session's socket
 //! - `gen exec --json` with `--output-schema`, `--no-tools`, served `model`
 //!   (`x-routed-model` / `x-hanzo-served` / body `model`), pre-flight JSON errors,
 //!   and bounded retries on bad schema & 5xx
@@ -186,19 +186,13 @@ fn base_gen_cmd(home: &Path, cwd: &Path) -> Command {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn default_native_backend_runs_without_external_dev_binary_headless_and_repl() {
+async fn the_native_backend_runs_headless_alone_and_interactive_through_dev() {
     let server = MockLlmServer::start(vec![
         // 1. Headless default `gen "say hi"` (even with --model enso-flash / --profile structured!)
         MockReply::ok(json!({
             "model": "zen7-mini",
             "choices": [{ "message": { "role": "assistant", "content": "native-headless-ok" } }],
             "usage": { "prompt_tokens": 25, "completion_tokens": 7 }
-        })),
-        // 2. Interactive REPL turn after `/model zen7-coder`
-        MockReply::ok(json!({
-            "model": "zen7-coder",
-            "choices": [{ "message": { "role": "assistant", "content": "native-repl-reply" } }],
-            "usage": { "prompt_tokens": 30, "completion_tokens": 9 }
         })),
     ])
     .await;
@@ -226,37 +220,35 @@ async fn default_native_backend_runs_without_external_dev_binary_headless_and_re
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // Interactive native REPL with `/model`, `/model zen7-coder`, prompt, `/clear`, `/exit`
-    let mut child = base_gen_cmd(home.path(), ws.path())
-        .args(["--no-link", "--no-mcp"])
-        .env("HANZO_API_URL", &server.base_url)
-        .env("HANZO_API_KEY", "hk-test-native")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "/model").unwrap();
-        writeln!(stdin, "/model zen7-coder").unwrap();
-        writeln!(stdin, "hello repl").unwrap();
-        writeln!(stdin, "/clear").unwrap();
-        writeln!(stdin, "/exit").unwrap();
-    }
-    let repl_out = child.wait_with_output().unwrap();
-    let repl_stdout = String::from_utf8_lossy(&repl_out.stdout);
-    assert!(
-        repl_out.status.success(),
-        "native REPL failed:\nstdout={repl_stdout}\nstderr={}",
-        String::from_utf8_lossy(&repl_out.stderr)
-    );
-    assert!(repl_stdout.contains("zen7-coder"), "expected zen7-coder in /model catalog: {repl_stdout}");
-    assert!(repl_stdout.contains("native-repl-reply"), "expected REPL reply: {repl_stdout}");
+    // Interactive: the terminal interface `dev`, run against this session's socket. Without it
+    // the run says how to get it and starts nothing.
+    let interactive = |home: &Path| {
+        base_gen_cmd(home, ws.path())
+            .args(["--no-link", "--no-mcp", "--model", "zen7-coder"])
+            .env("HANZO_API_URL", &server.base_url)
+            .env("HANZO_API_KEY", "hk-test-native")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = interactive(home.path());
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("hanzo upgrade dev"), "{out:?}");
 
-    let reqs = server.requests();
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[1]["model"], "zen7-coder");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("dev"), "#!/bin/sh\necho \"$@\"\ntest -S \"${2#unix://}\" && echo listening\n").unwrap();
+        std::fs::set_permissions(bin.join("dev"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = interactive(home.path());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stdout.contains("--remote unix://") && stdout.contains("-m zen7-coder -a never"), "{stdout}");
+        assert!(stdout.contains("listening"), "{stdout}");
+    }
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -688,7 +680,7 @@ async fn app_server_jsonrpc_lifecycle_model_list_turn_and_interrupt() {
             got_thread_resp = true;
         }
     }
-    assert!(thread_id.starts_with("gen_th_"));
+    assert_eq!(thread_id.len(), 36, "a thread is named by a UUID: {thread_id}");
 
     send(&mut tx, json!({ "jsonrpc": "2.0", "id": 5, "method": "thread/resume", "params": { "threadId": thread_id } })).await;
     let resume_resp = read_msg(&mut rx).await;

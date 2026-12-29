@@ -553,7 +553,12 @@ pub async fn run_exec(
                         "message": message,
                     }));
                 }
-                NativeTurnEvent::ToolStarted { .. } => {}
+                NativeTurnEvent::Retry { attempt: 1, message } => eprintln!("{message}"),
+                NativeTurnEvent::ToolStarted { .. }
+                | NativeTurnEvent::Delta { .. }
+                | NativeTurnEvent::Output { .. }
+                | NativeTurnEvent::Spent { .. }
+                | NativeTurnEvent::Retry { .. } => {}
             }
         }))
     } else {

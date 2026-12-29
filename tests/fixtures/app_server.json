@@ -1,0 +1,36 @@
+{
+  "comment": "Fields a reply or notification must carry, read off codex-rs/app-server-protocol (those that are neither optional nor defaulted), and the spellings of its enums.",
+  "required": {
+    "InitializeResponse": ["userAgent", "codexHome", "platformFamily", "platformOs"],
+    "GetAccountResponse": ["requiresOpenaiAuth"],
+    "Model": ["id", "model", "displayName", "description", "hidden", "supportedReasoningEfforts", "defaultReasoningEffort", "isDefault"],
+    "ReasoningEffortOption": ["reasoningEffort", "description"],
+    "Thread": ["id", "sessionId", "preview", "ephemeral", "modelProvider", "createdAt", "updatedAt", "status", "cwd", "cliVersion", "source", "turns"],
+    "ThreadStartResponse": ["thread", "model", "modelProvider", "cwd", "approvalPolicy", "approvalsReviewer", "sandbox"],
+    "Turn": ["id", "items", "status"],
+    "userMessage": ["id", "content"],
+    "agentMessage": ["id", "text"],
+    "reasoning": ["id"],
+    "commandExecution": ["id", "command", "cwd", "status", "commandActions"],
+    "contextCompaction": ["id"],
+    "ItemStarted": ["threadId", "turnId", "item", "startedAtMs"],
+    "ItemCompleted": ["threadId", "turnId", "item", "completedAtMs"],
+    "Delta": ["threadId", "turnId", "itemId", "delta"],
+    "ThreadTokenUsage": ["total", "last"],
+    "TokenUsageBreakdown": ["totalTokens", "inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens"],
+    "ErrorNotification": ["error", "willRetry", "threadId", "turnId"],
+    "CommandExecutionRequestApprovalParams": ["threadId", "turnId", "itemId", "startedAtMs"],
+    "ConfigReadResponse": ["config", "origins"],
+    "PermissionProfileSummary": ["id", "allowed"],
+    "ConfigWriteResponse": ["status", "version", "filePath"]
+  },
+  "enums": {
+    "approvalPolicy": ["untrusted", "on-request", "never"],
+    "approvalsReviewer": ["user", "auto_review"],
+    "sandbox": ["dangerFullAccess", "readOnly", "externalSandbox", "workspaceWrite"],
+    "threadStatus": ["notLoaded", "idle", "systemError", "active"],
+    "turnStatus": ["completed", "interrupted", "failed", "inProgress"],
+    "commandStatus": ["inProgress", "completed", "failed", "declined"],
+    "sessionSource": ["cli", "vscode", "exec", "appServer"]
+  }
+}

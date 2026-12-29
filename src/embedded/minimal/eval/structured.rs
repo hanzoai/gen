@@ -194,6 +194,8 @@ pub(super) async fn run_task_structured(
                                 spill_path: &spill,
                                 history_file: Some(&store.working_context_path),
                                 session_tmp: Some(&store.tmp_dir),
+                                call: "eval",
+                                cancel: None,
                             })
                             .await
                             {

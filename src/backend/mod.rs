@@ -293,7 +293,7 @@ impl Route {
 ///     per-invocation escalation, never a persisted default). `dev`
 ///     `--dangerously-bypass-approvals-and-sandbox`; Claude is already sandbox-free
 ///     under skip-permissions, so `Bypass` maps there identically to `Auto`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Approval {
     Ask,
     Auto,

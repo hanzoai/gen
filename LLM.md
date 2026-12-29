@@ -15,6 +15,7 @@ sandbox run`, so every launcher takes the same flags and runs `hanzo_gen::run`.
 | file | what |
 |---|---|
 | `src/lib.rs`, `lifecycle.rs`, `routing.rs`, `stream.rs`, `render.rs`, `supervise/` | `run(host, opts)`: resolve route, link the cloud session, equip MCP + kit, launch, stream, supervise, finalize, print the summary. `Options`, `warn`. |
+| `src/native_repl.rs`, `src/app_server/` | the native engine's two ways in: headless, and interactive, which serves the app-server protocol (`run_io`, the same dispatch `gen app-server` answers on stdio) on a private socket (`socket`: Unix 0600 in a 0700 directory; loopback WebSocket with a bearer on Windows) and runs `dev --remote` on the terminal. `items` turns engine events into protocol items; `thread` keeps each thread as `thread.json` beside its engine session. |
 | `src/a2ui/` | Native Google A2UI 1.0 protocol types (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`), Hanzo catalog (`https://hanzo.ai/a2ui/catalog/v1`), zero-trust validator, `render_ui` agent tool + `gen __a2ui` stdio MCP server, fenced ```` ```a2ui ```` extraction, and incoming `a2ui.action` user actions. |
 | `src/embedded/` | `run_embedded_turn(host, req)`, `StaticHost`, `EmbeddedTurnRequest`, `EmbeddedTurnResult`, `EmbeddedAction`: canonical in-process driver for `hanzod`, Hanzo Desktop, Mobile, and `hanzo eval` (`minimal/` single-tool `shell` loop: SSE streaming with `read_timeout(180s)`/`timeout(720s)` + truncated-stream retry, no default step limit (an opt-in `--max-steps` bounds a turn), a repeated-failure note to the model, per-task & once-per-step mid-task HTTP `401` IAM token refresh, and `hanzo-gen-results` eval dataset collector). |
 | `src/wsp/`, `src/autopilot/`, `src/rsi/` | Native Rust weight-space projection primitives (`wsp`), surgical autopilot + decontam (`autopilot`), and `RecursiveSI v1` runner (`rsi`). |
@@ -162,7 +163,7 @@ What the contract fixes, and the code enforces:
   limit, no wall clock, no spend cap and no token cap by default, and nothing bounds any of
   them from above; a long-horizon run may take a million steps. `--max-steps`,
   `--max-wall-secs`, `--max-cost-usd`, `--max-tokens` or `-c max_steps=...` on `gen exec`, the
-  REPL and the app-server (`budget::Limits`), `maxSteps` in a manifest task, `--max-steps` on
+  terminal interface and the app-server (`budget::Limits`), `maxSteps` in a manifest task, `--max-steps` on
   `eval run` and `rsi run`, and `--run-max-cost-usd`, `--run-max-tokens`, `--run-max-wall-secs`
   for a whole run (`RunCaps`) are opt-in: unset is unlimited, and one that is set is held only
   to be at least 1 (a positive, finite number of dollars). An account's spend is bounded by the

@@ -107,43 +107,24 @@ impl Settings {
         }
     }
 
-    /// Remember which coding agent a bare `hanzo` should launch. Sets `agent`
-    /// on the existing document and leaves every other key alone, including
-    /// ones this struct does not know.
+    /// Remember which coding agent a bare `hanzo` should launch.
     pub fn remember_agent(root: &Root, agent: &str) -> anyhow::Result<()> {
-        use serde_json::Value;
-        let path = Self::path(root);
-        let mut doc = match std::fs::read_to_string(&path) {
-            Ok(body) => serde_json::from_str::<Value>(&body).map_err(|e| {
-                anyhow::anyhow!("~/.hanzo/settings.json could not be read ({e}) — the coding agent was not changed")
-            })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                serde_json::to_value(defaults_document()).unwrap_or_else(|_| Value::Object(Default::default()))
-            }
-            Err(e) => anyhow::bail!("could not read ~/.hanzo/settings.json ({e})"),
-        };
-        if !doc.is_object() {
-            anyhow::bail!(
-                "~/.hanzo/settings.json is not an object — the coding agent was not changed"
-            );
-        }
-        doc["agent"] = Value::String(agent.to_string());
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let body = serde_json::to_string_pretty(&doc)?;
-        crate::private::write(&path, format!("{body}\n").as_bytes())
-            .map_err(|e| anyhow::anyhow!("could not write ~/.hanzo/settings.json ({e})"))
+        Self::remember(root, "agent", agent.into())
     }
 
-    /// Pin which connected account the harness uses (`harness` in the same
-    /// document). Other keys, including ones this struct does not know, stay.
+    /// Pin which connected account the harness uses (`harness` in the same document).
     pub fn pin_account(root: &Root, account: &str) -> anyhow::Result<()> {
+        Self::remember(root, "harness", account.into())
+    }
+
+    /// Set one key of the document, leaving every other one alone, including ones this
+    /// struct does not know.
+    pub fn remember(root: &Root, key: &str, value: serde_json::Value) -> anyhow::Result<()> {
         use serde_json::Value;
         let path = Self::path(root);
         let mut doc = match std::fs::read_to_string(&path) {
             Ok(body) => serde_json::from_str::<Value>(&body).map_err(|e| {
-                anyhow::anyhow!("~/.hanzo/settings.json could not be read ({e}) — the harness account was not changed")
+                anyhow::anyhow!("~/.hanzo/settings.json could not be read ({e}) — `{key}` was not changed")
             })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 serde_json::to_value(defaults_document()).unwrap_or_else(|_| Value::Object(Default::default()))
@@ -151,11 +132,9 @@ impl Settings {
             Err(e) => anyhow::bail!("could not read ~/.hanzo/settings.json ({e})"),
         };
         if !doc.is_object() {
-            anyhow::bail!(
-                "~/.hanzo/settings.json is not an object — the harness account was not changed"
-            );
+            anyhow::bail!("~/.hanzo/settings.json is not an object — `{key}` was not changed");
         }
-        doc["harness"] = Value::String(account.to_string());
+        doc[key] = value;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }

@@ -50,6 +50,7 @@ pub mod repl;
 pub mod rsi;
 pub(crate) mod shell;
 pub(crate) mod store;
+mod send;
 pub mod toolkit;
 mod request;
 pub(crate) mod transport;
@@ -70,7 +71,7 @@ pub use toolkit::{
     MOUNT_TOOL_NAME,
 };
 pub use shell::{
-    bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
+    Ask, bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
     structured_reference_tools_schema, ApprovalFn, CommandGuardFn, MinimalPolicy,
     DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_COMPACTION_TRIGGER_BYTES,
     DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES, HARD_MAX_COMMAND_TIMEOUT_SECS,
@@ -124,11 +125,25 @@ pub struct MinimalTurnParams<'a> {
     pub learning: Option<&'a crate::learning::SessionLearning>,
 }
 
-fn new_session_id() -> String {
-    let mut b = [0u8; 8];
+/// A session id in UUID form: the terminal interface names a thread by one.
+pub(crate) fn new_session_id() -> String {
+    let mut b = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("min_{hex}")
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// Resolves once the turn is told to stop; never when nobody can tell it.
+pub(crate) async fn cancelled(rx: Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(mut rx) = rx {
+        let told = rx.wait_for(|stop| *stop).await.is_ok();
+        if told {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Execute one turn in the verified Native Minimal Execution Engine.
@@ -219,7 +234,8 @@ pub(crate) async fn run_with_project_memory(
             turn_id: turn_id.clone(),
         },
     );
-    ctx.messages.push(json!({ "role": "user", "content": params.prompt }));
+    let content = protocol::user_content(params.prompt, &params.policy.images);
+    ctx.messages.push(json!({ "role": "user", "content": content }));
     store.append_audit(&json!({
         "kind": "user",
         "turn": ctx.turn,
@@ -354,8 +370,10 @@ pub(crate) async fn run_with_project_memory(
         }
     };
 
+    let stopped = |rx: &Option<tokio::sync::watch::Receiver<bool>>| rx.as_ref().is_some_and(|rx| *rx.borrow());
+
     loop {
-        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if stopped(&cancel_rx) {
             store.save_context(&ctx)?;
             return Ok(make_result(
                 false,
@@ -402,12 +420,17 @@ pub(crate) async fn run_with_project_memory(
             ));
         }
 
+        for text in params.policy.take_steers() {
+            store.append_audit(&json!({ "kind": "user", "turn": ctx.turn, "content": text }))?;
+            ctx.messages.push(json!({ "role": "user", "content": text }));
+        }
+
         // Keep retrieved material out of the persisted session and system
         // prefix. Never fall back to a different user turn after compaction.
         let replacement = if let Some(prompt) = &recalled {
-            let idx = ctx.messages.iter().rposition(|m| m["role"] == "user" && m["content"] == params.prompt)
+            let idx = ctx.messages.iter().rposition(|m| m["role"] == "user" && m["content"] == content)
                 .ok_or_else(|| anyhow!("current task missing from project memory turn"))?;
-            let original = std::mem::replace(&mut ctx.messages[idx]["content"], Value::String(prompt.clone()));
+            let original = std::mem::replace(&mut ctx.messages[idx]["content"], protocol::user_content(prompt, &params.policy.images));
             Some((idx, original))
         } else {
             None
@@ -488,16 +511,22 @@ pub(crate) async fn run_with_project_memory(
                 } else {
                     body_json.clone()
                 };
-                store::send_http_attempts(
-                    &http,
-                    url,
-                    &endpoint.token,
-                    endpoint.org.as_deref(),
-                    &extra_hdrs,
-                    &http_body,
-                    retry_backoffs,
-                )
-                .await?
+                let sent = tokio::select! {
+                    sent = store::send_http_attempts(
+                        &http,
+                        url,
+                        &endpoint.token,
+                        endpoint.org.as_deref(),
+                        &extra_hdrs,
+                        &http_body,
+                        retry_backoffs,
+                        sink,
+                    ) => Some(sent?),
+                    _ = cancelled(cancel_rx.clone()) => None,
+                };
+                // Interrupted: the top of the loop ends the turn.
+                let Some(sent) = sent else { continue };
+                sent
             }
         };
 
@@ -601,7 +630,12 @@ pub(crate) async fn run_with_project_memory(
         acc_usage
             .request_ids
             .extend(protocol::request_id(&resp_headers, &resp_json));
-        let used = resp_json.get("usage").map_or(0, |u| accumulate_usage(&mut acc_usage, u));
+        let used = resp_json.get("usage").map_or(0, |u| {
+            let mut call = Usage::default();
+            accumulate_usage(&mut call, u);
+            protocol::emit(sink, NativeTurnEvent::Spent { usage: call });
+            accumulate_usage(&mut acc_usage, u)
+        });
         if let Err(err) = protocol::check_finish(&resp_json) {
             protocol::emit(sink, NativeTurnEvent::Error { message: err.to_string() });
             return Err(err);
@@ -701,6 +735,10 @@ pub(crate) async fn run_with_project_memory(
                 "content": content_text,
             }))?;
             store.save_context(&ctx)?;
+            // Something the person added while this reply was written gets its own answer.
+            if params.policy.steered() {
+                continue;
+            }
             protocol::emit(
                 sink,
                 NativeTurnEvent::TurnCompleted {
@@ -808,6 +846,11 @@ pub(crate) async fn run_with_project_memory(
                     "denied: non-minimal tool",
                     denial,
                 )?;
+                continue;
+            }
+
+            if stopped(&cancel_rx) {
+                ctx.messages.push(json!({ "role": "tool", "tool_call_id": call_id, "content": "interrupted by the user" }));
                 continue;
             }
 
@@ -975,26 +1018,21 @@ pub(crate) async fn run_with_project_memory(
                 let reset = parsed_args.get("reset").and_then(Value::as_bool).unwrap_or(false);
                 let req_timeout = parsed_args.get("timeout_secs").and_then(Value::as_u64);
 
-                if params.policy.approval == Approval::Ask {
-                    let approved = params
-                        .policy
-                        .approval_hook
-                        .as_ref()
-                        .is_some_and(|hook| hook(code));
-                    if !approved {
-                        record_policy_denial(
-                            &store,
-                            &mut ctx,
-                            &mut actions,
-                            &mut policy_violations,
-                            step,
-                            call_id,
-                            PLATFORM_REPL_TOOL_NAME,
-                            &crate::stream::cut(code, 160),
-                            "policy_violation: repl execution denied by external approval policy (--ask)".to_string(),
-                        )?;
-                        continue;
-                    }
+                if params.policy.approval == Approval::Ask
+                    && !params.policy.approved(call_id, code, params.cwd).await
+                {
+                    record_policy_denial(
+                        &store,
+                        &mut ctx,
+                        &mut actions,
+                        &mut policy_violations,
+                        step,
+                        call_id,
+                        PLATFORM_REPL_TOOL_NAME,
+                        &crate::stream::cut(code, 160),
+                        "policy_violation: repl execution denied by external approval policy (--ask)".to_string(),
+                    )?;
+                    continue;
                 }
 
                 if let Some(guard) = &params.policy.command_guard {
@@ -1027,7 +1065,7 @@ pub(crate) async fn run_with_project_memory(
                     },
                 );
                 let tool_started = std::time::Instant::now();
-                let exec = repl_pool
+                let run = repl_pool
                     .execute(repl::ReplExecRequest {
                         root: params.root,
                         workspace: params.cwd,
@@ -1039,8 +1077,20 @@ pub(crate) async fn run_with_project_memory(
                         spill_path: &spill_file,
                         history_file: Some(&store.working_context_path),
                         session_tmp: Some(&store.tmp_dir),
-                    })
-                    .await?;
+                    });
+                let exec = tokio::select! {
+                    exec = run => exec?,
+                    _ = cancelled(cancel_rx.clone()) => repl::ReplExecOutcome {
+                        lang,
+                        exit_code: 130,
+                        timed_out: false,
+                        output: "interrupted by the user".into(),
+                        spill_path: None,
+                        raw_bytes: 0,
+                        pid: None,
+                        reset_applied: false,
+                    },
+                };
                 let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
                 protocol::emit(
                     sink,
@@ -1152,26 +1202,21 @@ pub(crate) async fn run_with_project_memory(
             let req_timeout = parsed_args.get("timeout_secs").and_then(Value::as_u64);
             let req_workdir = parsed_args.get("workdir").and_then(Value::as_str);
 
-            if params.policy.approval == Approval::Ask {
-                let approved = params
-                    .policy
-                    .approval_hook
-                    .as_ref()
-                    .is_some_and(|hook| hook(command));
-                if !approved {
-                    record_policy_denial(
-                        &store,
-                        &mut ctx,
-                        &mut actions,
-                        &mut policy_violations,
-                        step,
-                        call_id,
-                        PLATFORM_SHELL_TOOL_NAME,
-                        &crate::stream::cut(command, 160),
-                        "policy_violation: command execution denied by external approval policy (--ask)".to_string(),
-                    )?;
-                    continue;
-                }
+            if params.policy.approval == Approval::Ask
+                && !params.policy.approved(call_id, command, params.cwd).await
+            {
+                record_policy_denial(
+                    &store,
+                    &mut ctx,
+                    &mut actions,
+                    &mut policy_violations,
+                    step,
+                    call_id,
+                    PLATFORM_SHELL_TOOL_NAME,
+                    &crate::stream::cut(command, 160),
+                    "policy_violation: command execution denied by external approval policy (--ask)".to_string(),
+                )?;
+                continue;
             }
 
             if let Some(guard) = &params.policy.command_guard {
@@ -1235,6 +1280,8 @@ pub(crate) async fn run_with_project_memory(
                 spill_path: &spill_file,
                 history_file: Some(&store.working_context_path),
                 session_tmp: Some(&store.tmp_dir),
+                call: call_id,
+                cancel: cancel_rx.clone(),
             })
             .await?;
             let tool_duration_ms = tool_started.elapsed().as_millis() as u64;

@@ -5,7 +5,12 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use super::protocol::{emit, EventSink, NativeTurnEvent};
 use std::time::Duration;
 
 use crate::backend::{Approval, Launch, Scratch};
@@ -29,7 +34,15 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 pub const DEFAULT_COMPACTION_TRIGGER_BYTES: usize = 0;
 
 /// External command approval callback (`true` = approved, `false` = denied).
-pub type ApprovalFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+pub type ApprovalFn = Arc<dyn Fn(Ask) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// A command the model wants run, put to the person first.
+#[derive(Debug, Clone)]
+pub struct Ask {
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+}
 
 /// External command policy guard (`Ok(())` = allowed, `Err(reason)` = denied).
 pub type CommandGuardFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -76,6 +89,10 @@ pub struct MinimalPolicy {
     pub inference_policy: Option<crate::policy::InferencePolicy>,
     /// Active composable domain toolkit (`solve` default = `["shell", "repl"]`).
     pub toolkit: super::toolkit::ToolkitSpec,
+    /// What the person types while the turn runs; the turn takes it before its next model call.
+    pub steer: Option<Arc<Mutex<Vec<Value>>>>,
+    /// Images sent with the turn's prompt, as URLs.
+    pub images: Vec<String>,
 }
 
 impl std::fmt::Debug for MinimalPolicy {
@@ -131,6 +148,8 @@ impl Default for MinimalPolicy {
             output_schema: None,
             retry_backoffs_ms: None,
             event_sink: None,
+            steer: None,
+            images: Vec::new(),
             inference_policy: None,
             toolkit: super::toolkit::ToolkitSpec::solve(),
         }
@@ -145,6 +164,25 @@ impl MinimalPolicy {
     }
 
     /// Whether read-only containment is required.
+    /// Whether the command may run, by the approval hook; no hook is a refusal.
+    pub(super) async fn approved(&self, id: &str, command: &str, cwd: &Path) -> bool {
+        let Some(hook) = &self.approval_hook else {
+            return false;
+        };
+        hook(Ask { id: id.to_string(), command: command.to_string(), cwd: cwd.display().to_string() }).await
+    }
+
+    pub(super) fn steered(&self) -> bool {
+        self.steer.as_ref().is_some_and(|q| !q.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+    }
+
+    pub(super) fn take_steers(&self) -> Vec<Value> {
+        self.steer
+            .as_ref()
+            .map(|q| std::mem::take(&mut *q.lock().unwrap_or_else(PoisonError::into_inner)))
+            .unwrap_or_default()
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only || self.sandbox_mode.eq_ignore_ascii_case("read-only")
     }
@@ -404,6 +442,26 @@ pub(super) struct ShellExecRequest<'a> {
     pub spill_path: &'a Path,
     pub history_file: Option<&'a Path>,
     pub session_tmp: Option<&'a Path>,
+    /// The tool call's id, which names its live output.
+    pub call: &'a str,
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+/// Read a pipe to its end, showing each chunk as it arrives.
+async fn drain(pipe: Option<impl AsyncRead + Unpin>, sink: Option<&EventSink>, call: &str) -> std::io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    let Some(mut pipe) = pipe else {
+        return Ok(all);
+    };
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(all);
+        }
+        all.extend_from_slice(&chunk[..n]);
+        emit(sink, NativeTurnEvent::Output { id: call.to_string(), delta: String::from_utf8_lossy(&chunk[..n]).into_owned() });
+    }
 }
 
 pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<ShellExecOutcome> {
@@ -417,6 +475,8 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         spill_path,
         history_file,
         session_tmp,
+        call,
+        cancel,
     } = req;
     let mut cmd = if cfg!(windows) {
         let mut c = tokio::process::Command::from(crate::exe::command("powershell"));
@@ -470,19 +530,31 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
     #[cfg(unix)]
     launch.command.process_group(0);
 
-    let child = launch
+    let mut child = launch
         .command
         .spawn()
         .context("spawning native minimal shell tool")?;
     #[cfg(unix)]
     let child_pid = child.id();
 
-    let timed = tokio::time::timeout(timeout, child.wait_with_output()).await;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let sink = policy.event_sink.as_ref();
+    let ran = async {
+        let (status, stdout, stderr) =
+            tokio::join!(child.wait(), drain(stdout, sink, call), drain(stderr, sink, call));
+        Ok::<_, std::io::Error>(std::process::Output { status: status?, stdout: stdout?, stderr: stderr? })
+    };
+    // `None` is an interrupt; `Some(Err)` is the time limit.
+    let timed = tokio::select! {
+        timed = tokio::time::timeout(timeout, ran) => Some(timed),
+        _ = super::cancelled(cancel) => None,
+    };
+    drop(child);
     // Nothing a command started outlives it, except where the policy says the command is trusted.
     let confined = !policy
         .sandbox_mode
         .eq_ignore_ascii_case("danger-full-access");
-    if timed.is_err() || confined {
+    if !matches!(timed, Some(Ok(_))) || confined {
         #[cfg(unix)]
         if let Some(pid) = child_pid {
             // SAFETY: kill the fresh process group created via process_group(0) so
@@ -502,6 +574,15 @@ pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<Shel
         }
     }
 
+    let Some(timed) = timed else {
+        return Ok(ShellExecOutcome {
+            exit_code: 130,
+            timed_out: false,
+            output: "interrupted by the user".into(),
+            spill_path: None,
+            raw_bytes: 0,
+        });
+    };
     match timed {
         Ok(Ok(out)) => {
             let mut combined = out.stdout;
@@ -864,6 +945,8 @@ mod tests {
             spill_path: &spill.path().join("out"),
             history_file: None,
             session_tmp: None,
+            call: "test",
+            cancel: None,
         })
         .await
         .unwrap()

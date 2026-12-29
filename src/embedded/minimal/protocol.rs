@@ -51,6 +51,25 @@ pub enum NativeTurnEvent {
         id: String,
         text: String,
     },
+    /// Reply text, or reasoning, as it arrives; `AssistantMessage` carries the whole reply.
+    Delta {
+        reasoning: bool,
+        text: String,
+    },
+    /// A running command's output as it arrives.
+    Output {
+        id: String,
+        delta: String,
+    },
+    /// A model request failed and is being sent again; `attempt` counts from 1.
+    Retry {
+        attempt: usize,
+        message: String,
+    },
+    /// The tokens of one model call, so the context in use is that of the last one.
+    Spent {
+        usage: Usage,
+    },
     TurnCompleted {
         thread_id: String,
         turn_id: String,
@@ -439,6 +458,16 @@ pub fn build_native_system_prompt_with_toolkit(
         ));
     }
     parts.join("\n\n")
+}
+
+/// A user message's content: the text alone, or the text and its images as parts.
+pub fn user_content(text: &str, images: &[String]) -> Value {
+    if images.is_empty() {
+        return Value::String(text.to_string());
+    }
+    let text = (!text.is_empty()).then(|| json!({ "type": "text", "text": text }));
+    let images = images.iter().map(|url| json!({ "type": "image_url", "image_url": { "url": url } }));
+    Value::Array(text.into_iter().chain(images).collect())
 }
 
 /// Generate a unique turn id.

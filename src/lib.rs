@@ -538,7 +538,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             harness_profile,
             approval,
             sandbox_mode,
-            session_learning: session_learning.as_ref(),
+            session_learning: session_learning.map(Arc::new),
             learning_engine_hint: learning_engine_hint.as_deref(),
         })
         .await;
