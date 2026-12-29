@@ -43,6 +43,20 @@ pub fn find_for_root(root: &crate::root::Root, name: &str) -> Option<PathBuf> {
     find(name)
 }
 
+/// A program installed with this one: `name` in the directory this program runs from,
+/// else [`find_for_root`]. The two were installed together, so they match.
+pub fn beside(root: &crate::root::Root, name: &str) -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| sibling(&exe, name))
+        .or_else(|| find_for_root(root, name))
+}
+
+fn sibling(exe: &Path, name: &str) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    Some(exe.canonicalize().ok()?.with_file_name(file)).filter(|p| p.is_file())
+}
+
 /// [`find`] over a given PATH.
 pub fn find_in(name: &str, path: &OsStr) -> Option<PathBuf> {
     let named = Path::new(name);
@@ -202,6 +216,18 @@ mod tests {
     /// Only an absolute PATH entry supplies a program: an empty or relative one is
     /// wherever the session starts, which a repository controls.
     #[cfg(unix)]
+    /// A program is taken from beside the real file, not from beside a link to it.
+    #[test]
+    fn a_companion_is_the_one_installed_beside() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("hanzo");
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(sibling(&exe, "dev"), None);
+        let dev = dir.path().join(format!("dev{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&dev, "").unwrap();
+        assert_eq!(sibling(&exe, "dev"), Some(dev.canonicalize().unwrap()));
+    }
+
     #[test]
     fn a_program_is_found_by_its_full_path_in_absolute_entries_only() {
         let (dir, p) = program("grok", "exit 0\n");

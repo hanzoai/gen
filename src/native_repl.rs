@@ -225,7 +225,7 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
     // Found before anything is registered: a session with no interface to run it never starts.
     let dev = match ctx.mode {
         Mode::Headless => None,
-        _ => Some(crate::exe::find_for_root(ctx.root, "dev").ok_or_else(|| {
+        _ => Some(crate::exe::beside(ctx.root, "dev").ok_or_else(|| {
             anyhow!("the terminal interface `dev` is not installed — `hanzo upgrade dev` installs it")
         })?),
     };
