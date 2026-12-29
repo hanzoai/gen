@@ -57,6 +57,12 @@ pub(super) struct Thread {
     pub(super) effort: Option<ReasoningEffort>,
     pub(super) approval: Approval,
     pub(super) sandbox: String,
+    /// The next turn plans and changes nothing.
+    #[serde(default)]
+    pub(super) plan: bool,
+    /// It only writes: a title or a recap, with no tools and at once.
+    #[serde(default)]
+    pub(super) bare: bool,
     pub(super) instructions: Option<String>,
     pub(super) name: Option<String>,
     pub(super) preview: String,
@@ -133,6 +139,17 @@ impl Thread {
         json!({ "id": self.profile().0, "extends": null })
     }
 
+    fn mode_wire(&self) -> Value {
+        json!({
+            "mode": if self.plan { "plan" } else { "default" },
+            "settings": {
+                "model": self.model,
+                "reasoning_effort": self.effort.and_then(ReasoningEffort::codex_wire),
+                "developer_instructions": null,
+            },
+        })
+    }
+
     fn sandbox_wire(&self) -> Value {
         match self.sandbox.as_str() {
             "read-only" => json!({ "type": "readOnly", "networkAccess": false }),
@@ -194,12 +211,16 @@ impl Thread {
             "sandbox": self.sandbox_wire(),
             "activePermissionProfile": self.profile_wire(),
             "reasoningEffort": self.effort.and_then(ReasoningEffort::codex_wire),
+            "collaborationMode": self.mode_wire(),
         })
     }
 
-    /// Take what a request sets: model, effort, directory, approval and sandbox. Each holds
-    /// from the next turn.
+    /// Take what a request sets: mode, model, effort, directory, approval and sandbox. Each
+    /// holds from the next turn.
     pub(super) fn apply(&mut self, params: &Value) {
+        if let Some(mode) = param(&params["collaborationMode"], "mode") {
+            self.plan = mode == "plan";
+        }
         let mode = &params["collaborationMode"]["settings"];
         if let Some(model) = param(mode, "model").or_else(|| param(params, "model")) {
             self.model = crate::enso::normalize_enso_model(model).to_string();
@@ -257,6 +278,8 @@ pub(super) fn fresh(state: &ServerState, params: &Value) -> Thread {
             || effective_sandbox_mode(approval, state.overrides.sandbox_mode.as_deref()),
             |s| s.sandbox.clone(),
         ),
+        plan: false,
+        bare: params["config"]["features.shell_tool"] == false,
         instructions: param(params, "developerInstructions")
             .or_else(|| param(params, "baseInstructions"))
             .map(String::from)
@@ -272,6 +295,9 @@ pub(super) fn fresh(state: &ServerState, params: &Value) -> Thread {
         turns: Vec::new(),
         marks: HashMap::new(),
     };
+    if thread.bare {
+        thread.effort = Some(ReasoningEffort::Off);
+    }
     let asked = thread.approval;
     thread.apply(params);
     // Asking for approval confines the shell, unless a sandbox was named.
@@ -446,7 +472,9 @@ pub(super) async fn list(state: &ServerState, params: &Value) -> Value {
         _ => Vec::new(),
     };
     let term = param(params, "searchTerm").map(str::to_lowercase);
-    let mut threads = all(state).await;
+    // A turn starts no threads of its own, so no thread is under another.
+    let under = ["ancestorThreadId", "parentThreadId"].iter().any(|key| param(params, key).is_some());
+    let mut threads = if under { Vec::new() } else { all(state).await };
     threads.retain(|t| {
         t.archived == (params["archived"] == true)
             && (cwds.is_empty() || cwds.iter().any(|c| t.cwd == std::path::Path::new(c)))
@@ -552,10 +580,7 @@ pub(super) async fn settings(state: &ServerState, params: &Value) -> Reply {
                 "model": thread.model,
                 "modelProvider": "hanzo",
                 "effort": effort,
-                "collaborationMode": {
-                    "mode": "default",
-                    "settings": { "model": thread.model, "reasoning_effort": effort, "developer_instructions": null }
-                },
+                "collaborationMode": thread.mode_wire(),
             }
         }),
     );

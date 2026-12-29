@@ -362,6 +362,8 @@ async fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Repl
     match method {
         "initialize" => Ok(info::initialize(state)),
         "account/read" => Ok(info::account(state).await),
+        // The interface has run `hanzo auth logout` by now.
+        "account/logout" => Ok(json!({})),
         "account/rateLimits/read" => Ok(json!({ "rateLimits": {} })),
         "config/read" => Ok(info::config(state).await),
         "config/value/write" => info::write(state, std::slice::from_ref(&params)),
@@ -370,8 +372,9 @@ async fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Repl
         }
         "configRequirements/read" => Ok(json!({ "requirements": null })),
         "model/list" => info::models(state, &params),
-        // Gen has one way of working, no skills, hooks or MCP client of its own to list.
-        "collaborationMode/list" | "skills/list" | "hooks/list" => Ok(json!({ "data": [] })),
+        "collaborationMode/list" => Ok(info::modes()),
+        // Gen has no skills, hooks or MCP client of its own to list.
+        "skills/list" | "hooks/list" => Ok(json!({ "data": [] })),
         "mcpServerStatus/list" => empty_page(),
         "permissionProfile/list" => Ok(info::permissions()),
         "thread/start" => thread::start(state, &params).await,
@@ -389,6 +392,8 @@ async fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Repl
         "thread/delete" => thread::delete(state, &params).await,
         "thread/settings/update" => thread::settings(state, &params).await,
         "thread/revert" => thread::revert(state, &params).await,
+        "thread/inject_items" => turn::inject(state, &params).await,
+        "thread/prepareApprovedPlan" => turn::approved(state, &params).await,
         "thread/compact/start" => turn::compact(state, &params).await,
         "thread/shellCommand" => turn::shell(state, &params).await,
         "review/start" => turn::review(state, &params).await,

@@ -648,6 +648,75 @@ async fn a_review_cannot_write_and_is_marked_at_both_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_changes_nothing_and_is_an_item_of_its_own() {
+    let plan = "Here it is.\n<proposed_plan>\n# Rename it\n- Change a.py\n</proposed_plan>";
+    let rig = Rig::new(vec![runs("call_1", "echo x > made.txt"), says(&[plan]), says(&["done"])]).await;
+    let mut client = Client::connect(&rig.server).await;
+    let modes = client.call("collaborationMode/list", json!({})).await;
+    let kinds: Vec<&Value> = modes["result"]["data"].as_array().unwrap().iter().map(|m| &m["mode"]).collect();
+    assert_eq!(kinds, ["plan", "default"]);
+
+    let thread = client.thread(json!({ "approvalPolicy": "never" })).await;
+    let mode = |mode: &str| json!({ "mode": mode, "settings": { "model": "zen7", "reasoning_effort": null, "developer_instructions": null } });
+    client.call("thread/settings/update", json!({ "threadId": thread, "collaborationMode": mode("plan") })).await;
+    let told = client.methods("thread/settings/updated").last().unwrap()["params"]["threadSettings"].clone();
+    assert_eq!(told["collaborationMode"]["mode"], "plan");
+    client.turn(&thread, "rename it").await;
+    client.until("turn/completed").await;
+    let done: Vec<Value> = client.methods("item/completed").iter().map(|m| m["params"]["item"].clone()).collect();
+    let of = |kind: &str| done.iter().filter(|i| i["type"] == kind).map(|i| i["text"].clone()).collect::<Vec<_>>();
+    assert_eq!((of("agentMessage"), of("plan")), (vec![json!("Here it is.")], vec![json!("# Rename it\n- Change a.py")]));
+    assert!(!rig.cfg.default_cwd.join("made.txt").exists(), "a plan wrote a file");
+    assert!(said(&rig.asked.lock().unwrap()[0])[0].starts_with("Plan this"));
+
+    // Work again: the mode is the request's, and the sandbox the thread's.
+    let input = json!([{ "type": "text", "text": "Implement the plan." }]);
+    client.call("turn/start", json!({ "threadId": thread, "input": input, "collaborationMode": mode("default") })).await;
+    client.until("turn/completed").await;
+    assert_eq!(said(rig.asked.lock().unwrap().last().unwrap()).last().unwrap(), "Implement the plan.");
+    let resumed = client.call("thread/resume", json!({ "threadId": thread })).await;
+    assert_eq!(resumed["result"]["sandbox"]["type"], "workspaceWrite");
+    client.items_are_whole();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_side_thread_and_an_approved_plan_are_told_first() {
+    let rig = Rig::new(vec![says(&["one"]), says(&["4"]), says(&["a title"]), says(&["built"])]).await;
+    let mut client = Client::connect(&rig.server).await;
+    let thread = client.thread(json!({})).await;
+    client.turn(&thread, "main work").await;
+    client.until("turn/completed").await;
+
+    let side = client.call("thread/fork", json!({ "threadId": thread, "ephemeral": true })).await;
+    let side = side["result"]["thread"]["id"].as_str().unwrap().to_string();
+    let item = |role: &str, text: &str| json!({ "type": "message", "role": role, "content": [{ "type": "input_text", "text": text }] });
+    let items = json!([item("developer", "Answer only."), item("user", "Side starts here.")]);
+    let reply = client.call("thread/inject_items", json!({ "threadId": side, "items": items })).await;
+    assert!(reply["error"].is_null(), "{reply}");
+    client.turn(&side, "2+2?").await;
+    client.until("turn/completed").await;
+    let last = |rig: &Rig| said(rig.asked.lock().unwrap().last().unwrap());
+    assert_eq!(last(&rig), ["main work", "Answer only.", "Side starts here.", "2+2?"]);
+    let refused = client.call("thread/inject_items", json!({ "threadId": side, "items": [{ "type": "reasoning" }] })).await;
+    assert_eq!(refused["error"]["code"], -32602);
+    let under = client.call("thread/list", json!({ "ancestorThreadId": thread })).await;
+    assert_eq!(under["result"]["data"], json!([]));
+
+    // A title or a recap is written with no tools, whatever the session may use.
+    let bare = client.thread(json!({ "ephemeral": true, "config": { "features.shell_tool": false } })).await;
+    client.turn(&bare, "name it").await;
+    client.until("turn/completed").await;
+    assert!(rig.asked.lock().unwrap().last().unwrap()["tools"].is_null());
+
+    let fresh = client.thread(json!({})).await;
+    let ready = client.call("thread/prepareApprovedPlan", json!({ "threadId": fresh, "markdown": "# Build it" })).await;
+    let prompt = ready["result"]["prompt"].as_str().unwrap().to_string();
+    client.turn(&fresh, &prompt).await;
+    client.until("turn/completed").await;
+    assert_eq!(last(&rig), ["The plan I approved:\n\n# Build it", "Implement the plan."]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn going_back_takes_the_later_turns_from_the_model_too() {
     let answers = ["a1", "a2", "a3", "a4", "a5", "a6"].map(|a| says(&[a])).into_iter().collect();
     let rig = Rig::new(answers).await;

@@ -121,6 +121,12 @@ pub(super) const PROFILES: [(&str, &str, &str); 3] = [
     (":danger-full-access", "danger-full-access", "No sandbox"),
 ];
 
+/// Plan first, or work.
+pub(super) fn modes() -> Value {
+    let mode = |name: &str, mode: &str| json!({ "name": name, "mode": mode, "model": null, "reasoning_effort": null });
+    json!({ "data": [mode("Plan", "plan"), mode("Default", "default")] })
+}
+
 pub(super) fn permissions() -> Value {
     let data: Vec<Value> = PROFILES
         .iter()

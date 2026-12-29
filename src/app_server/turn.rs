@@ -34,6 +34,15 @@ Report each problem its author would want to fix: a bug, a security hole, a slow
 
 For each finding give a title starting with its priority, [P0] to [P3], the file and line, and one short paragraph: what goes wrong, and when. List every finding, most serious first. With none, say so. End with one line saying whether the change is correct.";
 
+const PLAN: &str = "Plan this; change nothing yet.
+
+Read what you need: files, history, and commands that write nothing. Settle from the code whatever the code can answer, and take the sensible default for the rest. Ask only when a wrong guess would waste the work: a few short questions, each with the choices you see and the one you recommend, then stop.
+
+When nothing is left to decide, give the plan once, between these two lines, each alone on its line:
+<proposed_plan>
+</proposed_plan>
+Write it in Markdown so that another engineer can follow it without asking anything: a title, a short summary, the changes grouped by behaviour, how to test them, and what you assumed. A new plan replaces the last one, so always write it whole.";
+
 /// What a person sent: the text, the images as URLs a model can read, and the parts as the
 /// thread shows them. An attachment the model cannot be sent is refused, never dropped.
 struct Input {
@@ -116,8 +125,8 @@ fn claim(state: &ServerState, thread: &str) -> Result<(String, watch::Receiver<b
     Ok((turn, stopped, steer))
 }
 
-fn no_tools(state: &ServerState) -> bool {
-    state.cfg.session.as_ref().map_or(state.overrides.disable_tools, |s| s.policy.no_tools)
+fn no_tools(state: &ServerState, thread: &Thread) -> bool {
+    thread.bare || state.cfg.session.as_ref().map_or(state.overrides.disable_tools, |s| s.policy.no_tools)
 }
 
 /// What the model sees of the thread. The thread's first use writes its system prompt.
@@ -126,7 +135,7 @@ fn context(state: &ServerState, thread: &Thread, schema: Option<&Value>) -> anyh
     if let Some(context) = store.load_context()? {
         return Ok(context);
     }
-    let system = build_native_system_prompt(no_tools(state), thread.instructions.as_deref(), schema);
+    let system = build_native_system_prompt(no_tools(state, thread), thread.instructions.as_deref(), schema);
     let context = WorkingContext {
         session_id: thread.id.clone(),
         turn: 0,
@@ -135,6 +144,49 @@ fn context(state: &ServerState, thread: &Thread, schema: Option<&Value>) -> anyh
     };
     store.save_context(&context)?;
     Ok(context)
+}
+
+/// A message the interface hands over in the protocol's own form. The model's template takes a
+/// system message only at the start, so a developer's is given as the person's.
+fn message(item: &Value) -> Result<Value, Fault> {
+    let role = match (item["type"].as_str(), item["role"].as_str()) {
+        (Some("message"), Some("assistant")) => "assistant",
+        (Some("message"), Some("user" | "developer")) => "user",
+        _ => return Err(invalid("an item to add must be a user, developer or assistant `message`")),
+    };
+    let parts = item["content"].as_array().ok_or_else(|| invalid("a message needs `content`"))?;
+    let texts = parts
+        .iter()
+        .map(|part| part["text"].as_str().ok_or_else(|| invalid("a message to add holds text only")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({ "role": role, "content": texts.join("\n") }))
+}
+
+/// Put `messages` before the model without starting a turn.
+fn add(state: &ServerState, thread: &Thread, messages: Vec<Value>) -> Result<(), Fault> {
+    if state.active().contains_key(&thread.id) {
+        return Err(failed("the session has a turn running"));
+    }
+    let mut context = context(state, thread, None).map_err(failed)?;
+    context.messages.extend(messages);
+    SessionStore::open(&state.root, &thread.id).and_then(|store| store.save_context(&context)).map_err(failed)
+}
+
+pub(super) async fn inject(state: &ServerState, params: &Value) -> Reply {
+    let id = param(params, "threadId").ok_or_else(|| invalid("`threadId` is required"))?;
+    let items = params["items"].as_array().ok_or_else(|| invalid("`items` is required"))?;
+    let messages = items.iter().map(message).collect::<Result<_, _>>()?;
+    add(state, &thread::find(state, id).await?, messages)?;
+    Ok(json!({}))
+}
+
+/// Give a fresh thread the plan the person approved; the reply is what to say to start on it.
+pub(super) async fn approved(state: &ServerState, params: &Value) -> Reply {
+    let id = param(params, "threadId").ok_or_else(|| invalid("`threadId` is required"))?;
+    let plan = param(params, "markdown").ok_or_else(|| invalid("the approved plan is empty"))?;
+    let said = json!({ "role": "user", "content": format!("The plan I approved:\n\n{plan}") });
+    add(state, &thread::find(state, id).await?, vec![said])?;
+    Ok(json!({ "prompt": "Implement the plan." }))
 }
 
 /// Put what the person said or ran before the model, for its next turn.
@@ -334,7 +386,7 @@ struct Job {
 
 pub(super) async fn start(state: &Arc<ServerState>, params: &Value) -> Reply {
     let id = param(params, "threadId").ok_or_else(|| invalid("turn/start requires `threadId`"))?;
-    let Input { text: prompt, images, parts } = input(params)?;
+    let Input { text: mut prompt, images, parts } = input(params)?;
     let schema = match params.get("outputSchema") {
         Some(v) if !v.is_null() => Some(validate_schema_object(v.clone()).map_err(|e| invalid(e.to_string()))?),
         _ => None,
@@ -354,9 +406,15 @@ pub(super) async fn start(state: &Arc<ServerState>, params: &Value) -> Reply {
     let user = json!({ "type": "userMessage", "content": parts });
     let Opened { turn, stopped, steer, started } = open(state, &mut thread, schema.as_ref(), Some(user)).await?;
     let reply = json!({ "turn": turn_json(&turn, "inProgress", started) });
-    let watch = Arc::new(Watch::new(state, &thread, turn));
+    let mut watch = Watch::new(state, &thread, turn);
+    if thread.plan {
+        watch.plan = true;
+        prompt = format!("{PLAN}\n\n{prompt}");
+        // For this turn only: the thread that was kept has its own sandbox.
+        thread.sandbox = "read-only".into();
+    }
     let job = Job { thread, prompt, images, schema, inference, stopped, steer };
-    tokio::spawn(run(watch, job, started));
+    tokio::spawn(run(Arc::new(watch), job, started));
     Ok(reply)
 }
 
@@ -544,7 +602,7 @@ async fn run(watch: Arc<Watch>, job: Job, started: i64) {
         sandbox_mode: thread.sandbox.clone(),
         approval: thread.approval,
         approval_hook: Some(asker(watch.clone())),
-        no_tools: no_tools(&state),
+        no_tools: no_tools(&state, &thread),
         output_schema: schema.or_else(|| base.output_schema.clone()),
         event_sink: Some(sink),
         inference_policy: inference,

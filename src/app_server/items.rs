@@ -38,6 +38,8 @@ pub(super) struct Watch {
     pub(super) source: &'static str,
     /// What is under review, when the turn is one.
     pub(super) review: Option<String>,
+    /// The turn is to end in a plan.
+    pub(super) plan: bool,
     pub(super) live: Mutex<Live>,
 }
 
@@ -45,6 +47,21 @@ pub(super) struct Watch {
 /// word. A bare script would be split into words and shown with its operators quoted.
 pub(super) fn script(command: &str) -> String {
     format!("bash -c '{}'", command.replace('\'', "'\\''"))
+}
+
+/// A reply that plans: what was said around the plan, and the plan.
+fn proposal(text: &str) -> (String, Option<&str>) {
+    let found = text.split_once("<proposed_plan>").and_then(|(before, rest)| {
+        let (plan, after) = rest.split_once("</proposed_plan>").unwrap_or((rest, ""));
+        (!plan.trim().is_empty()).then_some((before, plan.trim(), after))
+    });
+    match found {
+        Some((before, plan, after)) => {
+            let said: Vec<&str> = [before.trim(), after.trim()].into_iter().filter(|t| !t.is_empty()).collect();
+            (said.join("\n\n"), Some(plan))
+        }
+        None => (text.to_string(), None),
+    }
 }
 
 impl Watch {
@@ -56,6 +73,7 @@ impl Watch {
             window: crate::catalog::context_window_for(&thread.model),
             source: "agent",
             review: None,
+            plan: false,
             live: Live::new(thread.usage),
         }
     }
@@ -164,16 +182,26 @@ impl Watch {
 
     pub(super) fn event(&self, event: NativeTurnEvent) {
         match event {
+            // The plan is taken out of the whole reply.
+            NativeTurnEvent::Delta { reasoning: false, .. } if self.plan => {}
             NativeTurnEvent::Delta { reasoning, text } => self.delta(&mut self.live(), reasoning, &text),
             NativeTurnEvent::AssistantMessage { text, .. } => {
                 let mut live = self.live();
                 if live.open.as_ref().is_some_and(|open| open.0) {
                     self.close(&mut live, None);
                 }
-                if live.open.is_none() {
-                    self.delta(&mut live, false, &text);
+                let (said, plan) = if self.plan { proposal(&text) } else { (text.clone(), None) };
+                if !said.is_empty() {
+                    if live.open.is_none() {
+                        self.delta(&mut live, false, &said);
+                    }
+                    self.close(&mut live, Some(&said));
                 }
-                self.close(&mut live, Some(&text));
+                if let Some(plan) = plan {
+                    let id = self.item_id("plan");
+                    self.started(&json!({ "type": "plan", "id": id, "text": "" }));
+                    self.completed(&mut live, json!({ "type": "plan", "id": id, "text": plan }));
+                }
             }
             NativeTurnEvent::ToolStarted { id, command, workdir } => {
                 self.command(&id, &command, &workdir);

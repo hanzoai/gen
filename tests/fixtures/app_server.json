@@ -13,6 +13,7 @@
     "reasoning": ["id"],
     "commandExecution": ["id", "command", "cwd", "status", "commandActions"],
     "contextCompaction": ["id"],
+    "plan": ["id", "text"],
     "enteredReviewMode": ["id", "review"],
     "exitedReviewMode": ["id", "review"],
     "ReviewStartResponse": ["turn", "reviewThreadId"],
