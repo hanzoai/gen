@@ -670,6 +670,7 @@ async fn going_back_takes_the_later_turns_from_the_model_too() {
 
     let reply = client.call("thread/revert", json!({ "threadId": thread, "beforeTurnId": turns[1] })).await;
     has(&reply["result"]["thread"], "Thread");
+    assert_eq!(client.methods("thread/reverted").len(), 1);
     let page = json!({ "threadId": thread, "cursor": reply["result"]["turnsBackwardsCursor"], "sortDirection": "desc" });
     let page = client.call("thread/turns/list", page).await;
     let left: Vec<&Value> = page["result"]["data"].as_array().unwrap().iter().map(|t| &t["id"]).collect();

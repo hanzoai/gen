@@ -394,7 +394,10 @@ pub(super) async fn revert(state: &ServerState, params: &Value) -> Reply {
         "turnsBackwardsCursor": turns,
         "itemsBackwardsCursor": items,
     });
+    let gone = json!({ "threadId": thread.id });
     keep(state, thread).await;
+    // The interface redraws the session once this says its history has changed.
+    state.notify("thread/reverted", gone);
     Ok(reply)
 }
 
@@ -514,8 +517,9 @@ pub(super) async fn archive(state: &ServerState, params: &Value, archived: bool)
     } else {
         ("thread/unarchived", json!({ "thread": thread.view("notLoaded", false) }))
     };
-    state.notify(method, json!({ "threadId": thread.id }));
+    let moved = json!({ "threadId": thread.id });
     keep(state, thread).await;
+    state.notify(method, moved);
     Ok(reply)
 }
 
