@@ -306,6 +306,9 @@ async fn everything_the_interface_reads_at_start_is_shaped() {
         has(entry, "Model");
         has(&entry["supportedReasoningEfforts"][0], "ReasoningEffortOption");
     }
+    // The interface asks once per provider in its settings, and adds up the answers.
+    let other = client.call("model/list", json!({ "modelProvider": "local" })).await;
+    assert_eq!(other["error"]["code"], -32602, "{other}");
     let defaults: Vec<&str> = data.iter().filter(|m| m["isDefault"] == true).filter_map(|m| m["model"].as_str()).collect();
     assert_eq!(defaults, ["zen7-coder"]);
     let config = client.call("config/read", json!({})).await;
@@ -389,6 +392,24 @@ async fn a_turn_streams_reasoning_command_output_and_text_then_resumes() {
     other.call("thread/unarchive", json!({ "threadId": thread })).await;
     other.call("thread/delete", json!({ "threadId": thread })).await;
     assert!(other.call("thread/read", json!({ "threadId": thread })).await["error"].is_object());
+}
+
+/// `hanzo --ask`, then `/permissions`: the interface refuses a sandbox it has no name for, and
+/// sends nothing more until the profile it chose is the one in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_permission_is_the_one_in_force() {
+    let mut rig = Rig::new(Vec::new()).await;
+    rig.cfg.config_overrides = vec!["sandbox_mode=ask".into()];
+    let server = listen(&rig.cfg, rig.root.path(), &rig.url).await;
+    let mut client = Client::connect(&server).await;
+    let config = client.call("config/read", json!({})).await;
+    assert_eq!(config["result"]["config"]["sandbox_mode"], "workspace-write");
+    let thread = client.thread(json!({ "approvalPolicy": "on-request" })).await;
+    for profile in [":read-only", ":workspace", ":danger-full-access"] {
+        client.call("thread/settings/update", json!({ "threadId": thread, "permissions": profile })).await;
+        let now = client.until("thread/settings/updated").await;
+        assert_eq!(now["params"]["threadSettings"]["activePermissionProfile"]["id"], profile, "{now}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

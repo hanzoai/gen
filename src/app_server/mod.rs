@@ -369,7 +369,7 @@ async fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Repl
             info::write(state, params["edits"].as_array().map_or(&[][..], Vec::as_slice))
         }
         "configRequirements/read" => Ok(json!({ "requirements": null })),
-        "model/list" => Ok(info::models(state)),
+        "model/list" => info::models(state, &params),
         // Gen has one way of working, no skills, hooks or MCP client of its own to list.
         "collaborationMode/list" | "skills/list" | "hooks/list" => Ok(json!({ "data": [] })),
         "mcpServerStatus/list" => empty_page(),

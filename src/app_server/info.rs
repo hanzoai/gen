@@ -8,7 +8,7 @@ use crate::host;
 use crate::routing::DEFAULT_MODEL;
 use crate::settings::Settings;
 
-use super::{thread, Fault, Reply, ServerState};
+use super::{invalid, param, thread, Fault, Reply, ServerState};
 
 pub(super) fn initialize(state: &ServerState) -> Value {
     let platform_family = if cfg!(windows) { "windows" } else { "unix" };
@@ -90,7 +90,7 @@ pub(super) async fn config(state: &ServerState) -> Value {
             "model_context_window": crate::catalog::context_window_for(&model),
             "model_reasoning_effort": new.effort.and_then(crate::reasoning::ReasoningEffort::codex_wire),
             "approval_policy": approval,
-            "sandbox_mode": new.sandbox,
+            "sandbox_mode": new.profile().1,
             "model_providers": { "hanzo": { "base_url": base_url } },
             "projects": projects(state),
         },
@@ -98,8 +98,12 @@ pub(super) async fn config(state: &ServerState) -> Value {
     })
 }
 
-/// The catalog, with the session's model as the default.
-pub(super) fn models(state: &ServerState) -> Value {
+/// The catalog, with the session's model as the default. Every model here is Hanzo's, so
+/// asking for another provider's is refused rather than answered with the same list again.
+pub(super) fn models(state: &ServerState, params: &Value) -> Reply {
+    if let Some(other) = param(params, "modelProvider").filter(|p| *p != "hanzo") {
+        return Err(invalid(format!("no provider `{other}`")));
+    }
     let chosen = model(state);
     let mut data = crate::catalog::app_server_model_list();
     if data.iter().any(|m| m["model"] == chosen.as_str()) {
@@ -107,7 +111,7 @@ pub(super) fn models(state: &ServerState) -> Value {
             entry["isDefault"] = json!(entry["model"] == chosen.as_str());
         }
     }
-    json!({ "data": data, "nextCursor": null })
+    Ok(json!({ "data": data, "nextCursor": null }))
 }
 
 /// Gen's three sandbox modes, by the names the interface knows them.

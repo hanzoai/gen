@@ -264,7 +264,7 @@ fn asker(watch: Arc<Watch>) -> ApprovalFn {
                     "turnId": watch.turn,
                     "itemId": item,
                     "startedAtMs": super::unix_ms(),
-                    "command": ask.command,
+                    "command": super::items::script(&ask.command),
                     "cwd": ask.cwd,
                     "commandActions": [],
                 }

@@ -122,6 +122,17 @@ impl Thread {
         }
     }
 
+    /// The profile in force. Gen's `ask` confines as the workspace does; the interface knows
+    /// it as that profile with an approval policy.
+    pub(super) fn profile(&self) -> &'static (&'static str, &'static str, &'static str) {
+        info::PROFILES.iter().find(|p| p.1 == self.sandbox).unwrap_or(&info::PROFILES[1])
+    }
+
+    /// The interface holds what is typed after `/permissions` until this names its choice.
+    fn profile_wire(&self) -> Value {
+        json!({ "id": self.profile().0, "extends": null })
+    }
+
     fn sandbox_wire(&self) -> Value {
         match self.sandbox.as_str() {
             "read-only" => json!({ "type": "readOnly", "networkAccess": false }),
@@ -181,6 +192,7 @@ impl Thread {
             "approvalPolicy": self.approval_wire(),
             "approvalsReviewer": "user",
             "sandbox": self.sandbox_wire(),
+            "activePermissionProfile": self.profile_wire(),
             "reasoningEffort": self.effort.and_then(ReasoningEffort::codex_wire),
         })
     }
@@ -532,6 +544,7 @@ pub(super) async fn settings(state: &ServerState, params: &Value) -> Reply {
                 "approvalPolicy": thread.approval_wire(),
                 "approvalsReviewer": "user",
                 "sandboxPolicy": thread.sandbox_wire(),
+                "activePermissionProfile": thread.profile_wire(),
                 "model": thread.model,
                 "modelProvider": "hanzo",
                 "effort": effort,

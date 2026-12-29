@@ -41,6 +41,12 @@ pub(super) struct Watch {
     pub(super) live: Mutex<Live>,
 }
 
+/// A script as the interface reads one: the shell that runs it, then the script as a single
+/// word. A bare script would be split into words and shown with its operators quoted.
+pub(super) fn script(command: &str) -> String {
+    format!("bash -c '{}'", command.replace('\'', "'\\''"))
+}
+
 impl Watch {
     pub(super) fn new(state: &Arc<ServerState>, thread: &Thread, turn: String) -> Self {
         Self {
@@ -124,7 +130,7 @@ impl Watch {
         json!({
             "type": "commandExecution",
             "id": id,
-            "command": command,
+            "command": script(command),
             "commandActions": [],
             "cwd": cwd,
             "source": self.source,
