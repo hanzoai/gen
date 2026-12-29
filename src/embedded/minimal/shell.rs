@@ -163,7 +163,6 @@ impl MinimalPolicy {
             .clamp(1, HARD_MAX_COMMAND_TIMEOUT_SECS)
     }
 
-    /// Whether read-only containment is required.
     /// Whether the command may run, by the approval hook; no hook is a refusal.
     pub(super) async fn approved(&self, id: &str, command: &str, cwd: &Path) -> bool {
         let Some(hook) = &self.approval_hook else {
@@ -183,6 +182,7 @@ impl MinimalPolicy {
             .unwrap_or_default()
     }
 
+    /// Whether read-only containment is required.
     pub fn is_read_only(&self) -> bool {
         self.read_only || self.sandbox_mode.eq_ignore_ascii_case("read-only")
     }
@@ -424,7 +424,7 @@ pub(super) fn resolve_workdir(
 }
 
 #[derive(Debug)]
-pub(super) struct ShellExecOutcome {
+pub(crate) struct ShellExecOutcome {
     pub exit_code: i32,
     pub timed_out: bool,
     pub output: String,
@@ -432,7 +432,7 @@ pub(super) struct ShellExecOutcome {
     pub raw_bytes: usize,
 }
 
-pub(super) struct ShellExecRequest<'a> {
+pub(crate) struct ShellExecRequest<'a> {
     pub root: &'a Root,
     pub workspace: &'a Path,
     pub workdir: &'a Path,
@@ -464,7 +464,7 @@ async fn drain(pipe: Option<impl AsyncRead + Unpin>, sink: Option<&EventSink>, c
     }
 }
 
-pub(super) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<ShellExecOutcome> {
+pub(crate) async fn execute_shell_tool(req: ShellExecRequest<'_>) -> Result<ShellExecOutcome> {
     let ShellExecRequest {
         root,
         workspace,

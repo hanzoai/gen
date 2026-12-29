@@ -310,7 +310,7 @@ async fn everything_the_interface_reads_at_start_is_shaped() {
     assert_eq!(defaults, ["zen7-coder"]);
     let config = client.call("config/read", json!({})).await;
     has(&config["result"], "ConfigReadResponse");
-    assert_eq!(config["result"]["config"]["model_context_window"], 262_144);
+    assert_eq!(config["result"]["config"]["model_context_window"], 1_048_576);
     let profiles = client.call("permissionProfile/list", json!({})).await;
     for profile in profiles["result"]["data"].as_array().unwrap() {
         has(profile, "PermissionProfileSummary");
@@ -550,4 +550,114 @@ async fn folder_trust_is_kept_and_read_back() {
     assert_eq!(written["result"]["status"], "ok", "{written}");
     let read = client.call("config/read", json!({})).await;
     assert_eq!(read["result"]["config"]["projects"]["/tmp/a b"]["trust_level"], "trusted", "{read}");
+}
+
+/// The user messages of a model request, as text.
+fn said(request: &Value) -> Vec<String> {
+    let messages = request["messages"].as_array().unwrap().iter();
+    messages.filter(|m| m["role"] == "user").map(|m| m["content"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typed_command_runs_and_the_model_sees_it() {
+    let rig = Rig::new(vec![says(&["seen"])]).await;
+    let mut client = Client::connect(&rig.server).await;
+    let thread = client.thread(json!({})).await;
+    let reply = client.call("thread/shellCommand", json!({ "threadId": thread, "command": "printf one | tr o O; exit 3" })).await;
+    assert_eq!(reply["result"], json!({}));
+    let done = client.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["status"], "completed");
+    let item = client.methods("item/completed")[0]["params"]["item"].clone();
+    assert_eq!((&item["source"], &item["aggregatedOutput"], &item["exitCode"]), (&json!("userShell"), &json!("One"), &json!(3)));
+    assert!(rig.asked.lock().unwrap().is_empty(), "a typed command asks no model");
+
+    client.turn(&thread, "what did I run?").await;
+    client.until("turn/completed").await;
+    let asked = said(&rig.asked.lock().unwrap()[0]);
+    assert!(asked[0].contains("printf one | tr o O") && asked[0].contains("Exit code: 3") && asked[0].contains("One"), "{asked:?}");
+    assert_eq!(asked[1], "what did I run?");
+    client.items_are_whole();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_typed_during_a_turn_joins_it() {
+    let rig = Rig::new(vec![runs("call_1", "sleep 2"), says(&["ok"])]).await;
+    let mut client = Client::connect(&rig.server).await;
+    let thread = client.thread(json!({ "approvalPolicy": "never" })).await;
+    let turn = client.turn(&thread, "wait").await;
+    while client.until("item/started").await["params"]["item"]["type"] != "commandExecution" {}
+    client.call("thread/shellCommand", json!({ "threadId": thread, "command": "echo beside" })).await;
+    client.until("turn/completed").await;
+    assert_eq!(client.methods("turn/started").len(), 1);
+    let typed: Vec<&Value> = client.methods("item/completed").into_iter().filter(|m| m["params"]["item"]["source"] == "userShell").collect();
+    assert_eq!((typed.len(), &typed[0]["params"]["turnId"]), (1, &json!(turn)));
+    let last = said(rig.asked.lock().unwrap().last().unwrap());
+    assert!(last.last().unwrap().contains("echo beside"), "{last:?}");
+    client.items_are_whole();
+
+    let read = client.call("thread/read", json!({ "threadId": thread, "includeTurns": true })).await;
+    let items = read["result"]["thread"]["turns"][0]["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["source"] == "userShell"), "{items:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_cannot_write_and_is_marked_at_both_ends() {
+    let rig = Rig::new(vec![runs("call_1", "echo x > made.txt"), says(&["[P1] a finding"]), says(&["fixed"])]).await;
+    let mut client = Client::connect(&rig.server).await;
+    let thread = client.thread(json!({ "approvalPolicy": "never" })).await;
+    let reply = client.call("review/start", json!({ "threadId": thread, "target": { "type": "baseBranch", "branch": "main" } })).await;
+    has(&reply["result"], "ReviewStartResponse");
+    assert_eq!(reply["result"]["reviewThreadId"], json!(thread));
+    client.until("turn/completed").await;
+    let kinds: Vec<&str> = client.methods("item/completed").iter().map(|m| m["params"]["item"]["type"].as_str().unwrap()).collect();
+    assert_eq!((kinds[0], *kinds.last().unwrap()), ("enteredReviewMode", "exitedReviewMode"), "{kinds:?}");
+    assert!(said(&rig.asked.lock().unwrap()[0])[0].contains("`main`"));
+    assert!(!rig.cfg.default_cwd.join("made.txt").exists(), "a review wrote a file");
+
+    // The findings are there for the next turn, which can write again.
+    client.turn(&thread, "fix it").await;
+    client.until("turn/completed").await;
+    let asked = rig.asked.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(asked.contains("[P1] a finding"), "{asked}");
+    let resumed = client.call("thread/resume", json!({ "threadId": thread })).await;
+    assert_eq!(resumed["result"]["sandbox"]["type"], "workspaceWrite");
+    let unknown = client.call("review/start", json!({ "threadId": thread, "target": { "type": "tuesday" } })).await;
+    assert_eq!(unknown["error"]["code"], -32602);
+    client.items_are_whole();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_takes_the_later_turns_from_the_model_too() {
+    let answers = ["a1", "a2", "a3", "a4", "a5", "a6"].map(|a| says(&[a])).into_iter().collect();
+    let rig = Rig::new(answers).await;
+    let mut client = Client::connect(&rig.server).await;
+    let thread = client.thread(json!({})).await;
+    let mut turns = Vec::new();
+    for text in ["one", "two", "three"] {
+        turns.push(client.turn(&thread, text).await);
+        client.until("turn/completed").await;
+    }
+    let last = |rig: &Rig| said(rig.asked.lock().unwrap().last().unwrap());
+
+    for (cut, kept) in [("lastTurnId", vec!["one", "two", "next"]), ("beforeTurnId", vec!["one", "next"])] {
+        let fork = client.call("thread/fork", json!({ "threadId": thread, cut: turns[1] })).await;
+        let fork = fork["result"]["thread"]["id"].as_str().unwrap().to_string();
+        client.turn(&fork, "next").await;
+        client.until("turn/completed").await;
+        assert_eq!(last(&rig), kept, "{cut}");
+    }
+
+    let reply = client.call("thread/revert", json!({ "threadId": thread, "beforeTurnId": turns[1] })).await;
+    has(&reply["result"]["thread"], "Thread");
+    let page = json!({ "threadId": thread, "cursor": reply["result"]["turnsBackwardsCursor"], "sortDirection": "desc" });
+    let page = client.call("thread/turns/list", page).await;
+    let left: Vec<&Value> = page["result"]["data"].as_array().unwrap().iter().map(|t| &t["id"]).collect();
+    assert_eq!(left, [&json!(turns[0])]);
+    client.turn(&thread, "again").await;
+    client.until("turn/completed").await;
+    assert_eq!(last(&rig), ["one", "again"]);
+
+    client.call("thread/compact/start", json!({ "threadId": thread })).await;
+    let refused = client.call("thread/revert", json!({ "threadId": thread, "beforeTurnId": turns[0] })).await;
+    assert!(refused["error"]["message"].as_str().unwrap().contains("compacted"), "{refused}");
 }

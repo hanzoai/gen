@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::embedded::minimal::NativeTurnEvent;
 
-use super::thread::Tokens;
+use super::thread::{Thread, Tokens};
 use super::{unix_ms, ServerState};
 
 #[derive(Default)]
@@ -24,7 +24,7 @@ pub(super) struct Live {
 
 impl Live {
     /// The record of a turn on a thread that has used `total` so far.
-    pub(super) fn new(total: Tokens) -> Mutex<Self> {
+    fn new(total: Tokens) -> Mutex<Self> {
         Mutex::new(Self { total, ..Default::default() })
     }
 }
@@ -34,10 +34,26 @@ pub(super) struct Watch {
     pub(super) thread: String,
     pub(super) turn: String,
     pub(super) window: u64,
+    /// Who runs this turn's commands, as the protocol names them: `agent` or `userShell`.
+    pub(super) source: &'static str,
+    /// What is under review, when the turn is one.
+    pub(super) review: Option<String>,
     pub(super) live: Mutex<Live>,
 }
 
 impl Watch {
+    pub(super) fn new(state: &Arc<ServerState>, thread: &Thread, turn: String) -> Self {
+        Self {
+            state: state.clone(),
+            thread: thread.id.clone(),
+            turn,
+            window: crate::catalog::context_window_for(&thread.model),
+            source: "agent",
+            review: None,
+            live: Live::new(thread.usage),
+        }
+    }
+
     pub(super) fn live(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -104,6 +120,18 @@ impl Watch {
         }
     }
 
+    fn command_item(&self, id: &str, command: &str, cwd: &str, status: &str) -> Value {
+        json!({
+            "type": "commandExecution",
+            "id": id,
+            "command": command,
+            "commandActions": [],
+            "cwd": cwd,
+            "source": self.source,
+            "status": status,
+        })
+    }
+
     pub(super) fn item_id(&self, call: &str) -> String {
         format!("{}-{call}", self.turn)
     }
@@ -114,7 +142,7 @@ impl Watch {
         let mut live = self.live();
         self.close(&mut live, None);
         if live.running.insert(id.clone()) {
-            self.started(&command_item(&id, command, cwd, "inProgress"));
+            self.started(&self.command_item(&id, command, cwd, "inProgress"));
         }
         id
     }
@@ -124,7 +152,7 @@ impl Watch {
         let id = self.item_id(call);
         let mut live = self.live();
         if live.running.remove(&id) {
-            self.completed(&mut live, command_item(&id, command, cwd, "declined"));
+            self.completed(&mut live, self.command_item(&id, command, cwd, "declined"));
         }
     }
 
@@ -151,7 +179,7 @@ impl Watch {
             NativeTurnEvent::ToolCompleted { id, command, workdir, output, exit_code, timed_out, duration_ms } => {
                 let id = self.item_id(&id);
                 let status = if exit_code == 0 && !timed_out { "completed" } else { "failed" };
-                let mut item = command_item(&id, &command, &workdir, status);
+                let mut item = self.command_item(&id, &command, &workdir, status);
                 item["aggregatedOutput"] = json!(output);
                 item["exitCode"] = json!(exit_code);
                 item["durationMs"] = json!(duration_ms);
@@ -191,15 +219,4 @@ impl Watch {
             | NativeTurnEvent::TurnCompleted { .. } => {}
         }
     }
-}
-
-fn command_item(id: &str, command: &str, cwd: &str, status: &str) -> Value {
-    json!({
-        "type": "commandExecution",
-        "id": id,
-        "command": command,
-        "commandActions": [],
-        "cwd": cwd,
-        "status": status,
-    })
 }

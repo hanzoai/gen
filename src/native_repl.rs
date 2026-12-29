@@ -214,6 +214,9 @@ pub(crate) struct NativeRunContext<'a> {
     pub learning_engine_hint: Option<&'a str>,
 }
 
+/// Parts of the interface that Gen has no engine for.
+const UNANSWERED: [&str; 4] = ["apps", "goals", "guardian_approval", "plugins"];
+
 /// Where the loopback socket's token is named for `dev`, on Windows.
 const TOKEN_ENV: &str = "HANZO_APP_SERVER_TOKEN";
 
@@ -495,6 +498,10 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
     ]);
     if let Some(effort) = ctx.effort.and_then(ReasoningEffort::codex_wire) {
         command.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
+    }
+    // The interface lists no command this server does not answer.
+    for feature in UNANSWERED {
+        command.args(["-c", &format!("features.{feature}=false")]);
     }
     if let Some(thread) = &resume {
         command.args(["resume", thread]);

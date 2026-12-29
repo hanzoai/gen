@@ -14,10 +14,15 @@ pub struct CatalogModel {
     pub display_name: &'static str,
     pub description: &'static str,
     pub context_window: u64,
+    /// Takes images as well as text.
+    pub vision: bool,
     pub is_default: bool,
     pub default_reasoning_effort: &'static str,
     pub free_tier: bool,
 }
+
+/// The context every Zen 7 model is served with.
+const ZEN7_CONTEXT: u64 = 1_048_576;
 
 /// First-party Hanzo models advertised by `gen` and `gen app-server`'s `model/list`.
 pub const NATIVE_MODELS: &[CatalogModel] = &[
@@ -26,6 +31,7 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
         display_name: "Enso Auto",
         description: "Adaptive router (default) — matches model and depth to each prompt",
         context_window: 1_000_000,
+        vision: true,
         is_default: true,
         default_reasoning_effort: "medium",
         free_tier: true,
@@ -35,6 +41,7 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
         display_name: "Enso Ultra",
         description: "Hardest turns, deep multi-model routing (1M context)",
         context_window: 1_000_000,
+        vision: true,
         is_default: false,
         default_reasoning_effort: "high",
         free_tier: false,
@@ -44,6 +51,7 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
         display_name: "Enso Max",
         description: "Hard turns, frontier reasoning (1M context)",
         context_window: 1_000_000,
+        vision: true,
         is_default: false,
         default_reasoning_effort: "high",
         free_tier: false,
@@ -53,6 +61,7 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
         display_name: "Enso Pro",
         description: "Frontier coders, routed (1M context)",
         context_window: 1_000_000,
+        vision: false,
         is_default: false,
         default_reasoning_effort: "medium",
         free_tier: false,
@@ -62,6 +71,7 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
         display_name: "Enso Flash",
         description: "Fast routine turns: reads, searches, small edits",
         context_window: 262_144,
+        vision: true,
         is_default: false,
         default_reasoning_effort: "low",
         free_tier: true,
@@ -71,6 +81,7 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
         display_name: "Enso",
         description: "Hanzo Enso standard router (1M context)",
         context_window: 1_000_000,
+        vision: true,
         is_default: false,
         default_reasoning_effort: "medium",
         free_tier: false,
@@ -78,8 +89,9 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
     CatalogModel {
         id: "zen7",
         display_name: "Zen 7",
-        description: "Hanzo Zen 7 flagship reasoning and agentic coding model (262K context)",
-        context_window: 262_144,
+        description: "Hanzo Zen 7 flagship reasoning and agentic coding model (1M context)",
+        context_window: ZEN7_CONTEXT,
+        vision: true,
         is_default: false,
         default_reasoning_effort: "medium",
         free_tier: false,
@@ -87,8 +99,9 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
     CatalogModel {
         id: "zen7-coder",
         display_name: "Zen 7 Coder",
-        description: "Hanzo Zen 7 specialist software engineering model (262K context)",
-        context_window: 262_144,
+        description: "Hanzo Zen 7 specialist software engineering model (1M context)",
+        context_window: ZEN7_CONTEXT,
+        vision: true,
         is_default: false,
         default_reasoning_effort: "high",
         free_tier: false,
@@ -96,8 +109,9 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
     CatalogModel {
         id: "zen7-cyber",
         display_name: "Zen 7 Cyber",
-        description: "Hanzo Zen 7 security analysis and auditing model (262K context)",
-        context_window: 262_144,
+        description: "Hanzo Zen 7 security analysis and auditing model (1M context)",
+        context_window: ZEN7_CONTEXT,
+        vision: true,
         is_default: false,
         default_reasoning_effort: "high",
         free_tier: false,
@@ -105,8 +119,9 @@ pub const NATIVE_MODELS: &[CatalogModel] = &[
     CatalogModel {
         id: "zen7-mini",
         display_name: "Zen 7 Mini",
-        description: "Hanzo Zen 7 compact fast model (131K context)",
-        context_window: 131_072,
+        description: "Hanzo Zen 7 compact fast model (1M context)",
+        context_window: ZEN7_CONTEXT,
+        vision: true,
         is_default: false,
         default_reasoning_effort: "low",
         free_tier: true,
@@ -132,8 +147,8 @@ pub fn find(model: &str) -> Option<&'static CatalogModel> {
 /// Default context window (tokens) for a model id.
 ///
 /// - Enso flagship tiers (`enso`, `enso-auto`, `enso-ultra`, `enso-max`, `enso-pro`): `1_000_000`
-/// - `enso-flash`, `zen7`, `zen7-coder`, `zen7-cyber`, and other `zen7-*`: `262_144`
-/// - `zen7-mini` (and `zen7-*-mini`): `131_072`
+/// - every `zen7*`: `1_048_576`
+/// - `enso-flash`: `262_144`
 /// - Unknown models default to [`crate::DEFAULT_CONTEXT_WINDOW`] (`1_000_000`).
 pub fn context_window_for(model: &str) -> u64 {
     let slug = normalize_id(model);
@@ -141,11 +156,7 @@ pub fn context_window_for(model: &str) -> u64 {
         return m.context_window;
     }
     if slug.starts_with("zen7") {
-        if slug.contains("mini") {
-            131_072
-        } else {
-            262_144
-        }
+        ZEN7_CONTEXT
     } else if slug.starts_with("enso-flash") {
         262_144
     } else {
@@ -181,7 +192,7 @@ pub fn app_server_model_list() -> Vec<Value> {
                 "isDefault": m.is_default,
                 "defaultReasoningEffort": m.default_reasoning_effort,
                 "supportedReasoningEfforts": efforts,
-                "inputModalities": ["text"],
+                "inputModalities": if m.vision { json!(["text", "image"]) } else { json!(["text"]) },
                 "contextWindow": m.context_window,
             })
         })
@@ -198,12 +209,12 @@ mod tests {
         assert_eq!(context_window_for("enso"), 1_000_000);
         assert_eq!(context_window_for("enso-ultra"), 1_000_000);
         assert_eq!(context_window_for("enso-flash"), 262_144);
-        assert_eq!(context_window_for("zen7"), 262_144);
-        assert_eq!(context_window_for("zen7-coder"), 262_144);
-        assert_eq!(context_window_for("zen7-cyber"), 262_144);
-        assert_eq!(context_window_for("zen7-mini"), 131_072);
-        assert_eq!(context_window_for("hanzo/zen7-coder"), 262_144);
-        assert_eq!(context_window_for("zen7-coder-35b-a3b"), 262_144);
+        assert_eq!(context_window_for("zen7"), 1_048_576);
+        assert_eq!(context_window_for("zen7-coder"), 1_048_576);
+        assert_eq!(context_window_for("zen7-cyber"), 1_048_576);
+        assert_eq!(context_window_for("zen7-mini"), 1_048_576);
+        assert_eq!(context_window_for("hanzo/zen7-coder"), 1_048_576);
+        assert_eq!(context_window_for("zen7-coder-35b-a3b"), 1_048_576);
     }
 
     #[test]

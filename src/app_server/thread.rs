@@ -3,11 +3,12 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::backend::{effective_sandbox_mode, Approval};
-use crate::embedded::minimal::{new_session_id, SessionStore};
+use crate::embedded::minimal::{new_session_id, SessionStore, WorkingContext};
 use crate::reasoning::ReasoningEffort;
 use crate::root::Root;
 
@@ -35,6 +36,19 @@ impl Tokens {
     }
 }
 
+/// Where a turn starts in what the model sees. It holds until the context is compacted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Mark {
+    messages: usize,
+    compactions: u64,
+}
+
+impl Mark {
+    pub(super) fn of(context: &WorkingContext) -> Self {
+        Self { messages: context.messages.len(), compactions: context.compactions }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Thread {
     pub(super) id: String,
@@ -55,6 +69,8 @@ pub(super) struct Thread {
     pub(super) usage: Tokens,
     /// The turns as the protocol describes them, items included.
     pub(super) turns: Vec<Value>,
+    /// Where each turn starts, by its id.
+    pub(super) marks: HashMap<String, Mark>,
 }
 
 impl Thread {
@@ -75,6 +91,28 @@ impl Thread {
         let store = existing(root, id)?;
         let body = std::fs::read(store.dir.join("thread.json")).ok()?;
         serde_json::from_slice::<Self>(&body).ok().filter(|t| t.id == id)
+    }
+
+    /// Take out turn `id` and every later one, from the record and from `context`, what the
+    /// model sees. Files are left as they are.
+    fn cut(&mut self, context: &mut WorkingContext, id: &str) -> Result<(), Fault> {
+        let at = self
+            .turns
+            .iter()
+            .position(|t| t["id"] == id)
+            .ok_or_else(|| invalid(format!("no turn '{id}' in this session")))?;
+        let mark = self
+            .marks
+            .get(id)
+            .filter(|m| m.compactions == context.compactions)
+            .ok_or_else(|| failed("the conversation was compacted after that message, so it cannot go back to it"))?;
+        context.messages.truncate(mark.messages);
+        for turn in self.turns.drain(at..) {
+            if let Some(id) = turn["id"].as_str() {
+                self.marks.remove(id);
+            }
+        }
+        Ok(())
     }
 
     fn approval_wire(&self) -> &'static str {
@@ -220,6 +258,7 @@ pub(super) fn fresh(state: &ServerState, params: &Value) -> Thread {
         updated: now,
         usage: Tokens::default(),
         turns: Vec::new(),
+        marks: HashMap::new(),
     };
     let asked = thread.approval;
     thread.apply(params);
@@ -246,6 +285,15 @@ pub(super) async fn find(state: &ServerState, id: &str) -> Result<Thread, Fault>
 
 fn id(params: &Value) -> Result<&str, Fault> {
     param(params, "threadId").ok_or_else(|| invalid("`threadId` is required"))
+}
+
+/// What the model sees of a thread, and where that is kept; `None` before anything was said.
+fn saved(state: &ServerState, id: &str) -> Result<Option<(SessionStore, WorkingContext)>, Fault> {
+    let Some(store) = existing(&state.root, id) else {
+        return Ok(None);
+    };
+    let context = store.load_context().map_err(failed)?;
+    Ok(context.map(|context| (store, context)))
 }
 
 /// Keep `thread` loaded and saved.
@@ -285,14 +333,23 @@ pub(super) async fn fork(state: &Arc<ServerState>, params: &Value) -> Reply {
         updated: unix_secs(),
         ..source.clone()
     };
-    if let Some(last) = param(params, "lastTurnId") {
-        if let Some(end) = thread.turns.iter().position(|t| t["id"] == last) {
-            thread.turns.truncate(end + 1);
+    let first_left_out = match (param(params, "lastTurnId"), param(params, "beforeTurnId")) {
+        (Some(_), Some(_)) => return Err(invalid("`lastTurnId` and `beforeTurnId` exclude each other")),
+        (Some(last), None) => {
+            let at = thread
+                .turns
+                .iter()
+                .position(|t| t["id"] == last)
+                .ok_or_else(|| invalid(format!("no turn '{last}' in this session")))?;
+            thread.turns.get(at + 1).and_then(|t| t["id"].as_str()).map(String::from)
         }
-    }
+        (None, before) => before.map(String::from),
+    };
     thread.apply(params);
-    let from = SessionStore::open(&state.root, &source.id).map_err(failed)?;
-    if let Some(mut context) = from.load_context().map_err(failed)? {
+    if let Some((_, mut context)) = saved(state, &source.id)? {
+        if let Some(turn) = first_left_out {
+            thread.cut(&mut context, &turn)?;
+        }
         context.session_id = thread.id.clone();
         SessionStore::open(&state.root, &thread.id)
             .and_then(|to| to.save_context(&context))
@@ -300,6 +357,31 @@ pub(super) async fn fork(state: &Arc<ServerState>, params: &Value) -> Reply {
     }
     let reply = thread.opened(params["excludeTurns"] != true);
     state.notify("thread/started", json!({ "thread": thread.view("idle", false) }));
+    keep(state, thread).await;
+    Ok(reply)
+}
+
+/// Go back to before a turn, in place.
+pub(super) async fn revert(state: &ServerState, params: &Value) -> Reply {
+    let mut thread = find(state, id(params)?).await?;
+    let before = param(params, "beforeTurnId").ok_or_else(|| invalid("`beforeTurnId` is required"))?;
+    if state.active().contains_key(&thread.id) {
+        return Err(failed("the session has a turn running"));
+    }
+    let (store, mut context) =
+        saved(state, &thread.id)?.ok_or_else(|| failed("nothing was said in this session yet"))?;
+    thread.cut(&mut context, before)?;
+    store.save_context(&context).map_err(failed)?;
+    thread.updated = unix_secs();
+    // Paged backwards, position 0 is the last entry left.
+    let last = |any: bool| any.then_some("0");
+    let turns = last(!thread.turns.is_empty());
+    let items = last(thread.turns.iter().any(|t| t["items"].as_array().is_some_and(|i| !i.is_empty())));
+    let reply = json!({
+        "thread": thread.view("idle", false),
+        "turnsBackwardsCursor": turns,
+        "itemsBackwardsCursor": items,
+    });
     keep(state, thread).await;
     Ok(reply)
 }
@@ -312,7 +394,7 @@ pub(super) async fn read(state: &ServerState, params: &Value) -> Reply {
 
 /// Every saved thread, with what is loaded taking its place.
 async fn all(state: &ServerState) -> Vec<Thread> {
-    let mut found = std::collections::HashMap::new();
+    let mut found = HashMap::new();
     if let Ok(dirs) = std::fs::read_dir(state.root.data().join("minimal-sessions")) {
         for dir in dirs.flatten() {
             if let Some(t) = dir.file_name().to_str().and_then(|id| Thread::load(&state.root, id)) {
