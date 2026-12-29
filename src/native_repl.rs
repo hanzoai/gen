@@ -530,8 +530,10 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
         }
     }
     let status = ran.map_err(|e| anyhow!("running `dev`: {e}"))?;
-    if !status.success() {
-        bail!("`dev` ended with {status}");
+    match status.code() {
+        Some(0) => Ok(()),
+        // An older `dev` refuses the arguments it was started with.
+        Some(2) => bail!("the installed `dev` does not match this version — `hanzo upgrade dev` updates it"),
+        _ => bail!("`dev` ended with {status}"),
     }
-    Ok(())
 }
