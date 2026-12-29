@@ -372,7 +372,6 @@ jobs:
           curl -s -X PATCH "${auth[@]}" "https://api.github.com/repos/$REPO/releases/$rel" \
             -d '{"draft":false}' | jq -r '"published: " + .html_url'
       - name: Mirror release to Factory-native hanzo.sh/releases (S3)
-        if: vars.HANZO_SITES_S3_BUCKET != ''
         env:
           TAG: v${{ needs.version.outputs.version }}
           REPO: ${{ github.repository }}
@@ -382,9 +381,8 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.HANZO_SITES_S3_SECRET_KEY }}
         run: |
           set -euo pipefail
-          [ -n "${S3_BUCKET:-}" ] || { echo "HANZO_SITES_S3_BUCKET not set; skipping hanzo.sh/releases mirror"; exit 0; }
-          [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || {
-            echo "Factory S3 credentials not configured on this runner; skipping hanzo.sh/releases mirror"
+          [ -n "${S3_BUCKET:-}" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || {
+            echo "Factory S3 bucket/credentials not configured; skipping hanzo.sh/releases mirror"
             exit 0
           }
           command -v aws >/dev/null 2>&1 || { echo "aws cli unavailable; skipping S3 mirror"; exit 0; }
@@ -395,11 +393,31 @@ jobs:
             (cd "$stage" && sha256sum -c "gen-${t}.tar.gz.sha256")
           done
           (cd "$stage" && LC_ALL=C sha256sum gen-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
-          printf '%s\n' "$TAG" > "$stage/latest.txt"
           prefix="s3://${S3_BUCKET}/hanzo/sh/releases/${REPO}"
           for f in "$stage"/gen-*.tar.gz "$stage"/gen-*.tar.gz.sha256 "$stage/SHA256SUMS"; do
             aws --endpoint-url "$S3_ENDPOINT" s3 cp "$f" "$prefix/$TAG/$(basename "$f")" --only-show-errors
           done
-          aws --endpoint-url "$S3_ENDPOINT" s3 cp "$stage/latest.txt" "$prefix/latest.txt" \
-            --cache-control "no-store, no-transform" --content-type "text/plain" --only-show-errors
-          echo "mirrored $REPO $TAG -> $prefix/$TAG and updated $prefix/latest.txt"
+          new_ver="$(printf '%s' "$TAG" | sed -E 's/^(rust-)?v//')"
+          should_update_latest=1
+          if ! printf '%s' "$new_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            should_update_latest=0
+          elif existing_tag="$(aws --endpoint-url "$S3_ENDPOINT" s3 cp "$prefix/latest.txt" - 2>/dev/null | head -1 | tr -d '\r\n ')"; then
+            cur_ver="$(printf '%s' "$existing_tag" | sed -E 's/^(rust-)?v//')"
+            if printf '%s' "$cur_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+              && printf '%s\n%s\n' "$new_ver" "$cur_ver" | awk -F. '
+                NR==1 { a1=$1+0; a2=$2+0; a3=$3+0; next }
+                { b1=$1+0; b2=$2+0; b3=$3+0 }
+                END { exit (a1<b1 || (a1==b1 && (a2<b2 || (a2==b2 && a3<b3)))) ? 0 : 1 }
+              '; then
+              should_update_latest=0
+              echo "keeping existing $prefix/latest.txt=$existing_tag (newer than $TAG)"
+            fi
+          fi
+          if [ "$should_update_latest" -eq 1 ]; then
+            printf '%s\n' "$TAG" > "$stage/latest.txt"
+            aws --endpoint-url "$S3_ENDPOINT" s3 cp "$stage/latest.txt" "$prefix/latest.txt" \
+              --cache-control "no-store, no-transform" --content-type "text/plain" --only-show-errors
+            echo "mirrored $REPO $TAG -> $prefix/$TAG and updated $prefix/latest.txt"
+          else
+            echo "mirrored $REPO $TAG -> $prefix/$TAG (kept existing latest.txt)"
+          fi
