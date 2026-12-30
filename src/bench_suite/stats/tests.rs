@@ -29,6 +29,34 @@ fn requires_a_boolean_verdict_and_unambiguous_task() {
 }
 
 #[test]
+fn omniscience_summaries_and_binary_outcomes_must_agree() -> Result<()> {
+    use super::super::omniscience::OmniscienceVerdict::*;
+    for verdict in [Correct, Incorrect, PartialAnswer, NotAttempted] {
+        let record = serde_json::json!({
+            "id": file!(),
+            "arm": "raw_closed_book",
+            "verdict": verdict.as_str(),
+            "passed": verdict == Correct,
+            "score": verdict.net_point(),
+            "abstained": verdict == NotAttempted,
+        });
+        journal(&record.to_string())?;
+        for key in ["verdict", "abstained", "score", "passed"] {
+            let mut missing = record.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(journal(&missing.to_string()).is_err());
+        }
+        let mut flipped = record.clone();
+        flipped["passed"] = (verdict != Correct).into();
+        assert!(journal(&flipped.to_string()).is_err());
+        let mut misgraded = record;
+        misgraded["score"] = (verdict.net_point() + 1.0).into();
+        assert!(journal(&misgraded.to_string()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn json_errors_never_echo_private_values() {
     let invalid = r#"{"id":"private-id","passed":"private-value"}"#;
     let Err(err) = journal(invalid) else {

@@ -145,6 +145,12 @@ pub struct LcrBenchRecord {
     pub calc_count: usize,
     #[serde(default)]
     pub dry_run: bool,
+    /// Declared solve request bound to the CSV and selected raw document set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_request_sha256: Option<String>,
+    /// Framed source names and bytes, before any text extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_set_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -369,6 +375,11 @@ pub fn resolve_lcr_csv_path(data_dir: &Path) -> Result<PathBuf> {
 
 /// Load and validate all questions from `AA-LCR_Dataset.csv`.
 pub fn load_lcr_dataset(csv_path: &Path) -> Result<Vec<LcrQuestion>> {
+    Ok(read_lcr_dataset(csv_path)?.0)
+}
+
+// The receipt and parsed questions must describe the same CSV read.
+fn read_lcr_dataset(csv_path: &Path) -> Result<(Vec<LcrQuestion>, String)> {
     let raw = std::fs::read_to_string(csv_path)
         .with_context(|| format!("reading AA-LCR CSV {}", csv_path.display()))?;
     let rows = parse_csv_rfc4180(&raw)
@@ -446,73 +457,11 @@ pub fn load_lcr_dataset(csv_path: &Path) -> Result<Vec<LcrQuestion>> {
         });
     }
 
-    Ok(out)
+    Ok((out, sha256_hex(raw.as_bytes())))
 }
 
-fn dir_has_readable_files(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        if p.is_file() || (p.is_dir() && dir_has_readable_files(&p)) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Resolve and verify the document-set directory for a question inside `data_dir`.
-pub fn resolve_doc_set_dir(
-    data_dir: &Path,
-    document_category: &str,
-    document_set_id: &str,
-) -> Result<PathBuf> {
-    let cat_under = document_category.replace(' ', "_");
-    let candidates = [
-        data_dir
-            .join("extracted")
-            .join("lcr")
-            .join(document_category)
-            .join(document_set_id),
-        data_dir
-            .join("extracted")
-            .join("lcr")
-            .join(&cat_under)
-            .join(document_set_id),
-        data_dir
-            .join("extracted")
-            .join(document_category)
-            .join(document_set_id),
-        data_dir
-            .join("extracted")
-            .join(&cat_under)
-            .join(document_set_id),
-        data_dir
-            .join("lcr")
-            .join(document_category)
-            .join(document_set_id),
-        data_dir.join(document_category).join(document_set_id),
-    ];
-
-    for cand in &candidates {
-        if cand.is_dir() && dir_has_readable_files(cand) {
-            return Ok(cand.clone());
-        }
-    }
-
-    let checked: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
-    bail!(
-        "document set directory missing or empty for {}/{}; checked: {}",
-        document_category,
-        document_set_id,
-        checked.join(", ")
-    );
-}
+mod corpus;
+pub use corpus::resolve_doc_set_dir;
 
 /// Parse `--qids` comma-separated slice selector (`"18,22,41"` or `"aa_lcr_18,22"`).
 pub fn parse_qids_filter(raw: &str) -> HashSet<String> {
@@ -532,36 +481,8 @@ pub fn parse_qids_filter(raw: &str) -> HashSet<String> {
     set
 }
 
-/// Load already-completed JSONL records for crash-safe resumable execution,
-/// deduplicating by canonical `task_id`.
-pub fn load_existing_lcr_records(path: &Path) -> Result<(Vec<LcrBenchRecord>, HashSet<String>)> {
-    if !path.is_file() {
-        return Ok((Vec::new(), HashSet::new()));
-    }
-    let body = std::fs::read_to_string(path)
-        .with_context(|| format!("reading resume JSONL {}", path.display()))?;
-    let mut records = Vec::new();
-    let mut seen = HashSet::new();
-    for (idx, line) in body.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut rec: LcrBenchRecord = serde_json::from_str(trimmed)
-            .with_context(|| format!("parsing resume {} line {}", path.display(), idx + 1))?;
-        let cid = rec.canonical_task_id();
-        if rec.task_id.is_empty() {
-            rec.task_id = cid.clone();
-        }
-        if rec.id.is_empty() {
-            rec.id = cid.clone();
-        }
-        if seen.insert(cid) {
-            records.push(rec);
-        }
-    }
-    Ok((records, seen))
-}
+mod resume;
+pub use resume::load_existing_lcr_records;
 
 // ---------------------------------------------------------------------------
 // Conservative Fail-Closed Deterministic Equivalence Scoring + Tool-Leak Gate
@@ -1940,8 +1861,8 @@ pub fn summarize_lcr_records(
 /// Execute `gen bench lcr`.
 pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
     let csv_path = resolve_lcr_csv_path(&args.data_dir)?;
-    let dataset_sha256 = sha256_file(&csv_path)?;
-    let mut questions = load_lcr_dataset(&csv_path)?;
+    let (mut questions, dataset_sha256) = read_lcr_dataset(&csv_path)?;
+    let request = resume::request_sha256(args, &dataset_sha256);
 
     if let Some(raw_qids) = &args.qids {
         let wanted = parse_qids_filter(raw_qids);
@@ -1954,14 +1875,8 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
         questions.truncate(args.limit);
     }
 
-    // Verify ALL selected document directories exist upfront before running any item.
-    let mut resolved_dirs: Vec<PathBuf> = Vec::with_capacity(questions.len());
-    for q in &questions {
-        let dir = resolve_doc_set_dir(&args.data_dir, &q.document_category, &q.document_set_id)
-            .with_context(|| format!("verifying document bundle for {}", q.task_id))?;
-        resolved_dirs.push(dir);
-    }
-    let doc_dirs_verified = resolved_dirs.len();
+    let corpus = corpus::Corpus::prepare(args, &questions)?;
+    let doc_dirs_verified = questions.len();
 
     let journals = super::stats::journals::Journals {
         output: Some(&args.out_jsonl),
@@ -1970,7 +1885,7 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve_with_input(&csv_path)?;
+    .reserve_with_inputs(std::iter::once(csv_path.as_path()).chain(corpus.files()))?;
     // Load resumed records from `--resume-jsonl` if provided.
     let (mut all_records, mut completed_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_existing_lcr_records(resume_path)?
@@ -1985,19 +1900,24 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
             .map(|q| (q.task_id.as_str(), Some(q.question_id.as_str()))),
         &completed_ids,
     )?;
+    corpus.check()?;
+    resume::verify(&all_records, &questions, args.dry_run, &request, &corpus)?;
     let mut out_file = journals.writer(&all_records)?;
 
     let mut newly_evaluated = 0usize;
     let total_selected = questions.len();
 
-    for (q, doc_dir) in questions.iter().zip(resolved_dirs.iter()) {
+    for q in &questions {
         if completed_ids.contains(&q.task_id) || completed_ids.contains(&q.question_id) {
             continue;
         }
 
+        let documents = corpus.get(q)?;
+        documents.check()?;
+        let binding = resume::bind_documents(&request, &documents.digest);
         let t0 = Instant::now();
         let doc_cli = DocSolveCli {
-            docs: vec![doc_dir.clone()],
+            docs: vec![documents.root.clone()],
             question: Some(q.question.clone()),
             question_file: None,
             base_url: args.base_url.clone(),
@@ -2022,6 +1942,7 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
             .with_context(|| format!("running in-process doc_solve for {}", q.task_id))?;
 
         let wall_ms = t0.elapsed().as_millis() as u64;
+        documents.check()?;
         let total_tokens = report
             .prompt_tokens
             .saturating_add(report.completion_tokens);
@@ -2072,6 +1993,8 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
                 carveouts_count: report.carveout_citations.len(),
                 calc_count: report.calc_results.len(),
                 dry_run: true,
+                declared_request_sha256: Some(binding),
+                document_set_sha256: Some(documents.digest.clone()),
                 error: report.error,
             }
         } else {
@@ -2111,6 +2034,8 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
                 carveouts_count: report.carveout_citations.len(),
                 calc_count: report.calc_results.len(),
                 dry_run: false,
+                declared_request_sha256: Some(binding),
+                document_set_sha256: Some(documents.digest.clone()),
                 error: report.error,
             }
         };
@@ -2152,6 +2077,7 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
     }
 
     drop(out_file);
+    corpus.check()?;
     let results_sha = sha256_file(&args.out_jsonl)?;
 
     let baseline_cmp = compare_if_requested(
@@ -2457,5 +2383,9 @@ pub mod tests {
         assert_eq!(sum2.resumed_questions, 2);
         assert_eq!(sum2.newly_evaluated, 0);
         assert_eq!(sum2.total_questions, 2);
+        let prior = sha256_file(&out_jsonl).unwrap();
+        resume_args.max_search_rounds += 1;
+        assert!(run_lcr_bench_cli(&resume_args).await.is_err());
+        assert_eq!(sha256_file(&out_jsonl).unwrap(), prior);
     }
 }

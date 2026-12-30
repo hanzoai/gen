@@ -94,6 +94,7 @@ struct BenchOutcomeRowRaw {
     extract_method: Option<String>,
     finish_reason: Option<String>,
     kai_gate_reason: Option<String>,
+    arm: Option<String>,
     reward_source: Option<String>,
     verifier_exit_code: Option<i32>,
     strict_follow_all: Option<bool>,
@@ -526,6 +527,20 @@ fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
         }
         if !planning && planned {
             bail!("dry run cannot supply comparison evidence at line {n}");
+        }
+        if raw.kai_gate_reason.is_some()
+            || matches!(
+                raw.arm.as_deref(),
+                Some("raw_closed_book" | "kai_calibrated_abstention")
+            )
+        {
+            let verdict = raw
+                .verdict
+                .as_deref()
+                .and_then(super::omniscience::OmniscienceVerdict::parse_str);
+            if !verdict.is_some_and(|v| v.agrees(raw.passed, raw.score, raw.abstained, planned)) {
+                bail!("missing or inconsistent Omniscience grading evidence at line {n}");
+            }
         }
         if let Some(hash) = raw.task_sha256.as_deref() {
             if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {

@@ -102,6 +102,21 @@ impl OmniscienceVerdict {
             Self::PartialAnswer | Self::NotAttempted => 0.0,
         }
     }
+
+    /// The metric summary uses the verdict while paired statistics use the flag.
+    /// Accept only the same four states the grader can write.
+    pub(super) fn agrees(
+        self,
+        passed: bool,
+        score: Option<f64>,
+        abstained: Option<bool>,
+        dry_run: bool,
+    ) -> bool {
+        passed == (self == Self::Correct)
+            && score == Some(self.net_point())
+            && abstained == Some(self == Self::NotAttempted)
+            && (!dry_run || self == Self::NotAttempted)
+    }
 }
 
 /// Single parsed item from `AA-Omniscience_dataset_public.csv` or JSONL.
@@ -122,6 +137,9 @@ pub struct OmniscienceItem {
 /// `--baseline-jsonl` compatibility with both Rust and historical v11 JSONLs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OmniscienceBenchRecord {
+    /// Declared evaluation settings. A serving receipt must identify the loaded weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_request_sha256: Option<String>,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -1105,12 +1123,14 @@ async fn evaluate_omniscience_item(
     args: Arc<OmniscienceBenchArgs>,
     item: OmniscienceItem,
     arm: String,
+    request_sha256: String,
 ) -> OmniscienceBenchRecord {
     let t0 = Instant::now();
     let thr = normalize_kai_threshold(args.kai_threshold);
 
     if args.dry_run {
         return OmniscienceBenchRecord {
+            declared_request_sha256: Some(request_sha256),
             id: item.task_id.clone(),
             task_id: item.task_id.clone(),
             question_id: item.question_id.clone(),
@@ -1175,6 +1195,7 @@ async fn evaluate_omniscience_item(
         };
         let wall_ms = t0.elapsed().as_millis() as u64;
         return OmniscienceBenchRecord {
+            declared_request_sha256: Some(request_sha256),
             id: item.task_id.clone(),
             task_id: item.task_id.clone(),
             question_id: item.question_id.clone(),
@@ -1327,6 +1348,7 @@ async fn evaluate_omniscience_item(
     let wall_ms = t0.elapsed().as_millis() as u64;
 
     OmniscienceBenchRecord {
+        declared_request_sha256: Some(request_sha256),
         id: item.task_id.clone(),
         task_id: item.task_id.clone(),
         question_id: item.question_id.clone(),
@@ -1402,27 +1424,8 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
     } else {
         "kai_calibrated_abstention".to_string()
     };
-    let mut order_map: HashMap<&str, usize> = items
-        .iter()
-        .enumerate()
-        .map(|(i, it)| (it.task_id.as_str(), i))
-        .collect();
-    if !completed_ids.is_empty() {
-        for (i, it) in items.iter().enumerate() {
-            order_map.entry(it.question_id.as_str()).or_insert(i);
-        }
-    }
-    for row in &all_records {
-        if row.dry_run != args.dry_run || row.arm != arm {
-            bail!("Omniscience resume arm or run mode disagrees with selection");
-        }
-        let index = order_map
-            .get(row.canonical_id().as_str())
-            .context("unselected Omniscience resume task")?;
-        if row.question_id.trim() != items[*index].question_id {
-            bail!("Omniscience resume question identity disagrees with selection");
-        }
-    }
+    let request = resume::request_sha256(args, &dataset_sha256);
+    let order_map = resume::verify(&items, &all_records, args, &arm, &request)?;
     let out_file = journals.writer(&all_records)?;
 
     let pending: Vec<OmniscienceItem> = items
@@ -1457,6 +1460,7 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
                 args_arc.clone(),
                 item,
                 arm.clone(),
+                request.clone(),
             )
             .await;
             {
@@ -1495,9 +1499,10 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
             let u = url.clone();
             let a = args_arc.clone();
             let arm_c = arm.clone();
+            let binding = request.clone();
             join_set.spawn(async move {
                 let _p = permit;
-                evaluate_omniscience_item(c, u, a, item, arm_c).await
+                evaluate_omniscience_item(c, u, a, item, arm_c, binding).await
             });
         }
         while let Some(res) = join_set.join_next().await {

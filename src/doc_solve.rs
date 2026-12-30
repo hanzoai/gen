@@ -5351,7 +5351,7 @@ fn is_bare_iso_date_stem(stem: &str) -> bool {
         && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
-fn is_supported_doc_ext(path: &Path) -> bool {
+pub(crate) fn is_supported_doc_ext(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())

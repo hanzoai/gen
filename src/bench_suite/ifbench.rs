@@ -84,6 +84,9 @@ pub struct IfBenchRecord {
     pub key: String,
     #[serde(default)]
     pub arm: String,
+    /// Digest of the requested configuration, independent of served weight identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_request_sha256: Option<String>,
     /// Strict prompt-level pass boolean (`strict_follow_all`) for `stats.rs` compatibility.
     #[serde(default)]
     pub passed: bool,
@@ -6393,39 +6396,8 @@ async fn generate_blind_response(
 // Resume Loader, Metrics Aggregation & CLI Orchestration
 // ---------------------------------------------------------------------------
 
-pub fn load_resumed_ifbench_records(path: &Path) -> Result<(Vec<IfBenchRecord>, HashSet<String>)> {
-    if !path.exists() {
-        return Ok((Vec::new(), HashSet::new()));
-    }
-    let body = std::fs::read_to_string(path)
-        .with_context(|| format!("reading resume JSONL {}", path.display()))?;
-    let mut by_id: HashMap<String, IfBenchRecord> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-    for (idx, line) in body.lines().enumerate() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let rec: IfBenchRecord = serde_json::from_str(t)
-            .map_err(|_| anyhow!("invalid IFBench resume row at line {}", idx + 1))?;
-        let cid = rec.canonical_id();
-        if !cid.is_empty() {
-            if !by_id.contains_key(&cid) {
-                order.push(cid.clone());
-            }
-            by_id.insert(cid, rec);
-        }
-    }
-    let mut records = Vec::with_capacity(order.len());
-    let mut done_ids = HashSet::with_capacity(order.len());
-    for cid in order {
-        if let Some(r) = by_id.remove(&cid) {
-            done_ids.insert(cid);
-            records.push(r);
-        }
-    }
-    Ok((records, done_ids))
-}
+mod resume;
+pub use resume::load_resumed_ifbench_records;
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -6561,6 +6533,7 @@ async fn evaluate_ifbench_item(
     args: Arc<IfBenchArgs>,
     item: IfBenchItem,
     arm: String,
+    declared_request_sha256: String,
 ) -> IfBenchRecord {
     let t0 = Instant::now();
 
@@ -6586,6 +6559,7 @@ async fn evaluate_ifbench_item(
             task_id: item.task_id,
             key: item.key,
             arm,
+            declared_request_sha256: Some(declared_request_sha256),
             passed: false,
             score: 0.0,
             strict_follow_all: false,
@@ -6617,6 +6591,7 @@ async fn evaluate_ifbench_item(
             task_id: item.task_id,
             key: item.key,
             arm,
+            declared_request_sha256: Some(declared_request_sha256),
             instruction_id_list: item.instruction_id_list,
             error: Some("internal: missing HTTP client".to_string()),
             ..Default::default()
@@ -6646,6 +6621,7 @@ async fn evaluate_ifbench_item(
         task_id: item.task_id,
         key: item.key,
         arm,
+        declared_request_sha256: Some(declared_request_sha256),
         passed: grade.strict_follow_all,
         score: if grade.loose_follow_all { 1.0 } else { 0.0 },
         strict_follow_all: grade.strict_follow_all,
@@ -6727,11 +6703,8 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
     }
 
     let eff_rounds = args.effective_repair_rounds();
-    let arm = if eff_rounds == 0 {
-        "raw".to_string()
-    } else {
-        format!("blind_repair_r{eff_rounds}")
-    };
+    let arm = resume::arm(eff_rounds);
+    let request = resume::request_sha256(args, &dataset_sha256);
 
     let resume = args.resume_jsonl.as_deref().or_else(|| {
         (!args.dry_run && args.out_jsonl.is_file()).then_some(args.out_jsonl.as_path())
@@ -6762,15 +6735,14 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
         .flat_map(|(i, it)| [(it.task_id.as_str(), i), (it.key.as_str(), i)])
         .collect();
     for row in &all_records {
-        if row.dry_run != args.dry_run || row.arm != arm {
-            bail!("IFBench resume arm or run mode disagrees with selection");
-        }
         let index = order_map
             .get(row.canonical_id().as_str())
             .context("unselected IFBench resume task")?;
         if !row.key.is_empty() && order_map.get(row.key.trim()) != Some(index) {
             bail!("IFBench resume key disagrees with the selected task");
         }
+        let instructions = &items[*index].instruction_id_list;
+        resume::verify(row, args, &arm, &request, instructions)?;
     }
     let out_file = journals.writer(&all_records)?;
     let resumed_count = all_records.len();
@@ -6805,6 +6777,7 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
                 args_arc.clone(),
                 item,
                 arm.clone(),
+                request.clone(),
             )
             .await;
             {
@@ -6866,9 +6839,10 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
             let u = url.clone();
             let a = args_arc.clone();
             let arm_c = arm.clone();
+            let binding = request.clone();
             join_set.spawn(async move {
                 let _p = permit;
-                evaluate_ifbench_item(c, u, a, item, arm_c).await
+                evaluate_ifbench_item(c, u, a, item, arm_c, binding).await
             });
         }
         while let Some(res) = join_set.join_next().await {

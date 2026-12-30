@@ -2826,8 +2826,8 @@ async fn ifbench_mock_sse_raw_vs_blind_repair_flips_fail_to_strict_pass() {
 
     // Arm B: Blind self-verification + repair (--blind-repair-rounds 2 --baseline-jsonl raw.jsonl)
     let rep_out = dir.path().join("repair.jsonl");
-    let rep_sum = run_ifbench(&IfBenchArgs {
-        dataset: ds_path.clone(),
+    let repair_request = IfBenchArgs {
+        dataset: ds_path,
         out_jsonl: rep_out.clone(),
         resume_jsonl: None,
         summary_json: Some(dir.path().join("repair.summary.json")),
@@ -2850,9 +2850,8 @@ async fn ifbench_mock_sse_raw_vs_blind_repair_flips_fail_to_strict_pass() {
         limit: 0,
         dry_run: false,
         json: false,
-    })
-    .await
-    .unwrap();
+    };
+    let rep_sum = run_ifbench(&repair_request).await.unwrap();
     assert_eq!(rep_sum.metrics.prompt_strict_ok, 1, "blind repair must flip failing draft to strict PASS");
     assert_eq!(rep_sum.metrics.prompt_loose_ok, 1);
     assert_eq!(rep_sum.metrics.repairs_triggered_prompts, 1);
@@ -2864,31 +2863,12 @@ async fn ifbench_mock_sse_raw_vs_blind_repair_flips_fail_to_strict_pass() {
     assert_eq!(cmp.new_only, 1);
     assert_eq!(cmp.old_only, 0);
 
-    // Verify resume is idempotent with 0 extra API calls
+    // Continue the same request. The server has already completed its last call.
     let resumed_sum = run_ifbench(&IfBenchArgs {
-        dataset: ds_path,
-        out_jsonl: rep_out.clone(),
         resume_jsonl: Some(rep_out.clone()),
         summary_json: None,
         baseline_jsonl: None,
-        base_url: "http://127.0.0.1:1".to_string(),
-        model: "mock-zen7".to_string(),
-        api_key: String::new(),
-        effort: "low".to_string(),
-        max_tokens: 256,
-        temperature: 0.0,
-        top_p: 1.0,
-        passes: 1,
-        seed: 42,
-        blind_repair_rounds: 2,
-        raw_mode: false,
-        timeout_secs: 5,
-        max_concurrency: 1,
-        max_retries: 0,
-        only_ids: None,
-        limit: 0,
-        dry_run: false,
-        json: false,
+        ..repair_request
     })
     .await
     .unwrap();

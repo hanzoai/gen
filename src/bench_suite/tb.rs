@@ -3529,6 +3529,9 @@ pub struct TbBenchRecord {
     pub turns: usize,
     #[serde(default)]
     pub max_turns: usize,
+    /// Digest of the requested configuration, independent of served weight identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_request_sha256: Option<String>,
     #[serde(default)]
     pub done_signaled: bool,
     #[serde(default)]
@@ -3798,6 +3801,13 @@ pub async fn run_single_tb_task(
         subdiscipline: task.meta.subdiscipline.clone(),
         max_turns: args.max_turns,
         checkpoint: resolved_checkpoint.clone().unwrap_or_default(),
+        declared_request_sha256: Some(resume::request_sha256(
+            args,
+            chat_url,
+            resolved_checkpoint.as_deref().unwrap_or_default(),
+            &task.task_sha256,
+            &task.meta,
+        )),
         base_image: task.parsed_dockerfile.final_base_image.clone(),
         selected_py_venv: task.parsed_dockerfile.selected_py_venv.clone(),
         workdir: task.parsed_dockerfile.final_workdir.clone(),
@@ -4297,36 +4307,7 @@ pub async fn run_single_tb_task(
     rec
 }
 
-fn load_resumed_records(path: &Path, dry_run: bool) -> Result<HashMap<String, TbBenchRecord>> {
-    let mut map = HashMap::new();
-    if !path.is_file() {
-        return Ok(map);
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading resume JSONL {}", path.display()))?;
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rec: TbBenchRecord = serde_json::from_str(trimmed).map_err(|_| {
-            anyhow::anyhow!("invalid Terminal-Bench resume row at line {}", idx + 1)
-        })?;
-        if rec.dry_run != dry_run {
-            bail!(
-                "Terminal-Bench resume run mode mismatch at line {}",
-                idx + 1
-            );
-        }
-        if rec.error.is_none() {
-            let cid = rec.canonical_id();
-            if !cid.is_empty() {
-                map.insert(cid, rec);
-            }
-        }
-    }
-    Ok(map)
-}
+mod resume;
 
 fn build_tb_summary(
     args: &TbBenchArgs,
@@ -4478,19 +4459,18 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
     }
     .reserve()?;
     let resumed_map = match args.resume_jsonl.as_deref() {
-        Some(p) => load_resumed_records(p, args.dry_run)?,
+        Some(p) => resume::load_resumed_records(p, args.dry_run)?,
         None => HashMap::new(),
     };
 
     let mut records_by_id: HashMap<String, TbBenchRecord> = HashMap::new();
     let mut pending: Vec<TbTask> = Vec::new();
     let mut resumed_count = 0usize;
+    let chat_url = resolve_chat_completions_url(&args.base_url);
 
     for task in &selected {
         if let Some(prev) = resumed_map.get(&task.id) {
-            if prev.suite != args.suite.as_str() || prev.task_sha256 != task.task_sha256 {
-                bail!("Terminal-Bench resume suite or task digest disagrees with selection");
-            }
+            resume::verify(prev, args, &chat_url, &task.task_sha256, &task.meta)?;
             records_by_id.insert(task.id.clone(), prev.clone());
             resumed_count += 1;
         } else {
@@ -4502,6 +4482,15 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
         selected.iter().map(|t| (t.id.as_str(), None)),
         &resumed_map.keys().cloned().collect(),
     )?;
+    let (vm_bin, chosen_ckpt) = if args.dry_run {
+        (None, Some(args.checkpoint.clone()))
+    } else {
+        let bin = resolve_hanzo_vm_bin(args.hanzo_vm_bin.as_deref())?;
+        let available = list_hanzo_vm_checkpoints(&bin);
+        let selected = select_hanzo_vm_checkpoint(&available, &args.checkpoint);
+        (Some(bin), selected)
+    };
+    resume::verify_checkpoint(records_by_id.values(), chosen_ckpt.as_deref())?;
     let mut out_file = if args.out_jsonl.is_some() {
         let previous: Vec<_> = selected
             .iter()
@@ -4513,7 +4502,7 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
     };
 
     let mut newly_evaluated = 0usize;
-    let resolved_checkpoint_label: String;
+    let resolved_checkpoint_label = chosen_ckpt.as_deref().unwrap_or("none");
     // Only the collector appends. A failed write stops the run before another
     // worker can append to an incomplete row or a summary can claim success.
     let mut record = |rec: TbBenchRecord| -> Result<()> {
@@ -4527,7 +4516,6 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
     };
 
     if args.dry_run {
-        resolved_checkpoint_label = args.checkpoint.clone();
         for task in &pending {
             let rec = TbBenchRecord {
                 id: task.id.clone(),
@@ -4541,6 +4529,13 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
                 reward_source: "dry_run".to_string(),
                 max_turns: args.max_turns,
                 checkpoint: args.checkpoint.clone(),
+                declared_request_sha256: Some(resume::request_sha256(
+                    args,
+                    &chat_url,
+                    &args.checkpoint,
+                    &task.task_sha256,
+                    &task.meta,
+                )),
                 base_image: task.parsed_dockerfile.final_base_image.clone(),
                 selected_py_venv: task.parsed_dockerfile.selected_py_venv.clone(),
                 workdir: task.parsed_dockerfile.final_workdir.clone(),
@@ -4551,18 +4546,12 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
             record(rec)?;
         }
     } else {
-        let hanzo_vm_bin = resolve_hanzo_vm_bin(args.hanzo_vm_bin.as_deref())?;
-        let available_ckpts = list_hanzo_vm_checkpoints(&hanzo_vm_bin);
-        let chosen_ckpt = select_hanzo_vm_checkpoint(&available_ckpts, &args.checkpoint);
-        resolved_checkpoint_label = chosen_ckpt.clone().unwrap_or_else(|| "none".to_string());
-
         let client = build_http_client(false, Duration::from_secs(args.timeout_secs.max(30)))?;
-        let chat_url = resolve_chat_completions_url(&args.base_url);
         let concurrency = args.concurrency.max(1);
         let args_arc = Arc::new(args.clone());
         let client_arc = Arc::new(client);
         let url_arc = Arc::new(chat_url);
-        let vm_bin_arc = Arc::new(hanzo_vm_bin);
+        let vm_bin_arc = Arc::new(vm_bin.context("missing Terminal-Bench VM executable")?);
 
         let mut join_set = JoinSet::new();
         let mut pending = pending.into_iter();
@@ -4592,7 +4581,7 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
     let summary = build_tb_summary(
         args,
         &tasks_root,
-        &resolved_checkpoint_label,
+        resolved_checkpoint_label,
         &ordered_records,
         resumed_count,
         newly_evaluated,

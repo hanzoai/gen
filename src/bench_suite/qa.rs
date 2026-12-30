@@ -899,6 +899,9 @@ pub struct QaBenchRecord {
     pub raw_extracted: String,
     #[serde(default)]
     pub majority_k: usize,
+    /// Digest of the requested configuration, independent of served weight identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_request_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub votes: Vec<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3635,33 +3638,8 @@ async fn run_blind_code_verification(
 // Resume Loader & Summary Aggregator
 // ---------------------------------------------------------------------------
 
-/// Load previously completed QA records from `--resume-jsonl` (skipping error rows so they retry).
-pub fn load_resumed_qa_records(path: &Path) -> Result<(Vec<QaBenchRecord>, HashSet<String>)> {
-    if !path.is_file() {
-        return Ok((Vec::new(), HashSet::new()));
-    }
-    let body = std::fs::read_to_string(path)
-        .with_context(|| format!("reading resume JSONL {}", path.display()))?;
-    let mut records = Vec::new();
-    let mut seen = HashSet::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(rec) = serde_json::from_str::<QaBenchRecord>(trimmed) else {
-            continue;
-        };
-        let cid = rec.canonical_id();
-        if cid.is_empty() || rec.error.is_some() {
-            continue;
-        }
-        if seen.insert(cid) {
-            records.push(rec);
-        }
-    }
-    Ok((records, seen))
-}
+mod resume;
+pub use resume::load_resumed_qa_records;
 
 #[allow(clippy::too_many_arguments)]
 pub fn summarize_qa_records(
@@ -3796,6 +3774,7 @@ async fn evaluate_qa_item(
     args: Arc<QaBenchArgs>,
     item: QaDatasetItem,
     max_tokens: u32,
+    declared_request_sha256: String,
 ) -> QaBenchRecord {
     let k = args.majority_k.max(1);
     let t0 = Instant::now();
@@ -3865,6 +3844,7 @@ async fn evaluate_qa_item(
             extract_method: "dry_run".to_string(),
             raw_extracted: format!("prompt_chars={}", user_prompt.len()),
             majority_k: k,
+            declared_request_sha256: Some(declared_request_sha256),
             votes: Vec::new(),
             choice_permutation: permutation,
             finish_reason: "dry_run".to_string(),
@@ -4075,6 +4055,7 @@ async fn evaluate_qa_item(
         extract_method,
         raw_extracted,
         majority_k: k,
+        declared_request_sha256: Some(declared_request_sha256),
         votes,
         choice_permutation: permutation,
         finish_reason: last_finish,
@@ -4175,23 +4156,18 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
     };
     let resumed_count = all_records.len();
 
-    anyhow::ensure!(
-        all_records
-            .iter()
-            .all(|row| row.suite == args.suite.as_str()),
-        "resumed questions belong to a different or undeclared suite"
-    );
-    journals.check_selection(
-        items.iter().map(|it| (it.id.as_str(), None)),
-        &completed_ids,
-    )?;
-    let out_file = journals.writer(&all_records)?;
-
     let max_tokens = if args.max_tokens > 0 {
         args.max_tokens
     } else {
         args.suite.default_max_tokens_for_effort(&args.effort)
     };
+    let request = resume::request_sha256(args, &dataset_sha256, max_tokens);
+    resume::verify(&all_records, args, &request)?;
+    journals.check_selection(
+        items.iter().map(|it| (it.id.as_str(), None)),
+        &completed_ids,
+    )?;
+    let out_file = journals.writer(&all_records)?;
 
     let pending: Vec<QaDatasetItem> = items
         .iter()
@@ -4217,9 +4193,15 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
 
     if conc == 1 || args.dry_run {
         for item in pending {
-            let rec =
-                evaluate_qa_item(client.clone(), url.clone(), args_arc.clone(), item, max_tokens)
-                    .await;
+            let rec = evaluate_qa_item(
+                client.clone(),
+                url.clone(),
+                args_arc.clone(),
+                item,
+                max_tokens,
+                request.clone(),
+            )
+            .await;
             {
                 let mut f = out_lock.lock().await;
                 writeln!(f, "{}", serde_json::to_string(&rec)?)?;
@@ -4251,9 +4233,10 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
             let c = client.clone();
             let u = url.clone();
             let a = args_arc.clone();
+            let binding = request.clone();
             join_set.spawn(async move {
                 let _p = permit;
-                evaluate_qa_item(c, u, a, item, max_tokens).await
+                evaluate_qa_item(c, u, a, item, max_tokens, binding).await
             });
         }
         while let Some(res) = join_set.join_next().await {

@@ -134,6 +134,9 @@ pub struct CodingBenchRecord {
     pub winning_branch: String,
     pub grade_detail: String,
     pub dry_run: bool,
+    /// Declared solver and grading settings bound to the dataset bytes read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_request_sha256: Option<String>,
     /// `graded`, `gen_error`, `gen_timeout`, `ungradable_functional` (functional problem with no
     /// `func_name`), `no_private_tests`, `dry_run`.
     #[serde(default)]
@@ -396,8 +399,8 @@ pub struct CodeBenchArgs {
     /// Optional comma-separated list of task IDs or question IDs to evaluate
     #[arg(long)]
     pub task_ids: Option<String>,
-    /// Optional cap on number of private tests graded per problem (e.g. 25 for LiveCodeBench v6)
-    #[arg(long)]
+    /// Cap the private test count in dry plans. Live grading requires the full test set.
+    #[arg(long, requires = "dry_run")]
     pub max_private_tests: Option<usize>,
     /// Optional per-test timeout in ms for blind grading (defaults to --tle-ms)
     #[arg(long)]
@@ -479,6 +482,10 @@ pub struct CodeBenchArgs {
 /// Parse a coding benchmark dataset JSONL file (supports both standard `CodingBenchProblem`
 /// JSONL and raw LiveCodeBench `test6.jsonl` with base64+zlib+pickle `private_test_cases`).
 pub fn load_dataset(path: &Path) -> Result<Vec<CodingBenchProblem>> {
+    read_dataset(path).map(|(problems, _)| problems)
+}
+
+fn read_dataset(path: &Path) -> Result<(Vec<CodingBenchProblem>, String)> {
     let body = std::fs::read_to_string(path)
         .with_context(|| format!("reading dataset JSONL {}", path.display()))?;
     let mut problems = Vec::new();
@@ -499,7 +506,8 @@ pub fn load_dataset(path: &Path) -> Result<Vec<CodingBenchProblem>> {
         };
         problems.push(p);
     }
-    Ok(problems)
+    // Bind the bytes that were parsed, even if the file is replaced later.
+    Ok((problems, sha256_hex(body.as_bytes())))
 }
 
 /// Deterministically select the first `per_diff` problems per difficulty (`easy`, `medium`, `hard`)
@@ -590,6 +598,7 @@ pub async fn grade_solution_blind_with_mode(
     per_test_tle_ms: u64,
     max_private_tests: Option<usize>,
 ) -> Result<(usize, BlindGradeOutcome)> {
+    RunLimits::require_full_grading(max_private_tests, private_tests.len())?;
     let grade_mode = match mode {
         TestMode::Functional => match func_name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => GradeMode::Functional {
@@ -618,13 +627,15 @@ pub async fn grade_solution_blind_with_mode(
             .await?
             .private_passed
     };
-    let priv_slice = match max_private_tests {
-        Some(cap) => &private_tests[..private_tests.len().min(cap)],
-        None => private_tests,
-    };
-    let priv_grade =
-        grade_blind(python_bin, &grade_mode, solution_code, priv_slice, per_test_tle_ms, budget)
-            .await?;
+    let priv_grade = grade_blind(
+        python_bin,
+        &grade_mode,
+        solution_code,
+        private_tests,
+        per_test_tle_ms,
+        budget,
+    )
+    .await?;
     Ok((pub_passed, priv_grade))
 }
 
@@ -1399,6 +1410,7 @@ pub async fn finish_record(
         winning_branch: gen.winning_branch.clone(),
         grade_detail: grade.detail,
         dry_run: false,
+        declared_request_sha256: None,
         outcome,
         partial: grade.partial,
         private_graded: grade.private_graded,
@@ -1511,8 +1523,8 @@ async fn generate(args: &CodeBenchArgs, ws_files: &SolverWorkspaceFiles, problem
 
 /// Execute `gen bench code`.
 pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
-    let dataset_sha256 = sha256_file(&args.dataset)?;
-    let mut loaded = load_dataset(&args.dataset)?;
+    let limits = RunLimits::for_request(args)?;
+    let (mut loaded, dataset_sha256) = read_dataset(&args.dataset)?;
     if let Some(per_diff) = args.per_diff {
         loaded = stratify_by_difficulty(loaded, per_diff);
     }
@@ -1537,29 +1549,8 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         args.sample_seed,
     )?;
     let prov = RunProvenance::current(&args.model)?;
-    let limits = RunLimits {
-        python_bin: args.python_bin.clone(),
-        gen_timeout_secs: args.timeout_secs,
-        gen_hard_limit_secs: args.gen_hard_limit_secs,
-        grade_tle_ms: args.grade_tle_ms.unwrap_or(args.tle_ms),
-        grade_budget_secs: args.grade_budget_secs,
-    };
-
-    let results_dir = args
-        .out_jsonl
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let candidate_dir = {
-        let mut name = args
-            .out_jsonl
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
-        name.push(".candidates");
-        results_dir.join(name)
-    };
+    let request = resume::request_sha256(args, &dataset_sha256);
+    let (results_dir, candidate_dir) = resume::output_dirs(&args.out_jsonl);
 
     let journals = super::stats::journals::Journals {
         output: Some(&args.out_jsonl),
@@ -1569,23 +1560,24 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         dry_run: args.dry_run,
     }
     .reserve_with_input(&args.dataset)?;
-    // Load resumed records from `--resume-jsonl` if provided.
-    let mut all_records = Vec::new();
-    let mut completed_ids: HashSet<String> = HashSet::new();
-    if let Some(resume_path) = &args.resume_jsonl {
-        for rec in load_existing_records(resume_path)? {
-            if completed_ids.insert(rec.id.clone()) {
-                all_records.push(rec);
-            }
-        }
-    }
+    let (mut all_records, mut completed_ids) = resume::existing(args.resume_jsonl.as_deref())?;
     let resumed_count = all_records.len();
 
     journals.check_selection(
         problems.iter().map(|p| (p.id.as_str(), None)),
         &completed_ids,
     )?;
-    resume::verify(&all_records, &prov, &limits, &results_dir, args.dry_run)?;
+    resume::verify(
+        &all_records,
+        &prov,
+        &limits,
+        &results_dir,
+        args.dry_run,
+        &request,
+        problems
+            .iter()
+            .map(|p| (p.id.as_str(), p.private_tests.len())),
+    )?;
     let mut out_file = journals.writer(&all_records)?;
 
     let mut newly_evaluated = 0usize;
@@ -1605,7 +1597,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
             problem.id
         );
 
-        let rec = if args.dry_run {
+        let mut rec = if args.dry_run {
             let priv_cap = args
                 .max_private_tests
                 .map(|c| problem.private_tests.len().min(c))
@@ -1633,6 +1625,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
             finish_record(problem, &gen, &limits, &prov, &candidate_dir, &results_dir).await?
         };
 
+        rec.declared_request_sha256 = Some(request.clone());
         writeln!(out_file, "{}", serde_json::to_string(&rec)?)?;
         out_file.flush()?;
         completed_ids.insert(rec.id.clone());
