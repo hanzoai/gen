@@ -236,7 +236,7 @@ pub struct LcrBenchArgs {
     /// Optional output path for summary JSON + SHA-256 receipt
     #[arg(long)]
     pub summary_json: Option<PathBuf>,
-    /// Optional baseline JSONL for paired McNemar + bootstrap significance testing
+    /// Paired baseline JSONL requiring a matching dataset digest and overlapping tasks
     #[arg(long)]
     pub baseline_jsonl: Option<PathBuf>,
     /// Optional comma-separated question IDs (e.g. `18,22,41` or `aa_lcr_18,22`)
@@ -1885,7 +1885,19 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve_with_inputs(std::iter::once(csv_path.as_path()).chain(corpus.files()))?;
+    .reserve_with_inputs(std::iter::once(csv_path.as_path()).chain(corpus.files()))?
+    .with_dataset(&dataset_sha256)?;
+    use super::stats::journals::Task;
+    journals.check_baseline(
+        None,
+        questions.iter().map(|q| {
+            Ok(Task::Reading(
+                &q.task_id,
+                &q.question_id,
+                &corpus.get(q)?.digest,
+            ))
+        }),
+    )?;
     // Load resumed records from `--resume-jsonl` if provided.
     let (mut all_records, mut completed_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_existing_lcr_records(resume_path)?
@@ -2040,7 +2052,7 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
             }
         };
 
-        writeln!(out_file, "{}", serde_json::to_string(&rec)?)?;
+        writeln!(out_file, "{}", journals.dataset_row(&rec)?)?;
         out_file.flush()?;
         completed_ids.insert(rec.task_id.clone());
         all_records.push(rec.clone());

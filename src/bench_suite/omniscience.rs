@@ -133,8 +133,8 @@ pub struct OmniscienceItem {
 /// Canonical per-question record written to `--out-jsonl`.
 ///
 /// Carries `id`, `task_id`, `passed`, `verdict`, `score` (`+1`/`0`/`-1`),
-/// token counts, and `wall_ms`/`wall_s` for direct `gen bench stats` and
-/// `--baseline-jsonl` compatibility with both Rust and historical v11 JSONLs.
+/// token counts and timing. Compare two legacy journals separately with
+/// `gen bench stats`. A live baseline needs the current dataset digest.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OmniscienceBenchRecord {
     /// Declared evaluation settings. A serving receipt must identify the loaded weights.
@@ -288,7 +288,7 @@ pub struct OmniscienceBenchArgs {
     /// Optional output path for summary JSON + SHA-256 receipt
     #[arg(long)]
     pub summary_json: Option<PathBuf>,
-    /// Optional baseline JSONL for paired McNemar + Wilson 95% CI + score bootstrap
+    /// Paired baseline JSONL requiring a matching dataset digest and overlapping tasks
     #[arg(long)]
     pub baseline_jsonl: Option<PathBuf>,
     /// OpenAI-compatible inference base URL (supports `http://127.0.0.1:36900` and `*.hanzo.zt`)
@@ -1405,7 +1405,15 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve_with_input(&args.dataset)?;
+    .reserve_with_input(&args.dataset)?
+    .with_dataset(&dataset_sha256)?;
+    use super::stats::journals::Task;
+    journals.check_baseline(
+        None,
+        items
+            .iter()
+            .map(|item| Ok(Task::Question(&item.task_id, &item.question_id))),
+    )?;
     let (mut all_records, completed_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_resumed_omniscience_records(resume_path)?
     } else {
@@ -1465,7 +1473,7 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
             .await;
             {
                 let mut f = out_lock.lock().await;
-                writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+                writeln!(f, "{}", journals.dataset_row(&rec)?)?;
                 f.flush()?;
             }
             all_records.push(rec);
@@ -1509,7 +1517,7 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
             let rec = res?;
             {
                 let mut f = out_lock.lock().await;
-                writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+                writeln!(f, "{}", journals.dataset_row(&rec)?)?;
                 f.flush()?;
             }
             all_records.push(rec);

@@ -134,6 +134,36 @@ fn explicit_failure_counts_without_imputing_missing_metrics() {
 }
 
 #[test]
+fn matching_ids_do_not_override_different_files_or_reading_material() -> Result<()> {
+    let a = tempfile::NamedTempFile::new()?;
+    let b = tempfile::NamedTempFile::new()?;
+    let dataset = super::super::sha256_hex(include_bytes!("journals.rs"));
+    let docs = super::super::sha256_hex(include_bytes!("tests.rs"));
+    let row = serde_json::json!({
+        "id":file!(), "passed":false, "dataset_sha256":dataset, "document_set_sha256":docs
+    });
+    let compare = |other: &serde_json::Value| {
+        std::fs::write(b.path(), other.to_string())?;
+        compare_benchmark_jsonls(a.path(), b.path(), 10, 0)
+    };
+    std::fs::write(a.path(), row.to_string())?;
+    assert_eq!(compare(&row)?.shared_tasks, 1);
+    for key in ["dataset_sha256", "document_set_sha256"] {
+        let mut other = row.clone();
+        other[key] = super::super::sha256_hex(key.as_bytes()).into();
+        assert!(compare(&other).is_err());
+        other[key] = "short".into();
+        assert!(compare(&other).is_err());
+        other.as_object_mut().unwrap().remove(key);
+        assert!(compare(&other).is_err());
+    }
+    let legacy = serde_json::json!({"id":"legacy","passed":false});
+    assert!(journal(&format!("{row}\n{legacy}")).is_err());
+    assert!(journal(&format!("{legacy}\n{row}")).is_err());
+    Ok(())
+}
+
+#[test]
 fn rejects_disjoint_evidence_and_mixed_modes() -> Result<()> {
     let a = tempfile::NamedTempFile::new()?;
     let b = tempfile::NamedTempFile::new()?;

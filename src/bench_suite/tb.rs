@@ -226,7 +226,7 @@ pub struct TbBenchArgs {
     #[arg(long)]
     pub summary_json: Option<PathBuf>,
 
-    /// Optional baseline JSONL for Wilson 95% CI + paired McNemar comparison via `stats.rs`
+    /// Paired baseline JSONL requiring the same task hashes and overlapping tasks
     #[arg(long)]
     pub baseline_jsonl: Option<PathBuf>,
 
@@ -4458,6 +4458,13 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
         dry_run: args.dry_run,
     }
     .reserve()?;
+    use super::stats::journals::Task;
+    journals.check_baseline(
+        Some(args.suite.as_str()),
+        selected
+            .iter()
+            .map(|t| Ok(Task::Hashed(&t.id, &t.task_sha256))),
+    )?;
     let resumed_map = match args.resume_jsonl.as_deref() {
         Some(p) => resume::load_resumed_records(p, args.dry_run)?,
         None => HashMap::new(),

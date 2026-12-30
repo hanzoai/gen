@@ -1032,7 +1032,7 @@ pub struct QaBenchArgs {
     /// Optional output path for summary JSON + SHA-256 receipt
     #[arg(long)]
     pub summary_json: Option<PathBuf>,
-    /// Optional baseline JSONL for paired McNemar + Wilson 95% CI comparison
+    /// Paired baseline JSONL requiring a matching dataset digest and overlapping tasks
     #[arg(long)]
     pub baseline_jsonl: Option<PathBuf>,
     /// OpenAI-compatible inference base URL (supports `http://127.0.0.1:36900` and `*.hanzo.zt`)
@@ -4148,7 +4148,13 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve_with_inputs(resolve_qa_dataset_files(&args.dataset)?)?;
+    .reserve_with_inputs(resolve_qa_dataset_files(&args.dataset)?)?
+    .with_dataset(&dataset_sha256)?;
+    use super::stats::journals::Task;
+    journals.check_baseline(
+        Some(args.suite.as_str()),
+        items.iter().map(|item| Ok(Task::Id(&item.id))),
+    )?;
     let (mut all_records, completed_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_resumed_qa_records(resume_path)?
     } else {
@@ -4204,7 +4210,7 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
             .await;
             {
                 let mut f = out_lock.lock().await;
-                writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+                writeln!(f, "{}", journals.dataset_row(&rec)?)?;
                 f.flush()?;
             }
             all_records.push(rec.clone());
@@ -4221,7 +4227,7 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
                     let rec = res?;
                     {
                         let mut f = out_lock.lock().await;
-                        writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+                        writeln!(f, "{}", journals.dataset_row(&rec)?)?;
                         f.flush()?;
                     }
                     all_records.push(rec.clone());
@@ -4243,7 +4249,7 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
             let rec = res?;
             {
                 let mut f = out_lock.lock().await;
-                writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+                writeln!(f, "{}", journals.dataset_row(&rec)?)?;
                 f.flush()?;
             }
             all_records.push(rec.clone());

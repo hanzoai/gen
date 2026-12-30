@@ -8,6 +8,27 @@ use super::{
 };
 use crate::bench_suite::qa::resolve_chat_completions_url;
 
+impl CodingBenchRecord {
+    /// Every recorded case must have run and passed. A comparison can check
+    /// internal consistency, while a live bench also knows the dataset count.
+    pub(crate) fn complete_pass(&self, expected: usize) -> bool {
+        self.passed
+            && !self.dry_run
+            && self.outcome == "graded"
+            && !self.partial
+            && expected > 0
+            && self.private_loaded == expected
+            && self.private_total == expected
+            && self.private_graded == expected
+            && self.private_passed == expected
+            && self.private_verdicts.len() == expected
+            && self
+                .private_verdicts
+                .iter()
+                .all(|v| v.verdict == Verdict::Pass)
+    }
+}
+
 impl RunLimits {
     pub(super) fn for_request(args: &CodeBenchArgs) -> Result<Self> {
         ensure!(
@@ -145,19 +166,7 @@ pub(super) fn verify<'a>(
                 .get(row.id.as_str())
                 .context("unselected coding pass")?;
             ensure!(
-                !row.dry_run
-                    && row.outcome == "graded"
-                    && !row.partial
-                    && expected > 0
-                    && row.private_loaded == expected
-                    && row.private_total == expected
-                    && row.private_graded == expected
-                    && row.private_passed == expected
-                    && row.private_verdicts.len() == expected
-                    && row
-                        .private_verdicts
-                        .iter()
-                        .all(|v| v.verdict == Verdict::Pass),
+                row.complete_pass(expected),
                 "coding resume pass requires a passing verdict for every selected private test"
             );
         }

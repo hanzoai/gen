@@ -24,6 +24,16 @@ pub struct Reservation<'a> {
     _baseline: Option<File>,
     _resume: Option<File>,
     checked: OnceLock<CheckedResume>,
+    dataset_sha256: Option<String>,
+}
+
+/// Information that is known from the selected task before a model runs.
+pub enum Task<'a> {
+    Id(&'a str),
+    Coding(&'a str, usize),
+    Question(&'a str, &'a str),
+    Reading(&'a str, &'a str, &'a str),
+    Hashed(&'a str, &'a str),
 }
 
 struct CheckedResume {
@@ -143,6 +153,7 @@ impl<'a> Journals<'a> {
             _baseline: baseline,
             _resume: resume,
             checked: OnceLock::new(),
+            dataset_sha256: None,
         })
     }
 }
@@ -169,6 +180,81 @@ fn disjoint(a: &File, b: &File) -> Result<()> {
 }
 
 impl Reservation<'_> {
+    /// Establish dataset identity independently of model, server or sampling policy.
+    pub fn with_dataset(mut self, sha256: &str) -> Result<Self> {
+        ensure!(super::valid_sha256(sha256), "invalid dataset SHA-256");
+        self.dataset_sha256 = Some(sha256.to_ascii_lowercase());
+        Ok(self)
+    }
+
+    /// Fail before inference when the selected inputs cannot be paired.
+    /// The final comparison reads the journal again under the same reservation.
+    pub fn check_baseline<'a>(
+        &self,
+        suite: Option<&str>,
+        tasks: impl Iterator<Item = Result<Task<'a>>>,
+    ) -> Result<()> {
+        let Some(path) = self.paths.baseline.filter(|_| !self.paths.dry_run) else {
+            return Ok(());
+        };
+        let baseline = super::load_outcome_map(path)?;
+        ensure!(
+            self.dataset_sha256 == baseline.coverage.dataset_sha256,
+            "baseline requires the same dataset digest"
+        );
+        // None of these native writers can attest to the serving runtime's track.
+        ensure!(
+            baseline.suite.as_deref() == suite && baseline.track.is_none(),
+            "baseline suite or declared track does not match"
+        );
+        let mut shared = false;
+        for task in tasks {
+            let (id, question, digest, docs, tests) = match task? {
+                Task::Id(id) => (id, None, None, None, None),
+                Task::Coding(id, n) => (id, None, None, None, Some(n)),
+                Task::Question(id, q) => (id, Some(q), None, None, None),
+                Task::Reading(id, q, d) => (id, Some(q), None, Some(d), None),
+                Task::Hashed(id, h) => (id, None, Some(h), None, None),
+            };
+            let Some(row) = baseline.rows.get(id) else {
+                continue;
+            };
+            shared = true;
+            ensure!(
+                row.question_id.as_deref().filter(|&q| q != id) == question.filter(|&q| q != id)
+                    && row.task_sha256.as_deref() == digest
+                    && row.document_set_sha256.as_deref() == docs,
+                "baseline question, task or document identity does not match"
+            );
+            if row.passed {
+                ensure!(
+                    row.private_total == tests,
+                    "baseline test count does not match"
+                );
+            }
+        }
+        ensure!(shared, "baseline shares no tasks with the selected input");
+        Ok(())
+    }
+
+    /// Keep the journal flat and the dataset digest outside each suite's grader.
+    pub fn dataset_row(&self, row: &impl Serialize) -> Result<String> {
+        #[derive(Serialize)]
+        struct Entry<'a, T> {
+            dataset_sha256: &'a str,
+            #[serde(flatten)]
+            row: &'a T,
+        }
+        let dataset_sha256 = self
+            .dataset_sha256
+            .as_deref()
+            .context("missing dataset digest")?;
+        Ok(serde_json::to_string(&Entry {
+            dataset_sha256,
+            row,
+        })?)
+    }
+
     pub fn appending(&self) -> bool {
         self.paths.resume.is_some() && self.paths.output == self.paths.resume
     }
@@ -203,6 +289,13 @@ impl Reservation<'_> {
             );
         }
         let data = super::read_journal(source, self.paths.dry_run)?;
+        if self.dataset_sha256.is_some() {
+            ensure!(
+                self.dataset_sha256 == data.coverage.dataset_sha256
+                    || (self.paths.dry_run && data.coverage.dataset_sha256.is_none()),
+                "resumed rows require the same dataset digest"
+            );
+        }
         let mut retained = HashMap::new();
         let mut seen = HashSet::new();
         for (key, row) in data.rows {
@@ -342,6 +435,112 @@ mod tests {
             summary: None,
             dry_run: false,
         }
+    }
+
+    #[test]
+    fn dataset_identity_survives_serialization_and_must_match_before_work() -> Result<()> {
+        let baseline = tempfile::NamedTempFile::new()?;
+        let result = tempfile::NamedTempFile::new()?;
+        let a = super::super::super::sha256_hex(include_bytes!("journals.rs"));
+        let b = super::super::super::sha256_hex(include_bytes!("tests.rs"));
+        let first = Journals {
+            baseline: None,
+            ..paths(baseline.path(), result.path())
+        }
+        .reserve()?
+        .with_dataset(&a)?;
+        let row = serde_json::json!({"id":file!(), "passed":false});
+        let mut file = first.writer::<serde_json::Value>(&[])?;
+        writeln!(file, "{}", first.dataset_row(&row)?)?;
+        drop(file);
+        drop(first);
+        let parsed = super::super::load_outcome_map(baseline.path())?;
+        assert_eq!(parsed.coverage.dataset_sha256.as_ref(), Some(&a));
+        assert!(parsed.rows.contains_key(file!()));
+        let next = || paths(result.path(), baseline.path()).reserve();
+        let selected = || std::iter::once(Ok(Task::Id(file!())));
+        assert!(next()?
+            .with_dataset(&b)?
+            .check_baseline(None, selected())
+            .is_err());
+        assert!(next()?.with_dataset(&a[..60]).is_err());
+        let active = next()?.with_dataset(&a.to_ascii_uppercase())?;
+        active.check_baseline(None, selected())?;
+        assert!(active.check_baseline(Some("custom"), selected()).is_err());
+        for task in [
+            Task::Id("other"),
+            Task::Reading(file!(), file!(), &b),
+            Task::Hashed(file!(), &a),
+            Task::Question(file!(), "another"),
+        ] {
+            assert!(active
+                .check_baseline(None, std::iter::once(Ok(task)))
+                .is_err());
+        }
+        assert!(fs::read(result.path())?.is_empty());
+        drop(active);
+        let inputs = || Journals {
+            baseline: None,
+            resume: Some(baseline.path()),
+            ..paths(result.path(), baseline.path())
+        };
+        let selection = || std::iter::once((file!(), None));
+        let done = HashSet::from([file!().to_owned()]);
+        assert!(inputs()
+            .reserve()?
+            .with_dataset(&b)?
+            .check_selection(selection(), &done)
+            .is_err());
+        inputs()
+            .reserve()?
+            .with_dataset(&a)?
+            .check_selection(selection(), &done)?;
+        Ok(())
+    }
+
+    #[test]
+    fn coding_preflight_uses_both_recorded_and_selected_case_counts() -> Result<()> {
+        use super::super::super::lcb::{CaseVerdict, CodingBenchRecord, Verdict};
+        let file = tempfile::NamedTempFile::new()?;
+        let result = tempfile::NamedTempFile::new()?;
+        let digest = super::super::super::sha256_hex(include_bytes!("journals.rs"));
+        let mut row = CodingBenchRecord {
+            id: file!().into(),
+            passed: true,
+            outcome: "graded".into(),
+            private_total: 1,
+            private_loaded: 1,
+            private_graded: 1,
+            private_passed: 1,
+            private_verdicts: vec![CaseVerdict {
+                verdict: Verdict::Pass,
+                ms: 0,
+            }],
+            ..Default::default()
+        };
+        let check = |row: &CodingBenchRecord, count| -> Result<()> {
+            let fresh = Journals {
+                baseline: None,
+                ..paths(file.path(), result.path())
+            }
+            .reserve()?
+            .with_dataset(&digest)?;
+            let mut writer = fresh.writer::<CodingBenchRecord>(&[])?;
+            writeln!(writer, "{}", fresh.dataset_row(row)?)?;
+            drop(writer);
+            drop(fresh);
+            let run = paths(result.path(), file.path())
+                .reserve()?
+                .with_dataset(&digest)?;
+            run.check_baseline(None, std::iter::once(Ok(Task::Coding(file!(), count))))
+        };
+        check(&row, 1)?;
+        assert!(check(&row, 2).is_err());
+        row.private_verdicts[0].verdict = Verdict::NotRun;
+        assert!(check(&row, 1).is_err());
+        assert!(file.path().metadata()?.len() > 0);
+        assert_eq!(result.path().metadata()?.len(), 0);
+        Ok(())
     }
 
     #[test]

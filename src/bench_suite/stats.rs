@@ -83,11 +83,14 @@ struct BenchOutcomeRowRaw {
     #[serde(default, deserialize_with = "deserialize_opt_id")]
     question_id: Option<String>,
     task_sha256: Option<String>,
+    dataset_sha256: Option<String>,
+    document_set_sha256: Option<String>,
     #[serde(alias = "pass", alias = "solved", alias = "correct")]
     passed: bool,
     #[serde(default)]
     dry_run: bool,
     outcome: Option<String>,
+    private_total: Option<usize>,
     status: Option<String>,
     winning_branch: Option<String>,
     score_kind: Option<String>,
@@ -175,8 +178,10 @@ impl BenchOutcomeRowRaw {
 #[derive(Debug, Clone)]
 struct BenchOutcomeRow {
     source_line: usize,
+    private_total: Option<usize>,
     question_id: Option<String>,
     task_sha256: Option<String>,
+    document_set_sha256: Option<String>,
     passed: bool,
     reported_error: bool,
     partial: bool,
@@ -196,6 +201,9 @@ pub enum DeclaredTrack {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalCoverage {
     pub jsonl_sha256: String,
+    /// A missing digest means this legacy journal cannot establish dataset identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_sha256: Option<String>,
     pub input_tasks: usize,
     pub unmatched_tasks: usize,
     pub matched_reported_errors: usize,
@@ -492,11 +500,16 @@ fn load_outcome_map(path: &Path) -> Result<Journal> {
     read_journal(path, false)
 }
 
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
     let body = std::fs::read_to_string(path).context("reading comparison JSONL")?;
     let mut rows = BTreeMap::new();
     let mut suite = None;
     let mut track = None;
+    let mut dataset = None;
     for (idx, line) in body.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -542,13 +555,35 @@ fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
                 bail!("missing or inconsistent Omniscience grading evidence at line {n}");
             }
         }
-        if let Some(hash) = raw.task_sha256.as_deref() {
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("invalid task SHA-256 at line {n}");
-            }
+        if [
+            raw.task_sha256.as_deref(),
+            raw.dataset_sha256.as_deref(),
+            raw.document_set_sha256.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|hash| !valid_sha256(hash))
+        {
+            bail!("invalid input SHA-256 at line {n}");
+        }
+        let input = raw.dataset_sha256.as_deref().map(str::to_ascii_lowercase);
+        if rows.is_empty() || (planning && dataset.is_none()) {
+            dataset = input;
+        } else if (!planning || input.is_some()) && dataset != input {
+            bail!("mixed or incomplete dataset identity at line {n}");
         }
         if raw.passed && !raw.supports_pass() {
             bail!("pass conflicts with execution or grading evidence at line {n}");
+        }
+        if raw.passed
+            && raw.dataset_sha256.is_some()
+            && (raw.private_total.is_some() || raw.outcome.is_some())
+        {
+            let coding: super::lcb::CodingBenchRecord = serde_json::from_str(trimmed)
+                .map_err(|_| anyhow::anyhow!("incomplete coding evidence at line {n}"))?;
+            if !coding.complete_pass(coding.private_total) {
+                bail!("inconsistent coding pass at line {n}");
+            }
         }
         let reported_error = raw.timed_out || raw.has_error() || raw.generation_failed();
         if rows.is_empty() {
@@ -591,8 +626,12 @@ fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
         }
         entry.insert(BenchOutcomeRow {
             source_line: idx,
+            private_total: raw.private_total,
             question_id: raw.question_id,
             task_sha256: raw.task_sha256.map(|hash| hash.to_ascii_lowercase()),
+            document_set_sha256: raw
+                .document_set_sha256
+                .map(|hash| hash.to_ascii_lowercase()),
             passed: raw.passed,
             reported_error,
             partial: raw.partial,
@@ -606,6 +645,7 @@ fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
     }
     let coverage = JournalCoverage {
         jsonl_sha256: super::sha256_hex(body.as_bytes()),
+        dataset_sha256: dataset,
         input_tasks: rows.len(),
         unmatched_tasks: rows.len(),
         matched_reported_errors: 0,
@@ -679,6 +719,9 @@ fn compare_reserved(
     if cand.suite != base.suite {
         bail!("comparison requires matching benchmark suites");
     }
+    if cand.coverage.dataset_sha256 != base.coverage.dataset_sha256 {
+        bail!("comparison requires matching dataset digests when declared");
+    }
 
     let mut both_pass = 0usize;
     let mut both_fail = 0usize;
@@ -701,6 +744,9 @@ fn compare_reserved(
         }
         if c_row.task_sha256 != b_row.task_sha256 {
             bail!("shared task has conflicting or incomplete task digest");
+        }
+        if c_row.document_set_sha256 != b_row.document_set_sha256 {
+            bail!("shared task has conflicting or incomplete document set digest");
         }
         matched_task_digests += usize::from(c_row.task_sha256.is_some());
         cand.coverage.record_match(c_row);

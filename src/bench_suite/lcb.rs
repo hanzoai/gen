@@ -380,7 +380,7 @@ pub struct CodeBenchArgs {
     /// Optional output path for summary JSON + SHA-256 receipt
     #[arg(long)]
     pub summary_json: Option<PathBuf>,
-    /// Optional baseline JSONL for paired McNemar + bootstrap significance testing
+    /// Paired baseline JSONL requiring a matching dataset digest and overlapping tasks
     #[arg(long)]
     pub baseline_jsonl: Option<PathBuf>,
     /// Evaluate only the first N problems in file order (recorded as `first_n`; prefer `--sample`)
@@ -1559,7 +1559,15 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve_with_input(&args.dataset)?;
+    .reserve_with_input(&args.dataset)?
+    .with_dataset(&dataset_sha256)?;
+    use super::stats::journals::Task;
+    journals.check_baseline(
+        None,
+        problems
+            .iter()
+            .map(|p| Ok(Task::Coding(&p.id, p.private_tests.len()))),
+    )?;
     let (mut all_records, mut completed_ids) = resume::existing(args.resume_jsonl.as_deref())?;
     let resumed_count = all_records.len();
 
@@ -1626,7 +1634,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         };
 
         rec.declared_request_sha256 = Some(request.clone());
-        writeln!(out_file, "{}", serde_json::to_string(&rec)?)?;
+        writeln!(out_file, "{}", journals.dataset_row(&rec)?)?;
         out_file.flush()?;
         completed_ids.insert(rec.id.clone());
         all_records.push(rec.clone());
