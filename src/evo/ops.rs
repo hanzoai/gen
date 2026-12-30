@@ -899,7 +899,17 @@ pub fn soup_deltas(
                         })
                         .collect();
                     let mut out = vec![0.0f32; numel];
-                    if active.len() == 3 {
+                    if active.len() == 4 {
+                        let (s0, w0) = active[0];
+                        let (s1, w1) = active[1];
+                        let (s2, w2) = active[2];
+                        let (s3, w3) = active[3];
+                        for i in 0..numel {
+                            out[i] = (((w0 * f64::from(s0[i]) + w1 * f64::from(s1[i]))
+                                + w2 * f64::from(s2[i]))
+                                + w3 * f64::from(s3[i])) as f32;
+                        }
+                    } else if active.len() == 3 {
                         let (s0, w0) = active[0];
                         let (s1, w1) = active[1];
                         let (s2, w2) = active[2];
@@ -981,10 +991,9 @@ pub fn soup_deltas(
                             let scale = w * inv_p;
                             for (a, &val) in acc.iter_mut().zip(t.data.iter()) {
                                 if rng.next_f64_open() <= density {
-                                    *a += w * f64::from(val) * inv_p;
+                                    *a += scale * f64::from(val);
                                 }
                             }
-                            let _ = scale;
                         }
                     }
                     f64_to_f32_vec(&acc)
@@ -1707,9 +1716,15 @@ pub struct AggregateReport {
     pub poui_receipt_path: Option<String>,
 }
 
-/// Fast trimmed mean over validated finite FP32 values (sorts in FP32, accumulates sum in FP64).
+/// Fast trimmed mean over validated finite FP32 values (accumulates sum in FP64).
+///
+/// Uses an O(m) zero-swap two-index `(min_idx, max_idx)` exclusion fast path for the
+/// canonical single-outlier trim (`k == 1`, e.g., `m = 3..=5, trim_frac = 0.2`),
+/// immune to catastrophic cancellation from huge Byzantine outliers or `±Inf`;
+/// insertion sort for small `m <= 24`; and O(m) `select_nth_unstable_by` partitioning
+/// for larger contributor counts (`m > 24`).
 #[inline]
-fn trimmed_mean_f32_slice(vals: &mut [f32], trim_frac: f64) -> f32 {
+pub(super) fn trimmed_mean_f32_slice(vals: &mut [f32], trim_frac: f64) -> f32 {
     let m = vals.len();
     if m == 0 {
         return 0.0;
@@ -1720,6 +1735,36 @@ fn trimmed_mean_f32_slice(vals: &mut [f32], trim_frac: f64) -> f32 {
             sum += f64::from(v);
         }
         return (sum / (m as f64)) as f32;
+    }
+    let k = ((trim_frac * (m as f64)).ceil() as usize).min((m - 1) / 2);
+    if k == 0 {
+        let mut sum = 0.0f64;
+        for &v in vals.iter() {
+            sum += f64::from(v);
+        }
+        return (sum / (m as f64)) as f32;
+    }
+    if k == 1 {
+        let mut min_idx = 0usize;
+        let mut max_idx = 0usize;
+        for i in 1..m {
+            if vals[i].total_cmp(&vals[min_idx]) == std::cmp::Ordering::Less {
+                min_idx = i;
+            }
+            if vals[i].total_cmp(&vals[max_idx]) == std::cmp::Ordering::Greater {
+                max_idx = i;
+            }
+        }
+        if min_idx == max_idx {
+            max_idx = 1;
+        }
+        let mut sum = 0.0f64;
+        for (i, &v) in vals.iter().enumerate() {
+            if i != min_idx && i != max_idx {
+                sum += f64::from(v);
+            }
+        }
+        return (sum / ((m - 2) as f64)) as f32;
     }
     if m <= 24 {
         for i in 1..m {
@@ -1732,9 +1777,10 @@ fn trimmed_mean_f32_slice(vals: &mut [f32], trim_frac: f64) -> f32 {
             vals[j] = key;
         }
     } else {
-        vals.sort_unstable_by(f32::total_cmp);
+        vals.select_nth_unstable_by(k, f32::total_cmp);
+        let tail = &mut vals[k..];
+        tail.select_nth_unstable_by(m - 2 * k - 1, f32::total_cmp);
     }
-    let k = ((trim_frac * (m as f64)).ceil() as usize).min((m - 1) / 2);
     let kept = &vals[k..m - k];
     let mut sum = 0.0f64;
     for &v in kept {

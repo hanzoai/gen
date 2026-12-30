@@ -68,6 +68,10 @@ pub const TIERS: &[Tier] = &[
     Tier { zen: "enso-max", carrier: Some("claude-opus-4-8[1m]"), slot: Some("ANTHROPIC_DEFAULT_OPUS_MODEL"), name: "Enso Max", desc: "Hanzo Enso Max — hard turns, routed (1M context)" },
     Tier { zen: "enso-ultra", carrier: Some("claude-fable-5[1m]"), slot: Some("ANTHROPIC_DEFAULT_FABLE_MODEL"), name: "Enso Ultra", desc: "Hanzo Enso Ultra — the hardest turns, routed (1M context)" },
     Tier { zen: "zen6", carrier: Some("claude-sonnet-5[1m]"), slot: None, name: "Zen6", desc: "Hanzo Zen6 — open weights (1M context)" },
+    Tier { zen: "zen7", carrier: None, slot: None, name: "Zen 7", desc: "Hanzo Zen 7 — flagship reasoning and agentic coding model (1M context)" },
+    Tier { zen: "zen7-coder", carrier: None, slot: None, name: "Zen 7 Coder", desc: "Hanzo Zen 7 Coder — specialist software engineering model (1M context)" },
+    Tier { zen: "zen7-cyber", carrier: None, slot: None, name: "Zen 7 Cyber", desc: "Hanzo Zen 7 Cyber — security analysis and auditing model (1M context)" },
+    Tier { zen: "zen7-mini", carrier: None, slot: None, name: "Zen 7 Mini", desc: "Hanzo Zen 7 Mini — compact fast model (1M context)" },
     Tier { zen: "hybrid/auto", carrier: None, slot: None, name: "Hanzo Hybrid Auto", desc: "Hanzo Hybrid Auto — virtual model: local Qwen 3.8 27B (llama.cpp) + remote Enso Pro (Kimi K3.1 Pro / GLM 5.3) with load-aware congestion bypass" },
     Tier { zen: "zen-ocr", carrier: None, slot: None, name: "Zen OCR", desc: "Hanzo Zen OCR — document parsing & OCR (NVIDIA Nemotron Parse)" },
     Tier { zen: "zen-tabular", carrier: None, slot: None, name: "Zen Tabular", desc: "Hanzo Zen Tabular — structured tabular reasoning" },
@@ -105,9 +109,13 @@ fn bare(id: &str) -> &str {
 }
 
 /// A short-context variant (`*-flash`, `*-mini`) — the background models, which
-/// must never request the extended window.
+/// must never request the extended window. Zen 7 models (including `zen7-mini`)
+/// are all served with a native 1M context window (`catalog::context_window_for`).
 fn short(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
+    if m.starts_with("zen7") {
+        return false;
+    }
     m.contains("flash") || m.contains("mini")
 }
 
@@ -338,5 +346,22 @@ mod tests {
         }
         assert_eq!(wire("hybrid/auto", 1_000_000), "hybrid/auto[1m]");
         assert_eq!(wire("hybrid/auto", 200_000), "hybrid/auto");
+    }
+
+    #[test]
+    fn zen7_family_tiers_align_with_catalog_1m_context() {
+        let o = overrides();
+        for id in ["zen7", "zen7-coder", "zen7-cyber", "zen7-mini"] {
+            let t = of(id).unwrap_or_else(|| panic!("missing tier for {id}"));
+            assert_eq!(t.zen, id);
+            assert_eq!(t.carrier, None);
+            assert!(!o.contains_key(id));
+            let ctx = crate::catalog::context_window_for(id);
+            assert_eq!(wire(id, ctx), format!("{id}[1m]"));
+            assert_eq!(wire(id, STANDARD_WINDOW), id);
+        }
+        // Non-zen7 flash/mini models remain short-context.
+        assert_eq!(wire("enso-flash", 1_000_000), "enso-flash");
+        assert_eq!(wire("gpt-4o-mini", 1_000_000), "gpt-4o-mini");
     }
 }

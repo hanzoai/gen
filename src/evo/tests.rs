@@ -2760,3 +2760,230 @@ fn perf_bench_fleet_schedule() {
         &assign_hash[..16],
     );
 }
+
+#[test]
+fn soup_linear_4parent_and_trimmed_mean_fast_paths_match_naive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tname = "model.layers.24.mlp.shared_expert.down_proj.weight";
+
+    // 1. 4-parent linear soup matches explicit FP64 weighted sum.
+    let v0 = vec![1.0f32, -2.0, 0.5, 4.0, -0.25, 3.5, 0.0, 1.25];
+    let v1 = vec![-0.5f32, 3.0, 1.5, -2.0, 0.75, 1.0, 2.0, -0.5];
+    let v2 = vec![2.0f32, 0.5, -1.0, 1.0, 0.25, -2.5, 0.5, 3.0];
+    let v3 = vec![0.25f32, -1.5, 2.0, 0.5, -1.0, 0.5, -1.5, 0.75];
+    let p0 = make_single_tensor_file(tmp.path(), "s0.safetensors", tname, vec![8], v0.clone());
+    let p1 = make_single_tensor_file(tmp.path(), "s1.safetensors", tname, vec![8], v1.clone());
+    let p2 = make_single_tensor_file(tmp.path(), "s2.safetensors", tname, vec![8], v2.clone());
+    let p3 = make_single_tensor_file(tmp.path(), "s3.safetensors", tname, vec![8], v3.clone());
+    let weights = [0.1, 0.2, 0.3, 0.4];
+    let out4 = tmp.path().join("soup4.safetensors");
+    soup_deltas(SoupMethod::Linear, &[p0, p1, p2, p3], &weights, 1.0, 7, &out4).unwrap();
+    let (st4, _) = SafetensorsFile::read_file(&out4).unwrap();
+    for i in 0..8 {
+        let want = (((weights[0] * f64::from(v0[i]) + weights[1] * f64::from(v1[i]))
+            + weights[2] * f64::from(v2[i]))
+            + weights[3] * f64::from(v3[i])) as f32;
+        assert_eq!(st4.tensors[tname].data[i].to_bits(), want.to_bits());
+    }
+
+    // 2. TrimmedMean parity across both k == 1 (m = 5) and m > 24 (m = 27) against naive sort.
+    let ref_vals: Vec<f32> = (0..16).map(|i| 1.0 + (i as f32) * 0.1).collect();
+    let ref_path = make_single_tensor_file(tmp.path(), "tm_ref.safetensors", tname, vec![16], ref_vals.clone());
+
+    for (m, trim_frac) in [(5usize, 0.2f64), (27usize, 0.2f64)] {
+        let mut rng = SplitMix64::new(0x7410 + m as u64);
+        let mut all_vecs = Vec::with_capacity(m);
+        let mut c_paths = Vec::with_capacity(m);
+        for c in 0..m {
+            let vals: Vec<f32> = (0..16)
+                .map(|j| {
+                    let jitter = (rng.next_f64_open() as f32 - 0.5) * 0.4;
+                    ref_vals[j] + jitter + if c == 0 { 5.0 } else if c == 1 { -5.0 } else { 0.0 }
+                })
+                .collect();
+            let p = make_single_tensor_file(
+                tmp.path(),
+                &format!("tm_{m}_{c}.safetensors"),
+                tname,
+                vec![16],
+                vals.clone(),
+            );
+            all_vecs.push(vals);
+            c_paths.push(p);
+        }
+        let out_tm = tmp.path().join(format!("tm_out_{m}.safetensors"));
+        let rep = aggregate_deltas(&AggregateConfig {
+            method: AggregateMethod::TrimmedMean,
+            reference_path: ref_path.clone(),
+            input_paths: c_paths,
+            out_path: out_tm.clone(),
+            max_l2: None,
+            min_cosine: -1.0,
+            trim_frac,
+            dp_sigma: 0.0,
+            dp_seed: 0,
+            poui_receipt_out: None,
+            node_id: "tm-parity".to_string(),
+            wallet_address: POUI_SETTLEMENT_CONTRACT.to_string(),
+        })
+        .unwrap();
+        assert_eq!(rep.accepted_count, m);
+        let (st, _) = SafetensorsFile::read_file(&out_tm).unwrap();
+        let k = ((trim_frac * (m as f64)).ceil() as usize).min((m - 1) / 2);
+        for j in 0..16 {
+            let mut col: Vec<f32> = all_vecs.iter().map(|v| v[j]).collect();
+            col.sort_by(f32::total_cmp);
+            let want = (col[k..m - k].iter().map(|&x| f64::from(x)).sum::<f64>()
+                / ((m - 2 * k) as f64)) as f32;
+            assert!(
+                (st.tensors[tname].data[j] - want).abs() <= 1e-6,
+                "m={m} idx={j}: got {}, want {want}",
+                st.tensors[tname].data[j]
+            );
+        }
+    }
+
+    // 3. Regression: k == 1 must be immune to catastrophic cancellation from huge
+    //    Byzantine outliers (1e16_f32 / f32::MAX) and ±Infinity, and preserve exact
+    //    results when all values are equal.
+    let mut huge_outlier = [0.001f32, 0.002, 0.003, 0.004, 1e16_f32];
+    let got_huge = super::ops::trimmed_mean_f32_slice(&mut huge_outlier, 0.2);
+    assert!(
+        (got_huge - 0.003).abs() < 1e-6,
+        "huge outlier caused cancellation: got {got_huge}, want 0.003"
+    );
+
+    let mut f32_max_outlier = [0.001f32, 0.002, 0.003, 0.004, f32::MAX];
+    let got_max = super::ops::trimmed_mean_f32_slice(&mut f32_max_outlier, 0.2);
+    assert!(
+        (got_max - 0.003).abs() < 1e-6,
+        "f32::MAX outlier caused cancellation: got {got_max}, want 0.003"
+    );
+
+    let mut inf_outliers = [f32::NEG_INFINITY, 0.002f32, 0.003, 0.004, f32::INFINITY];
+    let got_inf = super::ops::trimmed_mean_f32_slice(&mut inf_outliers, 0.2);
+    assert!(
+        (got_inf - 0.003).abs() < 1e-6,
+        "±Inf outliers corrupted k=1 trimmed mean: got {got_inf}, want 0.003"
+    );
+
+    let mut all_equal = [0.003f32; 5];
+    let got_eq = super::ops::trimmed_mean_f32_slice(&mut all_equal, 0.2);
+    assert!((got_eq - 0.003).abs() < 1e-6, "all-equal k=1: got {got_eq}");
+}
+
+#[test]
+#[ignore]
+fn perf_bench_ops_soup_aggregate_sha256() {
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tensors = uniform_subspace_l24_35_tensors();
+    let per_tensor = 16_384usize; // 57 * 16,384 = 933,888 params (~3.74 MB per delta)
+
+    let mut paths = Vec::new();
+    let mut ref_path = PathBuf::new();
+    for k in 0..6usize {
+        let mut st = SafetensorsFile::new();
+        let mut rng = SplitMix64::new(0xE70_1000 + k as u64);
+        for (ti, name) in tensors.iter().enumerate() {
+            let data: Vec<f32> = (0..per_tensor)
+                .map(|j| {
+                    let base = (((ti * 31 + j) % 97) as f32 - 48.0) * 0.01;
+                    base + (rng.next_f64_open() as f32 - 0.5) * 0.002
+                })
+                .collect();
+            st.insert_tensor(name.clone(), TensorF32::new(vec![128, 128], data).unwrap())
+                .unwrap();
+        }
+        let p = tmp.path().join(format!("delta_{k}.safetensors"));
+        st.write_file_atomic(&p).unwrap();
+        if k == 0 {
+            ref_path = p;
+        } else {
+            paths.push(p);
+        }
+    }
+
+    // 1. 4-parent Linear Soup (matches archive::propose k_max = 4)
+    let out_lin = tmp.path().join("soup_lin4.safetensors");
+    let _ = soup_deltas(
+        SoupMethod::Linear,
+        &paths[..4],
+        &[0.25, 0.25, 0.25, 0.25],
+        1.0,
+        42,
+        &out_lin,
+    )
+    .unwrap();
+    let iters = 8;
+    let t0 = Instant::now();
+    let mut lin_sha = String::new();
+    for _ in 0..iters {
+        let rep = soup_deltas(
+            SoupMethod::Linear,
+            &paths[..4],
+            &[0.25, 0.25, 0.25, 0.25],
+            1.0,
+            42,
+            &out_lin,
+        )
+        .unwrap();
+        lin_sha = rep.out_sha256;
+    }
+    let ms_lin = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+    // 2. 5-contributor TrimmedMean Aggregate (trim_frac=0.2 -> k=1 Byzantine single-outlier trim)
+    let out_agg = tmp.path().join("agg_tm5.safetensors");
+    let agg_cfg = AggregateConfig {
+        method: AggregateMethod::TrimmedMean,
+        reference_path: ref_path.clone(),
+        input_paths: paths.clone(),
+        out_path: out_agg.clone(),
+        max_l2: Some(1000.0),
+        min_cosine: 0.0,
+        trim_frac: 0.2,
+        dp_sigma: 0.0,
+        dp_seed: 7,
+        poui_receipt_out: None,
+        node_id: "bench-node".to_string(),
+        wallet_address: POUI_SETTLEMENT_CONTRACT.to_string(),
+    };
+    let _ = aggregate_deltas(&agg_cfg).unwrap();
+    let t1 = Instant::now();
+    let mut agg_sha = String::new();
+    for _ in 0..iters {
+        let rep = aggregate_deltas(&agg_cfg).unwrap();
+        agg_sha = rep.out_sha256;
+    }
+    let ms_agg = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+    // 3. sha2::Sha256 throughput over 32 MiB payload (validates sha2/asm)
+    let buf = vec![0x5au8; 32 * 1024 * 1024];
+    let _ = crate::wsp::math::sha256_hex_bytes(&buf);
+    let sha_iters = 5;
+    let t2 = Instant::now();
+    let mut sha_hex = String::new();
+    for _ in 0..sha_iters {
+        sha_hex = crate::wsp::math::sha256_hex_bytes(&buf);
+    }
+    let secs_sha = t2.elapsed().as_secs_f64() / (sha_iters as f64);
+    let mb_s = 32.0 / secs_sha;
+
+    println!(
+        "[BENCH] evo::soup_linear_4parent(57x16k): {:.3} ms/op | sha={}",
+        ms_lin,
+        &lin_sha[..16]
+    );
+    println!(
+        "[BENCH] evo::aggregate_trimmed_mean_5c_k1(57x16k): {:.3} ms/op | sha={}",
+        ms_agg,
+        &agg_sha[..16]
+    );
+    println!(
+        "[BENCH] wsp::sha256_hex_bytes(32MiB): {:.2} ms/op ({:.1} MiB/s) | sha={}",
+        secs_sha * 1000.0,
+        mb_s,
+        &sha_hex[..16]
+    );
+}

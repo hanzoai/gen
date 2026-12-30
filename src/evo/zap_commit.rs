@@ -33,7 +33,9 @@ use crate::rsi::zap_wire::{decode_zap_raw, encode_zap_raw, parse_hex_digest32};
 use crate::wsp::math::hex_encode;
 
 use super::ops::AggregateMethod;
-use super::safetensors::{verify_64b_alignment, write_bytes_atomic, SafetensorsFile};
+use super::safetensors::{
+    sha256_bytes_32, verify_64b_alignment, write_bytes_atomic, SafetensorsFile,
+};
 use super::{HANZO_MAINNET_CHAIN_ID, POUI_SETTLEMENT_CONTRACT};
 
 /// Canonical 4-byte ZAP wire magic.
@@ -644,9 +646,7 @@ pub struct EvoCommitReport {
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
+    sha256_bytes_32(bytes)
 }
 
 /// Validate delta & commit parameters, encode pure-binary ZAP `0x5C` frame, optionally write
@@ -705,12 +705,31 @@ pub fn commit_delta(cfg: &EvoCommitConfig) -> Result<EvoCommitReport> {
             cfg.delta_path.display()
         );
     }
-    let st = SafetensorsFile::from_bytes(&raw_delta).with_context(|| {
-        format!(
-            "fail-closed: delta '{}' failed safetensors/routed-expert/finiteness validation",
-            cfg.delta_path.display()
-        )
-    })?;
+    let (st, delta_sha256) = if raw_delta.len() >= 262_144 {
+        let (st_res, digest) = std::thread::scope(|s| {
+            let hash_handle = s.spawn(|| sha256_bytes(&raw_delta));
+            let st_res = SafetensorsFile::from_bytes(&raw_delta);
+            let digest = hash_handle
+                .join()
+                .expect("commit_delta sha256 worker panicked");
+            (st_res, digest)
+        });
+        let st = st_res.with_context(|| {
+            format!(
+                "fail-closed: delta '{}' failed safetensors/routed-expert/finiteness validation",
+                cfg.delta_path.display()
+            )
+        })?;
+        (st, digest)
+    } else {
+        let st = SafetensorsFile::from_bytes(&raw_delta).with_context(|| {
+            format!(
+                "fail-closed: delta '{}' failed safetensors/routed-expert/finiteness validation",
+                cfg.delta_path.display()
+            )
+        })?;
+        (st, sha256_bytes(&raw_delta))
+    };
     if st.tensors.is_empty() {
         bail!(
             "fail-closed: delta '{}' contains zero tensors",
@@ -723,7 +742,6 @@ pub fn commit_delta(cfg: &EvoCommitConfig) -> Result<EvoCommitReport> {
             st.tensors.len()
         )
     })?;
-    let delta_sha256 = sha256_bytes(&raw_delta);
     let verified_tokens = cfg
         .verified_tokens
         .unwrap_or_else(|| (st.total_params() as u64).max(1));
