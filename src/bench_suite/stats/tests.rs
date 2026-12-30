@@ -124,3 +124,58 @@ fn rejects_disjoint_evidence_and_mixed_modes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rejects_passes_that_the_native_graders_cannot_return() {
+    for incompatible in [
+        r#""outcome":"gen_timeout""#,
+        r#""status":"gen_error""#,
+        r#""outcome":"ungradable_functional""#,
+        r#""outcome":"no_private_tests""#,
+        r#""partial":true"#,
+        r#""timed_out":true"#,
+        r#""timed_out":true,"suite":"tb41","reward_source":"exit_code","verifier_exit_code":1"#,
+        r#""error":"failed""#,
+        r#""error":"failed","repair_rounds":1,"strict_follow_all":false"#,
+        r#""error":"failed","question_id":1,"verdict":"NOT_ATTEMPTED""#,
+    ] {
+        let invalid = format!(r#"{{"id":0,"passed":true,{incompatible}}}"#);
+        assert!(journal(&invalid).is_err());
+    }
+}
+
+#[test]
+fn agent_deadlines_and_repair_errors_are_distinct_from_grade_failures() -> Result<()> {
+    // Exercise the compatibility predicate only. No scores are submitted or compared.
+    for flags in [
+        r#""timed_out":true,"suite":"science","reward_source":"exit_code","verifier_exit_code":0,"score":1"#,
+        r#""timed_out":true,"suite":"custom","reward_source":"reward.txt","verifier_exit_code":1,"score":1"#,
+        r#""error":"repair","strict_follow_all":true,"repair_rounds":1"#,
+        r#""error":"recovery","question_id":0,"verdict":"ANSWERED","abstained":false,"tool_leak":false,"score_kind":"exact""#,
+    ] {
+        let row: BenchOutcomeRowRaw =
+            serde_json::from_str(&format!(r#"{{"passed":false,{flags}}}"#))?;
+        assert!(row.supports_pass());
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_mismatched_or_one_sided_question_and_suite_identity() -> Result<()> {
+    let a = tempfile::NamedTempFile::new()?;
+    let b = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        a.path(),
+        r#"{"id":1,"question_id":2,"suite":"custom","passed":false}"#,
+    )?;
+    for other in [
+        r#"{"task_id":1,"question_id":3,"suite":"custom","passed":false}"#,
+        r#"{"task_id":1,"suite":"custom","passed":false}"#,
+        r#"{"task_id":1,"question_id":2,"passed":false}"#,
+        r#"{"task_id":1,"question_id":2,"suite":"science","passed":false}"#,
+    ] {
+        std::fs::write(b.path(), other)?;
+        assert!(compare_benchmark_jsonls(a.path(), b.path(), 10, 0).is_err());
+    }
+    Ok(())
+}

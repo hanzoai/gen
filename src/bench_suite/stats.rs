@@ -92,6 +92,12 @@ struct BenchOutcomeRowRaw {
     finish_reason: Option<String>,
     kai_gate_reason: Option<String>,
     reward_source: Option<String>,
+    verifier_exit_code: Option<i32>,
+    strict_follow_all: Option<bool>,
+    repair_rounds: Option<usize>,
+    verdict: Option<String>,
+    abstained: Option<bool>,
+    tool_leak: Option<bool>,
     error: Option<String>,
     #[serde(default)]
     timed_out: bool,
@@ -113,8 +119,58 @@ struct BenchOutcomeRowRaw {
     score: Option<f64>,
 }
 
+impl BenchOutcomeRowRaw {
+    fn generation_failed(&self) -> bool {
+        [self.outcome.as_deref(), self.status.as_deref()]
+            .into_iter()
+            .any(|value| matches!(value, Some("gen_error" | "gen_timeout")))
+    }
+
+    fn has_error(&self) -> bool {
+        self.error.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn supports_pass(&self) -> bool {
+        // CodingBench never scores partial tests or a missing grade as a pass.
+        if self.partial
+            || self.generation_failed()
+            || matches!(
+                self.outcome.as_deref(),
+                Some("ungradable_functional" | "no_private_tests")
+            )
+        {
+            return false;
+        }
+        if self.timed_out {
+            // Terminal-Bench still grades committed work after the agent deadline.
+            // A numeric reward can override the exit code in grade_task_in_vm.
+            return !self.has_error()
+                && matches!(self.suite.as_deref(), Some("science" | "tb41" | "custom"))
+                && self.score.is_some_and(|score| score >= 1.0 - 1e-9)
+                && matches!(
+                    (self.reward_source.as_deref(), self.verifier_exit_code),
+                    (Some("reward.txt" | "reward.json"), Some(_)) | (Some("exit_code"), Some(0))
+                );
+        }
+        if !self.has_error() {
+            return true;
+        }
+        // IFBench can retain the best graded answer when a later repair fails.
+        let repaired = self.strict_follow_all == Some(true)
+            && self.repair_rounds.is_some_and(|rounds| rounds > 0);
+        // LCR grades the retained final answer independently of a recovery error.
+        let answered = self.question_id.is_some()
+            && self.verdict.as_deref() == Some("ANSWERED")
+            && self.abstained == Some(false)
+            && self.tool_leak == Some(false)
+            && self.score_kind.as_deref().is_some_and(|s| !s.is_empty());
+        repaired || answered
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BenchOutcomeRow {
+    question_id: Option<String>,
     passed: bool,
     reported_error: bool,
     partial: bool,
@@ -143,8 +199,18 @@ pub struct JournalCoverage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairCoverage {
     pub declared_track: Option<DeclaredTrack>,
+    /// Verdict rates use shared_tasks. Continuous metrics use only complete pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_pairs: Option<MetricPairs>,
     pub candidate: JournalCoverage,
     pub baseline: JournalCoverage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricPairs {
+    pub total_tokens: usize,
+    pub wall_ms: usize,
+    pub score: usize,
 }
 
 /// Full paired statistical comparison between two benchmark JSONL files.
@@ -445,6 +511,10 @@ fn load_outcome_map(path: &Path) -> Result<Journal> {
         if raw.dry_run || markers.contains(&Some("dry_run")) {
             bail!("dry run cannot supply comparison evidence at line {n}");
         }
+        if raw.passed && !raw.supports_pass() {
+            bail!("pass conflicts with execution or grading evidence at line {n}");
+        }
+        let reported_error = raw.timed_out || raw.has_error() || raw.generation_failed();
         if rows.is_empty() {
             track = raw.track;
             suite = raw.suite;
@@ -458,8 +528,9 @@ fn load_outcome_map(path: &Path) -> Result<Journal> {
         let id = raw
             .id
             .or(raw.task_id)
-            .or(raw.question_id)
+            .or_else(|| raw.question_id.clone())
             .with_context(|| format!("missing id/task_id/question_id at line {n}"))?;
+        let question_id = raw.question_id.filter(|q| q != &id);
         let std::collections::btree_map::Entry::Vacant(entry) = rows.entry(id) else {
             bail!("duplicate comparison task at line {n}");
         };
@@ -484,10 +555,9 @@ fn load_outcome_map(path: &Path) -> Result<Journal> {
             bail!("invalid token count or duration at line {n}");
         }
         entry.insert(BenchOutcomeRow {
+            question_id,
             passed: raw.passed,
-            reported_error: raw.timed_out
-                || raw.error.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || matches!(raw.outcome.as_deref(), Some("gen_error" | "gen_timeout")),
+            reported_error,
             partial: raw.partial,
             total_tokens,
             wall_ms,
@@ -558,7 +628,7 @@ pub fn compare_benchmark_jsonls(
     if cand.track != base.track {
         bail!("comparison requires matching declared tracks");
     }
-    if matches!((&cand.suite, &base.suite), (Some(a), Some(b)) if a != b) {
+    if cand.suite != base.suite {
         bail!("comparison requires matching benchmark suites");
     }
 
@@ -574,6 +644,9 @@ pub fn compare_benchmark_jsonls(
         let Some(b_row) = base.rows.get(id) else {
             continue;
         };
+        if c_row.question_id != b_row.question_id {
+            bail!("shared task has conflicting or incomplete question identity");
+        }
         cand.coverage.record_match(c_row);
         base.coverage.record_match(b_row);
         match (c_row.passed, b_row.passed) {
@@ -607,6 +680,11 @@ pub fn compare_benchmark_jsonls(
         shared_tasks,
         coverage: Some(PairCoverage {
             declared_track: cand.track,
+            metric_pairs: Some(MetricPairs {
+                total_tokens: token_deltas.len(),
+                wall_ms: wall_deltas.len(),
+                score: score_deltas.len(),
+            }),
             candidate: cand.coverage,
             baseline: base.coverage,
         }),
