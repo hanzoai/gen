@@ -112,6 +112,16 @@ pub fn normalized_prompt_sha256(text: &str) -> Option<String> {
     }
 }
 
+/// Fail-closed privacy & corporate compliance guard for tool execution stdout/stderr.
+///
+/// Enforces full `Co-CEO`, suite/unit, postal/ZIP, and street-address protections while
+/// excluding Terminal-Bench compiler/build stdout false-positives such as
+/// `"2 errors while building"` or `"14 seconds building"`.
+pub fn validate_privacy_text_for_role(role: &str, text: &str) -> Result<()> {
+    let is_tool = role.trim().eq_ignore_ascii_case("tool");
+    validate_privacy_text_impl(text, is_tool)
+}
+
 /// Fail-closed privacy & corporate compliance guard matching `zen7-qat::validate_privacy_text`.
 ///
 /// Rejects:
@@ -120,6 +130,10 @@ pub fn normalized_prompt_sha256(text: &str) -> Option<String> {
 /// - Postal/ZIP codes (5+4 ZIPs or context-anchored 5-digit ZIPs like `CA 94111`, `ZIP 94105`)
 /// - Prohibited executive title (`Co-CEO` / `co_ceo` / `co ceo`)
 pub fn validate_privacy_text(text: &str) -> Result<()> {
+    validate_privacy_text_impl(text, false)
+}
+
+fn validate_privacy_text_impl(text: &str, allow_tool_build_phrases: bool) -> Result<()> {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
 
@@ -139,7 +153,7 @@ pub fn validate_privacy_text(text: &str) -> Result<()> {
     }
 
     // 4. Street address: `\b\d{1,5}\s+[a-z0-9.\s]{2,40}\b(ave|avenue|street|blvd|boulevard|road|drive|lane|building|bldg|pkwy|parkway|plaza)\b`
-    if contains_street_address(&lower, bytes) {
+    if contains_street_address(&lower, bytes, allow_tool_build_phrases) {
         bail!("FAIL-CLOSED privacy guard triggered: street address detected");
     }
 
@@ -288,7 +302,48 @@ fn contains_postal_zip(lower: &str, bytes: &[u8]) -> bool {
     false
 }
 
-fn contains_street_address(lower: &str, bytes: &[u8]) -> bool {
+fn is_tool_build_false_positive(middle_words: &str) -> bool {
+    const BUILD_WORDS: &[&str] = &[
+        "while",
+        "error",
+        "errors",
+        "warning",
+        "warnings",
+        "second",
+        "seconds",
+        "sec",
+        "secs",
+        "ms",
+        "minute",
+        "minutes",
+        "min",
+        "mins",
+        "file",
+        "files",
+        "target",
+        "targets",
+        "crate",
+        "crates",
+        "package",
+        "packages",
+        "step",
+        "steps",
+        "stage",
+        "stages",
+        "test",
+        "tests",
+        "failed",
+        "finished",
+        "took",
+        "after",
+        "during",
+    ];
+    middle_words
+        .split_whitespace()
+        .any(|w| BUILD_WORDS.contains(&w.trim_matches('.')))
+}
+
+fn contains_street_address(lower: &str, bytes: &[u8], allow_tool_build_phrases: bool) -> bool {
     const SUFFIXES: &[&str] = &[
         "avenue",
         "ave",
@@ -343,6 +398,12 @@ fn contains_street_address(lower: &str, bytes: &[u8]) -> bool {
                         && word_boundary_before(bytes, abs_start)
                         && word_boundary_after(bytes, abs_end)
                     {
+                        if allow_tool_build_phrases
+                            && suf == "building"
+                            && is_tool_build_false_positive(&lower[name_start..abs_start])
+                        {
+                            continue;
+                        }
                         return true;
                     }
                 }
@@ -352,8 +413,8 @@ fn contains_street_address(lower: &str, bytes: &[u8]) -> bool {
     false
 }
 
-/// Parse an RFC 4180 CSV file (tolerating whitespace around quoted fields) into rows of unescaped fields.
-fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
+/// Parse an RFC 4180 delimited file (CSV `','` or TSV `'\t'`, tolerating spaces around quoted fields).
+fn parse_delimited_rows(content: &str, delim: char) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -375,46 +436,46 @@ fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
                 field.push(ch);
             }
         } else if after_closing_quote {
-            match ch {
-                ' ' | '\t' => {}
-                ',' => {
-                    row.push(std::mem::take(&mut field));
-                    after_closing_quote = false;
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
+            if ch == delim {
+                row.push(std::mem::take(&mut field));
+                after_closing_quote = false;
+            } else {
+                match ch {
+                    ' ' | '\t' => {}
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        row.push(std::mem::take(&mut field));
+                        after_closing_quote = false;
+                        if row.iter().any(|c| !c.trim().is_empty()) {
+                            rows.push(std::mem::take(&mut row));
+                        } else {
+                            row.clear();
+                        }
                     }
-                    row.push(std::mem::take(&mut field));
-                    after_closing_quote = false;
-                    if row.iter().any(|c| !c.trim().is_empty()) {
-                        rows.push(std::mem::take(&mut row));
-                    } else {
-                        row.clear();
+                    '\n' => {
+                        row.push(std::mem::take(&mut field));
+                        after_closing_quote = false;
+                        if row.iter().any(|c| !c.trim().is_empty()) {
+                            rows.push(std::mem::take(&mut row));
+                        } else {
+                            row.clear();
+                        }
                     }
-                }
-                '\n' => {
-                    row.push(std::mem::take(&mut field));
-                    after_closing_quote = false;
-                    if row.iter().any(|c| !c.trim().is_empty()) {
-                        rows.push(std::mem::take(&mut row));
-                    } else {
-                        row.clear();
+                    _ => {
+                        after_closing_quote = false;
+                        field.push(ch);
                     }
-                }
-                _ => {
-                    after_closing_quote = false;
-                    field.push(ch);
                 }
             }
+        } else if ch == delim {
+            row.push(std::mem::take(&mut field));
         } else {
             match ch {
                 '"' if field.trim().is_empty() => {
                     field.clear();
                     in_quotes = true;
-                }
-                ',' => {
-                    row.push(std::mem::take(&mut field));
                 }
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
@@ -498,7 +559,8 @@ pub fn load_eval_decontam_hashes(paths: &[PathBuf]) -> Result<HashSet<String>> {
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "csv" || ext == "tsv" {
-            let rows = parse_csv_rows(&raw);
+            let delim = if ext == "tsv" { '\t' } else { ',' };
+            let rows = parse_delimited_rows(&raw, delim);
             if rows.is_empty() {
                 continue;
             }
@@ -1029,7 +1091,7 @@ pub fn export_rlvr_rows(args: &ExportRlvrArgs) -> Result<(Vec<RlvrExportRow>, Ex
             validate_privacy_text(&group_id)
                 .with_context(|| format!("export-rlvr group_id '{group_id}'"))?;
             for (mi, msg) in turn_msgs.iter().enumerate() {
-                validate_privacy_text(&msg.content).with_context(|| {
+                validate_privacy_text_for_role(&msg.role, &msg.content).with_context(|| {
                     format!("export-rlvr task '{task_id}' message[{mi}] ({})", msg.role)
                 })?;
             }
@@ -1442,5 +1504,85 @@ mod tests {
         };
         assert!(run_export_rlvr_cli(&args).is_err());
         assert!(!out_path.exists(), "output file must not be written on privacy failure");
+    }
+
+    #[test]
+    fn tsv_decontamination_splits_on_tab_and_tool_build_stdout_avoids_false_positives() {
+        let dir = tempfile::tempdir().unwrap();
+        let eval_tsv = dir.path().join("eval.tsv");
+        let results_path = dir.path().join("tb_build.jsonl");
+        let out_path = dir.path().join("out.jsonl");
+
+        // TSV with commas inside the question column must split on '\t', not ','
+        std::fs::write(
+            &eval_tsv,
+            "id\tquestion\tanswer\nt1\tGiven a, b, and c, compute a + b + c.\t42\n",
+        )
+        .unwrap();
+
+        // Tool stdout contains Terminal-Bench build logs ("2 errors while building", "14 seconds building")
+        // which MUST pass for role=="tool", while real addresses/ZIP/Co-CEO in tool or assistant MUST still fail.
+        assert!(validate_privacy_text_for_role(
+            "tool",
+            "gcc failed with 2 errors while building target; finished in 14 seconds building wheel"
+        )
+        .is_ok());
+        assert!(validate_privacy_text_for_role("tool", "Located at 1 Ferry Building").is_err());
+        assert!(validate_privacy_text_for_role("tool", "Ship to 123 Market Street").is_err());
+        assert!(validate_privacy_text_for_role("tool", "San Francisco, CA 94111").is_err());
+        assert!(validate_privacy_text_for_role("tool", "Title: Co-CEO").is_err());
+        assert!(validate_privacy_text_for_role(
+            "assistant",
+            "Located at 1 Ferry Building"
+        )
+        .is_err());
+
+        let rows_in = [
+            // Collides with TSV prompt (contains commas) -> MUST be dropped
+            json!({
+                "task_id": "tsv_collision",
+                "prompt": "Given a, b, and c, compute a + b + c.",
+                "response": "42",
+                "passed": true
+            }),
+            // Clean multi-turn Terminal-Bench trace with build stdout -> MUST succeed
+            json!({
+                "task_id": "tb_build_ok",
+                "checkpoint": "tbench-science-v4",
+                "passed": true,
+                "messages": [
+                    {"role": "user", "content": "Fix the C extension build."},
+                    {"role": "assistant", "content": "Running build."},
+                    {"role": "tool", "content": "cargo build: 2 errors while building crate; 14 seconds building"},
+                    {"role": "assistant", "content": "Patched header and build succeeded."}
+                ]
+            }),
+        ];
+        std::fs::write(
+            &results_path,
+            rows_in
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let args = ExportRlvrArgs {
+            results: results_path,
+            trace_dir: None,
+            out: out_path,
+            decontaminate_eval: vec![eval_tsv],
+            reward_correct: 1.0,
+            reward_abstain: 0.25,
+            reward_wrong: -1.0,
+            source: None,
+            json: true,
+        };
+        let (exported, summary) = export_rlvr_rows(&args).unwrap();
+        assert_eq!(summary.dropped_decontaminated, 1);
+        assert_eq!(summary.exported_tasks, 1);
+        assert_eq!(exported.len(), 2);
+        assert_eq!(exported[1].task_id, "tb_build_ok");
     }
 }
