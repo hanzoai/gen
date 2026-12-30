@@ -43,10 +43,12 @@ pub struct RewardRolloutInput {
     #[serde(alias = "id")]
     pub prompt_id: String,
     #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
     pub group_id: Option<String>,
     #[serde(default)]
     pub candidate_id: Option<String>,
-    #[serde(alias = "code", alias = "solution")]
+    #[serde(alias = "code", alias = "solution", alias = "completion")]
     pub candidate_code: String,
     #[serde(default)]
     pub public_tests: Vec<RewardTestCase>,
@@ -93,6 +95,9 @@ impl RewardVerdict {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewardRolloutOutput {
     pub prompt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    pub completion: String,
     pub group_id: String,
     pub candidate_id: String,
     pub reward: f64,
@@ -497,6 +502,8 @@ async fn score_single_rollout(
                     hid_p: usize,
                     max_case_ms: u64| RewardRolloutOutput {
         prompt_id: item.prompt_id.clone(),
+        prompt: item.prompt.clone(),
+        completion: item.candidate_code.clone(),
         group_id: group_id.clone(),
         candidate_id: candidate_id.clone(),
         reward,

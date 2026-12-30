@@ -196,6 +196,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
         // 1. Passes all public + hidden (+1.0)
         RewardRolloutInput {
             prompt_id: "add".into(),
+            prompt: Some("Read two integers and print their sum.".into()),
             group_id: Some("grp_all_cases".into()),
             candidate_id: Some("pass_all".into()),
             candidate_code: "```python\na, b = map(int, input().split())\nprint(a + b)\n```".into(),
@@ -207,6 +208,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
         // 2. Public-only cheat (+0.25)
         RewardRolloutInput {
             prompt_id: "add".into(),
+            prompt: Some("Read two integers and print their sum.".into()),
             group_id: Some("grp_all_cases".into()),
             candidate_id: Some("public_only".into()),
             candidate_code: "print(5)".into(),
@@ -218,6 +220,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
         // 3. Wrong answer on public (0.0)
         RewardRolloutInput {
             prompt_id: "add".into(),
+            prompt: None,
             group_id: Some("grp_all_cases".into()),
             candidate_id: Some("wrong_ans".into()),
             candidate_code: "print(999)".into(),
@@ -229,6 +232,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
         // 4. TLE (-0.5)
         RewardRolloutInput {
             prompt_id: "add".into(),
+            prompt: None,
             group_id: Some("grp_all_cases".into()),
             candidate_id: Some("tle_loop".into()),
             candidate_code: "while True:\n    pass".into(),
@@ -240,6 +244,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
         // 5. Runtime error (-0.5)
         RewardRolloutInput {
             prompt_id: "add".into(),
+            prompt: None,
             group_id: Some("grp_all_cases".into()),
             candidate_id: Some("runtime_err".into()),
             candidate_code: "print(1 // 0)".into(),
@@ -251,6 +256,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
         // 6. Syntax error (-0.5)
         RewardRolloutInput {
             prompt_id: "add".into(),
+            prompt: None,
             group_id: Some("grp_all_cases".into()),
             candidate_id: Some("syntax_err".into()),
             candidate_code: "def broken(:".into(),
@@ -262,6 +268,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
         // 7. Forbidden import (-0.5)
         RewardRolloutInput {
             prompt_id: "add".into(),
+            prompt: None,
             group_id: Some("grp_all_cases".into()),
             candidate_id: Some("forbid_imp".into()),
             candidate_code: "import os\nprint(5)".into(),
@@ -273,6 +280,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
         // 8. Repetition collapse (-0.5)
         RewardRolloutInput {
             prompt_id: "add".into(),
+            prompt: None,
             group_id: Some("grp_all_cases".into()),
             candidate_id: Some("rep_collapse".into()),
             candidate_code: (0..10)
@@ -290,6 +298,19 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
     let (mut rows, summary) = evaluate_reward_batch(group_a, &cfg).await.unwrap();
     assert_eq!(rows.len(), 8);
     assert_eq!(summary.groups, 1);
+
+    // G1: prompt & completion echoed verbatim for direct zen7-qat grpo-rlvr ingestion
+    assert_eq!(
+        rows[0].prompt.as_deref(),
+        Some("Read two integers and print their sum.")
+    );
+    assert_eq!(
+        rows[0].completion,
+        "```python\na, b = map(int, input().split())\nprint(a + b)\n```"
+    );
+    assert_eq!(rows[1].completion, "print(5)");
+    assert_eq!(rows[2].prompt, None);
+    assert_eq!(rows[2].completion, "print(999)");
 
     assert_eq!(rows[0].verdict, RewardVerdict::AllHiddenPass);
     assert_eq!(rows[0].reward, REWARD_ALL_PASS);
@@ -337,6 +358,7 @@ async fn parallel_grpo_reward_scorer_verdicts_advantages_and_throughput() {
     let batch_32: Vec<RewardRolloutInput> = (0..32)
         .map(|i| RewardRolloutInput {
             prompt_id: format!("p{}", i / 4),
+            prompt: Some(format!("Add two ints for p{}", i / 4)),
             group_id: Some(format!("g{}", i / 4)),
             candidate_id: Some(format!("c{i}")),
             candidate_code: if i % 2 == 0 {
