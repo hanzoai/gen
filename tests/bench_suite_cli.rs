@@ -229,7 +229,7 @@ fn bench_export_rlvr_cli_expands_multiturn_and_decontaminates() {
 }
 
 #[test]
-fn bench_code_dry_run_validates_dataset_resume_and_baseline_mcnemar() {
+fn bench_code_dry_run_validates_resume_and_skips_paired_statistics() {
     let dir = tempfile::tempdir().unwrap();
     let ds_path = dir.path().join("dataset.jsonl");
     let resume_path = dir.path().join("resume.jsonl");
@@ -325,8 +325,8 @@ fn bench_code_dry_run_validates_dataset_resume_and_baseline_mcnemar() {
     assert_eq!(summary["resumed_problems"], 1);
     assert_eq!(summary["newly_evaluated"], 1);
     assert_eq!(summary["passed"], 1);
-    assert_eq!(summary["baseline_comparison"]["new_only"], 1);
-    assert_eq!(summary["baseline_comparison"]["old_only"], 0);
+    assert!(summary["baseline_comparison"].is_null());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("comparison skipped"));
     assert_eq!(summary["summary_sha256"].as_str().unwrap().len(), 64);
     assert_eq!(summary["results_jsonl_sha256"].as_str().unwrap().len(), 64);
 }

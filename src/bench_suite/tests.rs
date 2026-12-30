@@ -137,6 +137,9 @@ fn paired_jsonl_comparison_computes_mcnemar_and_bootstrap() {
 
     let cmp = compare_benchmark_jsonls(&cand, &base, 1000, 42).unwrap();
     assert_eq!(cmp.shared_tasks, 12);
+    let coverage = cmp.coverage.as_ref().unwrap();
+    assert_eq!(coverage.candidate.input_tasks, 12);
+    assert_eq!(coverage.baseline.unmatched_tasks, 0);
     assert_eq!(cmp.new_only, 10);
     assert_eq!(cmp.old_only, 0);
     assert_eq!(cmp.both_pass, 1);
@@ -1794,7 +1797,7 @@ async fn qa_and_omniscience_dry_run_and_resume_idempotency_zero_llm_calls() {
     assert_eq!(s2.newly_evaluated, 0);
     assert_eq!(std::fs::read_to_string(&aime_out).unwrap().lines().count(), 2);
 
-    // 2. Synthetic AA-Omniscience CSV + dry-run + resume idempotency + baseline paired stats
+    // Dry runs leave the read-only baseline intact and skip paired statistics.
     let omni_csv = dir.path().join("omni.csv");
     std::fs::write(
         &omni_csv,
@@ -1849,8 +1852,7 @@ async fn qa_and_omniscience_dry_run_and_resume_idempotency_zero_llm_calls() {
     assert_eq!(os1.total_questions, 2);
     assert_eq!(os1.total_api_calls, 0);
     assert_eq!(os1.metrics.not_attempted, 2);
-    assert!(os1.baseline_comparison.is_some());
-    assert_eq!(os1.baseline_comparison.as_ref().unwrap().shared_tasks, 2);
+    assert!(os1.baseline_comparison.is_none());
 
     // Resume idempotency check
     let (resumed_rows, seen) = load_resumed_omniscience_records(&omni_out).unwrap();
@@ -2155,9 +2157,7 @@ async fn real_local_datasets_dry_run_if_present() {
             serde_json::from_str(&std::fs::read_to_string(&sum).unwrap()).unwrap();
         assert_eq!(s.total_questions, 300);
         assert_eq!(s.total_api_calls, 0);
-        if base_real.is_file() {
-            assert_eq!(s.baseline_comparison.as_ref().unwrap().shared_tasks, 300);
-        }
+        assert!(s.baseline_comparison.is_none());
     }
 }
 

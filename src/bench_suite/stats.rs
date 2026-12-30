@@ -13,6 +13,9 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+mod tests;
+
 /// Standard normal 97.5th percentile quantile for two-sided 95% confidence intervals.
 pub const Z_95: f64 = 1.959_963_984_540_054;
 
@@ -57,9 +60,14 @@ where
     let val = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(match val {
         None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => Some(s),
-        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
-        Some(other) => Some(other.to_string()),
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+        Some(serde_json::Value::String(s)) => Some(s.trim().to_owned()),
+        Some(serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => Some(n.to_string()),
+        _ => {
+            return Err(serde::de::Error::custom(
+                "expected string or integer task ID",
+            ))
+        }
     })
 }
 
@@ -72,8 +80,25 @@ struct BenchOutcomeRowRaw {
     task_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_id")]
     question_id: Option<String>,
-    #[serde(default, alias = "pass", alias = "solved", alias = "correct")]
+    #[serde(alias = "pass", alias = "solved", alias = "correct")]
     passed: bool,
+    #[serde(default)]
+    dry_run: bool,
+    outcome: Option<String>,
+    status: Option<String>,
+    winning_branch: Option<String>,
+    score_kind: Option<String>,
+    extract_method: Option<String>,
+    finish_reason: Option<String>,
+    kai_gate_reason: Option<String>,
+    reward_source: Option<String>,
+    error: Option<String>,
+    #[serde(default)]
+    timed_out: bool,
+    #[serde(default)]
+    partial: bool,
+    track: Option<DeclaredTrack>,
+    suite: Option<String>,
     #[serde(default)]
     total_tokens: Option<f64>,
     #[serde(default)]
@@ -91,15 +116,44 @@ struct BenchOutcomeRowRaw {
 #[derive(Debug, Clone)]
 struct BenchOutcomeRow {
     passed: bool,
+    reported_error: bool,
+    partial: bool,
     total_tokens: Option<f64>,
     wall_ms: Option<f64>,
     score: Option<f64>,
+}
+
+/// Source declarations only. A missing track never implies a particular runtime mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclaredTrack {
+    WeightOnly,
+    AdaptiveZen8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalCoverage {
+    pub jsonl_sha256: String,
+    pub input_tasks: usize,
+    pub unmatched_tasks: usize,
+    pub matched_reported_errors: usize,
+    pub matched_reported_partial: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairCoverage {
+    pub declared_track: Option<DeclaredTrack>,
+    pub candidate: JournalCoverage,
+    pub baseline: JournalCoverage,
 }
 
 /// Full paired statistical comparison between two benchmark JSONL files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedComparison {
     pub shared_tasks: usize,
+    /// Omit only when reserializing a pre-coverage summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<PairCoverage>,
     pub candidate_passed: usize,
     pub baseline_passed: usize,
     pub both_pass: usize,
@@ -184,10 +238,7 @@ pub fn ln_gamma(z: f64) -> f64 {
 fn ln_binom_half_pmf(n: usize, k: usize) -> f64 {
     let nf = n as f64;
     let kf = k as f64;
-    ln_gamma(nf + 1.0)
-        - ln_gamma(kf + 1.0)
-        - ln_gamma(nf - kf + 1.0)
-        - nf * std::f64::consts::LN_2
+    ln_gamma(nf + 1.0) - ln_gamma(kf + 1.0) - ln_gamma(nf - kf + 1.0) - nf * std::f64::consts::LN_2
 }
 
 /// Exact two-sided paired McNemar test p-value via exact Binomial(`new_only + old_only`, 0.5)
@@ -347,42 +398,149 @@ pub fn bootstrap_paired_ci(
     Ok(bootstrap_paired_delta_ci(&deltas, resamples, seed))
 }
 
-fn load_outcome_map(path: &Path) -> Result<BTreeMap<String, BenchOutcomeRow>> {
-    let body = std::fs::read_to_string(path)
-        .with_context(|| format!("reading JSONL {}", path.display()))?;
-    let mut map = BTreeMap::new();
+struct Journal {
+    rows: BTreeMap<String, BenchOutcomeRow>,
+    suite: Option<String>,
+    track: Option<DeclaredTrack>,
+    coverage: JournalCoverage,
+}
+
+impl JournalCoverage {
+    fn record_match(&mut self, row: &BenchOutcomeRow) {
+        self.unmatched_tasks -= 1;
+        self.matched_reported_errors += usize::from(row.reported_error);
+        self.matched_reported_partial += usize::from(row.partial);
+    }
+}
+
+fn load_outcome_map(path: &Path) -> Result<Journal> {
+    let body = std::fs::read_to_string(path).context("reading comparison JSONL")?;
+    let mut rows = BTreeMap::new();
+    let mut suite = None;
+    let mut track = None;
     for (idx, line) in body.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let raw: BenchOutcomeRowRaw = serde_json::from_str(trimmed)
-            .with_context(|| format!("parsing {} line {}", path.display(), idx + 1))?;
+        let n = idx + 1;
+        // Never echo a task ID, answer, or underlying serde value to the console.
+        let raw: BenchOutcomeRowRaw = serde_json::from_str(trimmed).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid comparison row at line {n}, column {} (requires an explicit boolean verdict)",
+                e.column()
+            )
+        })?;
+        // Older exports may keep a native planning marker without the boolean.
+        let markers = [
+            raw.outcome.as_deref(),
+            raw.status.as_deref(),
+            raw.winning_branch.as_deref(),
+            raw.score_kind.as_deref(),
+            raw.extract_method.as_deref(),
+            raw.finish_reason.as_deref(),
+            raw.kai_gate_reason.as_deref(),
+            raw.reward_source.as_deref(),
+        ];
+        if raw.dry_run || markers.contains(&Some("dry_run")) {
+            bail!("dry run cannot supply comparison evidence at line {n}");
+        }
+        if rows.is_empty() {
+            track = raw.track;
+            suite = raw.suite;
+        } else if track != raw.track || suite != raw.suite {
+            bail!("inconsistent comparison track or suite at line {n}");
+        }
+        // Omniscience and LCR have a distinct question ID beneath the task ID.
+        if matches!((&raw.id, &raw.task_id), (Some(a), Some(b)) if a != b) {
+            bail!("conflicting id and task_id at line {n}");
+        }
         let id = raw
             .id
             .or(raw.task_id)
             .or(raw.question_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "missing id/task_id/question_id in {} line {}",
-                    path.display(),
-                    idx + 1
-                )
-            })?;
-        let total_tokens = raw.total_tokens.or(match (raw.prompt_tokens, raw.completion_tokens) {
-            (Some(p), Some(c)) => Some(p + c),
-            _ => None,
-        });
+            .with_context(|| format!("missing id/task_id/question_id at line {n}"))?;
+        let std::collections::btree_map::Entry::Vacant(entry) = rows.entry(id) else {
+            bail!("duplicate comparison task at line {n}");
+        };
+        let total_tokens = raw
+            .total_tokens
+            .or(match (raw.prompt_tokens, raw.completion_tokens) {
+                (Some(p), Some(c)) => Some(p + c),
+                _ => None,
+            });
         let wall_ms = raw.wall_ms.or_else(|| raw.wall_s.map(|s| s * 1000.0));
-        let row = BenchOutcomeRow {
+        if [
+            total_tokens,
+            raw.prompt_tokens,
+            raw.completion_tokens,
+            wall_ms,
+            raw.wall_s,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|x| !x.is_finite() || x < 0.0)
+        {
+            bail!("invalid token count or duration at line {n}");
+        }
+        entry.insert(BenchOutcomeRow {
             passed: raw.passed,
+            reported_error: raw.timed_out
+                || raw.error.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || matches!(raw.outcome.as_deref(), Some("gen_error" | "gen_timeout")),
+            partial: raw.partial,
             total_tokens,
             wall_ms,
             score: raw.score,
-        };
-        map.insert(id, row);
+        });
     }
-    Ok(map)
+    if rows.is_empty() {
+        bail!("comparison journal contains no outcome rows");
+    }
+    let coverage = JournalCoverage {
+        jsonl_sha256: super::sha256_hex(body.as_bytes()),
+        input_tasks: rows.len(),
+        unmatched_tasks: rows.len(),
+        matched_reported_errors: 0,
+        matched_reported_partial: 0,
+    };
+    Ok(Journal {
+        rows,
+        suite,
+        track,
+        coverage,
+    })
+}
+
+/// Planning and resume checks can validate paths but cannot supply paired evidence.
+pub(super) fn compare_if_requested(
+    candidate: Option<&Path>,
+    baseline: Option<&Path>,
+    dry_run: bool,
+) -> Result<Option<PairedComparison>> {
+    let Some(base) = baseline else {
+        return Ok(None);
+    };
+    if dry_run {
+        eprintln!("baseline comparison skipped for dry run");
+        return Ok(None);
+    }
+    let cand = candidate.context("baseline comparison requires a candidate JSONL")?;
+    compare_benchmark_jsonls(cand, base, 2000, 42).map(Some)
+}
+
+fn measured_ci(deltas: &[f64], resamples: usize, seed: u64) -> Result<Option<BootstrapCi>> {
+    if deltas.is_empty() {
+        return Ok(None);
+    }
+    let ci = bootstrap_paired_delta_ci(deltas, resamples, seed);
+    if ![ci.observed_mean, ci.lower_95, ci.upper_95, ci.std_err]
+        .into_iter()
+        .all(f64::is_finite)
+    {
+        bail!("paired metric exceeds the supported numeric range");
+    }
+    Ok(Some(ci))
 }
 
 /// Compare two benchmark result JSONL files on their shared task IDs.
@@ -392,8 +550,17 @@ pub fn compare_benchmark_jsonls(
     resamples: usize,
     seed: u64,
 ) -> Result<PairedComparison> {
-    let cand = load_outcome_map(candidate_path)?;
-    let base = load_outcome_map(baseline_path)?;
+    if resamples < 2 {
+        bail!("paired bootstrap requires at least two resamples");
+    }
+    let mut cand = load_outcome_map(candidate_path).context("invalid candidate journal")?;
+    let mut base = load_outcome_map(baseline_path).context("invalid baseline journal")?;
+    if cand.track != base.track {
+        bail!("comparison requires matching declared tracks");
+    }
+    if matches!((&cand.suite, &base.suite), (Some(a), Some(b)) if a != b) {
+        bail!("comparison requires matching benchmark suites");
+    }
 
     let mut both_pass = 0usize;
     let mut both_fail = 0usize;
@@ -403,10 +570,12 @@ pub fn compare_benchmark_jsonls(
     let mut wall_deltas = Vec::new();
     let mut score_deltas = Vec::new();
 
-    for (id, c_row) in &cand {
-        let Some(b_row) = base.get(id) else {
+    for (id, c_row) in &cand.rows {
+        let Some(b_row) = base.rows.get(id) else {
             continue;
         };
+        cand.coverage.record_match(c_row);
+        base.coverage.record_match(b_row);
         match (c_row.passed, b_row.passed) {
             (true, true) => both_pass += 1,
             (false, false) => both_fail += 1,
@@ -425,6 +594,9 @@ pub fn compare_benchmark_jsonls(
     }
 
     let shared_tasks = both_pass + both_fail + new_only + old_only;
+    if shared_tasks == 0 {
+        bail!("no shared tasks between comparison journals");
+    }
     let candidate_passed = both_pass + new_only;
     let baseline_passed = both_pass + old_only;
     let candidate_wilson_95 = wilson_ci(candidate_passed, shared_tasks, Z_95);
@@ -433,6 +605,11 @@ pub fn compare_benchmark_jsonls(
 
     Ok(PairedComparison {
         shared_tasks,
+        coverage: Some(PairCoverage {
+            declared_track: cand.track,
+            candidate: cand.coverage,
+            baseline: base.coverage,
+        }),
         candidate_passed,
         baseline_passed,
         both_pass,
@@ -444,19 +621,16 @@ pub fn compare_benchmark_jsonls(
         candidate_wilson_95,
         baseline_wilson_95,
         mcnemar: mcnemar_exact(new_only, old_only),
-        token_delta_bootstrap_95: (!token_deltas.is_empty())
-            .then(|| bootstrap_paired_delta_ci(&token_deltas, resamples, seed)),
-        wall_ms_delta_bootstrap_95: (!wall_deltas.is_empty())
-            .then(|| bootstrap_paired_delta_ci(&wall_deltas, resamples, seed)),
-        score_delta_bootstrap_95: (!score_deltas.is_empty())
-            .then(|| bootstrap_paired_delta_ci(&score_deltas, resamples, seed)),
+        token_delta_bootstrap_95: measured_ci(&token_deltas, resamples, seed)?,
+        wall_ms_delta_bootstrap_95: measured_ci(&wall_deltas, resamples, seed)?,
+        score_delta_bootstrap_95: measured_ci(&score_deltas, resamples, seed)?,
     })
 }
 
 /// CLI arguments for `gen bench stats`.
 #[derive(Args, Debug, Clone)]
 pub struct StatsArgs {
-    /// Candidate JSONL file for paired comparison (requires `--baseline-jsonl`)
+    /// Scored candidate JSONL with unique task IDs and boolean verdicts (requires `--baseline-jsonl`)
     #[arg(long)]
     pub candidate_jsonl: Option<PathBuf>,
     /// Baseline JSONL file for paired comparison (requires `--candidate-jsonl`)
@@ -477,7 +651,7 @@ pub struct StatsArgs {
     /// Z-score quantile for Wilson CI (default 1.959964 for 95% CI)
     #[arg(long, default_value_t = Z_95)]
     pub z: f64,
-    /// Number of bootstrap resamples for continuous paired deltas
+    /// Number of bootstrap resamples for continuous paired deltas (minimum two)
     #[arg(long, default_value_t = 2000)]
     pub resamples: usize,
     /// Deterministic PRNG seed for bootstrap resampling
@@ -490,14 +664,31 @@ pub struct StatsArgs {
 
 /// Execute `gen bench stats`.
 pub fn run_stats_cli(args: &StatsArgs) -> Result<()> {
+    let modes = [
+        args.candidate_jsonl.is_some() || args.baseline_jsonl.is_some(),
+        args.new_only.is_some() || args.old_only.is_some(),
+        args.passed.is_some() || args.total.is_some(),
+    ];
+    if modes.iter().filter(|&&used| used).count() > 1 {
+        bail!("choose one statistics input mode");
+    }
     let payload = if let (Some(cand), Some(base)) = (&args.candidate_jsonl, &args.baseline_jsonl) {
         let cmp = compare_benchmark_jsonls(cand, base, args.resamples, args.seed)?;
         serde_json::to_value(cmp)?
     } else if let (Some(new_only), Some(old_only)) = (args.new_only, args.old_only) {
+        new_only
+            .checked_add(old_only)
+            .context("discordant count overflow")?;
         let mc = mcnemar_exact(new_only, old_only);
         serde_json::to_value(mc)?
     } else if let (Some(passed), Some(total)) = (args.passed, args.total) {
+        if total == 0 || passed > total || args.z <= 0.0 || !(args.z * args.z).is_finite() {
+            bail!("Wilson input requires passed <= total, positive total and a finite positive Z quantile");
+        }
         let w = wilson_ci(passed, total, args.z);
+        if !w.lower.is_finite() || !w.upper.is_finite() {
+            bail!("Wilson interval exceeds the supported numeric range");
+        }
         serde_json::to_value(w)?
     } else {
         bail!(

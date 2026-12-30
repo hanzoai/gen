@@ -38,7 +38,7 @@ use crate::bench_suite::qa::{
     ChatRequestParams,
 };
 use crate::bench_suite::stats::{
-    compare_benchmark_jsonls, wilson_ci, PairedComparison, WilsonCi, Z_95,
+    compare_if_requested, wilson_ci, PairedComparison, WilsonCi, Z_95,
 };
 use crate::bench_suite::{sha256_file, sha256_hex};
 use crate::embedded::minimal::transport::build_http_client;
@@ -6917,11 +6917,11 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
     });
 
     let results_sha = sha256_file(&args.out_jsonl)?;
-    let baseline_cmp = if let Some(base_path) = &args.baseline_jsonl {
-        Some(compare_benchmark_jsonls(&args.out_jsonl, base_path, 2000, 42)?)
-    } else {
-        None
-    };
+    let baseline_cmp = compare_if_requested(
+        Some(&args.out_jsonl),
+        args.baseline_jsonl.as_deref(),
+        args.dry_run,
+    )?;
 
     let summary = summarize_ifbench_records(
         &all_records,

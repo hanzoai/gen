@@ -35,7 +35,7 @@ use crate::bench_suite::qa::{
     ChatRequestParams, ToolCallRecord,
 };
 use crate::bench_suite::stats::{
-    compare_benchmark_jsonls, wilson_ci, PairedComparison, WilsonCi, Z_95,
+    compare_if_requested, wilson_ci, PairedComparison, WilsonCi, Z_95,
 };
 use crate::bench_suite::{sha256_file, sha256_hex};
 use crate::embedded::minimal::transport::build_http_client;
@@ -4392,12 +4392,8 @@ fn build_tb_summary(
         _ => None,
     };
 
-    let baseline_comparison = match (args.baseline_jsonl.as_deref(), out_jsonl_path) {
-        (Some(base), Some(cand)) if base.is_file() && cand.is_file() => {
-            Some(compare_benchmark_jsonls(cand, base, 2000, 42)?)
-        }
-        _ => None,
-    };
+    let baseline_comparison =
+        compare_if_requested(out_jsonl_path, args.baseline_jsonl.as_deref(), args.dry_run)?;
 
     let mut summary = TbBenchSummary {
         schema: "hanzo-gen.bench.tb.v1".to_string(),

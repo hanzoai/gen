@@ -27,7 +27,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 
 use crate::bench_suite::stats::{
-    compare_benchmark_jsonls, wilson_ci, PairedComparison, WilsonCi, Z_95,
+    compare_if_requested, wilson_ci, PairedComparison, WilsonCi, Z_95,
 };
 use crate::bench_suite::{sha256_file, sha256_hex};
 use crate::doc_solve::{
@@ -2161,11 +2161,11 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
     drop(out_file);
     let results_sha = sha256_file(&args.out_jsonl)?;
 
-    let baseline_cmp = if let Some(base_path) = &args.baseline_jsonl {
-        Some(compare_benchmark_jsonls(&args.out_jsonl, base_path, 2000, 42)?)
-    } else {
-        None
-    };
+    let baseline_cmp = compare_if_requested(
+        Some(&args.out_jsonl),
+        args.baseline_jsonl.as_deref(),
+        args.dry_run,
+    )?;
 
     let summary = summarize_lcr_records(
         &all_records,
@@ -2459,8 +2459,7 @@ pub mod tests {
         assert!(sum.zero_truncation_verified);
         assert_eq!(sum.summary_sha256.len(), 64);
         assert!(sum.results_jsonl_sha256.as_ref().is_some_and(|s| s.len() == 64));
-        let cmp = sum.baseline_comparison.expect("paired baseline comparison");
-        assert_eq!(cmp.shared_tasks, 2);
+        assert!(sum.baseline_comparison.is_none());
 
         // Verify resuming in-place skips all 2 already-completed questions (0 newly evaluated).
         let mut resume_args = args.clone();
