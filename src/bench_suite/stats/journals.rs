@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -22,6 +23,12 @@ pub struct Reservation<'a> {
     summary: Option<File>,
     _baseline: Option<File>,
     _resume: Option<File>,
+    checked: OnceLock<CheckedResume>,
+}
+
+struct CheckedResume {
+    digest: String,
+    retained: HashMap<String, super::BenchOutcomeRow>,
 }
 
 fn acquire(path: &Path, write: bool) -> Result<File> {
@@ -135,6 +142,7 @@ impl<'a> Journals<'a> {
             summary,
             _baseline: baseline,
             _resume: resume,
+            checked: OnceLock::new(),
         })
     }
 }
@@ -176,7 +184,7 @@ impl Reservation<'_> {
             return Ok(());
         };
         if source.metadata()?.len() == 0 && completed.is_empty() {
-            return Ok(());
+            return self.remember(super::super::sha256_hex(&[]), HashMap::new());
         }
         let mut ids = HashMap::new();
         for (primary, alias) in selected {
@@ -195,34 +203,93 @@ impl Reservation<'_> {
             );
         }
         let data = super::read_journal(source, self.paths.dry_run)?;
-        ensure!(
-            completed.iter().all(|key| data.rows.contains_key(key)),
-            "resume reader added an unknown task"
-        );
+        let mut retained = HashMap::new();
         let mut seen = HashSet::new();
-        for (key, row) in &data.rows {
-            let &(primary, _) = ids
+        for (key, row) in data.rows {
+            let &(primary, alias) = ids
                 .get(key.as_str())
                 .context("resume contains an unselected task")?;
             ensure!(seen.insert(primary), "multiple rows for one selected task");
-            if !completed.contains(key) {
-                ensure!(
-                    !self.appending() && !self.paths.dry_run && row.reported_error && !row.passed,
-                    "resume would discard records, retry failed tasks into a separate output"
-                );
-            }
-            if let (Some(expected), Some(found)) = (ids[key.as_str()].1, row.question_id.as_deref())
-            {
+            if let (Some(expected), Some(found)) = (alias, row.question_id.as_deref()) {
                 ensure!(
                     expected == found,
                     "resumed question identity disagrees with selection"
                 );
             }
+            if completed.contains(&key) {
+                retained.insert(key, row);
+            } else if alias == Some(&key)
+                && row.question_id.as_ref() == Some(&key)
+                && completed.contains(primary)
+            {
+                // LCR can normalize a question-only legacy row to its selected task ID.
+                retained.insert(primary.to_owned(), row);
+            } else {
+                ensure!(
+                    !self.appending() && !self.paths.dry_run && row.reported_error && !row.passed,
+                    "resume would discard records, retry failed tasks into a separate output"
+                );
+            }
         }
-        Ok(())
+        ensure!(
+            retained.len() == completed.len(),
+            "resume reader added an unknown task"
+        );
+        self.remember(data.coverage.jsonl_sha256, retained)
+    }
+
+    fn remember(
+        &self,
+        digest: String,
+        retained: HashMap<String, super::BenchOutcomeRow>,
+    ) -> Result<()> {
+        self.checked
+            .set(CheckedResume { digest, retained })
+            .map_err(|_| anyhow::anyhow!("resume selection already bound"))
     }
 
     pub fn writer<T: Serialize>(&self, rows: &[T]) -> Result<File> {
+        // Validate even an in-place resume before appending a missing newline.
+        // Suite structs may drop unknown evidence or default unset metrics to zero.
+        let mut keep = HashSet::new();
+        let source = if let Some(path) = self.paths.resume {
+            let checked = self.checked.get().context("resume selection required")?;
+            ensure!(
+                rows.len() == checked.retained.len(),
+                "resume row count changed"
+            );
+            for row in rows {
+                let typed: super::BenchOutcomeRowRaw = serde_json::to_vec(row)
+                    .and_then(|bytes| serde_json::from_slice(&bytes))
+                    .map_err(|_| anyhow::anyhow!("invalid typed resume record"))?;
+                let key = typed
+                    .id
+                    .as_ref()
+                    .or(typed.task_id.as_ref())
+                    .or(typed.question_id.as_ref())
+                    .context("missing typed resume identity")?;
+                let original = checked
+                    .retained
+                    .get(key)
+                    .context("unselected typed resume task")?;
+                ensure!(
+                    typed.task_id.as_ref().is_none_or(|id| id == key)
+                        && typed.question_id == original.question_id
+                        && original.passed == typed.passed
+                        && keep.insert(original.source_line),
+                    "typed resume identity or verdict changed"
+                );
+            }
+            let body = fs::read_to_string(path).context("reading checked resume")?;
+            ensure!(
+                super::super::sha256_hex(body.as_bytes()) == checked.digest,
+                "resume changed after validation"
+            );
+            body
+        } else {
+            ensure!(rows.is_empty(), "records require a checked resume");
+            String::new()
+        };
         let mut file = self
             .output
             .as_ref()
@@ -239,9 +306,13 @@ impl Reservation<'_> {
             }
         } else {
             file.set_len(0)?;
-            for row in rows {
-                serde_json::to_writer(&mut file, row)?;
-                file.write_all(b"\n")?;
+            for (idx, line) in source.split_inclusive('\n').enumerate() {
+                if keep.contains(&idx) {
+                    file.write_all(line.as_bytes())?;
+                    if !line.ends_with('\n') {
+                        file.write_all(b"\n")?;
+                    }
+                }
             }
             file.flush()?;
         }
@@ -465,7 +536,8 @@ mod tests {
         let baseline = dir.path().join("reference");
         let candidate = dir.path().join("new").join("run");
         fs::write(&baseline, include_bytes!("journals.rs"))?;
-        let bytes = serde_json::to_vec(file!())?;
+        let plan = serde_json::json!({"id":file!(),"passed":false,"dry_run":true});
+        let bytes = serde_json::to_vec(&plan)?;
         let run = paths(&candidate, &baseline).reserve()?;
         let mut file = run.writer::<String>(&[])?;
         file.write_all(&bytes)?;
@@ -473,8 +545,15 @@ mod tests {
         drop(run);
         let mut journals = paths(&candidate, &baseline);
         journals.resume = Some(&candidate);
+        journals.dry_run = true;
         let active = journals.reserve()?;
-        let mut append = active.writer::<String>(&[])?;
+        active.check_selection(
+            [(file!(), None)].into_iter(),
+            &HashSet::from([file!().to_owned()]),
+        )?;
+        assert!(active.writer::<String>(&[]).is_err());
+        assert_eq!(fs::read(&candidate)?, bytes);
+        let mut append = active.writer(&[plan])?;
         append.write_all(&bytes)?;
         append.write_all(b"\n")?;
         drop(append);
@@ -483,6 +562,77 @@ mod tests {
             got.lines().collect::<Vec<_>>(),
             [std::str::from_utf8(&bytes)?; 2]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn copies_only_retained_original_rows_without_inventing_observations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("prior");
+        let dest = dir.path().join("next");
+        let first =
+            r#" {"question_id":18,"correct":false,"track":"weight_only","note":"retained"} "#;
+        let retry = r#"{"id":"retry","passed":false,"error":"interrupted","track":"weight_only"}"#;
+        let last = r#"{"id":"last","passed":false,"track":"weight_only","total_tokens":0}"#;
+        fs::write(&source, format!("\n{first}\r\n{retry}\n{last}"))?;
+        let run = Journals {
+            baseline: None,
+            resume: Some(&source),
+            ..paths(&dest, &source)
+        }
+        .reserve()?;
+        let selected = [("aa_lcr_18", Some("18")), ("last", None), ("retry", None)];
+        let done = HashSet::from(["aa_lcr_18".to_owned(), "last".to_owned()]);
+        run.check_selection(selected.into_iter(), &done)?;
+        let first_typed = serde_json::json!({
+            "id":"aa_lcr_18", "task_id":"aa_lcr_18", "question_id":"18",
+            "passed":false, "total_tokens":0, "wall_ms":0
+        });
+        let last_typed = serde_json::json!({"id":"last", "passed":false});
+        assert!(run.writer(&[&last_typed, &last_typed]).is_err());
+        drop(run.writer(&[last_typed, first_typed])?);
+        assert_eq!(fs::read_to_string(&dest)?, format!("{first}\r\n{last}\n"));
+        let checked = super::super::load_outcome_map(&dest)?;
+        assert!(checked.rows["18"].total_tokens.is_none());
+        assert!(checked.rows["18"].wall_ms.is_none());
+        assert_eq!(checked.rows["last"].total_tokens, Some(0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_lossy_suite_verdict_and_identity_before_mutating_either_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("prior");
+        let dest = dir.path().join("next");
+        let original = br#"{"id":"task","question_id":"q","correct":false}"#;
+        fs::write(&source, original)?;
+        fs::write(&dest, include_bytes!("journals.rs"))?;
+        for output in [&source, &dest] {
+            let run = Journals {
+                baseline: None,
+                resume: Some(&source),
+                ..paths(output, &source)
+            }
+            .reserve()?;
+            let selected = [("task", Some("q"))];
+            assert!(run
+                .check_selection(
+                    [("task", Some("task"))].into_iter(),
+                    &HashSet::from(["task".to_owned()])
+                )
+                .is_err());
+            run.check_selection(selected.into_iter(), &HashSet::from(["task".to_owned()]))?;
+            for bad in [
+                serde_json::json!({"id":"task","question_id":"q","passed":true}),
+                serde_json::json!({"id":"task","question_id":"other","passed":false}),
+                serde_json::json!({"id":"task","task_id":"other","question_id":"q","passed":false}),
+                serde_json::json!({"id":"other","question_id":"q","passed":false}),
+            ] {
+                assert!(run.writer(&[bad]).is_err());
+                assert_eq!(fs::read(&source)?, original);
+                assert_eq!(fs::read(&dest)?, include_bytes!("journals.rs"));
+            }
+        }
         Ok(())
     }
 }

@@ -173,6 +173,7 @@ impl BenchOutcomeRowRaw {
 
 #[derive(Debug, Clone)]
 struct BenchOutcomeRow {
+    source_line: usize,
     question_id: Option<String>,
     task_sha256: Option<String>,
     passed: bool,
@@ -550,7 +551,6 @@ fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
             .or(raw.task_id)
             .or_else(|| raw.question_id.clone())
             .with_context(|| format!("missing id/task_id/question_id at line {n}"))?;
-        let question_id = raw.question_id.filter(|q| q != &id);
         let std::collections::btree_map::Entry::Vacant(entry) = rows.entry(id) else {
             bail!("duplicate comparison task at line {n}");
         };
@@ -575,7 +575,8 @@ fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
             bail!("invalid token count or duration at line {n}");
         }
         entry.insert(BenchOutcomeRow {
-            question_id,
+            source_line: idx,
+            question_id: raw.question_id,
             task_sha256: raw.task_sha256.map(|hash| hash.to_ascii_lowercase()),
             passed: raw.passed,
             reported_error,
@@ -677,7 +678,10 @@ fn compare_reserved(
         let Some(b_row) = base.rows.get(id) else {
             continue;
         };
-        if c_row.question_id != b_row.question_id {
+        // A question used as the primary key is not extra pairing evidence.
+        if c_row.question_id.as_ref().filter(|q| *q != id)
+            != b_row.question_id.as_ref().filter(|q| *q != id)
+        {
             bail!("shared task has conflicting or incomplete question identity");
         }
         if c_row.task_sha256 != b_row.task_sha256 {
