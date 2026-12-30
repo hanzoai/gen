@@ -4437,14 +4437,14 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
         &args.only_tasks,
         args.limit,
     );
-    if selected.is_empty() {
-        bail!(
-            "no tasks matched suite={} slice={} under {}",
-            args.suite.as_str(),
-            args.slice.as_str(),
-            tasks_root.display()
-        );
-    }
+    anyhow::ensure!(
+        !selected.is_empty(),
+        "no tasks matched suite={} slice={} under {}",
+        args.suite.as_str(),
+        args.slice.as_str(),
+        tasks_root.display()
+    );
+    resume::unique_ids(selected.iter().map(|task| task.id.as_str()))?;
 
     if !args.dry_run && args.out_jsonl.is_none() {
         bail!("--out-jsonl is required unless --dry-run is set");

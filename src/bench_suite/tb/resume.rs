@@ -1,6 +1,23 @@
 use super::{sha256_hex, TbBenchArgs, TbBenchRecord, TbTaskMeta, MIN_DISK_MB};
 use anyhow::{bail, ensure, Context, Result};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+/// Terminal-Bench maps results by basename. Reject ambiguous selections before
+/// reserving any journals, including a repeated pair of identical task IDs.
+pub(super) fn unique_ids<'a>(selected: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in selected {
+        let key = id.trim();
+        ensure!(
+            !key.is_empty() && seen.insert(key),
+            "blank or duplicate Terminal-Bench task ID"
+        );
+    }
+    Ok(())
+}
 
 pub(super) fn load_resumed_records(
     path: &Path,
@@ -131,6 +148,15 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: TbBenchArgs,
+    }
+
+    #[test]
+    fn selected_ids_must_be_unique_before_the_journal_is_created() -> Result<()> {
+        unique_ids([module_path!(), file!()])?;
+        assert!(unique_ids([file!(), file!()]).is_err());
+        assert!(unique_ids([module_path!(), concat!(" ", module_path!())]).is_err());
+        assert!(unique_ids([" "]).is_err());
+        Ok(())
     }
 
     #[test]
