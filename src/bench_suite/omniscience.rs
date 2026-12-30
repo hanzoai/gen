@@ -1412,12 +1412,14 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
         items.truncate(args.limit);
     }
 
-    if let Some(parent) = args.out_jsonl.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    let journals = super::stats::journals::Journals {
+        output: Some(&args.out_jsonl),
+        summary: args.summary_json.as_deref(),
+        baseline: args.baseline_jsonl.as_deref(),
+        resume: args.resume_jsonl.as_deref(),
+        dry_run: args.dry_run,
     }
-
+    .reserve()?;
     let (mut all_records, completed_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_resumed_omniscience_records(resume_path)?
     } else {
@@ -1425,21 +1427,11 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
     };
     let resumed_count = all_records.len();
 
-    let out_file = if args.resume_jsonl.as_deref() == Some(args.out_jsonl.as_path())
-        && args.out_jsonl.is_file()
-    {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&args.out_jsonl)?
-    } else {
-        let mut f = std::fs::File::create(&args.out_jsonl)?;
-        for rec in &all_records {
-            writeln!(f, "{}", serde_json::to_string(rec)?)?;
-        }
-        f.flush()?;
-        f
-    };
+    journals.check_selection(
+        items.iter().map(|it| (it.task_id.as_str(), None)),
+        &completed_ids,
+    )?;
+    let out_file = journals.writer(&all_records)?;
 
     let arm = if args.raw_mode {
         "raw_closed_book".to_string()
@@ -1591,14 +1583,7 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
         Some(results_sha),
     )?;
 
-    if let Some(summary_path) = &args.summary_json {
-        if let Some(parent) = summary_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(summary_path, serde_json::to_string_pretty(&summary)?)?;
-    }
+    journals.write_summary(&summary)?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);

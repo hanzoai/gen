@@ -1562,11 +1562,6 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         grade_budget_secs: args.grade_budget_secs,
     };
 
-    if let Some(parent) = args.out_jsonl.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let results_dir = args
         .out_jsonl
         .parent()
@@ -1583,6 +1578,14 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         results_dir.join(name)
     };
 
+    let journals = super::stats::journals::Journals {
+        output: Some(&args.out_jsonl),
+        summary: args.summary_json.as_deref(),
+        baseline: args.baseline_jsonl.as_deref(),
+        resume: args.resume_jsonl.as_deref(),
+        dry_run: args.dry_run,
+    }
+    .reserve()?;
     // Load resumed records from `--resume-jsonl` if provided.
     let mut all_records = Vec::new();
     let mut completed_ids: HashSet<String> = HashSet::new();
@@ -1595,22 +1598,11 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
     }
     let resumed_count = all_records.len();
 
-    // Seed output JSONL with resumed records when resuming into a fresh output path.
-    let mut out_file = if args.resume_jsonl.as_deref() == Some(args.out_jsonl.as_path())
-        && args.out_jsonl.is_file()
-    {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&args.out_jsonl)?
-    } else {
-        let mut f = std::fs::File::create(&args.out_jsonl)?;
-        for rec in &all_records {
-            writeln!(f, "{}", serde_json::to_string(rec)?)?;
-        }
-        f.flush()?;
-        f
-    };
+    journals.check_selection(
+        problems.iter().map(|p| (p.id.as_str(), None)),
+        &completed_ids,
+    )?;
+    let mut out_file = journals.writer(&all_records)?;
 
     let mut newly_evaluated = 0usize;
     for problem in &problems {
@@ -1740,15 +1732,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         },
     )?;
 
-    if let Some(sum_path) = &args.summary_json {
-        if let Some(parent) = sum_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(sum_path, serde_json::to_string_pretty(&summary)?)
-            .with_context(|| format!("writing benchmark summary {}", sum_path.display()))?;
-    }
+    journals.write_summary(&summary)?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);

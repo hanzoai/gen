@@ -4463,6 +4463,14 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
         bail!("--out-jsonl is required unless --dry-run is set");
     }
 
+    let journals = super::stats::journals::Journals {
+        output: args.out_jsonl.as_deref(),
+        summary: args.summary_json.as_deref(),
+        baseline: args.baseline_jsonl.as_deref(),
+        resume: args.resume_jsonl.as_deref(),
+        dry_run: args.dry_run,
+    }
+    .reserve()?;
     let resumed_map = match args.resume_jsonl.as_deref() {
         Some(p) => load_resumed_records(p)?,
         None => HashMap::new(),
@@ -4481,22 +4489,18 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
         }
     }
 
-    // Prepare incremental JSONL writer if `--out-jsonl` is specified
-    let out_file = if let Some(out_path) = args.out_jsonl.as_ref() {
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let mut f = std::fs::File::create(out_path)
-            .with_context(|| format!("creating {}", out_path.display()))?;
-        for task in &selected {
-            if let Some(prev) = records_by_id.get(&task.id) {
-                writeln!(f, "{}", serde_json::to_string(prev)?)?;
-            }
-        }
-        f.flush()?;
-        Some(Arc::new(tokio::sync::Mutex::new(f)))
+    journals.check_selection(
+        selected.iter().map(|t| (t.id.as_str(), None)),
+        &resumed_map.keys().cloned().collect(),
+    )?;
+    let out_file = if args.out_jsonl.is_some() {
+        let previous: Vec<_> = selected
+            .iter()
+            .filter_map(|t| records_by_id.get(&t.id))
+            .collect();
+        Some(Arc::new(tokio::sync::Mutex::new(
+            journals.writer(&previous)?,
+        )))
     } else {
         None
     };
@@ -4595,14 +4599,7 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
         args.out_jsonl.as_deref(),
     )?;
 
-    if let Some(summary_path) = args.summary_json.as_ref() {
-        if let Some(parent) = summary_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(summary_path, serde_json::to_string_pretty(&summary)?)?;
-    }
+    journals.write_summary(&summary)?;
 
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())

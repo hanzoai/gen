@@ -13,6 +13,8 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
+pub(super) mod journals;
+
 #[cfg(test)]
 mod tests;
 

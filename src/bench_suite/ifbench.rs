@@ -6733,6 +6733,20 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
         format!("blind_repair_r{eff_rounds}")
     };
 
+    let resume = args.resume_jsonl.as_deref().or_else(|| {
+        (!args.dry_run && args.out_jsonl.is_file()).then_some(args.out_jsonl.as_path())
+    });
+    if args.dry_run && resume == Some(args.out_jsonl.as_path()) {
+        anyhow::bail!("IFBench dry runs regenerate the selection and require a separate output");
+    }
+    let journals = super::stats::journals::Journals {
+        output: Some(&args.out_jsonl),
+        summary: args.summary_json.as_deref(),
+        baseline: args.baseline_jsonl.as_deref(),
+        resume,
+        dry_run: args.dry_run,
+    }
+    .reserve()?;
     let (mut all_records, done_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_resumed_ifbench_records(resume_path)?
     } else if args.out_jsonl.exists() && !args.dry_run {
@@ -6741,37 +6755,16 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
         (Vec::new(), HashSet::new())
     };
 
-    if let Some(parent) = args.out_jsonl.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
-    let out_file = if args.dry_run {
-        std::fs::File::create(&args.out_jsonl)
-            .with_context(|| format!("creating {}", args.out_jsonl.display()))?
-    } else if args.resume_jsonl.is_some() && args.resume_jsonl.as_ref() != Some(&args.out_jsonl) {
-        let mut f = std::fs::File::create(&args.out_jsonl)
-            .with_context(|| format!("creating {}", args.out_jsonl.display()))?;
-        for rec in &all_records {
-            writeln!(f, "{}", serde_json::to_string(rec)?)?;
-        }
-        f.flush()?;
-        f
-    } else {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&args.out_jsonl)
-            .with_context(|| format!("opening {}", args.out_jsonl.display()))?
-    };
-
-    let selected_ids: HashSet<String> = items.iter().map(|it| it.task_id.clone()).collect();
+    journals.check_selection(
+        items.iter().map(|it| (it.task_id.as_str(), None)),
+        &done_ids,
+    )?;
     if args.dry_run {
         all_records.clear();
-    } else {
-        all_records.retain(|r| selected_ids.contains(&r.canonical_id()));
     }
+    let out_file = journals.writer(&all_records)?;
+    let selected_ids: HashSet<String> = items.iter().map(|it| it.task_id.clone()).collect();
+    all_records.retain(|r| selected_ids.contains(&r.canonical_id()));
     let resumed_count = all_records.len();
 
     let pending: Vec<IfBenchItem> = if args.dry_run {
@@ -6939,14 +6932,7 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
         Some(results_sha),
     )?;
 
-    if let Some(summary_path) = &args.summary_json {
-        if let Some(parent) = summary_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(summary_path, serde_json::to_string_pretty(&summary)?)?;
-    }
+    journals.write_summary(&summary)?;
 
     Ok(summary)
 }
