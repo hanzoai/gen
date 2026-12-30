@@ -4167,7 +4167,7 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve()?;
+    .reserve_with_inputs(resolve_qa_dataset_files(&args.dataset)?)?;
     let (mut all_records, completed_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_resumed_qa_records(resume_path)?
     } else {
@@ -4175,6 +4175,12 @@ pub async fn run_qa_bench_cli(args: &QaBenchArgs) -> Result<()> {
     };
     let resumed_count = all_records.len();
 
+    anyhow::ensure!(
+        all_records
+            .iter()
+            .all(|row| row.suite == args.suite.as_str()),
+        "resumed questions belong to a different or undeclared suite"
+    );
     journals.check_selection(
         items.iter().map(|it| (it.id.as_str(), None)),
         &completed_ids,

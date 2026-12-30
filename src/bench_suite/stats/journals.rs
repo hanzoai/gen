@@ -55,7 +55,31 @@ fn acquire(path: &Path, write: bool) -> Result<File> {
     Ok(f)
 }
 
+pub(super) fn comparison_inputs(candidate: &Path, baseline: &Path) -> Result<(File, File)> {
+    let a = acquire(candidate, false)?;
+    let b = acquire(baseline, false)?;
+    disjoint(&a, &b)?;
+    Ok((a, b))
+}
+
 impl<'a> Journals<'a> {
+    pub fn reserve_with_input(self, dataset: &Path) -> Result<Reservation<'a>> {
+        self.reserve_with_inputs([dataset])
+    }
+
+    pub fn reserve_with_inputs(
+        self,
+        datasets: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<Reservation<'a>> {
+        let held = self.reserve()?;
+        // Check aliases against both locked destinations, one shard at a time.
+        for input in datasets {
+            let _reader = acquire(input.as_ref(), false)
+                .context("dataset must be readable and distinct from benchmark output")?;
+        }
+        Ok(held)
+    }
+
     pub fn reserve(self) -> Result<Reservation<'a>> {
         if let Some(path) = self.summary {
             ensure!(
@@ -90,6 +114,21 @@ impl<'a> Journals<'a> {
         };
         let output = self.output.map(|p| acquire(p, true)).transpose()?;
         let summary = self.summary.map(|p| acquire(p, true)).transpose()?;
+        if self.dry_run {
+            if let Some(file) = &output {
+                ensure!(
+                    self.output == self.resume || file.metadata()?.len() == 0,
+                    "dry run requires an empty output or an explicit in-place dry resume"
+                );
+            }
+            if let (Some(file), Some(path)) = (&summary, self.summary) {
+                if file.metadata()?.len() != 0 {
+                    let dry = serde_json::from_slice::<serde_json::Value>(&fs::read(path)?)
+                        .is_ok_and(|v| v["dry_run"] == true);
+                    ensure!(dry, "dry run cannot replace an existing measured summary");
+                }
+            }
+        }
         Ok(Reservation {
             paths: self,
             output,
@@ -107,7 +146,7 @@ fn disjoint(a: &File, b: &File) -> Result<()> {
     let (a, b) = (a.metadata()?, b.metadata()?);
     ensure!(
         (a.dev(), a.ino()) != (b.dev(), b.ino()),
-        "resume aliases the baseline"
+        "comparison inputs refer to the same file"
     );
     Ok(())
 }
@@ -115,7 +154,7 @@ fn disjoint(a: &File, b: &File) -> Result<()> {
 fn disjoint(a: &File, b: &File) -> Result<()> {
     a.try_lock_shared()?;
     b.try_lock()
-        .context("resume in use or aliases the baseline")?;
+        .context("comparison input in use or aliases the baseline")?;
     b.unlock()?;
     a.unlock()?;
     Ok(())
@@ -139,31 +178,6 @@ impl Reservation<'_> {
         if source.metadata()?.len() == 0 && completed.is_empty() {
             return Ok(());
         }
-        if self.paths.dry_run {
-            let text = fs::read_to_string(source)?;
-            let mut count = 0;
-            for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                let row: serde_json::Value = serde_json::from_str(line)
-                    .map_err(|_| anyhow::anyhow!("invalid dry resume row"))?;
-                ensure!(
-                    row["dry_run"] == true
-                        || [
-                            "score_kind",
-                            "finish_reason",
-                            "extract_method",
-                            "winning_branch",
-                            "kai_gate_reason"
-                        ]
-                        .iter()
-                        .any(|key| row[*key] == "dry_run"),
-                    "cannot resume measured rows in a dry run"
-                );
-                count += 1;
-            }
-            ensure!(count == completed.len(), "dry resume would discard records");
-        } else if self.paths.baseline.is_none() && !self.appending() {
-            return Ok(());
-        }
         let mut ids = HashMap::new();
         for (primary, alias) in selected {
             for key in std::iter::once(primary).chain(alias) {
@@ -174,22 +188,29 @@ impl Reservation<'_> {
                 );
             }
         }
-        let mut seen = HashSet::new();
         for key in completed {
+            ensure!(
+                ids.contains_key(key.as_str()),
+                "resume contains an unselected task"
+            );
+        }
+        let data = super::read_journal(source, self.paths.dry_run)?;
+        ensure!(
+            completed.iter().all(|key| data.rows.contains_key(key)),
+            "resume reader added an unknown task"
+        );
+        let mut seen = HashSet::new();
+        for (key, row) in &data.rows {
             let &(primary, _) = ids
                 .get(key.as_str())
                 .context("resume contains an unselected task")?;
             ensure!(seen.insert(primary), "multiple rows for one selected task");
-        }
-        if self.paths.dry_run {
-            return Ok(());
-        }
-        let data = super::load_outcome_map(source)?;
-        ensure!(
-            data.rows.len() == completed.len() && data.rows.keys().all(|id| completed.contains(id)),
-            "resume contains rows omitted by the benchmark reader"
-        );
-        for (key, row) in &data.rows {
+            if !completed.contains(key) {
+                ensure!(
+                    !self.appending() && !self.paths.dry_run && row.reported_error && !row.passed,
+                    "resume would discard records, retry failed tasks into a separate output"
+                );
+            }
             if let (Some(expected), Some(found)) = (ids[key.as_str()].1, row.question_id.as_deref())
             {
                 ensure!(
@@ -316,6 +337,90 @@ mod tests {
     }
 
     #[test]
+    fn read_only_comparison_rejects_aliases_and_open_writers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let alias = dir.path().join("link");
+        fs::write(&a, include_bytes!("journals.rs"))?;
+        fs::hard_link(&a, &alias)?;
+        assert!(comparison_inputs(&a, &alias).is_err());
+        let guard = paths(&b, &a).reserve()?;
+        assert!(comparison_inputs(&a, &b).is_err());
+        drop(guard);
+        let _pair = comparison_inputs(&a, &b)?;
+        assert!(paths(&b, &a).reserve().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn protects_dataset_shards_and_existing_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let alias = dir.path().join("alias");
+        let output = dir.path().join("output");
+        let original = include_bytes!("journals.rs");
+        fs::write(&source, original)?;
+        fs::hard_link(&source, &alias)?;
+        let fresh = || Journals {
+            baseline: None,
+            ..paths(&alias, &source)
+        };
+        assert!(fresh().reserve_with_input(&source).is_err());
+        let mut run = fresh();
+        run.output = Some(&output);
+        run.summary = Some(&alias);
+        assert!(run.reserve_with_inputs([&source]).is_err());
+        let mut dry = fresh();
+        dry.dry_run = true;
+        assert!(dry.reserve().is_err());
+        assert_eq!(fs::read(&source)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn unpaired_copy_checks_both_mode_and_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let dest = dir.path().join("destination");
+        let inputs = || Journals {
+            baseline: None,
+            resume: Some(&source),
+            ..paths(&dest, &source)
+        };
+        let id = file!();
+        let selected = [(id, None)];
+        let done = HashSet::from([id.to_string()]);
+        let plan = serde_json::json!({"id":id,"dry_run":true,"passed":false});
+        fs::write(&source, plan.to_string())?;
+        let run = inputs().reserve()?;
+        let err = run
+            .check_selection(selected.into_iter(), &done)
+            .unwrap_err();
+        assert!(err.to_string().contains("dry run"));
+        assert!(run.check_selection(std::iter::empty(), &done).is_err());
+        drop(run);
+        let dry = || Journals {
+            dry_run: true,
+            ..inputs()
+        };
+        let plan_run = dry().reserve()?;
+        plan_run.check_selection(selected.into_iter(), &done)?;
+        drop(plan_run);
+        fs::write(
+            &source,
+            serde_json::json!({"id":id,"passed":false}).to_string(),
+        )?;
+        let dry_run = dry().reserve()?;
+        let err = dry_run
+            .check_selection(selected.into_iter(), &done)
+            .unwrap_err();
+        assert!(err.to_string().contains("measured"));
+        assert_eq!(dest.metadata()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn guards_selection_and_aliases_before_overwriting_earlier_work() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let baseline = dir.path().join("baseline");
@@ -326,8 +431,15 @@ mod tests {
         }
         let mut journals = paths(&dest, &baseline);
         journals.resume = Some(&source);
-        let run = journals.reserve()?;
         let selected = [(file!(), Some(module_path!()))];
+        let plan = |id: &str| serde_json::json!({"id":id,"passed":false,"dry_run":true});
+        fs::write(
+            &source,
+            format!("{}\n{}", plan(file!()), plan(module_path!())),
+        )?;
+        journals.dry_run = true;
+        journals.output = None;
+        let run = journals.reserve()?;
         let mut completed = HashSet::from([String::from("excluded")]);
         let err = run
             .check_selection(selected.into_iter(), &completed)

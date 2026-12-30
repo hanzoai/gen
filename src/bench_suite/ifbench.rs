@@ -6407,7 +6407,7 @@ pub fn load_resumed_ifbench_records(path: &Path) -> Result<(Vec<IfBenchRecord>, 
             continue;
         }
         let rec: IfBenchRecord = serde_json::from_str(t)
-            .with_context(|| format!("parsing resume {} line {}", path.display(), idx + 1))?;
+            .map_err(|_| anyhow!("invalid IFBench resume row at line {}", idx + 1))?;
         let cid = rec.canonical_id();
         if !cid.is_empty() {
             if !by_id.contains_key(&cid) {
@@ -6736,9 +6736,6 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
     let resume = args.resume_jsonl.as_deref().or_else(|| {
         (!args.dry_run && args.out_jsonl.is_file()).then_some(args.out_jsonl.as_path())
     });
-    if args.dry_run && resume == Some(args.out_jsonl.as_path()) {
-        anyhow::bail!("IFBench dry runs regenerate the selection and require a separate output");
-    }
     let journals = super::stats::journals::Journals {
         output: Some(&args.out_jsonl),
         summary: args.summary_json.as_deref(),
@@ -6746,36 +6743,43 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
         resume,
         dry_run: args.dry_run,
     }
-    .reserve()?;
-    let (mut all_records, done_ids) = if let Some(resume_path) = &args.resume_jsonl {
+    .reserve_with_inputs(resolve_dataset_files(&args.dataset)?)?;
+    let (mut all_records, done_ids) = if let Some(resume_path) = resume {
         load_resumed_ifbench_records(resume_path)?
-    } else if args.out_jsonl.exists() && !args.dry_run {
-        load_resumed_ifbench_records(&args.out_jsonl)?
     } else {
         (Vec::new(), HashSet::new())
     };
 
     journals.check_selection(
-        items.iter().map(|it| (it.task_id.as_str(), None)),
-        &done_ids,
-    )?;
-    if args.dry_run {
-        all_records.clear();
-    }
-    let out_file = journals.writer(&all_records)?;
-    let selected_ids: HashSet<String> = items.iter().map(|it| it.task_id.clone()).collect();
-    all_records.retain(|r| selected_ids.contains(&r.canonical_id()));
-    let resumed_count = all_records.len();
-
-    let pending: Vec<IfBenchItem> = if args.dry_run {
-        items.clone()
-    } else {
         items
             .iter()
-            .filter(|it| !done_ids.contains(&it.task_id))
-            .cloned()
-            .collect()
-    };
+            .map(|it| (it.task_id.as_str(), Some(it.key.as_str()))),
+        &done_ids,
+    )?;
+    let order_map: HashMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .flat_map(|(i, it)| [(it.task_id.as_str(), i), (it.key.as_str(), i)])
+        .collect();
+    for row in &all_records {
+        if row.dry_run != args.dry_run || row.arm != arm {
+            bail!("IFBench resume arm or run mode disagrees with selection");
+        }
+        let index = order_map
+            .get(row.canonical_id().as_str())
+            .context("unselected IFBench resume task")?;
+        if !row.key.is_empty() && order_map.get(row.key.trim()) != Some(index) {
+            bail!("IFBench resume key disagrees with the selected task");
+        }
+    }
+    let out_file = journals.writer(&all_records)?;
+    let resumed_count = all_records.len();
+
+    let pending: Vec<IfBenchItem> = items
+        .iter()
+        .filter(|it| !done_ids.contains(&it.task_id) && !done_ids.contains(&it.key))
+        .cloned()
+        .collect();
     let total_selected = items.len();
     let mut newly_evaluated = 0usize;
 
@@ -6897,11 +6901,6 @@ pub async fn run_ifbench(args: &IfBenchArgs) -> Result<IfBenchSummary> {
     drop(out_lock);
 
     // Deterministic dataset ordering for summary output
-    let order_map: HashMap<&str, usize> = items
-        .iter()
-        .enumerate()
-        .map(|(i, it)| (it.task_id.as_str(), i))
-        .collect();
     all_records.sort_by_key(|r| {
         order_map
             .get(r.canonical_id().as_str())

@@ -259,44 +259,30 @@ fn bench_code_dry_run_validates_resume_and_skips_paired_statistics() {
     )
     .unwrap();
 
-    // Pre-populate prob-easy-1 as already completed in resume JSONL
-    std::fs::write(
-        &resume_path,
-        format!(
-            "{}\n",
-            json!({
-                "id": "prob-easy-1",
-                "difficulty": "easy",
-                "passed": true,
-                "public_passed": 1,
-                "public_total": 1,
-                "private_passed": 1,
-                "private_total": 1,
-                "prompt_tokens": 400,
-                "completion_tokens": 120,
-                "reasoning_tokens": 50,
-                "total_tokens": 520,
-                "api_calls": 1,
-                "wall_ms": 300,
-                "estimated_cost_usd": 0.001,
-                "winning_branch": "dp",
-                "grade_detail": "ok",
-                "dry_run": false
-            })
-        ),
-    )
-    .unwrap();
-
-    // Baseline failed both
-    std::fs::write(
-        &base_path,
-        format!(
-            "{}\n{}\n",
-            json!({"id": "prob-easy-1", "passed": false, "total_tokens": 900, "wall_ms": 800}),
-            json!({"id": "prob-hard-2", "passed": false, "total_tokens": 1200, "wall_ms": 1100})
-        ),
-    )
-    .unwrap();
+    // Start with a real planning record. No measured result belongs in a dry resume.
+    let initial = Command::new(gen_bin())
+        .args([
+            "bench",
+            "code",
+            "--dataset",
+            ds_path.to_str().unwrap(),
+            "--out-jsonl",
+            resume_path.to_str().unwrap(),
+            "--limit",
+            "1",
+            "--dry-run",
+        ])
+        .output()
+        .expect("plan the first problem");
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let first = std::fs::read(&resume_path).unwrap();
+    let planned: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(planned["dry_run"], true);
+    assert_eq!(planned["passed"], false);
 
     let out = Command::new(gen_bin())
         .args([
@@ -324,7 +310,13 @@ fn bench_code_dry_run_validates_resume_and_skips_paired_statistics() {
     assert_eq!(summary["total_problems"], 2);
     assert_eq!(summary["resumed_problems"], 1);
     assert_eq!(summary["newly_evaluated"], 1);
-    assert_eq!(summary["passed"], 1);
+    assert_eq!(summary["passed"], 0);
+    assert!(!base_path.exists());
+    assert_eq!(std::fs::read(&resume_path).unwrap(), first);
+    assert_eq!(
+        std::fs::read_to_string(&out_path).unwrap().lines().count(),
+        2
+    );
     assert!(summary["baseline_comparison"].is_null());
     assert!(String::from_utf8_lossy(&out.stderr).contains("comparison skipped"));
     assert_eq!(summary["summary_sha256"].as_str().unwrap().len(), 64);

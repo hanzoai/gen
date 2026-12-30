@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::bench_suite::qa::{
@@ -4298,7 +4297,7 @@ pub async fn run_single_tb_task(
     rec
 }
 
-fn load_resumed_records(path: &Path) -> Result<HashMap<String, TbBenchRecord>> {
+fn load_resumed_records(path: &Path, dry_run: bool) -> Result<HashMap<String, TbBenchRecord>> {
     let mut map = HashMap::new();
     if !path.is_file() {
         return Ok(map);
@@ -4310,9 +4309,16 @@ fn load_resumed_records(path: &Path) -> Result<HashMap<String, TbBenchRecord>> {
         if trimmed.is_empty() {
             continue;
         }
-        let rec: TbBenchRecord = serde_json::from_str(trimmed)
-            .with_context(|| format!("parsing resume JSONL {}:{}", path.display(), idx + 1))?;
-        if rec.error.is_none() && !rec.dry_run {
+        let rec: TbBenchRecord = serde_json::from_str(trimmed).map_err(|_| {
+            anyhow::anyhow!("invalid Terminal-Bench resume row at line {}", idx + 1)
+        })?;
+        if rec.dry_run != dry_run {
+            bail!(
+                "Terminal-Bench resume run mode mismatch at line {}",
+                idx + 1
+            );
+        }
+        if rec.error.is_none() {
             let cid = rec.canonical_id();
             if !cid.is_empty() {
                 map.insert(cid, rec);
@@ -4472,7 +4478,7 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
     }
     .reserve()?;
     let resumed_map = match args.resume_jsonl.as_deref() {
-        Some(p) => load_resumed_records(p)?,
+        Some(p) => load_resumed_records(p, args.dry_run)?,
         None => HashMap::new(),
     };
 
@@ -4482,6 +4488,9 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
 
     for task in &selected {
         if let Some(prev) = resumed_map.get(&task.id) {
+            if prev.suite != args.suite.as_str() || prev.task_sha256 != task.task_sha256 {
+                bail!("Terminal-Bench resume suite or task digest disagrees with selection");
+            }
             records_by_id.insert(task.id.clone(), prev.clone());
             resumed_count += 1;
         } else {
@@ -4493,20 +4502,29 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
         selected.iter().map(|t| (t.id.as_str(), None)),
         &resumed_map.keys().cloned().collect(),
     )?;
-    let out_file = if args.out_jsonl.is_some() {
+    let mut out_file = if args.out_jsonl.is_some() {
         let previous: Vec<_> = selected
             .iter()
             .filter_map(|t| records_by_id.get(&t.id))
             .collect();
-        Some(Arc::new(tokio::sync::Mutex::new(
-            journals.writer(&previous)?,
-        )))
+        Some(journals.writer(&previous)?)
     } else {
         None
     };
 
     let mut newly_evaluated = 0usize;
     let resolved_checkpoint_label: String;
+    // Only the collector appends. A failed write stops the run before another
+    // worker can append to an incomplete row or a summary can claim success.
+    let mut record = |rec: TbBenchRecord| -> Result<()> {
+        if let Some(f) = &mut out_file {
+            writeln!(f, "{}", serde_json::to_string(&rec)?)?;
+            f.flush()?;
+        }
+        records_by_id.insert(rec.id.clone(), rec);
+        newly_evaluated += 1;
+        Ok(())
+    };
 
     if args.dry_run {
         resolved_checkpoint_label = args.checkpoint.clone();
@@ -4530,13 +4548,7 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
                 dry_run: true,
                 ..Default::default()
             };
-            if let Some(ref f_arc) = out_file {
-                let mut f = f_arc.lock().await;
-                writeln!(f, "{}", serde_json::to_string(&rec)?)?;
-                f.flush()?;
-            }
-            records_by_id.insert(task.id.clone(), rec);
-            newly_evaluated += 1;
+            record(rec)?;
         }
     } else {
         let hanzo_vm_bin = resolve_hanzo_vm_bin(args.hanzo_vm_bin.as_deref())?;
@@ -4546,41 +4558,29 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
 
         let client = build_http_client(false, Duration::from_secs(args.timeout_secs.max(30)))?;
         let chat_url = resolve_chat_completions_url(&args.base_url);
-        let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
+        let concurrency = args.concurrency.max(1);
         let args_arc = Arc::new(args.clone());
         let client_arc = Arc::new(client);
         let url_arc = Arc::new(chat_url);
         let vm_bin_arc = Arc::new(hanzo_vm_bin);
 
         let mut join_set = JoinSet::new();
-        for task in pending {
-            let permit = sem.clone().acquire_owned().await?;
-            let args_c = args_arc.clone();
-            let client_c = client_arc.clone();
-            let url_c = url_arc.clone();
-            let vm_bin_c = vm_bin_arc.clone();
-            let ckpt_c = chosen_ckpt.clone();
-            let out_f_c = out_file.clone();
-
-            join_set.spawn(async move {
-                let _permit = permit;
-                let rec =
-                    run_single_tb_task(&task, &args_c, &client_c, &url_c, &vm_bin_c, ckpt_c).await;
-                if let Some(ref f_arc) = out_f_c {
-                    let mut f = f_arc.lock().await;
-                    if let Ok(line) = serde_json::to_string(&rec) {
-                        let _ = writeln!(f, "{line}");
-                        let _ = f.flush();
-                    }
-                }
-                rec
-            });
-        }
-
-        while let Some(joined) = join_set.join_next().await {
-            let rec = joined.context("tb task worker panicked")?;
-            records_by_id.insert(rec.id.clone(), rec);
-            newly_evaluated += 1;
+        let mut pending = pending.into_iter();
+        loop {
+            for task in pending.by_ref().take(concurrency - join_set.len()) {
+                let args_c = args_arc.clone();
+                let client_c = client_arc.clone();
+                let url_c = url_arc.clone();
+                let vm_bin_c = vm_bin_arc.clone();
+                let ckpt_c = chosen_ckpt.clone();
+                join_set.spawn(async move {
+                    run_single_tb_task(&task, &args_c, &client_c, &url_c, &vm_bin_c, ckpt_c).await
+                });
+            }
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            record(joined.context("tb task worker panicked")?)?;
         }
     }
 

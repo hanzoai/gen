@@ -1970,7 +1970,7 @@ pub async fn run_lcr_bench_cli(args: &LcrBenchArgs) -> Result<()> {
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve()?;
+    .reserve_with_input(&csv_path)?;
     // Load resumed records from `--resume-jsonl` if provided.
     let (mut all_records, mut completed_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_existing_lcr_records(resume_path)?

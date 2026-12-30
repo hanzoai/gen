@@ -1006,44 +1006,8 @@ pub fn compute_omniscience_metrics(verdicts: &[OmniscienceVerdict]) -> Omniscien
 // Resume Loader & Summary Builder
 // ---------------------------------------------------------------------------
 
-/// Load previously completed AA-Omniscience records from `--resume-jsonl`.
-///
-/// Skips rows with non-empty `error` so transient failures retry on resume,
-/// and deduplicates strictly by canonical `task_id` for idempotent resume.
-pub fn load_resumed_omniscience_records(
-    path: &Path,
-) -> Result<(Vec<OmniscienceBenchRecord>, HashSet<String>)> {
-    if !path.is_file() {
-        return Ok((Vec::new(), HashSet::new()));
-    }
-    let body = std::fs::read_to_string(path)
-        .with_context(|| format!("reading resume JSONL {}", path.display()))?;
-    let mut records = Vec::new();
-    let mut seen = HashSet::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(mut rec) = serde_json::from_str::<OmniscienceBenchRecord>(trimmed) else {
-            continue;
-        };
-        let cid = rec.canonical_id();
-        if cid.is_empty() || rec.error.is_some() {
-            continue;
-        }
-        if rec.id.is_empty() {
-            rec.id = cid.clone();
-        }
-        if rec.task_id.is_empty() {
-            rec.task_id = cid.clone();
-        }
-        if seen.insert(cid) {
-            records.push(rec);
-        }
-    }
-    Ok((records, seen))
-}
+mod resume;
+pub use resume::load_resumed_omniscience_records;
 
 #[allow(clippy::too_many_arguments)]
 pub fn summarize_omniscience_records(
@@ -1419,7 +1383,7 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve()?;
+    .reserve_with_input(&args.dataset)?;
     let (mut all_records, completed_ids) = if let Some(resume_path) = &args.resume_jsonl {
         load_resumed_omniscience_records(resume_path)?
     } else {
@@ -1428,20 +1392,44 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
     let resumed_count = all_records.len();
 
     journals.check_selection(
-        items.iter().map(|it| (it.task_id.as_str(), None)),
+        items
+            .iter()
+            .map(|it| (it.task_id.as_str(), Some(it.question_id.as_str()))),
         &completed_ids,
     )?;
-    let out_file = journals.writer(&all_records)?;
-
     let arm = if args.raw_mode {
         "raw_closed_book".to_string()
     } else {
         "kai_calibrated_abstention".to_string()
     };
+    let mut order_map: HashMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (it.task_id.as_str(), i))
+        .collect();
+    if !completed_ids.is_empty() {
+        for (i, it) in items.iter().enumerate() {
+            order_map.entry(it.question_id.as_str()).or_insert(i);
+        }
+    }
+    for row in &all_records {
+        if row.dry_run != args.dry_run || row.arm != arm {
+            bail!("Omniscience resume arm or run mode disagrees with selection");
+        }
+        let index = order_map
+            .get(row.canonical_id().as_str())
+            .context("unselected Omniscience resume task")?;
+        if row.question_id.trim() != items[*index].question_id {
+            bail!("Omniscience resume question identity disagrees with selection");
+        }
+    }
+    let out_file = journals.writer(&all_records)?;
 
     let pending: Vec<OmniscienceItem> = items
         .iter()
-        .filter(|it| !completed_ids.contains(&it.task_id))
+        .filter(|it| {
+            !completed_ids.contains(&it.task_id) && !completed_ids.contains(&it.question_id)
+        })
         .cloned()
         .collect();
     let total_selected = items.len();
@@ -1546,11 +1534,6 @@ pub async fn run_omniscience_bench_cli(args: &OmniscienceBenchArgs) -> Result<()
     drop(out_lock);
 
     // Deterministic dataset ordering for summary output.
-    let order_map: HashMap<&str, usize> = items
-        .iter()
-        .enumerate()
-        .map(|(i, it)| (it.task_id.as_str(), i))
-        .collect();
     all_records.sort_by_key(|r| {
         order_map
             .get(r.canonical_id().as_str())

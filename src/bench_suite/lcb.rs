@@ -528,25 +528,8 @@ pub fn stratify_by_difficulty(
     out
 }
 
-/// Load already-completed benchmark records for resumable execution.
-pub fn load_existing_records(path: &Path) -> Result<Vec<CodingBenchRecord>> {
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
-    let body = std::fs::read_to_string(path)
-        .with_context(|| format!("reading resume JSONL {}", path.display()))?;
-    let mut rows = Vec::new();
-    for (idx, line) in body.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rec: CodingBenchRecord = serde_json::from_str(trimmed)
-            .with_context(|| format!("parsing resume {} line {}", path.display(), idx + 1))?;
-        rows.push(rec);
-    }
-    Ok(rows)
-}
+mod resume;
+pub use resume::load_existing_records;
 
 /// Materialize ONLY public solver inputs into `solver_ws`.
 ///
@@ -1585,7 +1568,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         resume: args.resume_jsonl.as_deref(),
         dry_run: args.dry_run,
     }
-    .reserve()?;
+    .reserve_with_input(&args.dataset)?;
     // Load resumed records from `--resume-jsonl` if provided.
     let mut all_records = Vec::new();
     let mut completed_ids: HashSet<String> = HashSet::new();
@@ -1602,6 +1585,7 @@ pub async fn run_code_bench_cli(args: &CodeBenchArgs) -> Result<()> {
         problems.iter().map(|p| (p.id.as_str(), None)),
         &completed_ids,
     )?;
+    resume::verify(&all_records, &prov, &limits, &results_dir, args.dry_run)?;
     let mut out_file = journals.writer(&all_records)?;
 
     let mut newly_evaluated = 0usize;

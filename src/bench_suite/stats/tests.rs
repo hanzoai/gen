@@ -177,5 +177,24 @@ fn rejects_mismatched_or_one_sided_question_and_suite_identity() -> Result<()> {
         std::fs::write(b.path(), other)?;
         assert!(compare_benchmark_jsonls(a.path(), b.path(), 10, 0).is_err());
     }
+    let digest_a = super::super::sha256_hex(include_bytes!("tests.rs"));
+    let digest_b = super::super::sha256_hex(include_bytes!("journals.rs"));
+    let typed = |digest: &str| {
+        serde_json::json!({
+            "id":1,"question_id":2,"suite":"custom","passed":false,"task_sha256":digest
+        })
+        .to_string()
+    };
+    std::fs::write(b.path(), typed(&digest_a))?;
+    std::fs::write(
+        a.path(),
+        r#"{"id":1,"question_id":2,"suite":"custom","passed":false}"#,
+    )?;
+    let err = compare_benchmark_jsonls(a.path(), b.path(), 10, 0).unwrap_err();
+    assert!(err.to_string().contains("digest"));
+    std::fs::write(a.path(), typed(&digest_b))?;
+    let err = compare_benchmark_jsonls(a.path(), b.path(), 10, 0).unwrap_err();
+    assert!(err.to_string().contains("digest"));
+    assert!(journal(&typed(&digest_b[..63])).is_err());
     Ok(())
 }

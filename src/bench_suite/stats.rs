@@ -82,6 +82,7 @@ struct BenchOutcomeRowRaw {
     task_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_id")]
     question_id: Option<String>,
+    task_sha256: Option<String>,
     #[serde(alias = "pass", alias = "solved", alias = "correct")]
     passed: bool,
     #[serde(default)]
@@ -173,6 +174,7 @@ impl BenchOutcomeRowRaw {
 #[derive(Debug, Clone)]
 struct BenchOutcomeRow {
     question_id: Option<String>,
+    task_sha256: Option<String>,
     passed: bool,
     reported_error: bool,
     partial: bool,
@@ -201,6 +203,9 @@ pub struct JournalCoverage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairCoverage {
     pub declared_track: Option<DeclaredTrack>,
+    /// Shared tasks with the same declared content digest in both journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_task_digests: Option<usize>,
     /// Verdict rates use shared_tasks. Continuous metrics use only complete pairs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric_pairs: Option<MetricPairs>,
@@ -482,6 +487,10 @@ impl JournalCoverage {
 }
 
 fn load_outcome_map(path: &Path) -> Result<Journal> {
+    read_journal(path, false)
+}
+
+fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
     let body = std::fs::read_to_string(path).context("reading comparison JSONL")?;
     let mut rows = BTreeMap::new();
     let mut suite = None;
@@ -510,8 +519,17 @@ fn load_outcome_map(path: &Path) -> Result<Journal> {
             raw.kai_gate_reason.as_deref(),
             raw.reward_source.as_deref(),
         ];
-        if raw.dry_run || markers.contains(&Some("dry_run")) {
+        let planned = raw.dry_run || markers.contains(&Some("dry_run"));
+        if planning && (!planned || raw.passed) {
+            bail!("cannot resume measured rows in a dry run at line {n}");
+        }
+        if !planning && planned {
             bail!("dry run cannot supply comparison evidence at line {n}");
+        }
+        if let Some(hash) = raw.task_sha256.as_deref() {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("invalid task SHA-256 at line {n}");
+            }
         }
         if raw.passed && !raw.supports_pass() {
             bail!("pass conflicts with execution or grading evidence at line {n}");
@@ -558,6 +576,7 @@ fn load_outcome_map(path: &Path) -> Result<Journal> {
         }
         entry.insert(BenchOutcomeRow {
             question_id,
+            task_sha256: raw.task_sha256.map(|hash| hash.to_ascii_lowercase()),
             passed: raw.passed,
             reported_error,
             partial: raw.partial,
@@ -598,7 +617,8 @@ pub(super) fn compare_if_requested(
         return Ok(None);
     }
     let cand = candidate.context("baseline comparison requires a candidate JSONL")?;
-    compare_benchmark_jsonls(cand, base, 2000, 42).map(Some)
+    // The suite already holds an exclusive reservation on its output.
+    compare_reserved(cand, base, 2000, 42).map(Some)
 }
 
 fn measured_ci(deltas: &[f64], resamples: usize, seed: u64) -> Result<Option<BootstrapCi>> {
@@ -617,6 +637,16 @@ fn measured_ci(deltas: &[f64], resamples: usize, seed: u64) -> Result<Option<Boo
 
 /// Compare two benchmark result JSONL files on their shared task IDs.
 pub fn compare_benchmark_jsonls(
+    candidate_path: &Path,
+    baseline_path: &Path,
+    resamples: usize,
+    seed: u64,
+) -> Result<PairedComparison> {
+    let _inputs = journals::comparison_inputs(candidate_path, baseline_path)?;
+    compare_reserved(candidate_path, baseline_path, resamples, seed)
+}
+
+fn compare_reserved(
     candidate_path: &Path,
     baseline_path: &Path,
     resamples: usize,
@@ -641,6 +671,7 @@ pub fn compare_benchmark_jsonls(
     let mut token_deltas = Vec::new();
     let mut wall_deltas = Vec::new();
     let mut score_deltas = Vec::new();
+    let mut matched_task_digests = 0;
 
     for (id, c_row) in &cand.rows {
         let Some(b_row) = base.rows.get(id) else {
@@ -649,6 +680,10 @@ pub fn compare_benchmark_jsonls(
         if c_row.question_id != b_row.question_id {
             bail!("shared task has conflicting or incomplete question identity");
         }
+        if c_row.task_sha256 != b_row.task_sha256 {
+            bail!("shared task has conflicting or incomplete task digest");
+        }
+        matched_task_digests += usize::from(c_row.task_sha256.is_some());
         cand.coverage.record_match(c_row);
         base.coverage.record_match(b_row);
         match (c_row.passed, b_row.passed) {
@@ -682,6 +717,7 @@ pub fn compare_benchmark_jsonls(
         shared_tasks,
         coverage: Some(PairCoverage {
             declared_track: cand.track,
+            matched_task_digests: Some(matched_task_digests),
             metric_pairs: Some(MetricPairs {
                 total_tokens: token_deltas.len(),
                 wall_ms: wall_deltas.len(),
