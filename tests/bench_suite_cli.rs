@@ -18,6 +18,7 @@ fn bench_cli_help_lists_all_four_subcommands() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("code"), "{text}");
     assert!(text.contains("reward"), "{text}");
+    assert!(text.contains("export-rlvr"), "{text}");
     assert!(text.contains("stats"), "{text}");
     assert!(text.contains("sync"), "{text}");
 }
@@ -56,6 +57,7 @@ fn bench_reward_cli_scores_parallel_rollouts_and_normalizes_grpo_advantages() {
     let rows = [
         json!({
             "prompt_id": "p1",
+            "prompt": "Read two integers and print their sum.",
             "group_id": "g1",
             "candidate_id": "c_pass",
             "candidate_code": "a, b = map(int, input().split())\nprint(a + b)",
@@ -130,6 +132,11 @@ fn bench_reward_cli_scores_parallel_rollouts_and_normalizes_grpo_advantages() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(scored.len(), 4);
+    assert_eq!(scored[0]["prompt"], "Read two integers and print their sum.");
+    assert_eq!(
+        scored[0]["completion"],
+        "a, b = map(int, input().split())\nprint(a + b)"
+    );
     assert_eq!(scored[0]["reward"], 1.0);
     assert_eq!(scored[1]["reward"], 0.25);
     assert_eq!(scored[2]["reward"], 0.0);
@@ -140,6 +147,85 @@ fn bench_reward_cli_scores_parallel_rollouts_and_normalizes_grpo_advantages() {
         .map(|r| r["advantage"].as_f64().unwrap())
         .sum();
     assert!(adv_sum.abs() < 1e-10, "GRPO advantage sum must be ~0, got {adv_sum}");
+}
+
+#[test]
+fn bench_export_rlvr_cli_expands_multiturn_and_decontaminates() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace_dir = dir.path().join("traces");
+    std::fs::create_dir_all(&trace_dir).unwrap();
+    let results_path = dir.path().join("results.jsonl");
+    let eval_path = dir.path().join("eval.csv");
+    let out_path = dir.path().join("rlvr_out.jsonl");
+
+    std::fs::write(
+        &eval_path,
+        "id,question\nleaked,\"What is the secret benchmark prompt?\"\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        trace_dir.join("tb_task_1.trace.json"),
+        json!({
+            "task_id": "tb_task_1",
+            "passed": true,
+            "messages": [
+                {"role": "user", "content": "Inspect and fix test_math.py"},
+                {"role": "assistant", "content": "Running pytest first.", "tool_calls": [{"id": "c1", "name": "bash", "arguments": "{\"cmd\":\"pytest\"}"}]},
+                {"role": "tool", "content": "1 failed"},
+                {"role": "assistant", "content": "Fixed bug and verified tests pass."}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rows = [
+        json!({"task_id": "tb_task_1", "checkpoint": "tbench-science-v4", "passed": true}),
+        json!({"task_id": "omni_abstain", "question": "Unknown obscure fact?", "prediction": "I don't know.", "abstained": true, "passed": false}),
+        json!({"task_id": "omni_leaked", "question": "  what is the   secret benchmark prompt? ", "prediction": "42", "passed": true, "abstained": false}),
+    ];
+    std::fs::write(
+        &results_path,
+        rows.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n"),
+    )
+    .unwrap();
+
+    let out = Command::new(gen_bin())
+        .args([
+            "bench",
+            "export-rlvr",
+            "--results",
+            results_path.to_str().unwrap(),
+            "--trace-dir",
+            trace_dir.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+            "--decontaminate-eval",
+            eval_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run gen bench export-rlvr");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let summary: Value = serde_json::from_slice(&out.stdout).expect("parse export-rlvr summary");
+    assert_eq!(summary["exported_rows"], 3);
+    assert_eq!(summary["multi_turn_expanded_rows"], 2);
+    assert_eq!(summary["dropped_decontaminated"], 1);
+    assert_eq!(summary["output_jsonl_sha256"].as_str().unwrap().len(), 64);
+
+    let out_rows: Vec<Value> = std::fs::read_to_string(&out_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(out_rows.len(), 3);
+    assert_eq!(out_rows[0]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(out_rows[1]["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(out_rows[0]["reward"], 1.0);
+    assert_eq!(out_rows[1]["reward"], 1.0);
+    assert_eq!(out_rows[2]["reward"], 0.25);
 }
 
 #[test]

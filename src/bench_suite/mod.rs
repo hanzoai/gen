@@ -16,16 +16,21 @@
 //!   Terminal-Bench 4.1 with zero-leakage post-commit grading and process-group teardown
 //! - `gen bench reward` — parallel multi-core GRPO/RLVR executable reward scorer
 //!   with group-relative advantage normalization
+//! - `gen bench export-rlvr` — pure-Rust RLVR rollout exporter (multi-turn expansion,
+//!   SHA-256 eval decontamination, and fail-closed privacy guard) for `zen7-qat grpo-rlvr`
 //! - `gen bench stats` — exact Wilson 95% CI, exact paired McNemar test, and
 //!   deterministic paired bootstrap CI
 //! - `gen bench sync` — pure-Rust SHA-256 cryptographic receipt builder and uploader
 
+#[deny(warnings)]
+pub mod export_rlvr;
 pub mod ifbench;
 pub mod lcb;
 pub mod lcr;
 pub mod official;
 pub mod omniscience;
 pub mod qa;
+#[deny(warnings)]
 pub mod reward;
 pub mod science_sync;
 pub mod stats;
@@ -104,6 +109,8 @@ pub enum BenchSubcommand {
     Tb(tb::TbBenchArgs),
     /// Score GRPO/RLVR coding rollouts concurrently across CPU cores with group-relative advantages
     Reward(reward::RewardArgs),
+    /// Export benchmark results & multi-turn traces into decontaminated `zen7-qat grpo-rlvr` JSONL
+    ExportRlvr(export_rlvr::ExportRlvrArgs),
     /// Compute exact Wilson 95% CIs, exact paired McNemar p-values, and paired bootstrap CIs
     Stats(stats::StatsArgs),
     /// Compute SHA-256 receipts and upload benchmark artifacts/operations to Hanzo Science
@@ -138,6 +145,7 @@ pub async fn run_argv(argv: &[String], root: Option<Root>) -> Result<()> {
         BenchSubcommand::Ifbench(args) => ifbench::run_ifbench_cli(&args).await,
         BenchSubcommand::Tb(args) => tb::run_tb_bench_cli(&args).await,
         BenchSubcommand::Reward(args) => reward::run_reward_cli(&args).await,
+        BenchSubcommand::ExportRlvr(args) => export_rlvr::run_export_rlvr_cli(&args),
         BenchSubcommand::Stats(args) => stats::run_stats_cli(&args),
         BenchSubcommand::Sync(args) => science_sync::run_science_sync_cli(&args, root.as_ref()).await,
     }
