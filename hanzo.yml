@@ -2,7 +2,7 @@
 #
 # Gate only: no image, nothing to deploy. The release — five per-platform
 # binaries on a GitHub release, named as hanzo.sh installs them — is
-# .github/workflows/release.yml, from a tag set by hand.
+# .hanzo/workflows/release.yml, from a tag set by hand.
 #
 # --locked so Cargo.lock is a fact rather than a suggestion. Rust comes from
 # rustup when the runner has none; rust-toolchain.toml names the version.
@@ -10,8 +10,7 @@ test:
   - name: build
     run: |
       set -euo pipefail
-      command -v cargo >/dev/null 2>&1 || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-      export PATH="$HOME/.cargo/bin:$PATH"
+      . scripts/rust.sh
       cargo build --locked
       ./target/debug/gen --version
       ./target/debug/gen --help >/dev/null
@@ -25,7 +24,8 @@ test:
     run: |
       set -euo pipefail
       export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-      export PATH="$CARGO_HOME/bin:$PATH" RUSTC_WRAPPER=
+      . scripts/rust.sh
+      export RUSTC_WRAPPER=
       unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
       ro=$(mktemp -d); tmp=$(mktemp -d)
       trap 'chmod u+w "$ro"; rm -rf "$ro" "$tmp"' EXIT
@@ -39,5 +39,5 @@ test:
   - name: clippy
     run: |
       set -euo pipefail
-      export PATH="$HOME/.cargo/bin:$PATH"
+      . scripts/rust.sh
       cargo clippy --locked --all-targets -- -D warnings

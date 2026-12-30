@@ -8,9 +8,7 @@ on:
   workflow_dispatch:
 jobs:
   cicd:
-    # v1, the line cli and extension run on: GitHub refused to start a run on
-    # the v2 build.yml.
-    uses: hanzoai/ci/.github/workflows/build.yml@v1
+    uses: hanzoai/ci/.github/workflows/build.yml@7b62029b1f2e3557a4499e4c3b9c85589995d48a
     permissions:
       contents: write
       packages: write
