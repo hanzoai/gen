@@ -14,6 +14,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 
 pub(super) mod journals;
+mod staging;
 
 #[cfg(test)]
 mod tests;
@@ -83,6 +84,9 @@ struct BenchOutcomeRowRaw {
     #[serde(default, deserialize_with = "deserialize_opt_id")]
     question_id: Option<String>,
     task_sha256: Option<String>,
+    staged_evaluation_sha256: Option<String>,
+    grading_event_sha256: Option<String>,
+    declared_request_sha256: Option<String>,
     dataset_sha256: Option<String>,
     document_set_sha256: Option<String>,
     #[serde(alias = "pass", alias = "solved", alias = "correct")]
@@ -178,6 +182,7 @@ impl BenchOutcomeRowRaw {
 #[derive(Debug, Clone)]
 struct BenchOutcomeRow {
     source_line: usize,
+    grading: Option<staging::Grade>,
     private_total: Option<usize>,
     question_id: Option<String>,
     task_sha256: Option<String>,
@@ -585,6 +590,16 @@ fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
                 bail!("inconsistent coding pass at line {n}");
             }
         }
+        if !planning
+            && !staging::terminal(raw.suite.as_deref())
+            && (raw.staged_evaluation_sha256.is_some()
+                || raw.grading_event_sha256.is_some()
+                || (raw.task_sha256.is_some() && raw.reward_source.is_some()))
+        {
+            bail!("unqualified Terminal-Bench suite for grading evidence at line {n}");
+        }
+        let grading = staging::Grade::observed(&raw);
+
         let reported_error = raw.timed_out || raw.has_error() || raw.generation_failed();
         if rows.is_empty() {
             track = raw.track;
@@ -626,6 +641,7 @@ fn read_journal(path: &Path, planning: bool) -> Result<Journal> {
         }
         entry.insert(BenchOutcomeRow {
             source_line: idx,
+            grading,
             private_total: raw.private_total,
             question_id: raw.question_id,
             task_sha256: raw.task_sha256.map(|hash| hash.to_ascii_lowercase()),
@@ -748,6 +764,11 @@ fn compare_reserved(
         if c_row.document_set_sha256 != b_row.document_set_sha256 {
             bail!("shared task has conflicting or incomplete document set digest");
         }
+        staging::check_pair(
+            cand.suite.as_deref(),
+            c_row.grading.as_ref(),
+            b_row.grading.as_ref(),
+        )?;
         matched_task_digests += usize::from(c_row.task_sha256.is_some());
         cand.coverage.record_match(c_row);
         base.coverage.record_match(b_row);

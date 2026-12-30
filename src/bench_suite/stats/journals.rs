@@ -226,6 +226,12 @@ impl Reservation<'_> {
                     && row.document_set_sha256.as_deref() == docs,
                 "baseline question, task or document identity does not match"
             );
+            if digest.is_some() {
+                ensure!(
+                    row.grading.is_some(),
+                    "unqualified Terminal-Bench baseline: missing independent post-commit grading evidence"
+                );
+            }
             if row.passed {
                 ensure!(
                     row.private_total == tests,

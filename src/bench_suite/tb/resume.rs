@@ -53,6 +53,50 @@ pub(super) fn load_resumed_records(
     Ok(map)
 }
 
+fn require_current_grade(dry_run: bool, retained: usize) -> Result<()> {
+    ensure!(
+        dry_run || retained == 0,
+        "Terminal-Bench cannot reverify a sealed grader before a live run. Keep the prior journal and use a fresh output"
+    );
+    Ok(())
+}
+
+/// A recorded grade describes an earlier post-commit copy, not the current
+/// sealed grader. No trusted pre-commit manifest exists to validate reuse.
+/// The journal layer separately checks failed-only retries and preserves them.
+pub(super) fn plan(
+    args: &TbBenchArgs,
+    chat_url: &str,
+    selected: &[super::TbTask],
+    journals: &crate::bench_suite::stats::journals::Reservation<'_>,
+) -> Result<(HashMap<String, TbBenchRecord>, Vec<super::TbTask>)> {
+    use crate::bench_suite::stats::journals::Task;
+    journals.check_baseline(
+        Some(args.suite.as_str()),
+        selected
+            .iter()
+            .map(|t| Ok(Task::Hashed(&t.id, &t.task_sha256))),
+    )?;
+    let retained = match args.resume_jsonl.as_deref() {
+        Some(path) => load_resumed_records(path, args.dry_run)?,
+        None => HashMap::new(),
+    };
+    journals.check_selection(
+        selected.iter().map(|task| (task.id.as_str(), None)),
+        &retained.keys().cloned().collect(),
+    )?;
+    require_current_grade(args.dry_run, retained.len())?;
+    let mut pending = Vec::new();
+    for task in selected {
+        if let Some(row) = retained.get(&task.id) {
+            verify(row, args, chat_url, &task.task_sha256, &task.meta)?;
+        } else {
+            pending.push(task.clone());
+        }
+    }
+    Ok((retained, pending))
+}
+
 // The task digest covers the instruction and Dockerfile. Bind resource and
 // timeout declarations from task.toml separately, alongside the model request.
 pub(super) fn request_sha256(
@@ -148,6 +192,59 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: TbBenchArgs,
+    }
+
+    #[test]
+    fn failed_retry_needs_new_output_and_preserves_input() -> Result<()> {
+        use crate::bench_suite::stats::journals::Journals;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("prior.jsonl");
+        let out = dir.path().join("retry.jsonl");
+        let error = std::fs::File::open(&source).unwrap_err();
+        let row = TbBenchRecord {
+            id: module_path!().into(),
+            suite: "tb41".to_owned(),
+            task_sha256: sha256_hex(include_bytes!("resume.rs")),
+            error: Some(error.kind().to_string()),
+            reward_source: "error".to_owned(),
+            ..Default::default()
+        };
+        let original = serde_json::to_vec(&row)?;
+        std::fs::write(&source, &original)?;
+        let retained = load_resumed_records(&source, false)?;
+        require_current_grade(false, retained.len())?;
+        let done = retained.keys().cloned().collect();
+        let selected = || std::iter::once((module_path!(), None));
+        let paths = Journals {
+            output: Some(&out),
+            resume: Some(&source),
+            baseline: None,
+            summary: None,
+            dry_run: false,
+        };
+        {
+            let in_place = Journals {
+                output: Some(&source),
+                ..paths
+            }
+            .reserve()?;
+            assert!(in_place.check_selection(selected(), &done).is_err());
+        }
+        let separate = paths.reserve()?;
+        separate.check_selection(selected(), &done)?;
+        drop(separate.writer::<TbBenchRecord>(&[])?);
+        drop(separate);
+        assert_eq!(std::fs::read(source)?, original);
+        assert!(std::fs::read(out)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn require_independent_post_commit_observation_before_live_reuse() -> Result<()> {
+        assert!(require_current_grade(false, 1).is_err());
+        require_current_grade(true, 1)?;
+        require_current_grade(false, 0)?;
+        Ok(())
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! - Deterministic zero-orphan-VM process-group teardown (`Command::process_group(0)` +
 //!   `kill(-pgid, SIGTERM)` -> `SIGKILL` on timeout, error, or `Drop`)
 //! - Pure-Rust OpenAI-compatible streaming SSE agent loop reusing `qa.rs`
-//! - Crash-safe incremental `--out-jsonl`, idempotent `--resume-jsonl`, Wilson 95% CI
+//! - Crash-safe incremental `--out-jsonl`, checked `--resume-jsonl`, Wilson 95% CI
 //!   + paired McNemar/bootstrap vs `--baseline-jsonl` via `stats.rs`, and 0-LLM-call
 //!     `--dry-run` validation.
 
@@ -218,7 +218,7 @@ pub struct TbBenchArgs {
     #[arg(long)]
     pub out_jsonl: Option<PathBuf>,
 
-    /// Optional existing JSONL path to resume from (skips already-completed non-error task IDs)
+    /// Continue a dry plan or retry a failed-only live journal into a fresh output
     #[arg(long)]
     pub resume_jsonl: Option<PathBuf>,
 
@@ -226,7 +226,7 @@ pub struct TbBenchArgs {
     #[arg(long)]
     pub summary_json: Option<PathBuf>,
 
-    /// Paired baseline JSONL requiring the same task hashes and overlapping tasks
+    /// Compare shared tasks with matching staged inputs and distinct live grades
     #[arg(long)]
     pub baseline_jsonl: Option<PathBuf>,
 
@@ -2616,6 +2616,8 @@ pub struct HanzoVmSession {
     workspace: StagedWorkspace,
     default_cwd: String,
     boot_ms: u64,
+    staged_environment: Option<identity::Environment>,
+    staged_grade: Option<identity::Grade>,
 }
 
 impl HanzoVmSession {
@@ -2649,6 +2651,7 @@ impl HanzoVmSession {
     ) -> Result<Self> {
         let t0 = Instant::now();
         let run_args = build_hanzo_vm_run_args(&workspace, cfg);
+        let staged_environment = identity::environment(&workspace);
 
         let mut cmd = crate::exe::tokio_command(&cfg.hanzo_vm_bin);
         cmd.args(&run_args)
@@ -2672,6 +2675,8 @@ impl HanzoVmSession {
             workspace,
             default_cwd,
             boot_ms: 0,
+            staged_environment,
+            staged_grade: None,
         };
 
         // Wait for guest daemon `ready` sentinel
@@ -3532,6 +3537,12 @@ pub struct TbBenchRecord {
     /// Digest of the requested configuration, independent of served weight identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_request_sha256: Option<String>,
+    /// Digest of the host-staged environment and post-commit grader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_evaluation_sha256: Option<String>,
+    /// Distinguishes a separate grade from a copy of the same observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grading_event_sha256: Option<String>,
     #[serde(default)]
     pub done_signaled: bool,
     #[serde(default)]
@@ -3742,8 +3753,13 @@ pub async fn grade_task_in_vm(
     verifier_timeout_secs: u64,
 ) -> Result<(VerifierOutcome, u64)> {
     let t0 = Instant::now();
+    vm.staged_grade = None;
     let nonce = next_nonce("grade");
     let staged = stage_verifier_tests(task, vm.ipc_dir(), &nonce)?;
+    let observed = vm
+        .staged_environment
+        .as_ref()
+        .and_then(|env| env.grade(&staged, &nonce));
     let upload_res = vm.upload_dir(&staged, "/tests").await;
     let _ = std::fs::remove_dir_all(&staged);
     upload_res?;
@@ -3779,6 +3795,7 @@ pub async fn grade_task_in_vm(
     );
     outcome.stdout = truncate_utf8_bytes(&exec_res.stdout, VERIFIER_OUTPUT_MAX_BYTES);
     outcome.stderr = truncate_utf8_bytes(&exec_res.stderr, VERIFIER_OUTPUT_MAX_BYTES);
+    vm.staged_grade = observed;
     Ok((outcome, t0.elapsed().as_millis() as u64))
 }
 
@@ -4064,10 +4081,8 @@ pub async fn run_single_tb_task(
                         } else {
                             format!("turn {turn}/{}", args.max_turns)
                         };
-                        let tool_output = format!(
-                            "Exit code: {} ({turn_label})\n{}",
-                            res.exit_code, truncated
-                        );
+                        let tool_output =
+                            format!("Exit code: {} ({turn_label})\n{}", res.exit_code, truncated);
                         for (idx, tc) in normalized_tcs.iter().enumerate() {
                             let body = if idx == matched_idx {
                                 tool_output.clone()
@@ -4256,6 +4271,10 @@ pub async fn run_single_tb_task(
     if rec.error.is_none() || rec.timed_out {
         match grade_task_in_vm(&mut vm, task, args.verifier_timeout_secs).await {
             Ok((verdict, ver_ms)) => {
+                if let Some(grade) = vm.staged_grade.take() {
+                    rec.staged_evaluation_sha256 = Some(grade.inputs);
+                    rec.grading_event_sha256 = Some(grade.event);
+                }
                 rec.passed = verdict.passed;
                 rec.score = verdict.score;
                 rec.reward_source = verdict.source;
@@ -4307,6 +4326,7 @@ pub async fn run_single_tb_task(
     rec
 }
 
+mod identity;
 mod resume;
 
 fn build_tb_summary(
@@ -4318,6 +4338,10 @@ fn build_tb_summary(
     newly_evaluated: usize,
     out_jsonl_path: Option<&Path>,
 ) -> Result<TbBenchSummary> {
+    let missing = records.iter().any(|r| r.staged_evaluation_sha256.is_none());
+    if !args.dry_run && missing {
+        eprintln!("Unqualified Terminal-Bench rows lack host staging evidence");
+    }
     let total = records.len();
     let passed = records.iter().filter(|r| r.passed).count();
     let pass_rate_pct = if total > 0 {
@@ -4458,37 +4482,9 @@ pub async fn run_tb_bench_cli(args: &TbBenchArgs) -> Result<()> {
         dry_run: args.dry_run,
     }
     .reserve()?;
-    use super::stats::journals::Task;
-    journals.check_baseline(
-        Some(args.suite.as_str()),
-        selected
-            .iter()
-            .map(|t| Ok(Task::Hashed(&t.id, &t.task_sha256))),
-    )?;
-    let resumed_map = match args.resume_jsonl.as_deref() {
-        Some(p) => resume::load_resumed_records(p, args.dry_run)?,
-        None => HashMap::new(),
-    };
-
-    let mut records_by_id: HashMap<String, TbBenchRecord> = HashMap::new();
-    let mut pending: Vec<TbTask> = Vec::new();
-    let mut resumed_count = 0usize;
     let chat_url = resolve_chat_completions_url(&args.base_url);
-
-    for task in &selected {
-        if let Some(prev) = resumed_map.get(&task.id) {
-            resume::verify(prev, args, &chat_url, &task.task_sha256, &task.meta)?;
-            records_by_id.insert(task.id.clone(), prev.clone());
-            resumed_count += 1;
-        } else {
-            pending.push(task.clone());
-        }
-    }
-
-    journals.check_selection(
-        selected.iter().map(|t| (t.id.as_str(), None)),
-        &resumed_map.keys().cloned().collect(),
-    )?;
+    let (mut records_by_id, pending) = resume::plan(args, &chat_url, &selected, &journals)?;
+    let resumed_count = records_by_id.len();
     let (vm_bin, chosen_ckpt) = if args.dry_run {
         (None, Some(args.checkpoint.clone()))
     } else {
