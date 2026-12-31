@@ -80,10 +80,9 @@ impl Bench {
                 .await
             }
             Harness::Agent(kind) => {
-                let home = tempfile::tempdir()?;
+                let host = crate::root::host_home().map(Root::at);
                 let limit = cfg.run_caps.max_wall_secs.map(Duration::from_secs);
-                let root = Root::at(home.path());
-                agent::run_task_agent(task, kind, &root, to, &self.model, cfg.effort, limit, &self.stamp).await
+                agent::run_task_agent(task, kind, host.as_ref(), to, &self.model, cfg.effort, limit, &self.stamp).await
             }
         }
     }
