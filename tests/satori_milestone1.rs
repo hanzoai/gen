@@ -416,6 +416,34 @@ fn pareto_hard_safety_constraints_hmem_invariants_kai_and_science_ledger_receipt
     // Sanity check encode/decode direct round-trip on Arm E.
     let enc = encode_lexicon(&lex, ResidualArm::ArmE);
     assert!(equiv(&lex, &decode_lexicon(&enc)).exact_semantic_property_match);
+
+    // Adversarial red-team test: mutating E(x) (base_embeddings_3d / base_affinity)
+    // MUST corrupt decoded confidence & relation weights in Arms D, E, and F
+    // (proving W(x) is a true coupled residual witness, not a verbatim bypass).
+    for arm in [ResidualArm::ArmD, ResidualArm::ArmE, ResidualArm::ArmF] {
+        let orig_enc = encode_lexicon(&lex, arm);
+        let orig_dec = decode_lexicon(&orig_enc);
+        let mut tampered = orig_enc.clone();
+        tampered.base_embeddings_3d.fill([0.0, 0.0, 0.0]);
+        for row in &mut tampered.base_affinity {
+            row.fill(0.0);
+        }
+        let corr_dec = decode_lexicon(&tampered);
+        assert_ne!(
+            orig_dec.content_sha256(),
+            corr_dec.content_sha256(),
+            "Arm {:?} decoder must genuinely depend on E(x)!",
+            arm
+        );
+        if matches!(arm, ResidualArm::ArmE | ResidualArm::ArmF) {
+            let corr_eq = equiv(&lex, &corr_dec);
+            assert!(
+                !corr_eq.exact_semantic_property_match,
+                "Arm {:?} must lose exact reconstruction when E(x) is zeroed!",
+                arm
+            );
+        }
+    }
 }
 
 #[test]

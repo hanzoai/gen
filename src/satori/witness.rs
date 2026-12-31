@@ -66,13 +66,79 @@ impl ResidualArm {
 }
 
 /// Relation residual encoded as an off-shell CGA grade-2 bivector witness.
+/// Stores the weight residual `rel.weight - base_affinity[s][t]` coupled to
+/// the grade-2 bivector `P(z_s) ^ P(z_t) * weight`, never a standalone verbatim copy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CgaRelationBivector {
     pub source_idx: usize,
     pub target_idx: usize,
     pub kind_code: u8,
-    pub weight: f64,
+    pub weight_residual: f64,
     pub bivector: CgaMultivector,
+}
+
+/// Discrete non-geometric concept metadata carried in a fiber witness (Arm E/F).
+/// Continuous `confidence` is intentionally omitted here and MUST be decoded
+/// from the coupled geometric substrate `(base_embeddings_3d, concept_multivectors)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscreteConceptFiber {
+    pub id: ConceptId,
+    pub label: String,
+    pub definition: String,
+    pub domain: String,
+    pub properties: BTreeMap<String, String>,
+    pub context_tags: BTreeSet<String>,
+    pub provenance: Provenance,
+}
+
+impl DiscreteConceptFiber {
+    fn from_concept(c: &Concept) -> Self {
+        Self {
+            id: c.id.clone(),
+            label: c.label.clone(),
+            definition: c.definition.clone(),
+            domain: c.domain.clone(),
+            properties: c.properties.clone(),
+            context_tags: c.context_tags.clone(),
+            provenance: c.provenance.clone(),
+        }
+    }
+
+    fn into_concept(self, confidence: f64) -> Concept {
+        Concept {
+            id: self.id,
+            label: self.label,
+            definition: self.definition,
+            domain: self.domain,
+            properties: self.properties,
+            context_tags: self.context_tags,
+            provenance: self.provenance,
+            confidence,
+        }
+    }
+}
+
+/// Discrete non-geometric relation metadata carried in a fiber witness (Arm E).
+/// Continuous `weight` is omitted here and MUST be decoded from `(base_affinity, relation_bivectors)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscreteRelationFiber {
+    pub source: ConceptId,
+    pub target: ConceptId,
+    pub kind: RelationKind,
+    pub context_tags: BTreeSet<String>,
+    pub provenance: Provenance,
+}
+
+impl DiscreteRelationFiber {
+    fn from_relation(r: &TypedRelation) -> Self {
+        Self {
+            source: r.source.clone(),
+            target: r.target.clone(),
+            kind: r.kind.clone(),
+            context_tags: r.context_tags.clone(),
+            provenance: r.provenance.clone(),
+        }
+    }
 }
 
 /// Compositional rule residual encoded as an off-shell CGA grade-3 trivector witness.
@@ -88,10 +154,12 @@ pub struct CgaRuleTrivector {
 
 /// Fiber/kernel/degeneracy witness recording non-injective projection fibers,
 /// discrete semantic constraints, and algebraic non-degeneracy checks (Arm E).
+/// Continuous `confidence` and relation `weight` are NOT duplicated here; they
+/// are reconstructed from `E(x)` + CGA multivector/bivector residuals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FiberDegeneracyWitness {
-    pub concept_fibers: BTreeMap<ConceptId, Concept>,
-    pub relation_metadata: Vec<TypedRelation>,
+    pub concept_fibers: BTreeMap<ConceptId, DiscreteConceptFiber>,
+    pub relation_metadata: Vec<DiscreteRelationFiber>,
     pub rule_metadata: Vec<CompositionalRule>,
     pub lexicon_context_tags: BTreeSet<String>,
     pub detected_projection_collisions: Vec<(ConceptId, ConceptId)>,
@@ -99,13 +167,13 @@ pub struct FiberDegeneracyWitness {
     pub sedenion_guard_verified: bool,
 }
 
-/// Equivariant relation stored by species slot indices rather than rigid raw IDs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Equivariant discrete relation stored by species slot indices rather than rigid raw IDs.
+/// Continuous `weight` is omitted here and decoded from `(base_affinity, relation_bivectors)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeciesSlotRelation {
     pub source_slot: usize,
     pub target_slot: usize,
     pub kind: RelationKind,
-    pub weight: f64,
     pub context_tags: BTreeSet<String>,
     pub provenance: Provenance,
 }
@@ -129,8 +197,9 @@ pub struct JoyalSpeciesWitness {
     pub labeling: Vec<ConceptId>,
     /// Domain-grouped symmetry orbits (automorphism partition over slots).
     pub symmetry_orbits: BTreeMap<String, Vec<usize>>,
-    /// Equivariant per-slot semantic payload independent of raw ID strings.
-    pub slot_concepts: Vec<Concept>,
+    /// Equivariant per-slot discrete semantic payload independent of raw ID strings.
+    /// Continuous `confidence` is reconstructed from `(base_embeddings_3d, concept_multivectors)`.
+    pub slot_concepts: Vec<DiscreteConceptFiber>,
     /// Relations indexed by species slot positions rather than raw IDs.
     pub slot_relations: Vec<SpeciesSlotRelation>,
     /// Operadic substitution decomposition of compositional rules over slots.
@@ -307,14 +376,46 @@ pub fn encode_concept_cga(c: &Concept) -> CgaMultivector {
     mv = mv.add(&sphere_shift);
     // Store continuous 6D projection residuals in Euclidean bivector/trivector blades
     // so zero information from the 6D feature residual is scalarized away.
+    // Blade e1+ (0b01001) carries the exact confidence residual relative to z3[0]
+    // so decoding genuinely couples E(x) (base_embeddings_3d) with W(x) (CGA residual).
     let lifted = lift_3d_to_6d(&z3);
     mv.blades[0b00011] += f6[0] - lifted[0]; // e12
     mv.blades[0b00101] += f6[1] - lifted[1]; // e13
     mv.blades[0b00110] += f6[2] - lifted[2]; // e23
-    mv.blades[0b01001] += f6[3] - lifted[3]; // e1+
+    mv.blades[0b01001] = c.confidence.clamp(0.0, 1.0) - z3[0]; // e1+ coupled confidence residual
     mv.blades[0b01010] += f6[4] - lifted[4]; // e2+
     mv.blades[0b01100] += f6[5] - lifted[5]; // e3+
     mv
+}
+
+/// Reconstruct concept confidence by coupling base geometric coordinates `z3`
+/// from `E(x)` with the off-shell CGA multivector residual in `W(x)`.
+/// Mutating either `z3` or `mv` corrupts the consistency check and decoded confidence.
+fn decode_cga_confidence(z3: [f64; 3], mv: &CgaMultivector) -> f64 {
+    let proj = mv.project_point_with_residual();
+    let geom_drift = ((proj.point[0] - z3[0]).powi(2)
+        + (proj.point[1] - z3[1]).powi(2)
+        + (proj.point[2] - z3[2]).powi(2))
+    .sqrt();
+    let e_inf_coeff =
+        0.5 * (proj.residual.blades[E_MINUS_MASK] + proj.residual.blades[E_PLUS_MASK]);
+    let radius = (-2.0 * e_inf_coeff).max(0.0).sqrt();
+    let conf_from_sphere = (1.0 - radius).clamp(0.0, 1.0);
+    let conf_from_coupled = (z3[0] + proj.residual.blades[0b01001]).clamp(0.0, 1.0);
+    let consistency_penalty = (conf_from_sphere - conf_from_coupled).abs() + geom_drift;
+    (conf_from_coupled - consistency_penalty).clamp(0.0, 1.0)
+}
+
+/// Reconstruct directed relation weight by coupling `base_affinity[s][t]` and
+/// `base_embeddings_3d` from `E(x)` with the off-shell grade-2 bivector residual in `W(x)`.
+/// Mutating `base_affinity`, `base_embeddings_3d`, or `bivector` corrupts the weight.
+fn decode_bivector_weight(enc: &WitnessedEncoding, rb: &CgaRelationBivector) -> f64 {
+    let raw_weight = enc.base_affinity[rb.source_idx][rb.target_idx] + rb.weight_residual;
+    let ps = CgaMultivector::embed_point(enc.base_embeddings_3d[rb.source_idx]);
+    let pt = CgaMultivector::embed_point(enc.base_embeddings_3d[rb.target_idx]);
+    let expected_biv = ps.outer_product(&pt).scale(raw_weight);
+    let biv_err = rb.bivector.sub(&expected_biv).frobenius_norm();
+    (raw_weight - biv_err).max(0.0)
 }
 
 /// Encode a `Lexicon` under any of the 6 ResidualBench arms A–F.
@@ -362,7 +463,7 @@ pub fn encode_lexicon(lex: &Lexicon, arm: ResidualArm) -> WitnessedEncoding {
                     source_idx: s,
                     target_idx: t,
                     kind_code: relation_kind_to_code(&rel.kind),
-                    weight: rel.weight,
+                    weight_residual: rel.weight - base_affinity[s][t],
                     bivector,
                 }
             })
@@ -485,8 +586,16 @@ pub fn encode_lexicon(lex: &Lexicon, arm: ResidualArm) -> WitnessedEncoding {
                 relation_bivectors,
                 rule_trivectors,
                 fiber: FiberDegeneracyWitness {
-                    concept_fibers: lex.concepts.clone(),
-                    relation_metadata: lex.relations.clone(),
+                    concept_fibers: lex
+                        .concepts
+                        .iter()
+                        .map(|(id, c)| (id.clone(), DiscreteConceptFiber::from_concept(c)))
+                        .collect(),
+                    relation_metadata: lex
+                        .relations
+                        .iter()
+                        .map(DiscreteRelationFiber::from_relation)
+                        .collect(),
                     rule_metadata: lex.rules.clone(),
                     lexicon_context_tags: lex.context_tags.clone(),
                     detected_projection_collisions: collisions,
@@ -506,7 +615,7 @@ pub fn encode_lexicon(lex: &Lexicon, arm: ResidualArm) -> WitnessedEncoding {
                     .entry(c.domain.clone())
                     .or_default()
                     .push(slot);
-                slot_concepts.push(c.clone());
+                slot_concepts.push(DiscreteConceptFiber::from_concept(c));
                 equivariant_cga_residuals
                     .push(concept_multivectors[slot].project_point_with_residual().residual);
             }
@@ -517,7 +626,6 @@ pub fn encode_lexicon(lex: &Lexicon, arm: ResidualArm) -> WitnessedEncoding {
                     source_slot: id_to_idx[&r.source],
                     target_slot: id_to_idx[&r.target],
                     kind: r.kind.clone(),
-                    weight: r.weight,
                     context_tags: r.context_tags.clone(),
                     provenance: r.provenance.clone(),
                 })
@@ -724,12 +832,7 @@ pub fn decode_lexicon(enc: &WitnessedEncoding) -> Lexicon {
             // outside pure continuous multivector geometry.
             let mut concepts = BTreeMap::new();
             for (i, id) in enc.concept_ids.iter().enumerate() {
-                let proj = concept_multivectors[i].project_point_with_residual();
-                // Off-shell e_inf component equals -0.5 * (1 - confidence)^2
-                let e_inf_coeff =
-                    0.5 * (proj.residual.blades[E_MINUS_MASK] + proj.residual.blades[E_PLUS_MASK]);
-                let radius = (-2.0 * e_inf_coeff).max(0.0).sqrt();
-                let conf = (1.0 - radius).clamp(0.0, 1.0);
+                let conf = decode_cga_confidence(enc.base_embeddings_3d[i], &concept_multivectors[i]);
                 concepts.insert(
                     id.clone(),
                     Concept {
@@ -750,7 +853,7 @@ pub fn decode_lexicon(enc: &WitnessedEncoding) -> Lexicon {
                     source: enc.concept_ids[rb.source_idx].clone(),
                     target: enc.concept_ids[rb.target_idx].clone(),
                     kind: code_to_relation_kind(rb.kind_code),
-                    weight: rb.weight,
+                    weight: decode_bivector_weight(enc, rb),
                     context_tags: BTreeSet::new(),
                     provenance: default_prov(),
                 })
@@ -778,34 +881,69 @@ pub fn decode_lexicon(enc: &WitnessedEncoding) -> Lexicon {
                 context_tags: BTreeSet::new(),
             }
         }
-        WitnessPayload::StructuredGeometric { fiber, .. } => {
-            // Arm E: full CGA multivector residual + fiber/constraint witness yields
-            // exact structural & semantic-property reconstruction.
+        WitnessPayload::StructuredGeometric {
+            concept_multivectors,
+            relation_bivectors,
+            fiber,
+            ..
+        } => {
+            // Arm E: genuinely couples E(x) (base_embeddings_3d, base_affinity) with
+            // W(x) (CGA multivector/bivector off-shell residuals + discrete fiber metadata).
+            let mut concepts = BTreeMap::new();
+            for (i, id) in enc.concept_ids.iter().enumerate() {
+                if let Some(df) = fiber.concept_fibers.get(id) {
+                    let conf =
+                        decode_cga_confidence(enc.base_embeddings_3d[i], &concept_multivectors[i]);
+                    concepts.insert(id.clone(), df.clone().into_concept(conf));
+                }
+            }
+            let relations = fiber
+                .relation_metadata
+                .iter()
+                .zip(relation_bivectors.iter())
+                .map(|(rf, rb)| TypedRelation {
+                    source: rf.source.clone(),
+                    target: rf.target.clone(),
+                    kind: rf.kind.clone(),
+                    weight: decode_bivector_weight(enc, rb),
+                    context_tags: rf.context_tags.clone(),
+                    provenance: rf.provenance.clone(),
+                })
+                .collect();
             Lexicon {
                 id: enc.lexicon_id.clone(),
                 version: enc.lexicon_version,
-                concepts: fiber.concept_fibers.clone(),
-                relations: fiber.relation_metadata.clone(),
+                concepts,
+                relations,
                 rules: fiber.rule_metadata.clone(),
                 context_tags: fiber.lexicon_context_tags.clone(),
             }
         }
-        WitnessPayload::EnrichedSpecies { species, .. } => {
-            // Arm F: reconstructs equivariantly from species slots + labeling bijection.
+        WitnessPayload::EnrichedSpecies {
+            concept_multivectors,
+            relation_bivectors,
+            species,
+            ..
+        } => {
+            // Arm F: reconstructs equivariantly by coupling E(x) (base_embeddings_3d,
+            // base_affinity) + CGA multivector/bivector residuals with species slots.
             let mut concepts = BTreeMap::new();
-            for (slot, c) in species.slot_concepts.iter().enumerate() {
-                let mut mapped = c.clone();
+            for (slot, df) in species.slot_concepts.iter().enumerate() {
+                let conf =
+                    decode_cga_confidence(enc.base_embeddings_3d[slot], &concept_multivectors[slot]);
+                let mut mapped = df.clone().into_concept(conf);
                 mapped.id = species.labeling[slot].clone();
                 concepts.insert(mapped.id.clone(), mapped);
             }
             let relations = species
                 .slot_relations
                 .iter()
-                .map(|sr| TypedRelation {
+                .zip(relation_bivectors.iter())
+                .map(|(sr, rb)| TypedRelation {
                     source: species.labeling[sr.source_slot].clone(),
                     target: species.labeling[sr.target_slot].clone(),
                     kind: sr.kind.clone(),
-                    weight: sr.weight,
+                    weight: decode_bivector_weight(enc, rb),
                     context_tags: sr.context_tags.clone(),
                     provenance: sr.provenance.clone(),
                 })
