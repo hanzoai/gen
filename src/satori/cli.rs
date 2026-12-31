@@ -6,13 +6,21 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
+use super::contribute::{
+    list_open_horns, run_contributor_workflow, Zip0903ContributionReceipt,
+};
 use super::evolution::{run_evolution_bench, EvolutionBenchReport};
 use super::fast_cga::{run_complexity_benchmark, ComplexityBenchmarkReport};
+use super::fingerprint::{
+    fingerprint_model_preset, fingerprint_weight_file, WeightFingerprintV1,
+};
 use super::harness::{
     canonical_15_campaigns, run_milestone1_experiment, verify_receipt_integrity,
     ScienceLedgerReceipt,
 };
 use super::horns::DescentOutcome;
+use super::societies::{run_satori_societies_suite, SatoriSocietiesReceipt};
+use super::world_sim::{run_world_sim_suite, UnpackOutcome, WorldSimReceipt};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -62,6 +70,65 @@ pub enum SatoriSubcommand {
     /// List all 15 registered Zen 8 / Satori RSI research campaigns
     Campaigns {
         /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute the Epistemic Societies suite (Sekai Conformal CSG/SDF world-sim, self-bootstrapping glyph packets, Epistemic LoRA, 4-breed Zoo/Zen 8 Artificial Society)
+    Society {
+        /// Optional path to save the sealed Epistemic Societies Science Ledger JSON receipt
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit full machine-readable JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute Sekai Conformal CSG/SDF world-sim lexicon unioning & De Morgan duality verification
+    WorldSim {
+        /// Optional path to save the sealed Sekai World-Sim JSON receipt
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit full machine-readable JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stream-inspect a .safetensors or .gguf weight file (or synthetic preset) and emit <2 KB hanzo.satori.weight_fingerprint.v1 JSON
+    Fingerprint {
+        /// Path to a local .safetensors or .gguf weight file (omit with --synthetic-demo or --model-preset)
+        path: Option<PathBuf>,
+        /// Run a reproducible synthetic in-memory safetensors demo (zen7-35b-a3b)
+        #[arg(long)]
+        synthetic_demo: bool,
+        /// Run a named synthetic Zen/Hanzo preset (e.g. zen7-35b-a3b, zen7-35b-a3b-ple-off, zen6-9b, zen8-satori)
+        #[arg(long)]
+        model_preset: Option<String>,
+        /// Optional path to save the weight fingerprint JSON
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit compact machine-readable JSON (<2 KB) to stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open-network external contributor workflow (ZIP-0903): claim open horn -> attach partial witness -> verify sheaf descent -> emit Science Ledger receipt
+    Contribute {
+        /// List available open horns in the Zoo / Satori Collective Horn Registry
+        #[arg(long)]
+        list_horns: bool,
+        /// External contributor node/handle identifier
+        #[arg(long, default_value = "zoo-contributor-01")]
+        contributor: String,
+        /// Open horn ID to claim
+        #[arg(long, default_value = "semantic-reconstruction-001")]
+        horn: String,
+        /// Cover patch slot to claim (0=U0, 1=U1, 2=U2)
+        #[arg(long, default_value_t = 1)]
+        patch: usize,
+        /// Inject an adversarial overlap conflict to verify fail-closed obstruction emission
+        #[arg(long)]
+        adversarial: bool,
+        /// Optional path to save the sealed ZIP-0903 Science Ledger JSON receipt
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit full machine-readable JSON to stdout
         #[arg(long)]
         json: bool,
     },
@@ -146,6 +213,83 @@ pub fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
                         c.number, c.slug, c.primary_bench, c.phase_focus
                     );
                 }
+            }
+            Ok(())
+        }
+        SatoriSubcommand::Society { out, json } => {
+            let receipt = run_satori_societies_suite()?;
+            let pretty = serde_json::to_string_pretty(&receipt)?;
+            write_optional_json(out, &pretty)?;
+            if json {
+                println!("{pretty}");
+            } else {
+                print_societies_summary(&receipt);
+            }
+            Ok(())
+        }
+        SatoriSubcommand::WorldSim { out, json } => {
+            let receipt = run_world_sim_suite()?;
+            let pretty = serde_json::to_string_pretty(&receipt)?;
+            write_optional_json(out, &pretty)?;
+            if json {
+                println!("{pretty}");
+            } else {
+                print_world_sim_summary(&receipt);
+            }
+            Ok(())
+        }
+        SatoriSubcommand::Fingerprint {
+            path,
+            synthetic_demo,
+            model_preset,
+            out,
+            json,
+        } => {
+            let fp = if let Some(p) = path {
+                fingerprint_weight_file(&p)?
+            } else if let Some(preset) = model_preset {
+                fingerprint_model_preset(&preset)?
+            } else if synthetic_demo {
+                fingerprint_model_preset("zen7-35b-a3b")?
+            } else {
+                bail!("provide <PATH> to a .safetensors/.gguf file, or pass --synthetic-demo / --model-preset <NAME>");
+            };
+            let compact = serde_json::to_string(&fp)?;
+            write_optional_json(out, &compact)?;
+            if json {
+                println!("{compact}");
+            } else {
+                print_fingerprint_summary(&fp, compact.len());
+            }
+            Ok(())
+        }
+        SatoriSubcommand::Contribute {
+            list_horns,
+            contributor,
+            horn,
+            patch,
+            adversarial,
+            out,
+            json,
+        } => {
+            if list_horns {
+                let horns = list_open_horns();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&horns)?);
+                } else {
+                    for h in horns {
+                        println!("{}  [{}]  ({} patches)  {}", h.horn_id, h.zip_ref, h.cover_patches, h.title);
+                    }
+                }
+                return Ok(());
+            }
+            let receipt = run_contributor_workflow(&contributor, &horn, patch, adversarial)?;
+            let pretty = serde_json::to_string_pretty(&receipt)?;
+            write_optional_json(out, &pretty)?;
+            if json {
+                println!("{pretty}");
+            } else {
+                print_contribution_summary(&receipt);
             }
             Ok(())
         }
@@ -288,4 +432,90 @@ fn print_complexity_summary(c: &ComplexityBenchmarkReport) {
             p.beta_1,
         );
     }
+}
+
+fn print_societies_summary(r: &SatoriSocietiesReceipt) {
+    println!("Zen 8 / Satori Epistemic Societies & Sekai World-Sim Receipt");
+    println!("  spec:            {}", r.spec_version);
+    println!("  receipt_sha256:  {}", r.receipt_sha256);
+    println!(
+        "  Sekai World-Sim: {} + {} -> {} concepts (DeMorgan verified={}, max_cga_err={:.2e})",
+        r.sekai_world_sim_union.balls_a,
+        r.sekai_world_sim_union.balls_b,
+        r.sekai_world_sim_union.union_concept_count,
+        r.sekai_world_sim_union.demorgan_check.all_verified,
+        r.sekai_world_sim_union.demorgan_check.max_cga_quadratic_identity_err
+    );
+    let unpack_str = match &r.bootstrap_packet_report.blind_full_unpack {
+        UnpackOutcome::Unlocked {
+            tiers_unlocked,
+            reconstructed_concepts,
+            concepts_per_token,
+            compression_ratio,
+            ..
+        } => format!(
+            "UNLOCKED {tiers_unlocked}/4 tiers, {reconstructed_concepts} concepts ({concepts_per_token:.3} concepts/tok, {compression_ratio:.2}x compression)"
+        ),
+        UnpackOutcome::LockedAtTier { failed_tier, reason, .. } => {
+            format!("LOCKED at tier {failed_tier}: {reason}")
+        }
+    };
+    println!("  Bootstrap Pkt:   {unpack_str}");
+    println!(
+        "  Epistemic LoRA:  {} adapters, unmutated={}, gf_exact={}",
+        r.epistemic_lora_report.inhabitations.len(),
+        r.epistemic_lora_report.all_base_states_unmutated,
+        r.epistemic_lora_report.all_roundtrips_valid
+    );
+    println!(
+        "  4-Breed Society: union={} -> collective={} | emergent={} | meta={} | superadditive={} | adv_blocked={}",
+        r.artificial_society_report.union_of_individuals_size,
+        r.artificial_society_report.collective_theory_size,
+        r.artificial_society_report.superadditive_emergent_theorems.len(),
+        r.artificial_society_report.recursive_self_study_meta_theorems.len(),
+        r.artificial_society_report.superadditive_discovery_proven,
+        r.artificial_society_report.adversarial_claim_blocked_by_obstructionist
+    );
+}
+
+fn print_world_sim_summary(r: &WorldSimReceipt) {
+    println!("Sekai Conformal CSG/SDF World-Sim Receipt");
+    println!("  spec:            {}", r.spec_version);
+    println!("  receipt_sha256:  {}", r.receipt_sha256);
+    println!(
+        "  CSG/SDF Union:   {} + {} -> {} concepts (DeMorgan verified={}, max_cga_err={:.2e})",
+        r.csg_lexicon_union.balls_a,
+        r.csg_lexicon_union.balls_b,
+        r.csg_lexicon_union.union_concept_count,
+        r.csg_lexicon_union.demorgan_check.all_verified,
+        r.csg_lexicon_union.demorgan_check.max_cga_quadratic_identity_err
+    );
+}
+
+fn print_contribution_summary(r: &Zip0903ContributionReceipt) {
+    println!("Zoo / Satori Open-Network Contributor Receipt ({})", r.zip_proposal);
+    println!("  contributor:     {} (patch {})", r.contributor_id, r.claimed_patch_id);
+    println!("  horn_id:         {}", r.horn_id);
+    println!("  status:          {:?} ({})", r.final_horn_status, r.credit_class);
+    println!("  witness_sha256:  {}", r.partial_witness_sha256);
+    println!("  receipt_sha256:  {}", r.receipt_sha256);
+}
+
+fn print_fingerprint_summary(fp: &WeightFingerprintV1, json_bytes: usize) {
+    println!("Zen 8 / Satori Weight Fingerprint ({})", fp.schema);
+    println!("  model:       {} ({}, {} bytes JSON)", fp.model_id, fp.format, json_bytes);
+    println!(
+        "  tensors:     {} across {} layers (~{} params, {} sampled)",
+        fp.tensor_count, fp.total_layers, fp.total_params_est, fp.sampled_values
+    );
+    println!(
+        "  attractor:   seed=({:.4}, {:.4}) angle={:.4} julia_mix={:.4}",
+        fp.seed_x0, fp.seed_y0, fp.base_flow_angle, fp.julia_mix
+    );
+    println!(
+        "  geometry:    degeneracy={:.4} residual_norm={:.4} betti=[{}, {}]",
+        fp.degeneracy_score, fp.residual_norm, fp.betti[0], fp.betti[1]
+    );
+    println!("  cga_grades:  {:?}", fp.cga_grades);
+    println!("  sha256:      {}", fp.sha256);
 }

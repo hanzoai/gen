@@ -10,6 +10,12 @@
 //!   open 2-horn discovery ($\Lambda_1^2$), Hopf twisted bundles, and Witt isotropic diagnostics
 //! - [`network_evolution`]: Heterogeneous $v_1/v_2/v_3$ federated network co-evolution via natural transformations
 //! - [`evolution`]: 20-generation closed-loop EvolutionBench with Kai gating & adversarial $E(x)$-coupling
+//! - [`societies`]: Sekai Conformal CSG/SDF world-sim lexicons, stratified self-bootstrapping symbolic
+//!   glyph packets, hot-loadable Epistemic LoRA adapters, and 4-breed Zoo/Zen 8 Artificial Society
+//! - [`contribute`]: Open-network external contributor workflow (claim open horn -> attach partial
+//!   witness -> verify federated sheaf descent -> emit sealed Science Ledger / ZIP-0903 receipt)
+//! - [`fingerprint`]: Streaming zero-dependency `.safetensors` & `.gguf` weight fingerprint extractor
+//!   emitting `<2 KB` `hanzo.satori.weight_fingerprint.v1` JSON for WebGL2 `SatoriWitnessExplorer`
 //! - [`harness`]: 12 Mugen operators, 10-objective Pareto frontier, Witnessed HMEM, transition invariants,
 //!   Kai acceptance boundary, 15 campaigns, and SHA-256 Science Ledger receipts
 //! - [`cli`]: `gen satori` command-line interface
@@ -17,15 +23,19 @@
 pub mod bench;
 pub mod category;
 pub mod cli;
+pub mod contribute;
 pub mod evolution;
 pub mod fast_cga;
+pub mod fingerprint;
 pub mod geometry;
 pub mod harness;
 pub mod horns;
 pub mod lexicon;
 pub mod network_evolution;
+pub mod societies;
 pub mod topology;
 pub mod witness;
+pub mod world_sim;
 
 pub use bench::{
     run_lexicon_bench, run_residual_bench, IteratedTransferArmResult, LexiconBenchReport,
@@ -79,6 +89,30 @@ pub use network_evolution::{
     verify_natural_transformation, FederatedNode, HeterogeneousDescentReport, HeterogeneousNetwork,
     NaturalityVerificationReport, NegotiationReceipt, SubstrateVersion, TransformHop,
     VersionedEnvelope,
+};
+pub use contribute::{
+    list_open_horns, run_contributor_workflow, verify_contribution_receipt_integrity,
+    ContributionStepTrace, OpenHornDescriptor, Zip0903ContributionReceipt,
+    ZIP0903_CONTRIBUTION_SPEC_VERSION,
+};
+pub use fingerprint::{
+    bf16_to_f32, build_synthetic_gguf_bytes, build_synthetic_safetensors_bytes, f16_to_f32,
+    fingerprint_gguf_reader, fingerprint_model_preset, fingerprint_safetensors_reader,
+    fingerprint_weight_file, verify_fingerprint_sha256, LayerFingerprint, WeightFingerprintV1,
+    WEIGHT_FINGERPRINT_SCHEMA,
+};
+pub use societies::{
+    deductive_closure, inhabit_epistemic_adapter, run_satori_societies_suite,
+    verify_societies_receipt_integrity, AgentBreed, ArtificialSociety, ArtificialSocietyReport,
+    EpistemicAdapter, EpistemicFramework, EpistemicInhabitationResult, EpistemicLoraReport,
+    EpistemicRule, FrozenBaseAgent, SatoriSocietiesReceipt, SATORI_SOCIETIES_SPEC_VERSION,
+};
+pub use world_sim::{
+    blind_unpack_packet, concept_to_conformal_ball, csg_complement, csg_difference, csg_intersect,
+    csg_smooth_union, csg_union, encode_bootstrap_packet, run_world_sim_suite,
+    union_lexicons_geometric, verify_demorgan_duality, BootstrapGlyphPacket,
+    BootstrapPacketReport, BootstrapTier, ConformalBall, CsgExpr, DeMorganVerificationReport,
+    GeometricLexiconUnionReport, UnpackOutcome, WorldSimReceipt, SEKAI_WORLD_SIM_SPEC_VERSION,
 };
 pub use witness::{
     decode_lexicon, encode_concept_cga, encode_lexicon, ResidualArm, WitnessPayload,
