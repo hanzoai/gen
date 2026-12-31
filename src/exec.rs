@@ -354,7 +354,7 @@ fn is_git_repo(dir: &Path) -> bool {
     dir.ancestors().any(|p| p.join(".git").exists())
 }
 
-/// Entrypoint for `gen exec ...` from `src/main.rs` (and `hanzo exec ...`).
+/// Entrypoint for `gen exec ...` from `src/cli.rs` (and `hanzo gen exec ...`).
 pub async fn run_argv(args: &[String], root: Root, host: Arc<dyn Host>) -> Result<()> {
     let json_requested = args.iter().any(|a| a == "--json");
     let emitted_error = Arc::new(AtomicBool::new(false));

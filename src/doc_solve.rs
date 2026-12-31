@@ -10543,7 +10543,7 @@ pub async fn run_doc_solve(cli: &DocSolveCli) -> Result<DocSolveReport> {
     execute_doc_solve(cli).await
 }
 
-/// CLI entrypoint dispatched from `main.rs` for `gen doc-solve ...`.
+/// CLI entrypoint dispatched from `cli.rs` for `gen doc-solve ...`.
 pub async fn run_argv(argv: &[String]) -> Result<()> {
     let mut full = Vec::with_capacity(argv.len() + 1);
     full.push("gen doc-solve".to_string());

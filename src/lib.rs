@@ -32,6 +32,7 @@ pub mod backend;
 pub mod bench_suite;
 pub mod catalog;
 mod claude;
+pub mod cli;
 pub mod context;
 pub mod control;
 pub mod contract;

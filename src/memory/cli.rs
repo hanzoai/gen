@@ -157,7 +157,7 @@ pub enum MemorySubcommand {
     },
 }
 
-/// Entry point invoked from `main.rs` (`gen memory ...`).
+/// Entry point invoked from `cli.rs` (`gen memory ...`).
 pub async fn run_argv(argv: &[String], cwd: &Path) -> Result<()> {
     let mut full = Vec::with_capacity(argv.len() + 1);
     full.push("memory".to_string());

@@ -31,7 +31,12 @@ impl Root {
 
     /// This user's, or why there is none: the message a launcher stops on.
     pub fn need() -> anyhow::Result<Root> {
-        Root::user().ok_or_else(|| {
+        Root::given(Root::user())
+    }
+
+    /// The root a caller passed, or the same reason.
+    pub fn given(root: Option<Root>) -> anyhow::Result<Root> {
+        root.ok_or_else(|| {
             anyhow::anyhow!("no home directory: Hanzo keeps a session's state under $HOME — set HOME and run again")
         })
     }

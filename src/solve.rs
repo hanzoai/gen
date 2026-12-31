@@ -9135,7 +9135,7 @@ pub async fn execute_solve(cli: &SolveCli) -> Result<SolveReport> {
     Ok(report)
 }
 
-/// CLI entrypoint dispatched from `main.rs` for `gen solve ...`.
+/// CLI entrypoint dispatched from `cli.rs` for `gen solve ...`.
 pub async fn run_argv(argv: &[String]) -> Result<()> {
     let mut full = Vec::with_capacity(argv.len() + 1);
     full.push("gen solve".to_string());
