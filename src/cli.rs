@@ -58,6 +58,7 @@ pub async fn run(
         "wsp" => return crate::wsp::cli::run_argv(args, &std::env::current_dir()?).await,
         "autopilot" => return crate::autopilot::cli::run_argv(args, &std::env::current_dir()?).await,
         "rsi" => return crate::rsi::cli::run_argv(args, &std::env::current_dir()?).await,
+        "satori" => return crate::satori::cli::run_argv(args, &std::env::current_dir()?),
         "gate" => return crate::mugen::cli::run_argv(args, &std::env::current_dir()?).await,
         "zoo" => return crate::zoo::cli::run_argv(args).await,
         "solve" => return crate::solve::run_argv(args).await,

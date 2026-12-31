@@ -68,6 +68,7 @@ pub mod root;
 pub mod rsi;
 pub mod runner;
 pub mod sample;
+pub mod satori;
 pub mod savings;
 pub mod session;
 pub mod settings;
