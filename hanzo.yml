@@ -15,11 +15,18 @@ test:
       ./target/debug/gen --version
       ./target/debug/gen --help >/dev/null
 
+  - name: clippy
+    run: |
+      set -euo pipefail
+      . scripts/rust.sh
+      cargo clippy --locked --all-targets -- -D warnings
+
   # The suite never touches a home. It runs twice, neither time in the runner's
   # own: against an empty HOME it cannot write, and against an empty one it can,
   # which must still be empty after. The runner is a person's machine (evo runs
   # as its user), and a test that wrote there rewrote that person's agent
   # configs. Cargo and rustup keep their own homes, named before HOME moves.
+  # A failing test file does not hide the ones after it.
   - name: test
     run: |
       set -euo pipefail
@@ -30,14 +37,8 @@ test:
       ro=$(mktemp -d); tmp=$(mktemp -d)
       trap 'chmod u+w "$ro"; rm -rf "$ro" "$tmp"' EXIT
       chmod 0555 "$ro"
-      HOME="$ro" cargo test --locked
-      env -u HOME cargo test --locked
-      HOME="$tmp" cargo test --locked
+      HOME="$ro" cargo test --locked --no-fail-fast
+      env -u HOME cargo test --locked --no-fail-fast
+      HOME="$tmp" cargo test --locked --no-fail-fast
       left=$(find "$tmp" -mindepth 1 | head -20)
       [ -z "$left" ] || { echo "::error::the test suite wrote into HOME:"; echo "$left"; exit 1; }
-
-  - name: clippy
-    run: |
-      set -euo pipefail
-      . scripts/rust.sh
-      cargo clippy --locked --all-targets -- -D warnings
