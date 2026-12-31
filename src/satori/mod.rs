@@ -36,6 +36,7 @@ pub mod societies;
 pub mod topology;
 pub mod witness;
 pub mod world_sim;
+pub mod zen8_runtime;
 
 pub use bench::{
     run_lexicon_bench, run_residual_bench, IteratedTransferArmResult, LexiconBenchReport,
@@ -117,4 +118,12 @@ pub use world_sim::{
 pub use witness::{
     decode_lexicon, encode_concept_cga, encode_lexicon, ResidualArm, WitnessPayload,
     WitnessedEncoding,
+};
+pub use zen8_runtime::{
+    run_zen8_runtime_demo, BreedVerdict, EpistemicBreed, ExecutionTrack, HmemHornRetriever,
+    HmemPushoutGuard, HornBridgeQuery, HornRetrievalReport, MemoryWriteProposal,
+    PairedTrackComparison, PushoutGuardStats, PushoutWriteOutcome, SocietyDebateOutcome,
+    SocietyQuery, TrackTelemetry, Zen8RuntimeDemoReport, Zen8SocietyOrchestrator,
+    DEFAULT_FROZEN_BACKBONE_ID, ZEN8_ENGINE_STANDARDS, ZEN8_MATH_STANDARDS,
+    ZEN8_RUNTIME_SPEC_VERSION,
 };

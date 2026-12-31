@@ -21,6 +21,7 @@ use super::harness::{
 use super::horns::DescentOutcome;
 use super::societies::{run_satori_societies_suite, SatoriSocietiesReceipt};
 use super::world_sim::{run_world_sim_suite, UnpackOutcome, WorldSimReceipt};
+use super::zen8_runtime::{run_zen8_runtime_demo, PushoutWriteOutcome, Zen8RuntimeDemoReport};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -61,6 +62,18 @@ pub enum SatoriSubcommand {
         #[arg(long, value_delimiter = ',', default_values_t = vec![16usize, 64, 256, 1024])]
         sizes: Vec<usize>,
         /// Optional path to save the complexity benchmark JSON report
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit full machine-readable JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run Zen 8 runtime demo: HMEM open-horn retrieval, pushout write guard, and 4-breed epistemic society
+    Zen8Demo {
+        /// Number of concepts for the HMEM open-horn retrieval latency benchmark (default: 1024)
+        #[arg(long, default_value_t = 1024)]
+        concepts: usize,
+        /// Optional path to save the sealed Zen 8 runtime demo JSON receipt
         #[arg(long)]
         out: Option<PathBuf>,
         /// Emit full machine-readable JSON to stdout
@@ -199,6 +212,21 @@ pub fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
                 println!("{pretty}");
             } else {
                 print_complexity_summary(&report);
+            }
+            Ok(())
+        }
+        SatoriSubcommand::Zen8Demo {
+            concepts,
+            out,
+            json,
+        } => {
+            let report = run_zen8_runtime_demo(concepts)?;
+            let pretty = serde_json::to_string_pretty(&report)?;
+            write_optional_json(out, &pretty)?;
+            if json {
+                println!("{pretty}");
+            } else {
+                print_zen8_demo_summary(&report);
             }
             Ok(())
         }
@@ -518,4 +546,47 @@ fn print_fingerprint_summary(fp: &WeightFingerprintV1, json_bytes: usize) {
     );
     println!("  cga_grades:  {:?}", fp.cga_grades);
     println!("  sha256:      {}", fp.sha256);
+}
+
+fn print_zen8_demo_summary(r: &Zen8RuntimeDemoReport) {
+    let h = &r.horn_retrieval_benchmark;
+    println!("Zen 8 Runtime Integration Demo ({})", r.spec_version);
+    println!("  standards:       math={} | engine={}", r.math_standards, r.engine_standards);
+    println!("  backbone:        {} (frozen=true, no_dflash={})", r.backbone_id, h.telemetry.no_dflash);
+    println!("  receipt_sha256:  {}", r.receipt_sha256);
+    println!(
+        "\n1. HmemHornRetriever (N={}, E={}, open_2_horns={}, b0={}, b1={}):",
+        h.concepts_scanned, h.relations_scanned, h.total_open_2_horns, h.betti.beta_0, h.betti.beta_1
+    );
+    println!(
+        "  betti={}us | horn_discovery={}us | total={}us | cycle_closing={}",
+        h.betti_us, h.horn_discovery_us, h.total_latency_us, h.cycle_closing_horns
+    );
+    for q in h.queries.iter().take(3) {
+        println!("  #{}: {}", q.rank, q.qsa_bridge_query);
+    }
+    let s = &r.pushout_guard_stats;
+    println!(
+        "\n2. HmemPushoutGuard (attempted={}, admitted={}, blocked={}, intact={}, mean={:.1}us):",
+        s.writes_attempted, s.writes_admitted, s.conflicts_blocked, s.verified_knowledge_intact, s.mean_guard_latency_us
+    );
+    if let PushoutWriteOutcome::Admitted { write_id, square_commutes, universal_property_verified, .. } = &r.pushout_admitted_demo {
+        println!("  coherent write '{write_id}': ADMITTED (commutes={square_commutes}, univ={universal_property_verified})");
+    }
+    if let PushoutWriteOutcome::Blocked { write_id, obstruction, .. } = &r.pushout_blocked_demo {
+        println!("  conflict write '{write_id}': BLOCKED ({:?}, verified={})", obstruction.kind, obstruction.verified_by_checker);
+    }
+    let p = &r.paired_society_eval;
+    println!(
+        "\n3. Zen8SocietyOrchestrator (HIP-0311 paired_valid={}, no_dflash={}):",
+        p.hip0311_paired_valid, p.no_dflash
+    );
+    println!(
+        "  weight_only:   promoted={} | obstructions_caught={}",
+        p.weight_only_promoted, p.weight_only_obstructions_caught
+    );
+    println!(
+        "  adaptive_zen8: promoted={} | obstructions_caught={} | obstructionist_reward={:.2}",
+        p.adaptive_zen8_promoted, p.adaptive_zen8_obstructions_caught, p.adaptive_obstructionist_total_reward
+    );
 }
