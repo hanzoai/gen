@@ -18,9 +18,13 @@
 //!   emitting `<2 KB` `hanzo.satori.weight_fingerprint.v1` JSON for WebGL2 `SatoriWitnessExplorer`
 //! - [`harness`]: 12 Mugen operators, 10-objective Pareto frontier, Witnessed HMEM, transition invariants,
 //!   Kai acceptance boundary, 15 campaigns, and SHA-256 Science Ledger receipts
+//! - [`biomed_witness`]: Higher Cayley–Dickson tower (32D Pathions & 64D Chingons),
+//!   non-scalar ${}_2F_1$ hypergeometric witnesses (`ZIP-0905`), 4-state `HornOutcome`
+//!   open obstruction probe, and synthetic biomedical/oncology witness engine
 //! - [`cli`]: `gen satori` command-line interface
 
 pub mod bench;
+pub mod biomed_witness;
 pub mod category;
 pub mod cli;
 pub mod contribute;
@@ -118,6 +122,20 @@ pub use world_sim::{
 pub use witness::{
     decode_lexicon, encode_concept_cga, encode_lexicon, ResidualArm, WitnessPayload,
     WitnessedEncoding,
+};
+pub use biomed_witness::{
+    canonical_admet_candidate_library, canonical_resistance_escape_charts,
+    canonical_sensitive_tumor_charts, canonical_synthetic_analog_series,
+    check_oncology_sheaf_descent, construct_higher_zero_divisor, diagnose_higher_cd_tower,
+    encode_analog_binding_cga, eval_hypergeometric_2f1_cd, eval_hypergeometric_2f1_cga,
+    evaluate_admet_pareto_gate, probe_open_obstruction, run_binding_pocket_activity_cliff_detector,
+    run_biomed_witness_demo, verify_biomed_receipt_integrity, verify_norm_multiplicativity,
+    ActivityCliffFlag, AdmetCandidate, AdmetGateEvaluation, AdmetParetoReport, AnalogCompound,
+    BiomarkerSectionValue, BiomedWitnessReceipt, BindingPocketEncoding, BindingPocketReport,
+    CdHypergeometricWitness, CgaHypergeometricWitness, DiliRisk, HigherCayleyDickson,
+    HigherZeroDivisorWitness, HornOutcome, ObstructionProbeInput, OncologyAssayChart,
+    OncologyAssayKind, OncologyDescentOutcome, TowerLevelSummary, BIOMED_WITNESS_SPEC_VERSION,
+    BIOMED_ZIP_STANDARD, SYNTHETIC_FIXTURE_DISCLAIMER,
 };
 pub use zen8_runtime::{
     run_zen8_runtime_demo, BreedVerdict, EpistemicBreed, ExecutionTrack, HmemHornRetriever,

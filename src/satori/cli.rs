@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
+use super::biomed_witness::{
+    run_biomed_witness_demo, BiomedWitnessReceipt, OncologyDescentOutcome,
+};
 use super::contribute::{
     list_open_horns, run_contributor_workflow, Zip0903ContributionReceipt,
 };
@@ -77,6 +80,15 @@ pub enum SatoriSubcommand {
         #[arg(long)]
         out: Option<PathBuf>,
         /// Emit full machine-readable JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run Higher Cayley-Dickson (32D Pathions / 64D Chingons) + synthetic biomedical/oncology witness demo
+    BiomedDemo {
+        /// Optional path to save the deterministic Science Ledger JSON receipt
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit full deterministic machine-readable JSON to stdout
         #[arg(long)]
         json: bool,
     },
@@ -227,6 +239,17 @@ pub fn run_argv(argv: &[String], _cwd: &Path) -> Result<()> {
                 println!("{pretty}");
             } else {
                 print_zen8_demo_summary(&report);
+            }
+            Ok(())
+        }
+        SatoriSubcommand::BiomedDemo { out, json } => {
+            let receipt = run_biomed_witness_demo()?;
+            let pretty = serde_json::to_string_pretty(&receipt)?;
+            write_optional_json(out, &pretty)?;
+            if json {
+                println!("{pretty}");
+            } else {
+                print_biomed_demo_summary(&receipt);
             }
             Ok(())
         }
@@ -588,5 +611,66 @@ fn print_zen8_demo_summary(r: &Zen8RuntimeDemoReport) {
     println!(
         "  adaptive_zen8: promoted={} | obstructions_caught={} | obstructionist_reward={:.2}",
         p.adaptive_zen8_promoted, p.adaptive_zen8_obstructions_caught, p.adaptive_obstructionist_total_reward
+    );
+}
+
+fn print_biomed_demo_summary(r: &BiomedWitnessReceipt) {
+    println!("Zen 8 / Satori Higher Cayley-Dickson & Synthetic Biomed Witness Demo ({})", r.spec_version);
+    println!("  standard:        {} | runtime={}", r.zip_standard, r.runtime);
+    println!("  disclaimer:      {}", r.fixture_disclaimer);
+    println!("  content_sha256:  {}", r.content_sha256);
+    println!("  receipt_sha256:  {}", r.receipt_sha256);
+    println!("\n1. Cayley-Dickson Tower (R .. 32D Pathions .. 64D Chingons):");
+    for lvl in &r.cayley_dickson_tower {
+        let zd_str = match &lvl.zero_divisor {
+            Some(z) => format!(
+                "ZD ({})*({}) = {:.1e} [||a||={:.4}, ||b||={:.4}, hi={}]",
+                z.a_label, z.b_label, z.product_norm, z.norm_a, z.norm_b, z.high_half_active
+            ),
+            None => format!("division (norm_mult_err={:.2e})", lvl.max_norm_multiplicativity_err),
+        };
+        println!("  L{} dim={:<2} {:<34} | {}", lvl.level, lvl.dim, lvl.algebra, zd_str);
+    }
+    println!("\n2. Non-Scalar 2F1 Hypergeometric Witnesses & 4-State Probes:");
+    println!(
+        "  Cl(4,1):    scalar={:.6} non_scalar_norm={:.6} tail={:.2e}",
+        r.hypergeometric_cga_witness.scalar_part,
+        r.hypergeometric_cga_witness.non_scalar_norm,
+        r.hypergeometric_cga_witness.last_term_norm
+    );
+    println!(
+        "  Pathion32:  real={:.6} imag_norm={:.6} annihilator_prod={:?}",
+        r.hypergeometric_cd32_witness.real_part,
+        r.hypergeometric_cd32_witness.imaginary_norm,
+        r.hypergeometric_cd32_witness.annihilator_product_norm
+    );
+    println!(
+        "  Chingon64:  real={:.6} imag_norm={:.6} annihilator_prod={:?}",
+        r.hypergeometric_cd64_witness.real_part,
+        r.hypergeometric_cd64_witness.imaginary_norm,
+        r.hypergeometric_cd64_witness.annihilator_product_norm
+    );
+    println!("\n3. Cl(4,1) Binding-Pocket & Activity-Cliff Detector:");
+    println!(
+        "  cliffs_detected={} | max_witness_err={:.2e} | min_scalarized_err={:.4}",
+        r.binding_pocket_report.cliffs_detected,
+        r.binding_pocket_report.max_witness_reconstruction_error,
+        r.binding_pocket_report.min_scalarized_reconstruction_error
+    );
+    println!("\n4. Multi-Omics Oncology Sheaf Descent:");
+    if let OncologyDescentOutcome::GluedConsistent { pairwise_overlaps_checked, triple_cocycles_checked, .. } = &r.sensitive_tumor_descent {
+        println!("  sensitive tumor:   GLUED CONSISTENT (overlaps={pairwise_overlaps_checked}, cocycles={triple_cocycles_checked})");
+    }
+    if let OncologyDescentOutcome::ResistanceEscapeObstruction { conflicting_charts, conflicting_biomarkers, .. } = &r.resistance_escape_descent {
+        println!("  resistance escape: OBSTRUCTION {:?} on {:?}", conflicting_charts, conflicting_biomarkers);
+    }
+    println!("\n5. Non-Aggregated Hard ADMET / Toxicology Pareto Gate:");
+    println!(
+        "  highest_potency={} (pIC50={:.1}, excluded={}) | frontier={:?} | excluded={:?}",
+        r.admet_pareto_report.highest_potency_compound,
+        r.admet_pareto_report.highest_potency_pic50,
+        r.admet_pareto_report.highest_potency_excluded,
+        r.admet_pareto_report.pareto_frontier_ids,
+        r.admet_pareto_report.excluded_ids
     );
 }
