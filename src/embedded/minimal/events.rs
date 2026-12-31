@@ -1,16 +1,14 @@
 //! What the turn loop records as it goes: a harness-profile event to the audit log and the cloud
-//! (or ZAP) side, and a policy denial in the context, the audit log and the actions.
+//! (or ZAP) side.
 
-use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::contract::HarnessProfileStatus;
 use crate::event::{harness_profile_payload, ProfilePhase};
 use crate::session::SessionClient;
 
-use super::store::{SessionStore, WorkingContext};
+use super::store::SessionStore;
 use super::transport::ResolvedEndpoint;
-use super::EmbeddedAction;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn emit_profile_event(
@@ -43,38 +41,4 @@ pub(super) async fn emit_profile_event(
             )
             .await;
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn record_policy_denial(
-    store: &SessionStore,
-    ctx: &mut WorkingContext,
-    actions: &mut Vec<EmbeddedAction>,
-    policy_violations: &mut u64,
-    step: u32,
-    call_id: &str,
-    tool_name: &str,
-    summary: &str,
-    denial: String,
-) -> Result<()> {
-    *policy_violations += 1;
-    store.append_audit(&json!({
-        "kind": "policy-violation",
-        "turn": ctx.turn,
-        "step": step,
-        "tool": tool_name,
-        "reason": denial,
-    }))?;
-    ctx.messages.push(json!({
-        "role": "tool",
-        "tool_call_id": call_id,
-        "content": denial,
-    }));
-    actions.push(EmbeddedAction {
-        kind: "tool_call".to_string(),
-        name: tool_name.to_string(),
-        summary: summary.to_string(),
-        failed: true,
-    });
-    Ok(())
 }
