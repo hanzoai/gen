@@ -45,7 +45,10 @@
       "enum": [
         "minimal",
         "structured",
-        "both"
+        "both",
+        "codex",
+        "dev",
+        "interpreter"
       ]
     },
     "liveModelEvaluated": {
@@ -116,7 +119,10 @@
           "profile": {
             "enum": [
               "minimal",
-              "structured"
+              "structured",
+              "codex",
+              "dev",
+              "interpreter"
             ]
           },
           "verifiedMinimal": {

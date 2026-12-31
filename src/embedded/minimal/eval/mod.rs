@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
-use crate::backend::{Approval, Route, Routing};
+use crate::backend::{external_profile_status, Approval, Route, Routing};
 use crate::contract::{HarnessProfile, HarnessProfileStatus};
 use crate::learning::engine_identity::VerifiedEngine;
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
@@ -35,12 +36,15 @@ use super::budget::{self, RunBudget, RunCaps};
 use super::{run_native_minimal_turn, MinimalTurnParams, MINIMAL_SYSTEM_PROMPT};
 
 pub mod ablation;
+mod agent;
 mod cloud;
 mod exec;
 pub mod fhe;
 pub mod manifest;
 mod mock;
+mod profile;
 pub(crate) mod provenance;
+mod relay;
 mod research;
 pub(crate) mod sealed;
 mod structured;
@@ -64,6 +68,7 @@ pub use fhe::{
     decrypt_cohort_envelope, encrypt_receipt_blind_cohort, homomorphic_sum_envelopes, BfvCiphertext,
     BfvKeyPair, BfvPublicKey, BfvSecretKey, GenBlindCohortEnvelope, GenCohortMetrics,
 };
+pub use profile::{EvalProfileMode, Harness};
 pub use provenance::{check_infra_rate, EvalEngine, HostContention, Stamped, TaskOutcome, MAX_INFRA_PER_MILLE};
 use provenance::Stamp;
 pub use suites::{builtin_suites, load_suite};
@@ -142,36 +147,6 @@ pub struct EvalTaskMeta {
     pub id: String,
     pub title: String,
     pub category: String,
-}
-
-/// Which harness profile(s) to evaluate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EvalProfileMode {
-    Minimal,
-    Structured,
-    Both,
-}
-
-impl EvalProfileMode {
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "minimal" => Ok(Self::Minimal),
-            "structured" => Ok(Self::Structured),
-            "both" | "ab" | "a/b" | "paired" => Ok(Self::Both),
-            other => bail!(
-                "invalid eval profile '{other}' (expected: minimal | structured | both)"
-            ),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Minimal => "minimal",
-            Self::Structured => "structured",
-            Self::Both => "both",
-        }
-    }
 }
 
 /// Input configuration for running a Hanzo Gen evaluation suite.
@@ -449,6 +424,9 @@ fn new_run_id() -> String {
 /// runtime description with zero prescriptive workflow rules unless overridden).
 pub const DEFAULT_MINIMAL_EVAL_INSTRUCTIONS: &str = "";
 
+/// The context window every harness is told the model has.
+pub(crate) const CONTEXT_WINDOW: u64 = 200_000;
+
 /// Execute a single task under the **Minimal** native single-shell runtime.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_task_minimal_with_options(
@@ -588,7 +566,7 @@ pub(crate) async fn run_task_on_engine_with_policy(
         org: None,
         model: engine.model_id.clone(),
         small_fast_model: engine.model_id.clone(),
-        context_window: 200_000,
+        context_window: CONTEXT_WINDOW,
     });
     let stamp = Stamp {
         checkpoint_sha256: Some(engine.base_model_sha256.clone()),
@@ -650,7 +628,8 @@ fn aggregate_profile(
     } else {
         0.0
     };
-    let reduction = if structured_bytes > 0 && status.tool_schema_bytes <= structured_bytes {
+    // An outside agent's schema is not seen, so nothing is claimed about its size.
+    let reduction = if (1..=structured_bytes).contains(&status.tool_schema_bytes) {
         (((structured_bytes - status.tool_schema_bytes) as f64 / structured_bytes as f64)
             * 10_000.0)
             .round()
@@ -717,6 +696,19 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     if concurrency > 1 && cfg.engine_url.is_some() {
         bail!("--concurrency > 1 cannot be combined with --engine-url (single-engine runs execute sequentially to avoid self-contention)");
     }
+    if let EvalProfileMode::Agent(kind) = cfg.profile {
+        if cfg.mock
+            || cfg.max_steps.is_some()
+            || cfg.instructions.is_some()
+            || inference_policy.is_some()
+            || !cfg.toolkit.is_default_minimal()
+        {
+            bail!(
+                "`{}` keeps its own loop, prompt and tools: --mock, --max-steps, --instructions, --toolkit and the inference settings are for Gen's",
+                kind.as_str()
+            );
+        }
+    }
     if cfg.share && cfg.share_private {
         bail!("cannot combine --share and --share-private (choose either plaintext --share or blind FHE --share-private)");
     }
@@ -777,15 +769,6 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
         (api, tok, org, model, None)
     };
 
-    let routing = Route::Via(Routing::Gateway {
-        api: api_url.clone(),
-        token: token.clone(),
-        org: org.clone(),
-        model: model_id.clone(),
-        small_fast_model: model_id.clone(),
-        context_window: 200_000,
-    });
-
     let stamp = Stamp {
         checkpoint_sha256: engine.as_ref().map(|e| e.base_model_sha256.clone()),
         engine_build: engine.as_ref().map(|e| e.build.clone()),
@@ -801,67 +784,45 @@ pub(crate) async fn run_eval_in(cfg: EvalRunConfig, sandbox: Sandbox) -> Result<
     } else {
         "workspace-write"
     };
-    let exec_ctx = exec::ProfileExecCtx {
-        cfg: &cfg,
-        engine: engine.as_ref(),
-        api_url: &api_url,
-        token: &token,
-        org: org.as_deref(),
-        model_id: &model_id,
-        routing: &routing,
-        stamp: &stamp,
-        refresh_auth,
-        concurrency,
-        effort: cfg.effort,
-        instructions: cfg.instructions.as_deref(),
+    let bench = Arc::new(exec::Bench {
+        cfg: cfg.clone(),
+        to: relay::Endpoint { api: api_url, token, org },
+        model: model_id.clone(),
+        stamp: stamp.clone(),
+        refresh: refresh_auth,
         inference_policy,
-    };
+    });
     let mut profiles = Vec::new();
-
-    if matches!(
-        cfg.profile,
-        EvalProfileMode::Minimal | EvalProfileMode::Both
-    ) {
+    for harness in cfg.profile.harnesses() {
         let started = Instant::now();
-        let results = exec::run_minimal_profile(&tasks, &exec_ctx, &mut run_budget).await?;
-        let fallback = (!cfg.toolkit.is_default_minimal()).then(|| {
-            format!(
-                "composable toolkit '{}' enables {} tools",
-                cfg.toolkit.canonical_expr(),
-                cfg.toolkit.tool_names().len()
-            )
-        });
-        let status = HarnessProfileStatus::from_serialized_native_tools(
-            HarnessProfile::Minimal,
-            &minimal_schema,
-            "hanzo-native-minimal",
-            effective_sandbox_mode,
-            fallback,
-        );
+        let results = exec::run(&bench, harness, &tasks, engine.as_ref(), &mut run_budget).await?;
+        let status = match harness {
+            Harness::Minimal => HarnessProfileStatus::from_serialized_native_tools(
+                HarnessProfile::Minimal,
+                &minimal_schema,
+                "hanzo-native-minimal",
+                effective_sandbox_mode,
+                (!cfg.toolkit.is_default_minimal()).then(|| {
+                    format!(
+                        "composable toolkit '{}' enables {} tools",
+                        cfg.toolkit.canonical_expr(),
+                        cfg.toolkit.tool_names().len()
+                    )
+                }),
+            ),
+            Harness::Structured => HarnessProfileStatus::from_serialized_native_tools(
+                HarnessProfile::Structured,
+                &structured_schema,
+                "hanzo-native-structured",
+                effective_sandbox_mode,
+                None,
+            ),
+            Harness::Agent(kind) => {
+                external_profile_status(kind.as_str(), HarnessProfile::Structured, effective_sandbox_mode)
+            }
+        };
         profiles.push(aggregate_profile(
-            "minimal",
-            &status,
-            structured_bytes,
-            results,
-            started.elapsed().as_millis() as u64,
-        ));
-    }
-
-    if matches!(
-        cfg.profile,
-        EvalProfileMode::Structured | EvalProfileMode::Both
-    ) {
-        let started = Instant::now();
-        let results = exec::run_structured_profile(&tasks, &exec_ctx, &mut run_budget).await?;
-        let status = HarnessProfileStatus::from_serialized_native_tools(
-            HarnessProfile::Structured,
-            &structured_schema,
-            "hanzo-native-structured",
-            effective_sandbox_mode,
-            None,
-        );
-        profiles.push(aggregate_profile(
-            "structured",
+            harness.as_str(),
             &status,
             structured_bytes,
             results,
