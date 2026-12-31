@@ -7,9 +7,9 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use hanzo_rsi::boundary::{extract_url_host, is_gateway_alias_host};
 use serde_json::{json, Value};
 
+use crate::embedded::minimal::boundary::{extract_url_host, is_gateway_alias_host};
 use crate::learning::engine_identity::{self, ensure_response_model, VerifiedEngine};
 use crate::wedges::{
     build_user_and_session_memory, reject_gateway_endpoint, HmemMode, WedgeEngineStamp,

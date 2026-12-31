@@ -8,10 +8,10 @@ use crate::reasoning::ReasoningEffort;
 use super::{parse_arm_list, run_ablation, AblationArmId, AblationConfig};
 
 const ABLATION_HELP: &str = "\
-gen eval ablation — pre-registered tooling efficiency ablation runner (V0–V7, solve, rsi, factory, ops)
+gen eval ablation — pre-registered tooling efficiency ablation runner (V0–V7, solve, factory, ops)
 
 USAGE:
-  gen eval ablation [--arms <v0,v1,v2,v3,v4,v5,v6,v7,rsi,...>] [--baseline <arm>] [--suite <core|quick|path.json>] [--max-items <n>] (--mock | --api-base <http://127.0.0.1:36900> [--checkpoint-sha256 <hex>]) [--model <id>] [--token <tok>] [--max-steps <n>] [--effort <level>] [--no-sandbox] [--out <file>] [--json]
+  gen eval ablation [--arms <v0,v1,v2,v3,v4,v5,v6,v7,...>] [--baseline <arm>] [--suite <core|quick|path.json>] [--max-items <n>] (--mock | --api-base <http://127.0.0.1:36900> [--checkpoint-sha256 <hex>]) [--model <id>] [--token <tok>] [--max-steps <n>] [--effort <level>] [--no-sandbox] [--out <file>] [--json]
 
 ARMS:
   v0           [shell] (default baseline)
@@ -24,7 +24,7 @@ ARMS:
   v7           expands to v7-flat + v7-lazy (direct flat vs lazy mount comparison)
   v7-flat      all 8 tools eagerly mounted
   v7-lazy      [shell, repl] + mount_tool -> 6 lazy tools
-  solve | rsi | factory | factory-lazy | ops";
+  solve | factory | factory-lazy | ops";
 
 /// CLI entrypoint for `gen eval ablation ...`.
 pub async fn run_cli(args: &[String]) -> Result<()> {

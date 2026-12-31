@@ -3,17 +3,18 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hanzo_rsi::boundary::sha256_bytes;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crate::learning::sha256_bytes;
+use crate::rsi::stats::wilson_ci_95;
 use crate::wedges::HmemMode;
 
 use super::cli::{has_manifest_flag, parse_args};
 use super::{
     decide_calibrated_answer, evaluate, grade_item, pair_with_baseline_value, run_manifest,
-    verify_receipt_sha256, wilson_95, AbstentionPolicy, DatasetItem, EngineHandle, EvalPolicy,
+    verify_receipt_sha256, AbstentionPolicy, DatasetItem, EngineHandle, EvalPolicy,
     GraderKind, ItemVerdict, SampledReply, SuiteManifest, MANIFEST_RECEIPT_SCHEMA,
 };
 
@@ -507,9 +508,9 @@ fn self_consistency_calibrated_abstention_gates_split_votes() {
 }
 
 #[test]
-fn paired_mcnemar_and_wilson_ci_via_hanzo_rsi_exact_values() {
+fn paired_mcnemar_and_wilson_ci_give_exact_values() {
     // Exact Wilson 95% CI for 16/20 = 0.80 -> [0.58398, 0.91933]
-    let ci = wilson_95(16, 20);
+    let ci = wilson_ci_95(16, 20);
     assert_eq!(ci.passes, 16);
     assert_eq!(ci.total, 20);
     assert!((ci.lower - 0.58398).abs() < 1e-3, "lower={}", ci.lower);
@@ -708,7 +709,7 @@ async fn infra_rate_cap_items_limit_sc_k_and_baseline_file_pairing_end_to_end() 
     );
     err_handle.abort();
 
-    // 2. sc_k = 3 end-to-end + baseline_receipt file pairing via hanzo-rsi McNemar.
+    // 2. sc_k = 3 end-to-end + baseline_receipt file pairing.
     let base_path = tmp.path().join("baseline.json");
     std::fs::write(
         &base_path,

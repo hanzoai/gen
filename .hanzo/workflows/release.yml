@@ -30,8 +30,7 @@
 # builds windows-msvc with LLVM's clang-cl. This is hanzoai/dev's release, cut down
 # to one small binary.
 #
-# THE BUILDS RUN COLD, and compile with no credential in reach: only the step
-# that fetches the crates holds one, and it compiles nothing. A build compiles every
+# THE BUILDS RUN COLD, with no credential in reach. A build compiles every
 # crate's build script and proc macro, which is third-party code; it is handed
 # nothing it could leak or misuse — no KMS pair, no write token — and it restores
 # no cache, since a cache it trusted would be code anyone who can write the store
@@ -145,16 +144,6 @@ jobs:
             rustup toolchain install "$CH" --profile minimal
             rustup target add --toolchain "$CH" ${{ matrix.target.rust }}
           ) 9>"$CACHE_ROOT/rustup.lock"
-      # hanzo-rsi is a private repository of this org. This one command holds the
-      # run's own token, bound to that address; what is compiled later never sees it.
-      - name: Crates
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://git.hanzo.ai/hanzoai/rsi.git.extraheader
-          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
-            CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked
       - name: Zig (the cross-linker)
         if: ${{ !matrix.target.msvc }}
         run: |

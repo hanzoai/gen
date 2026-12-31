@@ -1,5 +1,5 @@
 //! Comprehensive proof suite for Upgraded `factory` Primitives (`fs`, `code`, lazy `mount_tool`)
-//! and the Pre-Registered Tooling Efficiency Ablation Engine (`V0–V7`, `solve`, `rsi`, `factory`, `ops`).
+//! and the Pre-Registered Tooling Efficiency Ablation Engine (`V0–V7`, `solve`, `factory`, `ops`).
 
 use serde_json::{json, Value};
 use std::process::Command;
@@ -10,18 +10,19 @@ use tokio::net::TcpListener;
 use hanzo_gen::backend::{Route, Routing};
 use hanzo_gen::contract::{serialized_tool_schema_bytes, HarnessProfile};
 use hanzo_gen::embedded::minimal::eval::ablation::{
-    dominates_3d, evaluate_promotion, exact_mcnemar_p, exact_wilcoxon_signed_rank, holm_bonferroni,
+    dominates_3d, evaluate_promotion, exact_wilcoxon_signed_rank, holm_bonferroni,
     pareto_frontier_3d, parse_arm_list, run_ablation, validate_ablation_api_base, wilson_ci_95,
     AblationArmId, AblationConfig, ParetoPoint,
 };
 use hanzo_gen::embedded::minimal::{
     execute_domain_tool, minimal_tools_json, run_native_minimal_turn, MinimalPolicy,
-    MinimalTurnParams, RsiExecCtx, ToolkitSpec,
+    MinimalTurnParams, ToolCtx, ToolkitSpec,
 };
+use hanzo_gen::rsi::stats::exact_mcnemar_p;
 use hanzo_gen::Root;
 
-fn ctx<'a>(ws: &'a std::path::Path, tk: &'a ToolkitSpec) -> RsiExecCtx<'a> {
-    RsiExecCtx {
+fn ctx<'a>(ws: &'a std::path::Path, tk: &'a ToolkitSpec) -> ToolCtx<'a> {
+    ToolCtx {
         workspace: ws,
         sandbox_mode: "workspace-write",
         toolkit: tk,
@@ -586,7 +587,7 @@ async fn ablation_refuses_gateway_aliases_and_halts_when_infra_error_rate_exceed
 
 #[tokio::test]
 async fn end_to_end_gen_eval_ablation_cli_and_v7_flat_vs_lazy_private_0600_receipt() {
-    let parsed = parse_arm_list("v0,v1,v4,v7,rsi").unwrap();
+    let parsed = parse_arm_list("v0,v1,v4,v7").unwrap();
     assert_eq!(
         parsed,
         vec![
@@ -595,14 +596,13 @@ async fn end_to_end_gen_eval_ablation_cli_and_v7_flat_vs_lazy_private_0600_recei
             AblationArmId::V4,
             AblationArmId::V7Flat,
             AblationArmId::V7Lazy,
-            AblationArmId::Rsi,
         ]
     );
 
     let tmp = tempfile::tempdir().unwrap();
     let out_v7 = tmp.path().join("v7_ablation.json");
     let receipt = run_ablation(AblationConfig {
-        arms: parse_arm_list("v0,v7,rsi").unwrap(),
+        arms: parse_arm_list("v0,v7").unwrap(),
         suite: "quick".into(),
         mock: true,
         out: Some(out_v7.clone()),
@@ -615,8 +615,8 @@ async fn end_to_end_gen_eval_ablation_cli_and_v7_flat_vs_lazy_private_0600_recei
     assert!(!receipt.publishable);
     assert!(!receipt.trainable);
     assert_eq!(receipt.baseline_arm, "v0");
-    assert_eq!(receipt.arms.len(), 4);
-    assert_eq!(receipt.comparisons.len(), 3);
+    assert_eq!(receipt.arms.len(), 3);
+    assert_eq!(receipt.comparisons.len(), 2);
     assert!(!receipt.pareto_frontier.is_empty());
 
     let flat = receipt.arms.iter().find(|a| a.arm_id == "v7-flat").unwrap();

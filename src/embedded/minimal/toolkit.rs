@@ -1,10 +1,8 @@
-//! Composable Domain Toolkits (`--toolkit solve | rsi | factory | ops`, composable via `+`,
+//! Composable Domain Toolkits (`--toolkit solve | factory | ops`, composable via `+`,
 //! plus `--lazy` progressive tool mounting via `mount_tool`).
 //!
 //! Orthogonal, deterministic, zero-bloat tool surface composition:
 //! - `solve` (default minimal): `["shell", "repl"]` — 0 extra schema bytes over baseline.
-//! - `rsi` (Full Zen 8 Neural Hacking / Recursive Self-Improvement):
-//!   `["shell", "repl", "corpus", "probe", "edit", "quant", "memory", "harness", "eval"]`
 //! - `factory` (Software Factory): `["shell", "repl", "fs", "code", "memory", "hanzo"]`
 //!   (plus lazy capability tags `["browser", "computer"]` with zero eager schema tax)
 //! - `factory_lazy` (`--toolkit factory --lazy`): starts with core `["shell", "repl"]` +
@@ -17,19 +15,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 use crate::contract::{
     serialized_tool_schema_bytes, PLATFORM_REPL_TOOL_NAME, PLATFORM_SHELL_TOOL_NAME,
 };
 
+use super::boundary::{assert_engine_direct_url, resolve_workspace_path};
 use super::repl::platform_repl_tool_schema;
-use super::rsi::boundary::{assert_engine_direct_url, resolve_workspace_path};
-use super::rsi::{is_rsi_tool, rsi_tool_schema, RsiExecCtx};
 use super::shell::{minimal_tools_json, platform_shell_tool_schema};
 
 mod code_tool;
 mod fs_tool;
+mod memory_tool;
 
 /// Canonical progressive loader tool name used in `--lazy` mode.
 pub const MOUNT_TOOL_NAME: &str = "mount_tool";
@@ -45,13 +44,7 @@ pub fn canonical_tool_name(name: &str) -> Option<&'static str> {
         "browser" => Some("browser"),
         "computer" => Some("computer"),
         "mount_tool" => Some(MOUNT_TOOL_NAME),
-        "corpus" => Some("corpus"),
-        "probe" => Some("probe"),
-        "edit" => Some("edit"),
-        "quant" => Some("quant"),
         "memory" => Some("memory"),
-        "harness" => Some("harness"),
-        "eval" => Some("eval"),
         _ => None,
     }
 }
@@ -61,7 +54,6 @@ pub fn canonical_tool_name(name: &str) -> Option<&'static str> {
 #[serde(rename_all = "lowercase")]
 pub enum ToolkitName {
     Solve,
-    Rsi,
     Factory,
     Ops,
 }
@@ -70,7 +62,6 @@ impl ToolkitName {
     pub const fn as_str(self) -> &'static str {
         match self {
             ToolkitName::Solve => "solve",
-            ToolkitName::Rsi => "rsi",
             ToolkitName::Factory => "factory",
             ToolkitName::Ops => "ops",
         }
@@ -79,11 +70,10 @@ impl ToolkitName {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "solve" => Ok(ToolkitName::Solve),
-            "rsi" => Ok(ToolkitName::Rsi),
             "factory" => Ok(ToolkitName::Factory),
             "ops" => Ok(ToolkitName::Ops),
             other => bail!(
-                "unknown toolkit '{other}' (expected: solve | rsi | factory | ops, composable with '+')"
+                "unknown toolkit '{other}' (expected: solve | factory | ops, composable with '+')"
             ),
         }
     }
@@ -92,17 +82,6 @@ impl ToolkitName {
     pub const fn tools(self) -> &'static [&'static str] {
         match self {
             ToolkitName::Solve => &[PLATFORM_SHELL_TOOL_NAME, PLATFORM_REPL_TOOL_NAME],
-            ToolkitName::Rsi => &[
-                PLATFORM_SHELL_TOOL_NAME,
-                PLATFORM_REPL_TOOL_NAME,
-                "corpus",
-                "probe",
-                "edit",
-                "quant",
-                "memory",
-                "harness",
-                "eval",
-            ],
             ToolkitName::Factory => &[
                 PLATFORM_SHELL_TOOL_NAME,
                 PLATFORM_REPL_TOOL_NAME,
@@ -119,12 +98,12 @@ impl ToolkitName {
     pub const fn lazy_capabilities(self) -> &'static [&'static str] {
         match self {
             ToolkitName::Factory => &["browser", "computer"],
-            ToolkitName::Solve | ToolkitName::Rsi | ToolkitName::Ops => &[],
+            ToolkitName::Solve | ToolkitName::Ops => &[],
         }
     }
 }
 
-/// Composable toolkit specification parsed from `--toolkit <expr>` (e.g., `solve`, `rsi`, `rsi+factory`),
+/// Composable toolkit specification parsed from `--toolkit <expr>` (e.g., `solve`, `factory`, `solve+ops`),
 /// supporting both eager flat mounting and progressive `--lazy` mounting via `mount_tool`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ToolkitSpec {
@@ -161,10 +140,6 @@ impl ToolkitSpec {
 
     pub fn solve() -> Self {
         Self::from_toolkits(vec![ToolkitName::Solve])
-    }
-
-    pub fn rsi() -> Self {
-        Self::from_toolkits(vec![ToolkitName::Rsi])
     }
 
     pub fn factory() -> Self {
@@ -260,12 +235,12 @@ impl ToolkitSpec {
         self
     }
 
-    /// Parse a composable toolkit expression (`solve`, `rsi`, `factory`, `ops`, or `a+b`),
+    /// Parse a composable toolkit expression (`solve`, `factory`, `ops`, or `a+b`),
     /// deterministically deduplicated while failing closed on empty or unknown tokens.
     pub fn parse(expr: &str) -> Result<Self> {
         let trimmed = expr.trim();
         if trimmed.is_empty() {
-            bail!("toolkit expression cannot be empty (expected: solve | rsi | factory | ops)");
+            bail!("toolkit expression cannot be empty (expected: solve | factory | ops)");
         }
         let mut toolkits = Vec::new();
         let mut seen = HashSet::new();
@@ -343,7 +318,7 @@ impl ToolkitSpec {
         }))
     }
 
-    /// Canonical `+`-joined toolkit expression (e.g. `"solve"`, `"rsi+factory"`, `"factory:lazy"`).
+    /// Canonical `+`-joined toolkit expression (e.g. `"solve"`, `"solve+ops"`, `"factory:lazy"`).
     pub fn canonical_expr(&self) -> String {
         if let Some(label) = &self.custom_label {
             return label.clone();
@@ -465,8 +440,24 @@ pub fn parse_cli_toolkit(raw: &str) -> std::result::Result<ToolkitSpec, String> 
     ToolkitSpec::parse(raw).map_err(|e| e.to_string())
 }
 
-/// Exact serialized tool schema accounting for a [`ToolkitSpec`] (re-exported from `hanzo-rsi`).
-pub use super::rsi::ToolkitAccounting;
+/// Exact serialized tool schema accounting for a [`ToolkitSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolkitAccounting {
+    pub toolkit: String,
+    pub effective_tool_count: usize,
+    pub tool_schema_bytes: usize,
+    pub tools: Vec<String>,
+    pub lazy_capabilities: Vec<String>,
+}
+
+/// What a domain tool runs against.
+pub struct ToolCtx<'a> {
+    pub workspace: &'a Path,
+    pub sandbox_mode: &'a str,
+    pub toolkit: &'a ToolkitSpec,
+    pub checkpoint_sha256: Option<&'a str>,
+}
 
 /// Build the OpenAI-compatible `tools` JSON array for `spec`.
 ///
@@ -489,7 +480,6 @@ pub fn schema_for_tool(name: &str) -> Option<Value> {
     match name {
         PLATFORM_SHELL_TOOL_NAME => Some(platform_shell_tool_schema()),
         PLATFORM_REPL_TOOL_NAME => Some(platform_repl_tool_schema()),
-        n if is_rsi_tool(n) => rsi_tool_schema(n),
         MOUNT_TOOL_NAME => Some(json!({
             "type": "function",
             "function": {
@@ -546,6 +536,29 @@ pub fn schema_for_tool(name: &str) -> Option<Value> {
                         "pattern": { "type": "string" },
                         "old_text": { "type": "string" },
                         "new_text": { "type": "string" }
+                    },
+                    "required": ["op"]
+                }
+            }
+        })),
+        "memory" => Some(json!({
+            "type": "function",
+            "function": {
+                "name": "memory",
+                "description": "HMEM 2.0 5-timescale workspace memory store (ephemeral|session|project|skill|canonical) with provenance, tags, confidence, tombstones, SHA-256 integrity, and sealed-benchmark refusal.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": { "type": "string", "enum": ["recall", "store", "invalidate", "list", "verify"] },
+                        "id": { "type": "string" },
+                        "timescale": { "type": "string", "enum": ["ephemeral", "session", "project", "skill", "canonical"] },
+                        "content": { "type": "string" },
+                        "query": { "type": "string" },
+                        "provenance": { "type": "string" },
+                        "tags": { "type": "array", "items": { "type": "string" } },
+                        "confidence": { "type": "number" },
+                        "reason": { "type": "string" },
+                        "limit": { "type": "integer" }
                     },
                     "required": ["op"]
                 }
@@ -640,14 +653,15 @@ pub fn toolkit_system_prompt_section(spec: &ToolkitSpec) -> Option<String> {
 
 /// True iff `name` is a native domain tool handled by [`execute_domain_tool`].
 pub fn is_domain_tool(name: &str) -> bool {
-    matches!(name, "fs" | "code" | "hanzo" | "browser" | "computer")
+    matches!(name, "fs" | "code" | "memory" | "hanzo" | "browser" | "computer")
 }
 
-/// Execute `fs`, `code`, `hanzo`, `browser`, or `computer` natively inside workspace confinement.
-pub fn execute_domain_tool(ctx: &RsiExecCtx<'_>, tool_name: &str, args: &Value) -> Result<Value> {
+/// Execute `fs`, `code`, `memory`, `hanzo`, `browser`, or `computer` natively inside workspace confinement.
+pub fn execute_domain_tool(ctx: &ToolCtx<'_>, tool_name: &str, args: &Value) -> Result<Value> {
     match tool_name {
         "fs" => fs_tool::exec_fs(ctx, args),
         "code" => code_tool::exec_code(ctx, args),
+        "memory" => memory_tool::exec_memory(ctx, args),
         "hanzo" => exec_hanzo(ctx, args),
         "browser" => exec_browser(ctx, args),
         "computer" => exec_computer(ctx, args),
@@ -655,7 +669,7 @@ pub fn execute_domain_tool(ctx: &RsiExecCtx<'_>, tool_name: &str, args: &Value) 
     }
 }
 
-fn exec_hanzo(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn exec_hanzo(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let op = args
         .get("op")
         .and_then(Value::as_str)
@@ -672,18 +686,16 @@ fn exec_hanzo(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
         })),
         "capabilities" => Ok(json!({
             "op": "capabilities",
-            "toolkits": ["solve", "rsi", "factory", "factory:lazy", "ops"],
+            "toolkits": ["solve", "factory", "factory:lazy", "ops"],
             "active": ctx.toolkit.accounting(),
         })),
         "ledger_info" => {
             let rsi_dir = ctx.workspace.join(".hanzo/rsi");
             let has_memory = rsi_dir.join("memory.jsonl").is_file();
-            let has_harness_cfg = rsi_dir.join("harness_config.json").is_file();
             Ok(json!({
                 "op": "ledger_info",
                 "workspace_rsi_dir": rsi_dir.display().to_string(),
                 "has_memory_ledger": has_memory,
-                "has_harness_config": has_harness_cfg,
                 "active_toolkit": ctx.toolkit.canonical_expr(),
             }))
         }
@@ -691,7 +703,7 @@ fn exec_hanzo(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }
 }
 
-fn exec_browser(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn exec_browser(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let op = args
         .get("op")
         .and_then(Value::as_str)
@@ -744,7 +756,7 @@ fn exec_browser(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }
 }
 
-fn exec_computer(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn exec_computer(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let op = args
         .get("op")
         .and_then(Value::as_str)

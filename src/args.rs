@@ -144,7 +144,7 @@ pub struct Args {
     )]
     pub profile: Option<crate::contract::HarnessProfile>,
 
-    /// Composable domain toolkit: solve (default) | rsi | factory | ops (composable with `+`, e.g. `rsi+ops`)
+    /// Composable domain toolkit: solve (default) | factory | ops (composable with `+`, e.g. `factory+ops`)
     #[arg(
         long,
         value_name = "TOOLKIT",

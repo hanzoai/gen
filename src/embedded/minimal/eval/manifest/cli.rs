@@ -38,7 +38,7 @@ INVARIANTS:
   - Refuses api.hanzo.ai and all non-loopback gateway aliases.
   - Verifies dataset SHA-256 + /v1/learning/identity before item 0 and after final item.
   - Hard per-item timeout + fail-fast consecutive infra-error circuit breaker.
-  - Exact Wilson 95% CI + exact paired McNemar p via hanzo-rsi.
+  - Exact Wilson 95% CI + exact paired McNemar p.
   - Writes private 0600 trainable:false receipt JSON with receipt_sha256.";
 
 /// Parsed CLI arguments for `gen eval run --manifest ...`.

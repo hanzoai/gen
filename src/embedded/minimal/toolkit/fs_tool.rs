@@ -13,9 +13,10 @@ use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::super::rsi::boundary::{atomic_write_bytes, resolve_workspace_path, sha256_bytes};
-use super::super::rsi::RsiExecCtx;
+use super::super::boundary::{atomic_write_bytes, resolve_workspace_path};
 use super::super::shell::{bound_and_spill_output, DEFAULT_MAX_OUTPUT_BYTES};
+use super::ToolCtx;
+use crate::learning::sha256_bytes;
 
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
 const DEFAULT_FS_MAX_BYTES: usize = DEFAULT_MAX_OUTPUT_BYTES;
@@ -40,7 +41,7 @@ fn validate_relative_pattern(pattern: &str) -> Result<()> {
 }
 
 /// Execute one `fs` tool invocation inside strict workspace confinement.
-pub(super) fn exec_fs(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+pub(super) fn exec_fs(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let op = args
         .get("op")
         .and_then(Value::as_str)
@@ -62,7 +63,7 @@ pub(super) fn exec_fs(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }
 }
 
-fn op_read(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_read(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
@@ -136,7 +137,7 @@ struct Hunk<'a> {
     new_text: &'a str,
 }
 
-fn op_edit(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_edit(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     if ctx.sandbox_mode.eq_ignore_ascii_case("read-only") {
         bail!("fs edit refused in read-only sandbox");
     }
@@ -239,7 +240,7 @@ fn op_edit(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_write(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_write(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     if ctx.sandbox_mode.eq_ignore_ascii_case("read-only") {
         bail!("fs write refused in read-only sandbox");
     }
@@ -261,7 +262,7 @@ fn op_write(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_glob(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_glob(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let pattern = args
         .get("pattern")
         .and_then(Value::as_str)
@@ -317,7 +318,7 @@ fn op_glob(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_grep(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_grep(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let pattern = args
         .get("pattern")
         .and_then(Value::as_str)
@@ -412,7 +413,7 @@ fn op_grep(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_list(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_list(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let raw_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let p = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, false)?;
     let mut entries = Vec::new();
@@ -433,7 +434,7 @@ fn op_list(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_stat(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_stat(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)

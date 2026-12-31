@@ -9,9 +9,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
-use super::super::rsi::boundary::{atomic_write_bytes, resolve_workspace_path, sha256_bytes};
-use super::super::rsi::RsiExecCtx;
+use super::super::boundary::{atomic_write_bytes, resolve_workspace_path};
 use super::fs_tool::collect_files_confined;
+use super::ToolCtx;
+use crate::learning::sha256_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lang {
@@ -72,7 +73,7 @@ impl SymbolEntry {
 }
 
 /// Execute one `code` tool invocation inside strict workspace confinement.
-pub(super) fn exec_code(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+pub(super) fn exec_code(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let op = args
         .get("op")
         .and_then(Value::as_str)
@@ -95,7 +96,7 @@ pub(super) fn exec_code(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }
 }
 
-fn op_symbols(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_symbols(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let raw_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let kind_filter = args.get("kind").and_then(Value::as_str).map(str::to_ascii_lowercase);
     let query_filter = args.get("query").and_then(Value::as_str).map(str::to_ascii_lowercase);
@@ -124,7 +125,7 @@ fn op_symbols(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_find_def(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_find_def(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let symbol = args
         .get("symbol")
         .or_else(|| args.get("name"))
@@ -145,7 +146,7 @@ fn op_find_def(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_find_refs(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_find_refs(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let symbol = args
         .get("symbol")
         .or_else(|| args.get("name"))
@@ -207,7 +208,7 @@ fn op_find_refs(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_outline(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_outline(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
@@ -240,7 +241,7 @@ fn op_outline(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_search(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_search(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     let pattern = args
         .get("pattern")
         .and_then(Value::as_str)
@@ -286,7 +287,7 @@ fn op_search(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn op_patch(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
+fn op_patch(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value> {
     if ctx.sandbox_mode.eq_ignore_ascii_case("read-only") {
         bail!("code patch refused in read-only sandbox");
     }
@@ -325,7 +326,7 @@ fn op_patch(ctx: &RsiExecCtx<'_>, args: &Value) -> Result<Value> {
     }))
 }
 
-fn index_symbols_under(ctx: &RsiExecCtx<'_>, raw_path: &str) -> Result<Vec<SymbolEntry>> {
+fn index_symbols_under(ctx: &ToolCtx<'_>, raw_path: &str) -> Result<Vec<SymbolEntry>> {
     let root = resolve_workspace_path(ctx.workspace, raw_path, ctx.sandbox_mode, false)?;
     let ws_canon = std::fs::canonicalize(ctx.workspace).unwrap_or_else(|_| ctx.workspace.to_path_buf());
     let mut files = Vec::new();

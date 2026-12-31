@@ -58,7 +58,7 @@ pub use ablation::{
 pub use manifest::{
     evaluate as evaluate_manifest, run_manifest, AbstentionPolicy, DatasetItem, EngineHandle,
     EvalPolicy, GraderKind, ItemVerdict, ManifestBaselineComparison, ManifestItemRecord,
-    ManifestMetrics, OmniscienceSummary, SuiteManifest, VerifiedReceipt, WilsonCi,
+    ManifestMetrics, OmniscienceSummary, SuiteManifest, VerifiedReceipt,
 };
 pub use cloud::{
     check_cloud_egress_env, check_cloud_egress_policy, fetch_cloud_results, resolve_cloud_auth,

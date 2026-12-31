@@ -134,6 +134,11 @@ fn exact_two_sided_binomial_p(k_small: usize, n: usize) -> f64 {
     (2.0 * tail).min(1.0)
 }
 
+/// Exact two-sided McNemar p-value for the discordant pair counts `(b, c)`.
+pub fn exact_mcnemar_p(b: u64, c: u64) -> f64 {
+    exact_two_sided_binomial_p(b.min(c) as usize, (b + c) as usize)
+}
+
 /// Exact paired McNemar test over `(baseline_pass, candidate_pass)` item pairs.
 pub fn paired_mcnemar(pairs: &[(bool, bool)]) -> McNemarResult {
     let mut n11 = 0usize;

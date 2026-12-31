@@ -1,4 +1,4 @@
-//! Pre-Registered Tooling Efficiency Ablation Runner (`V0–V7`, `solve`, `rsi`, `factory`, `ops`).
+//! Pre-Registered Tooling Efficiency Ablation Runner (`V0–V7`, `solve`, `factory`, `ops`).
 //!
 //! Runs matched-compute paired evaluation across canonical tool surfaces on the exact same
 //! item list, refusing gateway aliases (`api.hanzo.ai` etc.) on live runs, halting fail-closed
@@ -20,9 +20,10 @@ use crate::backend::{Route, Routing};
 use crate::contract::serialized_tool_schema_bytes;
 use crate::learning::eval_receipt_v2::HostContentionThresholds;
 use crate::reasoning::ReasoningEffort;
+use crate::rsi::stats::exact_mcnemar_p;
 
+use super::super::boundary::assert_engine_direct_url;
 use super::super::confined::Sandbox;
-use super::super::rsi::boundary::assert_engine_direct_url;
 use super::super::toolkit::{toolkit_tools_json, ToolkitSpec};
 use super::provenance::{check_infra_rate, Stamp, TaskOutcome};
 use super::{load_suite, run_task_minimal_with_options, sealed};
@@ -33,8 +34,8 @@ pub mod stats;
 pub use cli::run_cli;
 use mock::start_ablation_mock;
 pub use stats::{
-    dominates_3d, evaluate_promotion, exact_mcnemar_p, exact_wilcoxon_signed_rank,
-    holm_bonferroni, median_f64, pareto_frontier_3d, relative_cost_delta_pct, wilson_ci_95,
+    dominates_3d, evaluate_promotion, exact_wilcoxon_signed_rank, holm_bonferroni,
+    median_f64, pareto_frontier_3d, relative_cost_delta_pct, wilson_ci_95,
     ParetoPoint, PromotionDecision, WilcoxonResult,
 };
 
@@ -52,7 +53,6 @@ pub enum AblationArmId {
     V7Flat,
     V7Lazy,
     Solve,
-    Rsi,
     Factory,
     FactoryLazy,
     Ops,
@@ -71,7 +71,6 @@ impl AblationArmId {
             Self::V7Flat => "v7-flat",
             Self::V7Lazy => "v7-lazy",
             Self::Solve => "solve",
-            Self::Rsi => "rsi",
             Self::Factory => "factory",
             Self::FactoryLazy => "factory-lazy",
             Self::Ops => "ops",
@@ -90,7 +89,6 @@ impl AblationArmId {
             Self::V7Flat => "V7 all-8 flat: [shell, repl, fs, code, memory, hanzo, browser, computer]",
             Self::V7Lazy => "V7 all-8 lazy: [shell, repl] + mount_tool -> [fs, code, memory, hanzo, browser, computer]",
             Self::Solve => "solve preset: [shell, repl]",
-            Self::Rsi => "rsi preset: Zen 8 RSI toolkit (9 tools)",
             Self::Factory => "factory preset: [shell, repl, fs, code, memory, hanzo]",
             Self::FactoryLazy => "factory-lazy preset: [shell, repl] + mount_tool -> 6 lazy tools",
             Self::Ops => "ops preset: [shell, hanzo]",
@@ -139,7 +137,6 @@ impl AblationArmId {
                 true,
             ),
             Self::Solve => Ok(ToolkitSpec::solve()),
-            Self::Rsi => Ok(ToolkitSpec::rsi()),
             Self::Factory => Ok(ToolkitSpec::factory()),
             Self::FactoryLazy => Ok(ToolkitSpec::factory_lazy()),
             Self::Ops => Ok(ToolkitSpec::ops()),
@@ -160,12 +157,11 @@ impl AblationArmId {
             "v7-flat" | "v7_flat" | "v7flat" => Ok(vec![Self::V7Flat]),
             "v7-lazy" | "v7_lazy" | "v7lazy" => Ok(vec![Self::V7Lazy]),
             "solve" => Ok(vec![Self::Solve]),
-            "rsi" => Ok(vec![Self::Rsi]),
             "factory" => Ok(vec![Self::Factory]),
             "factory-lazy" | "factory_lazy" | "factory:lazy" => Ok(vec![Self::FactoryLazy]),
             "ops" => Ok(vec![Self::Ops]),
             other => bail!(
-                "unknown ablation arm '{other}' (expected: v0..v7, v7-flat, v7-lazy, solve, rsi, factory, factory-lazy, ops)"
+                "unknown ablation arm '{other}' (expected: v0..v7, v7-flat, v7-lazy, solve, factory, factory-lazy, ops)"
             ),
         }
     }

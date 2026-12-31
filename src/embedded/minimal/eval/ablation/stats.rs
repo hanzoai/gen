@@ -1,7 +1,6 @@
 //! Exact statistical & Pareto frontier primitives for pre-registered tooling ablations.
 //!
-//! - Exact Wilson 95% score CI (delegating to `hanzo_rsi::eval_tool::wilson_ci`)
-//! - Exact two-sided McNemar binomial p-value (delegating to `hanzo_rsi::eval_tool::exact_mcnemar_p_value`)
+//! - Wilson 95% score CI and the exact two-sided McNemar p-value, both from `crate::rsi::stats`
 //! - Step-down Holm-Bonferroni family-wise error correction across arms
 //! - Exact two-sided paired Wilcoxon signed-rank test via doubled-rank DP (exact with ties up to n<=100)
 //! - 3D Pareto frontier (`pass@1` ↑, `tokens/solved` ↓, `wall_s/solved` ↓)
@@ -9,10 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::super::super::rsi::eval_tool::{exact_mcnemar_p_value, wilson_ci};
+use crate::rsi::stats;
 
-/// Two-sided 95% z-score (`Phi^-1(0.975)`).
-pub const Z_95: f64 = 1.959_963_984_540_054;
 /// Maximum permitted infra error rate (`5%`).
 pub const MAX_INFRA_ERROR_RATE: f64 = 0.05;
 /// Significance threshold for accuracy-lift promotion.
@@ -31,15 +28,8 @@ pub fn wilson_ci_95(passed: usize, total: usize) -> [f64; 2] {
     if total == 0 {
         return [0.0, 0.0];
     }
-    match wilson_ci(passed as u64, total as u64, Z_95) {
-        Ok((lo, hi)) => [round6(lo), round6(hi)],
-        Err(_) => [0.0, 0.0],
-    }
-}
-
-/// Exact two-sided McNemar binomial p-value for discordant pair counts `(b, c)`.
-pub fn exact_mcnemar_p(b: u64, c: u64) -> f64 {
-    exact_mcnemar_p_value(b, c)
+    let ci = stats::wilson_ci_95(passed, total);
+    [round6(ci.lower), round6(ci.upper)]
 }
 
 /// Step-down Holm-Bonferroni FWER-adjusted p-values preserving original arm order.

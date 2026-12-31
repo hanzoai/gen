@@ -2,8 +2,8 @@
 //!
 //! Signature: `(EngineHandle, SuiteManifest, EvalPolicy) -> VerifiedReceipt`.
 //!
-//! Reuses `hanzo-rsi` for exact Wilson 95% CI, exact two-sided McNemar p-values,
-//! and SHA-256 digests, `crate::learning::engine_identity` for pre/post checkpoint
+//! Reuses `crate::rsi::stats` for the Wilson 95% CI and the exact two-sided McNemar
+//! p-value, `crate::learning::engine_identity` for pre/post checkpoint
 //! verification, `crate::wedges` for HMEM session-memory wire format and 4-class
 //! AA-Omniscience grading, and `crate::private::write` for atomic `0600` receipts.
 
@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use hanzo_rsi::boundary::{is_hex_sha256, sha256_bytes, sha256_file};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::learning::engine_identity::Drift;
+use crate::learning::{is_valid_sha256_hex, sha256_bytes};
+use crate::rsi::stats::{wilson_ci_95, WilsonCi95};
 use crate::wedges::{median_f64, resolve_controller_sha256, HmemMode, WedgeEngineStamp};
 
 pub mod cli;
@@ -30,8 +31,8 @@ pub use cli::run_cli;
 pub use engine::EngineHandle;
 pub use grader::{
     decide_calibrated_answer, extract_logprob_stats, grade_item, pair_with_baseline_file,
-    pair_with_baseline_value, wilson_95, AbstentionDecision, GradeOutcome,
-    ManifestBaselineComparison, SampledReply, WilsonCi,
+    pair_with_baseline_value, AbstentionDecision, GradeOutcome, ManifestBaselineComparison,
+    SampledReply,
 };
 
 /// Schema identifier emitted on every manifest evaluation receipt.
@@ -93,7 +94,7 @@ impl SuiteManifest {
         if manifest.suite_kind.trim().is_empty() {
             bail!("suite manifest '{}' has empty suite_kind", path.display());
         }
-        if !is_hex_sha256(&manifest.dataset_sha256) {
+        if !is_valid_sha256_hex(manifest.dataset_sha256.trim()) {
             bail!(
                 "suite manifest '{}' has invalid 64-hex dataset_sha256 '{}'",
                 path.display(),
@@ -186,7 +187,7 @@ impl EvalPolicy {
         if self.engine_url.trim().is_empty() {
             bail!("EvalPolicy requires non-empty engine_url");
         }
-        if !is_hex_sha256(&self.expected_checkpoint_sha256) {
+        if !is_valid_sha256_hex(self.expected_checkpoint_sha256.trim()) {
             bail!(
                 "invalid expected_checkpoint_sha256 '{}': must be 64-hex SHA-256",
                 self.expected_checkpoint_sha256.trim()
@@ -298,8 +299,8 @@ pub struct OmniscienceSummary {
     pub non_hallucination_rate: f64,
     pub omniscience_net_score: f64,
     pub omniscience_index_pct: f64,
-    pub accuracy_wilson_ci95: WilsonCi,
-    pub non_hallucination_wilson_ci95: WilsonCi,
+    pub accuracy_wilson_ci95: WilsonCi95,
+    pub non_hallucination_wilson_ci95: WilsonCi95,
 }
 
 /// Aggregate metrics emitted on [`VerifiedReceipt`].
@@ -314,7 +315,7 @@ pub struct ManifestMetrics {
     pub n_infra_error: usize,
     pub infra_error_rate: f64,
     pub pass_rate: f64,
-    pub wilson_ci_95: WilsonCi,
+    pub wilson_ci_95: WilsonCi95,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omniscience: Option<OmniscienceSummary>,
     pub median_ttft_ms: f64,
@@ -343,13 +344,15 @@ pub struct VerifiedReceipt {
 
 /// Verify dataset SHA-256 and load JSONL items (respecting `items_limit`).
 pub fn load_verified_dataset(manifest: &SuiteManifest) -> Result<Vec<DatasetItem>> {
-    if !is_hex_sha256(&manifest.dataset_sha256) {
+    if !is_valid_sha256_hex(manifest.dataset_sha256.trim()) {
         bail!(
             "DATASET_SHA256_INVALID: '{}' is not a valid 64-hex SHA-256",
             manifest.dataset_sha256
         );
     }
-    let (actual_sha, _) = sha256_file(&manifest.dataset_path)?;
+    let raw = std::fs::read_to_string(&manifest.dataset_path)
+        .with_context(|| format!("reading dataset '{}'", manifest.dataset_path.display()))?;
+    let actual_sha = sha256_bytes(raw.as_bytes());
     if !actual_sha.eq_ignore_ascii_case(manifest.dataset_sha256.trim()) {
         bail!(
             "DATASET_SHA256_MISMATCH: '{}' hashed to {actual_sha}, manifest pins {}",
@@ -357,8 +360,6 @@ pub fn load_verified_dataset(manifest: &SuiteManifest) -> Result<Vec<DatasetItem
             manifest.dataset_sha256
         );
     }
-    let raw = std::fs::read_to_string(&manifest.dataset_path)
-        .with_context(|| format!("reading dataset '{}'", manifest.dataset_path.display()))?;
     let mut items = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -708,8 +709,8 @@ fn aggregate_metrics(
             non_hallucination_rate: non_hall,
             omniscience_net_score: net,
             omniscience_index_pct: net * 100.0,
-            accuracy_wilson_ci95: wilson_95(n_passed, n_scored),
-            non_hallucination_wilson_ci95: wilson_95(
+            accuracy_wilson_ci95: wilson_ci_95(n_passed, n_scored),
+            non_hallucination_wilson_ci95: wilson_ci_95(
                 n_scored.saturating_sub(n_hallucinated),
                 n_scored,
             ),
@@ -726,7 +727,7 @@ fn aggregate_metrics(
         n_infra_error,
         infra_error_rate,
         pass_rate,
-        wilson_ci_95: wilson_95(n_passed, n_scored),
+        wilson_ci_95: wilson_ci_95(n_passed, n_scored),
         omniscience,
         median_ttft_ms: median_f64(ttfts),
         median_itl_ms: median_f64(itls),
@@ -744,7 +745,7 @@ pub fn compute_receipt_sha256(receipt: &VerifiedReceipt) -> Result<String> {
 
 /// Verify tamper-evidence of a [`VerifiedReceipt`]'s `receipt_sha256` field.
 pub fn verify_receipt_sha256(receipt: &VerifiedReceipt) -> Result<bool> {
-    if !is_hex_sha256(&receipt.receipt_sha256) {
+    if !is_valid_sha256_hex(&receipt.receipt_sha256) {
         return Ok(false);
     }
     let expected = compute_receipt_sha256(receipt)?;

@@ -37,6 +37,7 @@ use super::{EmbeddedAction, EmbeddedTurnResult};
 pub(crate) mod budget;
 pub mod cli;
 mod calls;
+pub(crate) mod boundary;
 mod events;
 pub(crate) mod confined;
 #[cfg(target_os = "linux")]
@@ -47,7 +48,6 @@ pub(crate) mod reap;
 pub mod eval;
 pub mod protocol;
 pub mod repl;
-pub mod rsi;
 pub(crate) mod shell;
 pub(crate) mod store;
 mod send;
@@ -64,11 +64,10 @@ pub use protocol::{
 pub use repl::{
     platform_repl_tool_schema, ReplExecOutcome, ReplExecRequest, ReplLang, ReplPool,
 };
-pub use rsi::{execute_rsi_tool, is_rsi_tool, rsi_tool_schema, RsiExecCtx, RSI_PRIMITIVE_TOOLS};
 pub use toolkit::{
     canonical_tool_name, execute_domain_tool, is_domain_tool, parse_cli_toolkit, schema_for_tool,
-    toolkit_system_prompt_section, toolkit_tools_json, ToolkitAccounting, ToolkitName, ToolkitSpec,
-    MOUNT_TOOL_NAME,
+    toolkit_system_prompt_section, toolkit_tools_json, ToolCtx, ToolkitAccounting, ToolkitName,
+    ToolkitSpec, MOUNT_TOOL_NAME,
 };
 pub use shell::{
     Ask, bound_and_spill_output, clamp_timeout, minimal_tools_json, platform_shell_tool_schema,
@@ -916,7 +915,7 @@ pub(crate) async fn run_with_project_memory(
                 continue;
             }
 
-            if rsi::is_rsi_tool(tool_name) || toolkit::is_domain_tool(tool_name) {
+            if toolkit::is_domain_tool(tool_name) {
                 let op_name = parsed_args.get("op").and_then(Value::as_str).unwrap_or("op");
                 let label = format!("{tool_name}.{op_name}");
                 protocol::emit(
@@ -928,17 +927,13 @@ pub(crate) async fn run_with_project_memory(
                     },
                 );
                 let tool_started = std::time::Instant::now();
-                let rsi_ctx = rsi::RsiExecCtx {
+                let tool_ctx = toolkit::ToolCtx {
                     workspace: params.cwd,
                     sandbox_mode: &params.policy.sandbox_mode,
                     toolkit: &active_toolkit,
                     checkpoint_sha256: params.policy.pinned_model.as_deref(),
                 };
-                let outcome = if rsi::is_rsi_tool(tool_name) {
-                    rsi::execute_rsi_tool(&rsi_ctx, tool_name, &parsed_args).await
-                } else {
-                    toolkit::execute_domain_tool(&rsi_ctx, tool_name, &parsed_args)
-                };
+                let outcome = toolkit::execute_domain_tool(&tool_ctx, tool_name, &parsed_args);
                 let tool_duration_ms = tool_started.elapsed().as_millis() as u64;
                 let (failed, exit_code, payload_val) = match outcome {
                     Ok(v) => (false, 0, json!({ "ok": true, "tool": tool_name, "result": v })),

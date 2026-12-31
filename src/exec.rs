@@ -159,7 +159,7 @@ OPTIONS:
       --skip-git-repo-check          Skip git repository trust check
       --effort <LEVEL>               Reasoning effort: auto | off | minimal | low | medium | high | xhigh | max
       --profile <PROFILE>            Harness profile: adaptive | minimal | structured
-      --toolkit <SPEC>               Composable domain toolkit: solve (default) | rsi | factory | ops (e.g. rsi+ops)
+      --toolkit <SPEC>               Composable domain toolkit: solve (default) | factory | ops (e.g. factory+ops)
       --max-steps <N>                Most model rounds in the turn (unset: no limit)
       --max-wall-secs <N>            Most seconds the turn may run (unset: no limit)
       --max-cost-usd <N>             Most dollars the turn may spend when the route reports cost (unset: no limit)

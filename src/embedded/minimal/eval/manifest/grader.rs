@@ -1,19 +1,18 @@
-//! Pure graders, calibrated `UNKNOWN` abstention logic, and `hanzo-rsi` stats adapters.
+//! Pure graders, calibrated `UNKNOWN` abstention logic, and the pairing against a baseline receipt.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use hanzo_rsi::eval_tool::{exact_mcnemar_p_value, wilson_ci};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::rsi::stats;
 use crate::wedges::omniscience::{
     grade_response as grade_omniscience, is_abstention, normalize_answer, OmniscienceVerdict,
 };
 use crate::wedges::strip_think_blocks;
 
-use super::super::ablation::stats::Z_95;
 use super::{DatasetItem, GraderKind, ItemVerdict, ManifestItemRecord};
 
 /// Deterministic grading outcome for a single item.
@@ -24,39 +23,7 @@ pub struct GradeOutcome {
     pub detail: String,
 }
 
-/// Wilson 95% confidence interval computed directly via `hanzo_rsi::eval_tool::wilson_ci`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WilsonCi {
-    pub passes: usize,
-    pub total: usize,
-    pub rate: f64,
-    pub lower: f64,
-    pub upper: f64,
-}
-
-/// Exact Wilson 95% CI backed by `hanzo_rsi::eval_tool::wilson_ci`.
-pub fn wilson_95(passes: usize, total: usize) -> WilsonCi {
-    if total == 0 {
-        return WilsonCi {
-            passes: 0,
-            total: 0,
-            rate: 0.0,
-            lower: 0.0,
-            upper: 1.0,
-        };
-    }
-    let clamped = passes.min(total);
-    let (lower, upper) = wilson_ci(clamped as u64, total as u64, Z_95).unwrap_or((0.0, 1.0));
-    WilsonCi {
-        passes: clamped,
-        total,
-        rate: clamped as f64 / total as f64,
-        lower,
-        upper,
-    }
-}
-
-/// Exact paired McNemar comparison backed by `hanzo_rsi::eval_tool::exact_mcnemar_p_value`.
+/// Paired comparison of a candidate with a baseline, with the exact McNemar p-value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManifestBaselineComparison {
     pub baseline_run_id: String,
@@ -511,7 +478,7 @@ fn json_type_matches(v: &Value, expected: &str) -> bool {
     }
 }
 
-/// Pair scored candidate items against a baseline receipt JSON file using `hanzo_rsi::eval_tool::exact_mcnemar_p_value`.
+/// Pair scored candidate items against a baseline receipt JSON file.
 pub fn pair_with_baseline_file(
     candidate_run_id: &str,
     candidate_items: &[ManifestItemRecord],
@@ -583,7 +550,7 @@ pub fn pair_with_baseline_value(
     } else {
         0.0
     };
-    let exact_mcnemar_p = exact_mcnemar_p_value(b, c);
+    let exact_mcnemar_p = stats::exact_mcnemar_p(b, c);
 
     Ok(ManifestBaselineComparison {
         baseline_run_id: baseline_run_id.to_string(),

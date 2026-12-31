@@ -785,7 +785,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "hanzo-client",
- "hanzo-rsi",
  "libc",
  "parquet",
  "rand 0.8.6",
@@ -804,19 +803,6 @@ dependencies = [
  "vm-measure",
  "which",
  "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "hanzo-rsi"
-version = "0.1.0"
-source = "git+https://git.hanzo.ai/hanzoai/rsi.git?rev=408d17892e32125dd3b9bbe55ab6bc8215e606d0#408d17892e32125dd3b9bbe55ab6bc8215e606d0"
-dependencies = [
- "anyhow",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]
