@@ -26,7 +26,12 @@ pub use spec::{
     AblationArm, AntiTamperSeal, ItemOutcome, RsiTrack, SandboxIsolationPolicy,
     RECURSIVE_SI_SPEC_VERSION,
 };
-pub use split::Split;
+pub use split::{
+    assign_family, build_sealed_fingerprints, partition_items, SealedFingerprintManifest, Split,
+    SplitPartition, CANONICAL_PRIVATE_REPORT_PER_MILLE, MAX_PRIVATE_REPORT_PER_MILLE,
+    MAX_REALIZED_PRIVATE_SHARE_PCT, MIN_PRIVATE_REPORT_PER_MILLE, MIN_REALIZED_PRIVATE_SHARE_PCT,
+    SEALED_FINGERPRINT_SCHEMA,
+};
 pub use stats::{
     compare, compute_efficiency, compute_weight_vs_system_attribution, paired_mcnemar,
     wilson_ci_95, EfficiencyMetrics, McNemarResult, Pair, Refusal, WeightVsSystemAttribution,

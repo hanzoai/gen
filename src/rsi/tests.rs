@@ -502,3 +502,723 @@ fn an_interval_over_two_hundred_thousand_pairs_is_not_an_overflow() {
     let m = super::stats::paired_mcnemar(&pairs);
     assert!(m.delta_pp_lower < 0.0 && 0.0 < m.delta_pp_upper && m.delta_pp_upper < 1.0, "{} {}", m.delta_pp_lower, m.delta_pp_upper);
 }
+
+#[test]
+fn canonical_65_split_bounds_and_family_clustering() {
+    use std::collections::BTreeSet;
+    use super::split::{
+        assign, assign_family, partition_items, validate_report_per_mille, Entry, Refused,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE, MAX_PRIVATE_REPORT_PER_MILLE,
+        MIN_PRIVATE_REPORT_PER_MILLE,
+    };
+
+    assert_eq!(CANONICAL_PRIVATE_REPORT_PER_MILLE, 650);
+    assert_eq!(MIN_PRIVATE_REPORT_PER_MILLE, 600);
+    assert_eq!(MAX_PRIVATE_REPORT_PER_MILLE, 700);
+
+    // Boundaries: 600, 650, 700 accepted; 599 and 701 rejected fail-closed.
+    assert!(validate_report_per_mille(600).is_ok());
+    assert!(validate_report_per_mille(650).is_ok());
+    assert!(validate_report_per_mille(700).is_ok());
+    assert_eq!(
+        validate_report_per_mille(599).unwrap_err(),
+        Refused::ReportPerMilleOutOfBounds {
+            report_per_mille: 599,
+            min: 600,
+            max: 700,
+        }
+    );
+    assert_eq!(
+        validate_report_per_mille(701).unwrap_err(),
+        Refused::ReportPerMilleOutOfBounds {
+            report_per_mille: 701,
+            min: 600,
+            max: 700,
+        }
+    );
+
+    // assign_family delegates to exact cross-language SHA-256 bucketing on family_id.
+    for fam in ["fam-alpha", "fam-beta", "sei-chem-01", "rsi-code-07"] {
+        assert_eq!(
+            assign_family(fam, 20270101, 650),
+            assign(fam, 20270101, 650)
+        );
+    }
+
+    // Build 100 distinct families x 2 twins each = 200 items with distinct prompts.
+    let words = [
+        "argon", "basalt", "cobalt", "diorite", "erbium", "feldspar", "gallium", "hafnium",
+        "indium", "jasper", "krypton", "lithium", "mica", "neon", "osmium", "pyrite",
+        "quartz", "rhodium", "silica", "talc", "uranium", "vanadium", "wolfram", "xenon",
+        "yttrium", "zircon",
+    ];
+    let mut items = Vec::new();
+    for fam_idx in 0..100usize {
+        let fam = format!("family-{fam_idx:03}");
+        let w0 = words[fam_idx % words.len()];
+        let w1 = words[(fam_idx / words.len()) % words.len()];
+        for twin in 0..2usize {
+            let id = format!("item-{fam_idx:03}-{twin}");
+            let twin_tag = if twin == 0 { "primary" } else { "variant" };
+            let prompt = format!(
+                "Derive the steady state {w0} {w1} response for sample {fam_idx} under {twin_tag} boundary conditions"
+            );
+            items.push((id, fam.clone(), prompt));
+        }
+    }
+
+    // Boundary rejections on partition_items itself.
+    assert_eq!(
+        partition_items(items.clone(), 20270101, 599, |(id, fam, p)| Entry::new(id, fam, p))
+            .unwrap_err()
+            .code(),
+        "report_per_mille_out_of_bounds"
+    );
+    assert_eq!(
+        partition_items(items.clone(), 20270101, 701, |(id, fam, p)| Entry::new(id, fam, p))
+            .unwrap_err()
+            .code(),
+        "report_per_mille_out_of_bounds"
+    );
+
+    let part = partition_items(items, 20270101, CANONICAL_PRIVATE_REPORT_PER_MILLE, |(id, fam, p)| {
+        Entry::new(id, fam, p)
+    })
+    .unwrap();
+
+    assert_eq!(part.public_select.len() + part.private_report.len(), 200);
+    assert_eq!(part.total_families, 100);
+    assert_eq!(
+        part.public_select_families + part.private_report_families,
+        part.total_families
+    );
+    // Every family has 2 items and stays strictly on one side -> counts are even and disjoint.
+    assert_eq!(part.public_select.len(), part.public_select_families * 2);
+    assert_eq!(part.private_report.len(), part.private_report_families * 2);
+
+    let sel_fams: BTreeSet<&str> = part.select_entries.iter().map(|e| e.family.as_str()).collect();
+    let rep_fams: BTreeSet<&str> = part.report_entries.iter().map(|e| e.family.as_str()).collect();
+    assert!(sel_fams.is_disjoint(&rep_fams), "no family may cross Select and Report");
+
+    // With 100 families at 650/1000, realized private share sits strictly inside [55%, 75%].
+    let family_share = part.private_report_families as f64 / part.total_families as f64;
+    let item_share = part.private_report.len() as f64 / 200.0;
+    assert!(
+        (0.55..=0.75).contains(&family_share),
+        "expected realized family share in [0.55, 0.75], got {family_share}"
+    );
+    assert!(
+        (0.55..=0.75).contains(&item_share),
+        "expected realized item share in [0.55, 0.75], got {item_share}"
+    );
+}
+
+#[test]
+fn sealed_fingerprint_manifest_contains_zero_plaintext_and_exact_hashes() {
+    use super::split::{
+        build_sealed_fingerprints, normalise, sha256_hex, Entry, CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        SEALED_FINGERPRINT_SCHEMA,
+    };
+
+    let select_entries = vec![Entry::new(
+        "pub-001",
+        "fam-pub-1",
+        "Compute the Fourier transform of a square wave signal",
+    )];
+    let secret_prompt_1 = "Secret Quantum Derivation 42 for Lattice Hamiltonian";
+    let secret_prompt_2 = "Confidential Catalysis Rate 9001 at Ambient Pressure";
+    // A 2-word prompt must enter `private_prompt_sha256s` but add ZERO entries to `private_trigram_sha256s`.
+    let secret_short_prompt = "Short Formula";
+    let report_entries = vec![
+        Entry::new("priv-secret-id-001", "fam-priv-1", secret_prompt_1),
+        Entry::new("priv-secret-id-002", "fam-priv-2", secret_prompt_2),
+        Entry::new("priv-secret-id-003", "fam-priv-3", secret_short_prompt),
+    ];
+
+    let manifest = build_sealed_fingerprints(
+        "sei-blind-panel-v1",
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        &select_entries,
+        &report_entries,
+        Some(b"public-bytes"),
+        Some(b"private-bytes"),
+    )
+    .unwrap();
+
+    assert_eq!(manifest.schema_version, SEALED_FINGERPRINT_SCHEMA);
+    assert_eq!(manifest.index_name, "sei-blind-panel-v1");
+    assert_eq!(manifest.split_seed, 20270101);
+    assert_eq!(manifest.report_per_mille, 650);
+    assert_eq!(manifest.total_items, 4);
+    assert_eq!(manifest.public_select_items, 1);
+    assert_eq!(manifest.private_report_items, 3);
+    assert!((manifest.private_report_share_pct - 75.0).abs() < 1e-9);
+    assert_eq!(manifest.total_families, 4);
+    assert_eq!(manifest.public_select_families, 1);
+    assert_eq!(manifest.private_report_families, 3);
+    assert_eq!(manifest.public_select_sha256, sha256_hex(b"public-bytes"));
+    assert_eq!(manifest.private_report_sha256, sha256_hex(b"private-bytes"));
+
+    // Exact normalised prompt SHA-256 digests (sorted, deduped).
+    let norm1 = normalise(secret_prompt_1);
+    let norm2 = normalise(secret_prompt_2);
+    let norm3 = normalise(secret_short_prompt);
+    assert_eq!(norm1, "secret quantum derivation # for lattice hamiltonian");
+    assert_eq!(norm2, "confidential catalysis rate # at ambient pressure");
+    assert_eq!(norm3, "short formula");
+    let mut expected_prompts = vec![
+        sha256_hex(norm1.as_bytes()),
+        sha256_hex(norm2.as_bytes()),
+        sha256_hex(norm3.as_bytes()),
+    ];
+    expected_prompts.sort();
+    assert_eq!(manifest.private_prompt_sha256s, expected_prompts);
+
+    // Exact 3-word trigram SHA-256 digests (sorted, deduped); 2-word prompt adds ZERO trigrams.
+    let expected_trigrams: std::collections::BTreeSet<String> = [
+        "secret quantum derivation",
+        "quantum derivation #",
+        "derivation # for",
+        "# for lattice",
+        "for lattice hamiltonian",
+        "confidential catalysis rate",
+        "catalysis rate #",
+        "rate # at",
+        "# at ambient",
+        "at ambient pressure",
+    ]
+    .into_iter()
+    .map(|g| sha256_hex(g.as_bytes()))
+    .collect();
+    let expected_trigrams_vec: Vec<String> = expected_trigrams.into_iter().collect();
+    assert_eq!(manifest.private_trigram_sha256s, expected_trigrams_vec);
+    assert!(
+        !manifest
+            .private_trigram_sha256s
+            .contains(&sha256_hex(b"short formula")),
+        "<3-word prompt must not appear in private_trigram_sha256s"
+    );
+
+    // Exact private item_id SHA-256 digests (sorted, deduped).
+    let mut expected_ids = vec![
+        sha256_hex(b"priv-secret-id-001"),
+        sha256_hex(b"priv-secret-id-002"),
+        sha256_hex(b"priv-secret-id-003"),
+    ];
+    expected_ids.sort();
+    assert_eq!(manifest.private_item_ids_sha256, expected_ids);
+
+    // Serialized manifest must contain ZERO plaintext private prompts or private item IDs.
+    let serialized = serde_json::to_string_pretty(&manifest).unwrap();
+    for forbidden in [
+        "Secret Quantum",
+        "secret quantum",
+        "Hamiltonian",
+        "hamiltonian",
+        "Confidential Catalysis",
+        "catalysis",
+        "Short Formula",
+        "short formula",
+        "priv-secret-id-001",
+        "priv-secret-id-002",
+        "priv-secret-id-003",
+        "fam-priv-1",
+        "fam-priv-2",
+        "fam-priv-3",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "manifest leaked private substring `{forbidden}`: {serialized}"
+        );
+    }
+
+    // Roundtrip serde equality.
+    let roundtrip: super::split::SealedFingerprintManifest =
+        serde_json::from_str(&serialized).unwrap();
+    assert_eq!(roundtrip, manifest);
+}
+
+#[tokio::test]
+async fn cli_split_end_to_end_jsonl_and_rsi_task_json_and_fail_closed() {
+    use std::collections::BTreeSet;
+    use super::cli::{execute_split, run_argv};
+    use super::split::{sha256_hex, SealedFingerprintManifest, SEALED_FINGERPRINT_SCHEMA};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1) End-to-end JSONL panel split (mirrors sei_blind_panel_v1.jsonl with mixed field names).
+    let jsonl_in = tmp.path().join("sei_blind_panel_v1.jsonl");
+    let jsonl_pub = tmp.path().join("out/sei_public.jsonl");
+    let jsonl_priv = tmp.path().join("out/sei_private.jsonl");
+    let jsonl_fp = tmp.path().join("out/sei_fingerprints.json");
+
+    let domains = [
+        "electrochemistry", "photonics", "tribology", "geodesy", "mycology",
+        "acoustics", "hydrology", "metallurgy", "rheology", "spectroscopy",
+        "aerodynamics", "cryogenics", "seismology", "crystallography", "thermodynamics",
+        "magnetics", "optics", "kinetics", "fluidics", "polymerics",
+    ];
+    let mut lines = Vec::new();
+    for (i, dom) in domains.iter().enumerate() {
+        // Alternate `item_id`/`family_id`/`prompt` and `id`/`family`/`question` schemas.
+        for twin in 0..2 {
+            let line = if i % 2 == 0 {
+                serde_json::json!({
+                    "item_id": format!("sei-{i:02}-{twin}"),
+                    "family_id": format!("sei-fam-{i:02}"),
+                    "prompt": format!("Analyze {dom} equilibrium constant for trial {twin} at kelvin 300"),
+                    "rubric": format!("expected-{dom}-{twin}")
+                })
+            } else {
+                serde_json::json!({
+                    "id": format!("sei-{i:02}-{twin}"),
+                    "family": format!("sei-fam-{i:02}"),
+                    "question": format!("Measure {dom} relaxation decay for specimen {twin} at bar 5"),
+                    "rubric": format!("expected-{dom}-{twin}")
+                })
+            };
+            lines.push(serde_json::to_string(&line).unwrap());
+        }
+    }
+    std::fs::write(&jsonl_in, format!("{}\n", lines.join("\n"))).unwrap();
+
+    // Invoke via full CLI argv parser (`gen rsi split ...`).
+    run_argv(
+        &[
+            "split".into(),
+            "--in".into(),
+            jsonl_in.display().to_string(),
+            "--out-public".into(),
+            jsonl_pub.display().to_string(),
+            "--out-private".into(),
+            jsonl_priv.display().to_string(),
+            "--out-fingerprints".into(),
+            jsonl_fp.display().to_string(),
+            "--index-name".into(),
+            "sei-blind-panel-v1".into(),
+            "--seed".into(),
+            "20270101".into(),
+            "--report-per-mille".into(),
+            "650".into(),
+        ],
+        tmp.path(),
+    )
+    .await
+    .unwrap();
+
+    let pub_bytes = std::fs::read(&jsonl_pub).unwrap();
+    let priv_bytes = std::fs::read(&jsonl_priv).unwrap();
+    let fp_raw = std::fs::read_to_string(&jsonl_fp).unwrap();
+    let fp: SealedFingerprintManifest = serde_json::from_str(&fp_raw).unwrap();
+
+    assert_eq!(fp.schema_version, SEALED_FINGERPRINT_SCHEMA);
+    assert_eq!(fp.index_name, "sei-blind-panel-v1");
+    assert_eq!(fp.total_items, 40);
+    assert_eq!(fp.public_select_items + fp.private_report_items, 40);
+    assert_eq!(fp.total_families, 20);
+    assert_eq!(fp.public_select_families + fp.private_report_families, 20);
+    assert_eq!(fp.public_select_sha256, sha256_hex(&pub_bytes));
+    assert_eq!(fp.private_report_sha256, sha256_hex(&priv_bytes));
+
+    let pub_objs: Vec<serde_json::Value> = std::str::from_utf8(&pub_bytes)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let priv_objs: Vec<serde_json::Value> = std::str::from_utf8(&priv_bytes)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(pub_objs.len(), fp.public_select_items);
+    assert_eq!(priv_objs.len(), fp.private_report_items);
+    assert!(pub_objs.iter().all(|o| o["split"] == "select" && o["sealed"] == false && o["rubric"].is_string()));
+    assert!(priv_objs.iter().all(|o| o["split"] == "report" && o["sealed"] == true && o["rubric"].is_string()));
+
+    // Verify no private prompt word or rubric leaks into fingerprint manifest.
+    let priv_fams: BTreeSet<String> = priv_objs
+        .iter()
+        .map(|o| {
+            o.get("family_id")
+                .or_else(|| o.get("family"))
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let pub_fams: BTreeSet<String> = pub_objs
+        .iter()
+        .map(|o| {
+            o.get("family_id")
+                .or_else(|| o.get("family"))
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert!(priv_fams.is_disjoint(&pub_fams));
+    for o in &priv_objs {
+        let p = o.get("prompt").or_else(|| o.get("question")).unwrap().as_str().unwrap();
+        assert!(!fp_raw.contains(p), "private prompt leaked into fingerprint manifest");
+    }
+
+    // 2) End-to-end JSON Vec<RsiTask> split.
+    let rsi_in = tmp.path().join("rsi_tasks.json");
+    let rsi_pub = tmp.path().join("out/rsi_public.json");
+    let rsi_priv = tmp.path().join("out/rsi_private.json");
+    let rsi_fp = tmp.path().join("out/rsi_fingerprints.json");
+
+    let mut rsi_tasks = Vec::new();
+    for (i, dom) in domains.iter().enumerate() {
+        let track = RsiTrack::ALL[i % RsiTrack::ALL.len()];
+        rsi_tasks.push(task(
+            &format!("rsi-item-{i:02}"),
+            &format!("rsi-fam-{i:02}"),
+            &format!("Implement a deterministic {dom} solver for benchmark case {i}"),
+            track,
+            Split::Report,
+        ));
+    }
+    std::fs::write(&rsi_in, serde_json::to_string_pretty(&rsi_tasks).unwrap()).unwrap();
+
+    let rsi_manifest = execute_split(
+        &rsi_in,
+        &rsi_pub,
+        &rsi_priv,
+        &rsi_fp,
+        None,
+        20270101,
+        650,
+    )
+    .unwrap();
+    assert_eq!(rsi_manifest.index_name, "rsi_tasks");
+    assert_eq!(rsi_manifest.total_items, 20);
+    let parsed_pub: Vec<RsiTask> =
+        serde_json::from_str(&std::fs::read_to_string(&rsi_pub).unwrap()).unwrap();
+    let parsed_priv: Vec<RsiTask> =
+        serde_json::from_str(&std::fs::read_to_string(&rsi_priv).unwrap()).unwrap();
+    assert_eq!(parsed_pub.len(), rsi_manifest.public_select_items);
+    assert_eq!(parsed_priv.len(), rsi_manifest.private_report_items);
+    assert!(parsed_pub.iter().all(|t| t.split == Split::Select && !t.sealed));
+    assert!(parsed_priv.iter().all(|t| t.split == Split::Report && t.sealed));
+
+    // 3) Fail-closed checks: out-of-range report_per_mille (599, 701) and cross-family prompt leak write NO files.
+    let bad_pub = tmp.path().join("bad/pub.json");
+    let bad_priv = tmp.path().join("bad/priv.json");
+    let bad_fp = tmp.path().join("bad/fp.json");
+    assert!(execute_split(&rsi_in, &bad_pub, &bad_priv, &bad_fp, None, 20270101, 599).is_err());
+    assert!(execute_split(&rsi_in, &bad_pub, &bad_priv, &bad_fp, None, 20270101, 701).is_err());
+    assert!(!bad_pub.exists() && !bad_priv.exists() && !bad_fp.exists());
+
+    // Cross-family exact prompt leak between a Select family and a Report family -> refused fail-closed.
+    let leaky_in = tmp.path().join("leaky.jsonl");
+    let pub_fam = pub_fams.iter().next().unwrap();
+    let priv_fam = priv_fams.iter().next().unwrap();
+    let leaky_lines = [
+        serde_json::json!({
+            "item_id": "leak-a",
+            "family_id": pub_fam,
+            "prompt": "Compute the exact determinant of matrix 12"
+        }),
+        serde_json::json!({
+            "item_id": "leak-b",
+            "family_id": priv_fam,
+            "prompt": "compute the exact determinant of matrix 99"
+        }),
+    ];
+    std::fs::write(
+        &leaky_in,
+        format!("{}\n{}\n", leaky_lines[0], leaky_lines[1]),
+    )
+    .unwrap();
+    let err = format!(
+        "{:#}",
+        execute_split(&leaky_in, &bad_pub, &bad_priv, &bad_fp, None, 20270101, 650).unwrap_err()
+    );
+    assert!(
+        err.contains("repeats a select-side prompt"),
+        "unexpected error: {err}"
+    );
+    assert!(!bad_pub.exists() && !bad_priv.exists() && !bad_fp.exists());
+
+    // Missing family_id/family in JSONL -> refused fail-closed, no files written.
+    let no_fam_in = tmp.path().join("no_family.jsonl");
+    std::fs::write(
+        &no_fam_in,
+        format!(
+            "{}\n",
+            serde_json::json!({"item_id": "x1", "prompt": "Explain orbital precession"})
+        ),
+    )
+    .unwrap();
+    let no_fam_err = format!(
+        "{:#}",
+        execute_split(&no_fam_in, &bad_pub, &bad_priv, &bad_fp, None, 20270101, 650).unwrap_err()
+    );
+    assert!(
+        no_fam_err.contains("names no family"),
+        "unexpected error: {no_fam_err}"
+    );
+    assert!(!bad_pub.exists() && !bad_priv.exists() && !bad_fp.exists());
+}
+
+#[test]
+fn split_rejects_realized_share_out_of_bounds_and_empty_id_or_prompt() {
+    use super::cli::execute_split;
+    use super::split::{
+        assign_family, build_sealed_fingerprints, partition_items, Entry, Refused,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+    };
+
+    // 1) Realized share < 55% (1 public + 1 private = 50%) rejected fail-closed.
+    let sel_1 = vec![Entry::new("s1", "fs1", "Evaluate beta decay energy spectrum")];
+    let rep_1 = vec![Entry::new("r1", "fr1", "Compute supernova shockwave velocity")];
+    assert_eq!(
+        build_sealed_fingerprints("tiny", 20270101, 650, &sel_1, &rep_1, None, None).unwrap_err(),
+        Refused::RealizedShareOutOfBounds {
+            axis: "items",
+            private_count: 1,
+            total_count: 2,
+            min_pct: 55,
+            max_pct: 75,
+        }
+    );
+
+    // 2) Family share OK (2/3 = 66.7%), but item share skewed to 8/9 = 88.9% (> 75%) -> rejected on "items".
+    let sel_skew_items = vec![Entry::new("s1", "fs1", "Calibrate interferometer mirror spacing")];
+    let rep_skew_items = vec![
+        Entry::new("r1", "fr1", "Measure basalt density under uniaxial stress"),
+        Entry::new("r2", "fr1", "Determine feldspar cleavage angle in granite"),
+        Entry::new("r3", "fr1", "Estimate olivine melting point in mantle"),
+        Entry::new("r4", "fr1", "Analyze quartz piezoelectric resonance frequency"),
+        Entry::new("r5", "fr2", "Compute cobalt oxidation state in spinel"),
+        Entry::new("r6", "fr2", "Derive tungsten carbide lattice constant"),
+        Entry::new("r7", "fr2", "Simulate vanadium flow battery voltage curve"),
+        Entry::new("r8", "fr2", "Calculate rhodium catalyst turnover frequency"),
+    ];
+    assert_eq!(
+        build_sealed_fingerprints("skew-items", 20270101, 650, &sel_skew_items, &rep_skew_items, None, None)
+            .unwrap_err(),
+        Refused::RealizedShareOutOfBounds {
+            axis: "items",
+            private_count: 8,
+            total_count: 9,
+            min_pct: 55,
+            max_pct: 75,
+        }
+    );
+
+    // 3) Item share OK (4/6 = 66.7%), but family share skewed to 4/5 = 80.0% (> 75%) -> rejected on "families".
+    let sel_skew_fams = vec![
+        Entry::new("s1", "fs1", "Parse ASN.1 certificate subject extensions"),
+        Entry::new("s2", "fs1", "Decode CBOR deterministic map encoding"),
+    ];
+    let rep_skew_fams = vec![
+        Entry::new("r1", "fr1", "Verify elliptic curve point compression"),
+        Entry::new("r2", "fr2", "Construct Merkle inclusion proof witness"),
+        Entry::new("r3", "fr3", "Benchmark radix tree prefix lookup"),
+        Entry::new("r4", "fr4", "Minimize finite automaton state count"),
+    ];
+    assert_eq!(
+        build_sealed_fingerprints("skew-fams", 20270101, 650, &sel_skew_fams, &rep_skew_fams, None, None)
+            .unwrap_err(),
+        Refused::RealizedShareOutOfBounds {
+            axis: "families",
+            private_count: 4,
+            total_count: 5,
+            min_pct: 55,
+            max_pct: 75,
+        }
+    );
+
+    // 4) Skewed panel via `execute_split` (1 select family + 1 report family = 50% share) writes ZERO files.
+    let tmp = tempfile::tempdir().unwrap();
+    let sel_fam = (0..1000)
+        .map(|i| format!("probe-fam-{i}"))
+        .find(|f| assign_family(f, 20270101, 650) == Split::Select)
+        .unwrap();
+    let rep_fam = (0..1000)
+        .map(|i| format!("probe-fam-{i}"))
+        .find(|f| assign_family(f, 20270101, 650) == Split::Report)
+        .unwrap();
+    let skewed_in = tmp.path().join("skewed.jsonl");
+    let out_pub = tmp.path().join("out/pub.jsonl");
+    let out_priv = tmp.path().join("out/priv.jsonl");
+    let out_fp = tmp.path().join("out/fp.json");
+    std::fs::write(
+        &skewed_in,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"item_id": "a1", "family_id": sel_fam, "prompt": "Analyze helium superfluid vortex core"}),
+            serde_json::json!({"item_id": "b1", "family_id": rep_fam, "prompt": "Model neutron star crust conductivity"}),
+        ),
+    )
+    .unwrap();
+    let skewed_err = format!(
+        "{:#}",
+        execute_split(&skewed_in, &out_pub, &out_priv, &out_fp, None, 20270101, 650).unwrap_err()
+    );
+    assert!(
+        skewed_err.contains("realized private"),
+        "expected realized share error, got: {skewed_err}"
+    );
+    assert!(!out_pub.exists() && !out_priv.exists() && !out_fp.exists());
+
+    // 5) Empty/whitespace `item_id` and `prompt` rejected in `partition_items` and `Vec<RsiTask>` CLI path.
+    let empty_id_items = vec![("   ".to_string(), rep_fam.clone(), "Valid prompt text".to_string())];
+    assert_eq!(
+        partition_items(empty_id_items, 20270101, CANONICAL_PRIVATE_REPORT_PER_MILLE, |(id, f, p)| {
+            Entry::new(id, f, p)
+        })
+        .unwrap_err(),
+        Refused::MissingId
+    );
+    let empty_prompt_items = vec![("item-empty".to_string(), rep_fam.clone(), "  \t\n ".to_string())];
+    assert_eq!(
+        partition_items(empty_prompt_items, 20270101, CANONICAL_PRIVATE_REPORT_PER_MILLE, |(id, f, p)| {
+            Entry::new(id, f, p)
+        })
+        .unwrap_err(),
+        Refused::EmptyPrompt("item-empty".to_string())
+    );
+
+    // Reject empty/whitespace item_id and prompt on Vec<RsiTask> via execute_split, writing zero files.
+    let bad_id_tasks = vec![
+        task("  ", &sel_fam, "Implement bounded ring buffer", RsiTrack::RsiCode, Split::Report),
+        task("ok-1", &rep_fam, "Design lock-free work stealing deque", RsiTrack::RsiCode, Split::Report),
+    ];
+    let bad_id_in = tmp.path().join("bad_id_tasks.json");
+    std::fs::write(&bad_id_in, serde_json::to_string_pretty(&bad_id_tasks).unwrap()).unwrap();
+    let bad_id_err = format!(
+        "{:#}",
+        execute_split(&bad_id_in, &out_pub, &out_priv, &out_fp, None, 20270101, 650).unwrap_err()
+    );
+    assert!(bad_id_err.contains("empty or whitespace-only item_id"), "{bad_id_err}");
+    assert!(!out_pub.exists() && !out_priv.exists() && !out_fp.exists());
+
+    let bad_prompt_tasks = vec![
+        task("ok-0", &sel_fam, " \n\t ", RsiTrack::RsiCode, Split::Report),
+        task("ok-1", &rep_fam, "Design lock-free work stealing deque", RsiTrack::RsiCode, Split::Report),
+    ];
+    let bad_prompt_in = tmp.path().join("bad_prompt_tasks.json");
+    std::fs::write(&bad_prompt_in, serde_json::to_string_pretty(&bad_prompt_tasks).unwrap()).unwrap();
+    let bad_prompt_err = format!(
+        "{:#}",
+        execute_split(&bad_prompt_in, &out_pub, &out_priv, &out_fp, None, 20270101, 650).unwrap_err()
+    );
+    assert!(bad_prompt_err.contains("empty or whitespace-only prompt"), "{bad_prompt_err}");
+    assert!(!out_pub.exists() && !out_priv.exists() && !out_fp.exists());
+}
+
+#[test]
+fn cli_split_rejects_path_collisions_and_writes_atomically() {
+    use super::cli::execute_split;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let domains = [
+        "electrochemistry", "photonics", "tribology", "geodesy", "mycology",
+        "acoustics", "hydrology", "metallurgy", "rheology", "spectroscopy",
+        "aerodynamics", "cryogenics", "seismology", "crystallography", "thermodynamics",
+        "magnetics", "optics", "kinetics", "fluidics", "polymerics",
+    ];
+    let input_path = tmp.path().join("panel.jsonl");
+    let mut lines = Vec::new();
+    for (i, dom) in domains.iter().enumerate() {
+        lines.push(
+            serde_json::json!({
+                "item_id": format!("p-{i:02}"),
+                "family_id": format!("pfam-{i:02}"),
+                "prompt": format!("Derive canonical {dom} scaling law for regime {i}")
+            })
+            .to_string(),
+        );
+    }
+    let original_input = format!("{}\n", lines.join("\n"));
+    std::fs::write(&input_path, &original_input).unwrap();
+
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let sentinel = "EXISTING-DO-NOT-CLOBBER\n";
+    let existing_pub = out_dir.join("pub.jsonl");
+    std::fs::write(&existing_pub, sentinel).unwrap();
+    let out_priv = out_dir.join("priv.jsonl");
+    let out_fp = out_dir.join("fp.json");
+
+    // 1) --out-public == --out-private (even through non-normalized `..` path) fails closed without touching files.
+    let same_via_dotdot = out_dir.join("../out/pub.jsonl");
+    let err_pub_priv = execute_split(
+        &input_path,
+        &existing_pub,
+        &same_via_dotdot,
+        &out_fp,
+        None,
+        20270101,
+        650,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_pub_priv.contains("resolve to the same path"), "{err_pub_priv}");
+    assert_eq!(std::fs::read_to_string(&existing_pub).unwrap(), sentinel);
+    assert!(!out_fp.exists());
+
+    // 2) --out-private == --in fails closed without modifying --in or --out-public.
+    let err_priv_in = execute_split(
+        &input_path,
+        &existing_pub,
+        &input_path,
+        &out_fp,
+        None,
+        20270101,
+        650,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_priv_in.contains("resolve to the same path"), "{err_priv_in}");
+    assert_eq!(std::fs::read_to_string(&input_path).unwrap(), original_input);
+    assert_eq!(std::fs::read_to_string(&existing_pub).unwrap(), sentinel);
+    assert!(!out_fp.exists());
+
+    // 3) Symlink pointing to --in also fails closed without clobbering --in.
+    #[cfg(unix)]
+    {
+        let symlink_to_in = out_dir.join("alias_in.jsonl");
+        std::os::unix::fs::symlink(&input_path, &symlink_to_in).unwrap();
+        let err_sym = execute_split(
+            &input_path,
+            &existing_pub,
+            &symlink_to_in,
+            &out_fp,
+            None,
+            20270101,
+            650,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_sym.contains("resolve to the same path"), "{err_sym}");
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), original_input);
+        std::fs::remove_file(&symlink_to_in).unwrap();
+    }
+
+    // 4) Distinct paths succeed atomically and leave zero leftover `.tmp.*` sibling files.
+    let manifest = execute_split(
+        &input_path,
+        &existing_pub,
+        &out_priv,
+        &out_fp,
+        Some("atomic-panel"),
+        20270101,
+        650,
+    )
+    .unwrap();
+    assert_eq!(manifest.total_items, 20);
+    let leftover_tmps: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "found leftover temp files: {leftover_tmps:?}");
+}
