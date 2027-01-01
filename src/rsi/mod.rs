@@ -21,9 +21,9 @@ mod tests;
 
 pub use gate::{
     compare_reports, compare_rsi_reports, extract_item_regressions, DomainScoreReport,
-    GateRefusalReason, ItemOutcomeRef, ItemRegressionSummary, NonRegressionGate,
-    NonRegressionVerdict, RegressedItem, TrackDelta, TrackItemRegressions,
-    DEFAULT_MAX_TRACK_LOSS_PP, NON_REGRESSION_GATE_SCHEMA,
+    GateRefusalReason, ItemOutcomeRef, ItemOutcomeStatus, ItemRegressionSummary, NonRegressionGate,
+    NonRegressionVerdict, RegressedItem, TrackDelta, TrackItemRegressions, BOUNDARY_EPS_PP,
+    DEFAULT_MAX_TRACK_LOSS_PP, DOMAIN_SCORE_REPORT_SCHEMA, NON_REGRESSION_GATE_SCHEMA,
 };
 pub use runner::{
     analyze_outcomes, run_recursive_si, GenHarnessExecutor, RecursiveSiReport, RsiRunConfig, RsiTask, RsiTaskExecutor,

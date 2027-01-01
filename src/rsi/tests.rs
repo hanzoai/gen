@@ -1878,6 +1878,7 @@ fn domain_report(
     items: Vec<ItemOutcomeRef>,
 ) -> DomainScoreReport {
     DomainScoreReport {
+        schema_version: Some(DOMAIN_SCORE_REPORT_SCHEMA.to_string()),
         run_id: Some(run_id.to_string()),
         model_id: Some(model_id.to_string()),
         aggregate_pct,
@@ -2120,11 +2121,8 @@ fn non_regression_gate_fails_closed_on_invalid_thresholds_and_invalid_scores() {
 
 #[test]
 fn paired_item_regression_extraction_returns_exact_ids_only_with_zero_prompt_text() {
-    // Deserialize directly from JSON containing sensitive raw private prompts to prove
-    // private prompt strings are stripped at the boundary and NEVER leak into verdicts.
-    let secret_prompt_a = "TOP_SECRET_SEALED_PROMPT_CANTILEVER_BEAM_STRESS_TENSOR_991";
-    let secret_prompt_b = "CONFIDENTIAL_PRIVATE_HOLD_OUT_REACTOR_CATALYST_PROMPT_442";
     let inc_json = serde_json::json!({
+        "schema_version": DOMAIN_SCORE_REPORT_SCHEMA,
         "run_id": "inc-items",
         "model_id": "zen-base",
         "tracks": {
@@ -2137,46 +2135,43 @@ fn paired_item_regression_extraction_returns_exact_ids_only_with_zero_prompt_tex
                 "family_id": "fam-eng-beam",
                 "track": "Engineering Design",
                 "passed": true,
-                "prompt": secret_prompt_a
+                "status": "pass"
             },
             {
                 "item_id": "eng-02",
                 "family_id": "fam-eng-beam",
                 "track": "Engineering Design",
-                "passed": true,
-                "prompt": secret_prompt_a
+                "passed": true
             },
             {
                 "item_id": "eng-03",
                 "family_id": "fam-eng-truss",
                 "track": "Engineering Design",
-                "passed": true,
-                "prompt": "ANOTHER_PRIVATE_TRUSS_PROMPT_777"
+                "passed": true
             },
             {
                 "item_id": "eng-04",
                 "family_id": "fam-eng-fluid",
                 "track": "Engineering Design",
                 "passed": false,
-                "prompt": "PRIVATE_FLUID_PROMPT_888"
+                "outcome": "fail"
             },
             {
                 "item_id": "chem-01",
                 "family_id": "fam-chem-cat",
                 "track": "Chemistry",
-                "passed": false,
-                "prompt": secret_prompt_b
+                "passed": false
             },
             {
                 "item_id": "chem-02",
                 "family_id": "fam-chem-eq",
                 "track": "Chemistry",
-                "passed": true,
-                "prompt": secret_prompt_b
+                "passed": true
             }
         ]
     });
     let cand_json = serde_json::json!({
+        "schema_version": DOMAIN_SCORE_REPORT_SCHEMA,
         "run_id": "cand-items",
         "model_id": "zen-cand",
         "tracks": {
@@ -2189,42 +2184,38 @@ fn paired_item_regression_extraction_returns_exact_ids_only_with_zero_prompt_tex
                 "family_id": "fam-eng-beam",
                 "track": "Engineering Design",
                 "passed": false,
-                "prompt": secret_prompt_a
+                "status": "fail"
             },
             {
                 "item_id": "eng-02",
                 "family_id": "fam-eng-beam",
                 "track": "Engineering Design",
-                "passed": true,
-                "prompt": secret_prompt_a
+                "passed": true
             },
             {
                 "item_id": "eng-03",
                 "family_id": "fam-eng-truss",
                 "track": "Engineering Design",
-                "passed": false,
-                "prompt": "ANOTHER_PRIVATE_TRUSS_PROMPT_777"
+                "passed": false
             },
             {
                 "item_id": "eng-04",
                 "family_id": "fam-eng-fluid",
                 "track": "Engineering Design",
                 "passed": true,
-                "prompt": "PRIVATE_FLUID_PROMPT_888"
+                "outcome": "pass"
             },
             {
                 "item_id": "chem-01",
                 "family_id": "fam-chem-cat",
                 "track": "Chemistry",
-                "passed": true,
-                "prompt": secret_prompt_b
+                "passed": true
             },
             {
                 "item_id": "chem-02",
                 "family_id": "fam-chem-eq",
                 "track": "Chemistry",
-                "passed": true,
-                "prompt": secret_prompt_b
+                "passed": true
             }
         ]
     });
@@ -2278,51 +2269,19 @@ fn paired_item_regression_extraction_returns_exact_ids_only_with_zero_prompt_tex
     assert!(chem.regressed_items.is_empty());
     assert!(chem.regressed_families.is_empty());
 
-    // Serialized verdict JSON must contain ZERO private prompt text.
+    // Serialized verdict JSON contains only IDs/counts and never includes a "prompt" key.
     let serialized = serde_json::to_string_pretty(&verdict).unwrap();
-    for forbidden in [
-        secret_prompt_a,
-        secret_prompt_b,
-        "CANTILEVER",
-        "CATALYST",
-        "ANOTHER_PRIVATE_TRUSS",
-        "PRIVATE_FLUID",
-    ] {
-        assert!(
-            !serialized.contains(forbidden),
-            "verdict JSON leaked private prompt substring `{forbidden}`: {serialized}"
-        );
-    }
+    assert!(!serialized.contains("\"prompt\""), "{serialized}");
 
     // Conflicting family_id across incumbent and candidate fails closed.
-    let bad_inc = vec![ItemOutcomeRef {
-        item_id: "x-1".into(),
-        family_id: Some("fam-a".into()),
-        track: "Chemistry".into(),
-        passed: true,
-    }];
-    let bad_cand = vec![ItemOutcomeRef {
-        item_id: "x-1".into(),
-        family_id: Some("fam-b".into()),
-        track: "Chemistry".into(),
-        passed: false,
-    }];
+    let bad_inc = vec![ItemOutcomeRef::new("x-1", Some("fam-a".into()), "Chemistry", true)];
+    let bad_cand = vec![ItemOutcomeRef::new("x-1", Some("fam-b".into()), "Chemistry", false)];
     assert!(extract_item_regressions(&bad_inc, &bad_cand).is_err());
 
-    // Duplicate (track, item_id) within one side fails closed.
+    // Duplicate trimmed item_id within one side fails closed.
     let dup = vec![
-        ItemOutcomeRef {
-            item_id: "x-1".into(),
-            family_id: Some("fam-a".into()),
-            track: "Chemistry".into(),
-            passed: true,
-        },
-        ItemOutcomeRef {
-            item_id: " x-1 ".into(),
-            family_id: Some("fam-a".into()),
-            track: "Chemistry".into(),
-            passed: false,
-        },
+        ItemOutcomeRef::new("x-1", Some("fam-a".into()), "Chemistry", true),
+        ItemOutcomeRef::new(" x-1 ", Some("fam-a".into()), "Chemistry", false),
     ];
     assert!(extract_item_regressions(&dup, &bad_inc).is_err());
 }
@@ -2339,10 +2298,10 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
     let out_fail = tmp.path().join("out/verdict_fail.json");
     let out_bad_thresh = tmp.path().join("out/verdict_bad_thresh.json");
 
-    let secret = "SEALED_HOLD_OUT_PROMPT_DO_NOT_LEAK_XYZ";
     std::fs::write(
         &inc_path,
         serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": DOMAIN_SCORE_REPORT_SCHEMA,
             "run_id": "inc-cli",
             "model_id": "zen-7-base",
             "tracks": {
@@ -2351,8 +2310,8 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
                 "Chemistry": 70.0
             },
             "items": [
-                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": true, "prompt": secret},
-                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": false, "prompt": secret}
+                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": true},
+                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": false}
             ]
         }))
         .unwrap(),
@@ -2361,6 +2320,7 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
     std::fs::write(
         &cand_pass_path,
         serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": DOMAIN_SCORE_REPORT_SCHEMA,
             "run_id": "cand-cli-pass",
             "model_id": "zen-7-good",
             "tracks": {
@@ -2369,8 +2329,8 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
                 "Chemistry": 75.5
             },
             "items": [
-                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": true, "prompt": secret},
-                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": true, "prompt": secret}
+                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": true},
+                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": true}
             ]
         }))
         .unwrap(),
@@ -2379,6 +2339,7 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
     std::fs::write(
         &cand_fail_path,
         serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": DOMAIN_SCORE_REPORT_SCHEMA,
             "run_id": "cand-cli-fail",
             "model_id": "zen-7-regressed",
             "tracks": {
@@ -2387,8 +2348,8 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
                 "Chemistry": 78.5
             },
             "items": [
-                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": false, "prompt": secret},
-                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": true, "prompt": secret}
+                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": false},
+                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": true}
             ]
         }))
         .unwrap(),
@@ -2418,7 +2379,7 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
     assert!(pass_verdict.passed);
     assert!(pass_verdict.regressed_tracks.is_empty());
 
-    // 2) Specialist regression fails with Err (non-zero exit), writes failing verdict JSON, and leaks zero prompt text.
+    // 2) Specialist regression fails with Err (non-zero exit) and writes failing verdict JSON.
     let fail_err = run_argv(
         &[
             "compare".into(),
@@ -2441,10 +2402,6 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
         "unexpected error: {fail_err}"
     );
     let fail_raw = std::fs::read_to_string(&out_fail).unwrap();
-    assert!(
-        !fail_raw.contains(secret),
-        "verdict artifact leaked prompt text: {fail_raw}"
-    );
     let fail_verdict: NonRegressionVerdict = serde_json::from_str(&fail_raw).unwrap();
     assert!(!fail_verdict.passed);
     assert_eq!(fail_verdict.regressed_tracks.len(), 1);
@@ -2459,8 +2416,8 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
         }]
     );
 
-    // 3) Negative or NaN --max-domain-loss fails closed and writes NO output file.
-    for bad_arg in ["-1.0", "NaN"] {
+    // 3) Negative, -0.0, or NaN --max-domain-loss fails closed and writes NO output file.
+    for bad_arg in ["-1.0", "-0.0", "NaN"] {
         let err = run_argv(
             &[
                 "compare".into(),
@@ -2504,11 +2461,15 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
         "unexpected error: {collide_err}"
     );
 
-    // 5) Full cryptographically sealed RecursiveSiReport comparison via CLI (and tamper refusal).
+    // 5) Full cryptographically sealed RecursiveSiReport comparison via CLI (zero secret prompt leakage + tamper refusal).
     let mut rsi_cfg = cfg("rsi-inc-sealed");
     rsi_cfg.tracks = vec![RsiTrack::RsiCode, RsiTrack::RsiScience];
     rsi_cfg.arms = vec![AblationArm::FrozenBaseline];
-    let tasks = tasks_for(&rsi_cfg.tracks, 20, 2);
+    let secret_marker = "TOP_SECRET_SEALED_HOLD_OUT_PROMPT_TOKEN";
+    let mut tasks = tasks_for(&rsi_cfg.tracks, 20, 2);
+    for t in &mut tasks {
+        t.prompt = format!("{secret_marker} {}", t.prompt);
+    }
 
     // Incumbent: 16/20 (80%) on RSI-Code, 16/20 (80%) on RSI-Science.
     let inc_exec = GenHarnessExecutor::new(|_c, t, arm| {
@@ -2534,9 +2495,11 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
     let rsi_inc_path = tmp.path().join("rsi_inc.json");
     let rsi_cand_path = tmp.path().join("rsi_cand.json");
     let rsi_out_path = tmp.path().join("out/rsi_verdict.json");
+    let rsi_out_arm_path = tmp.path().join("out/rsi_verdict_arm.json");
     std::fs::write(&rsi_inc_path, serde_json::to_string_pretty(&inc_rsi).unwrap()).unwrap();
     std::fs::write(&rsi_cand_path, serde_json::to_string_pretty(&cand_rsi).unwrap()).unwrap();
 
+    // Without --arm, track keys are unconditionally arm-qualified (`frozen_baseline:RSI-Science`).
     let rsi_fail = run_argv(
         &[
             "compare".into(),
@@ -2553,17 +2516,60 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
     .await
     .unwrap_err();
     assert!(rsi_fail.to_string().contains("track_regression"), "{rsi_fail}");
-    let rsi_verdict: NonRegressionVerdict =
-        serde_json::from_str(&std::fs::read_to_string(&rsi_out_path).unwrap()).unwrap();
+    let rsi_raw = std::fs::read_to_string(&rsi_out_path).unwrap();
+    assert!(
+        !rsi_raw.contains(secret_marker),
+        "RecursiveSiReport verdict leaked private prompt text: {rsi_raw}"
+    );
+    let rsi_verdict: NonRegressionVerdict = serde_json::from_str(&rsi_raw).unwrap();
     assert!(!rsi_verdict.passed);
     assert!((rsi_verdict.aggregate_delta_pp.unwrap() - 5.0).abs() < 1e-9);
     assert_eq!(rsi_verdict.regressed_tracks.len(), 1);
-    assert_eq!(rsi_verdict.regressed_tracks[0].track, "RSI-Science");
+    assert_eq!(
+        rsi_verdict.regressed_tracks[0].track,
+        "frozen_baseline:RSI-Science"
+    );
     assert!((rsi_verdict.regressed_tracks[0].delta_pp - (-10.0)).abs() < 1e-9);
     let rsi_item_reg = rsi_verdict.item_regressions.unwrap();
-    assert_eq!(rsi_item_reg.by_track["RSI-Science"].regressed_count, 2);
     assert_eq!(
-        rsi_item_reg.by_track["RSI-Science"]
+        rsi_item_reg.by_track["frozen_baseline:RSI-Science"].regressed_count,
+        2
+    );
+    assert_eq!(
+        rsi_item_reg.by_track["frozen_baseline:RSI-Science"]
+            .regressed_items
+            .iter()
+            .map(|r| r.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "frozen_baseline:RSI-Science-14",
+            "frozen_baseline:RSI-Science-15",
+        ]
+    );
+
+    // With explicit `--arm frozen_baseline`, track keys use bare track names (`RSI-Science`).
+    let rsi_arm_fail = run_argv(
+        &[
+            "compare".into(),
+            "--incumbent".into(),
+            rsi_inc_path.display().to_string(),
+            "--candidate".into(),
+            rsi_cand_path.display().to_string(),
+            "--arm".into(),
+            "frozen_baseline".into(),
+            "--out".into(),
+            rsi_out_arm_path.display().to_string(),
+        ],
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert!(rsi_arm_fail.to_string().contains("track_regression"), "{rsi_arm_fail}");
+    let rsi_arm_verdict: NonRegressionVerdict =
+        serde_json::from_str(&std::fs::read_to_string(&rsi_out_arm_path).unwrap()).unwrap();
+    assert_eq!(rsi_arm_verdict.regressed_tracks[0].track, "RSI-Science");
+    assert_eq!(
+        rsi_arm_verdict.item_regressions.unwrap().by_track["RSI-Science"]
             .regressed_items
             .iter()
             .map(|r| r.item_id.as_str())
@@ -2590,5 +2596,378 @@ async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
     assert!(
         format!("{tamper_err:#}").contains("anti-tamper seal FAILED"),
         "expected seal verification failure, got: {tamper_err:#}"
+    );
+}
+
+#[test]
+fn recursive_si_report_rejects_tampered_summaries_and_header_mismatch_with_intact_seal() {
+    let mut rsi_cfg = cfg("rsi-seal-crosscheck");
+    rsi_cfg.tracks = vec![RsiTrack::RsiCode, RsiTrack::RsiScience];
+    rsi_cfg.arms = vec![AblationArm::FrozenBaseline];
+    let tasks = tasks_for(&rsi_cfg.tracks, 20, 2);
+    let exec = GenHarnessExecutor::new(|_c, t, arm| {
+        let idx: usize = t.item_id.rsplit('-').next().unwrap().parse().unwrap();
+        Ok(answered(t, arm, idx < 15))
+    });
+    let base = run_recursive_si(&rsi_cfg, &tasks, &exec).unwrap();
+    assert!(base.verify_seal().is_ok());
+
+    // 1) Tamper unsealed `summaries[0].wilson_95.rate` while `seal` and `outcomes` remain intact -> FAIL-CLOSED.
+    let mut bad_rate = base.clone();
+    bad_rate.summaries[0].wilson_95.rate = 0.99;
+    assert!(bad_rate.verify_seal().is_ok(), "raw seal alone does not cover summaries");
+    let err = DomainScoreReport::from_recursive_si_report(&bad_rate, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("tampered rate"), "unexpected error: {err}");
+
+    // 2) Tamper unsealed `summaries[0].wilson_95.passes` -> FAIL-CLOSED.
+    let mut bad_passes = base.clone();
+    bad_passes.summaries[0].wilson_95.passes += 1;
+    let err = DomainScoreReport::from_recursive_si_report(&bad_passes, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("disagrees with sealed outcomes"), "{err}");
+
+    // 3) Drop a summary present in sealed `outcomes` -> FAIL-CLOSED.
+    let mut dropped_summary = base.clone();
+    dropped_summary.summaries.pop();
+    let err = DomainScoreReport::from_recursive_si_report(&dropped_summary, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing summary for sealed outcomes"), "{err}");
+
+    // 4) Tamper top-level `model_id`, `run_id`, `spec_version`, or `sandbox.runtime` vs `seal.*` -> FAIL-CLOSED.
+    let mut bad_model = base.clone();
+    bad_model.model_id = "forged-model".into();
+    assert!(
+        DomainScoreReport::from_recursive_si_report(&bad_model, None)
+            .unwrap_err()
+            .to_string()
+            .contains("model_id")
+    );
+
+    let mut bad_run = base.clone();
+    bad_run.run_id = "forged-run".into();
+    assert!(
+        DomainScoreReport::from_recursive_si_report(&bad_run, None)
+            .unwrap_err()
+            .to_string()
+            .contains("run_id")
+    );
+
+    let mut bad_spec = base.clone();
+    bad_spec.spec_version = "RecursiveSI-v99".into();
+    assert!(
+        DomainScoreReport::from_recursive_si_report(&bad_spec, None)
+            .unwrap_err()
+            .to_string()
+            .contains("spec_version")
+    );
+
+    let mut bad_sandbox = base;
+    bad_sandbox.sandbox.runtime = "hanzo-vm-firecracker".into();
+    assert!(
+        DomainScoreReport::from_recursive_si_report(&bad_sandbox, None)
+            .unwrap_err()
+            .to_string()
+            .contains("sandbox.runtime")
+    );
+}
+
+#[test]
+fn recursive_si_report_refuses_cross_arm_comparison_when_arm_is_none() {
+    let tasks = tasks_for(&[RsiTrack::RsiCode, RsiTrack::RsiScience], 20, 2);
+
+    let mut inc_cfg = cfg("rsi-inc-baseline");
+    inc_cfg.tracks = vec![RsiTrack::RsiCode, RsiTrack::RsiScience];
+    inc_cfg.arms = vec![AblationArm::FrozenBaseline];
+    let inc_exec = GenHarnessExecutor::new(|_c, t, arm| {
+        let idx: usize = t.item_id.rsplit('-').next().unwrap().parse().unwrap();
+        Ok(answered(t, arm, idx < 16))
+    });
+    let inc_report = run_recursive_si(&inc_cfg, &tasks, &inc_exec).unwrap();
+
+    // Candidate ran a DIFFERENT single arm (`harness_evolution`) with higher scores.
+    let mut cand_cfg = cfg("rsi-cand-harness");
+    cand_cfg.tracks = vec![RsiTrack::RsiCode, RsiTrack::RsiScience];
+    cand_cfg.arms = vec![AblationArm::HarnessEvolution];
+    let cand_exec = GenHarnessExecutor::new(|_c, t, arm| Ok(answered(t, arm, true)));
+    let cand_report = run_recursive_si(&cand_cfg, &tasks, &cand_exec).unwrap();
+
+    // With arm = None, comparing frozen_baseline vs harness_evolution MUST fail closed!
+    let verdict = compare_rsi_reports(
+        &inc_report,
+        &cand_report,
+        None,
+        NonRegressionGate::default(),
+    )
+    .unwrap();
+    assert!(
+        !verdict.passed,
+        "single-arm reports from different arms must NEVER be silently compared"
+    );
+    assert_eq!(
+        verdict.refusal_reason,
+        Some(GateRefusalReason::MissingCandidateTracks)
+    );
+    assert_eq!(
+        verdict.missing_tracks,
+        vec![
+            "frozen_baseline:RSI-Code".to_string(),
+            "frozen_baseline:RSI-Science".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn non_regression_gate_handles_ieee754_boundary_and_rejects_negative_zero() {
+    // 1) Exact -2.0pp boundaries that suffer IEEE-754 rounding (`63.4 - 65.4 = -2.000000000000007`
+    //    and `(6/50 - 7/50)*100 = -2.000000000000002`) MUST PASS at max_track_loss_pp = 2.0.
+    let incumbent = domain_report(
+        "inc-ieee",
+        "m1",
+        None,
+        &[
+            ("Decimal Boundary", 65.4),
+            ("Fraction Boundary", (7.0 / 50.0) * 100.0),
+            ("Zero Delta", -0.0),
+        ],
+        Vec::new(),
+    );
+    let candidate = domain_report(
+        "cand-ieee",
+        "m2",
+        None,
+        &[
+            ("Decimal Boundary", 63.4),
+            ("Fraction Boundary", (6.0 / 50.0) * 100.0),
+            ("Zero Delta", 0.0),
+        ],
+        Vec::new(),
+    );
+    let verdict = compare_reports(&incumbent, &candidate, NonRegressionGate::default());
+    assert!(
+        verdict.passed,
+        "IEEE-754 exact -2.0pp boundaries should pass, got: {verdict:?}"
+    );
+    assert!(verdict.regressed_tracks.is_empty());
+
+    // `-0.0` scores/deltas must be normalized to `+0.0` so `-0.0` never leaks into JSON.
+    let zero_td = verdict
+        .track_deltas
+        .iter()
+        .find(|t| t.track == "Zero Delta")
+        .unwrap();
+    assert!(!zero_td.incumbent_pct.is_sign_negative());
+    assert!(!zero_td.delta_pp.is_sign_negative());
+    let json_text = serde_json::to_string(&verdict).unwrap();
+    assert!(!json_text.contains("-0.0"), "leaked -0.0 in JSON: {json_text}");
+
+    // 2) Negative zero `-0.0` threshold MUST fail closed everywhere.
+    assert!(NonRegressionGate::new(-0.0).is_err());
+    let neg_zero_verdict = compare_reports(
+        &incumbent,
+        &candidate,
+        NonRegressionGate {
+            max_track_loss_pp: -0.0,
+        },
+    );
+    assert!(!neg_zero_verdict.passed);
+    assert_eq!(
+        neg_zero_verdict.refusal_reason,
+        Some(GateRefusalReason::InvalidThreshold)
+    );
+    assert_eq!(neg_zero_verdict.max_track_loss_pp, None);
+}
+
+#[test]
+fn paired_item_extraction_refuses_cross_track_moves_omissions_duplicates_and_non_pass_fail() {
+    // 1) Duplicate item_id across two DIFFERENT tracks on the same side -> FAIL-CLOSED.
+    let cross_dup_inc = vec![
+        ItemOutcomeRef::new("shared-id", Some("fam-1".into()), "Chemistry", true),
+        ItemOutcomeRef::new("shared-id", Some("fam-1".into()), "Mathematics", true),
+    ];
+    let ok_cand = vec![ItemOutcomeRef::new(
+        "shared-id",
+        Some("fam-1".into()),
+        "Chemistry",
+        true,
+    )];
+    let err = extract_item_regressions(&cross_dup_inc, &ok_cand)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("globally unique"), "{err}");
+
+    // 2) Item moved from track A in incumbent to track B in candidate -> FAIL-CLOSED.
+    let moved_inc = vec![ItemOutcomeRef::new(
+        "item-1",
+        Some("fam-1".into()),
+        "Engineering Design",
+        true,
+    )];
+    let moved_cand = vec![ItemOutcomeRef::new(
+        "item-1",
+        Some("fam-1".into()),
+        "Mathematics",
+        false,
+    )];
+    let err = extract_item_regressions(&moved_inc, &moved_cand)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("moved tracks"), "{err}");
+
+    // 3) One-sided item omission in either direction -> FAIL-CLOSED.
+    let rep_with_items = domain_report(
+        "r1",
+        "m1",
+        None,
+        &[("Chemistry", 80.0)],
+        vec![ItemOutcomeRef::new("c-1", Some("f-1".into()), "Chemistry", true)],
+    );
+    let rep_no_items = domain_report("r2", "m2", None, &[("Chemistry", 90.0)], Vec::new());
+
+    let v_cand_omitted = compare_reports(&rep_with_items, &rep_no_items, NonRegressionGate::default());
+    assert!(!v_cand_omitted.passed);
+    assert_eq!(
+        v_cand_omitted.refusal_reason,
+        Some(GateRefusalReason::InvalidItemOutcomes)
+    );
+    assert!(v_cand_omitted
+        .refusal_detail
+        .as_deref()
+        .unwrap()
+        .contains("omitted all items"));
+
+    let v_inc_omitted = compare_reports(&rep_no_items, &rep_with_items, NonRegressionGate::default());
+    assert!(!v_inc_omitted.passed);
+    assert_eq!(
+        v_inc_omitted.refusal_reason,
+        Some(GateRefusalReason::InvalidItemOutcomes)
+    );
+
+    // 4) Candidate omitting a single incumbent item when both carry items -> FAIL-CLOSED with missing item ID.
+    let two_items = vec![
+        ItemOutcomeRef::new("c-1", Some("f-1".into()), "Chemistry", true),
+        ItemOutcomeRef::new("c-2", Some("f-2".into()), "Chemistry", true),
+    ];
+    let one_item = vec![ItemOutcomeRef::new(
+        "c-1",
+        Some("f-1".into()),
+        "Chemistry",
+        true,
+    )];
+    let err = extract_item_regressions(&two_items, &one_item)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("candidate omitted 1 item"), "{err}");
+    assert!(err.contains("c-2"), "{err}");
+
+    // 5) Unknown fields (`infra_error`, `host_contention`, `split`, `prompt`) and non-pass/fail
+    //    `status`/`outcome` values MUST fail closed at deserialization time.
+    for bad_item_json in [
+        serde_json::json!({"item_id": "x", "track": "T", "passed": false, "infra_error": "timeout"}),
+        serde_json::json!({"item_id": "x", "track": "T", "passed": false, "host_contention": true}),
+        serde_json::json!({"item_id": "x", "track": "T", "passed": true, "split": "select"}),
+        serde_json::json!({"item_id": "x", "track": "T", "passed": true, "prompt": "SECRET"}),
+        serde_json::json!({"item_id": "x", "track": "T", "passed": false, "status": "infra_error"}),
+        serde_json::json!({"item_id": "x", "track": "T", "passed": false, "outcome": "timeout"}),
+        serde_json::json!({"item_id": "x", "track": "T", "passed": false, "outcome": "abstain"}),
+    ] {
+        assert!(
+            serde_json::from_value::<ItemOutcomeRef>(bad_item_json.clone()).is_err(),
+            "expected ItemOutcomeRef to reject fail-closed: {bad_item_json}"
+        );
+    }
+
+    // 6) Conflicting `passed: true` vs `status: "fail"` fails closed.
+    let conflict: ItemOutcomeRef = serde_json::from_value(serde_json::json!({
+        "item_id": "x",
+        "track": "Chemistry",
+        "passed": true,
+        "status": "fail"
+    }))
+    .unwrap();
+    let err = extract_item_regressions(&[conflict.clone()], &[conflict])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("conflicting passed=true and status=Fail"), "{err}");
+}
+
+#[test]
+fn cli_load_comparison_report_refuses_stripped_seal_and_foreign_schemas() {
+    use super::cli::load_comparison_report;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1) Stripping `"seal"` from a RecursiveSiReport MUST route to RecursiveSiReport and fail closed
+    //    (NEVER fall back to DomainScoreReport, even if `"tracks"` were injected too).
+    let mut rsi_cfg = cfg("rsi-strip-seal");
+    rsi_cfg.tracks = vec![RsiTrack::RsiCode];
+    rsi_cfg.arms = vec![AblationArm::FrozenBaseline];
+    let tasks = tasks_for(&rsi_cfg.tracks, 20, 2);
+    let exec = GenHarnessExecutor::new(|_c, t, arm| Ok(answered(t, arm, true)));
+    let rsi = run_recursive_si(&rsi_cfg, &tasks, &exec).unwrap();
+
+    let mut stripped_val = serde_json::to_value(&rsi).unwrap();
+    stripped_val.as_object_mut().unwrap().remove("seal");
+    // Even if an attacker injects `"tracks"`, `"summaries"`/`"outcomes"`/`"spec_version"` forces RecursiveSiReport!
+    stripped_val
+        .as_object_mut()
+        .unwrap()
+        .insert("tracks".to_string(), serde_json::json!({"RSI-Code": 100.0}));
+    let stripped_path = tmp.path().join("stripped_seal.json");
+    std::fs::write(&stripped_path, serde_json::to_string_pretty(&stripped_val).unwrap()).unwrap();
+
+    let err = format!(
+        "{:#}",
+        load_comparison_report(&stripped_path, None).unwrap_err()
+    );
+    assert!(
+        err.contains("missing field `seal`"),
+        "expected missing-seal RecursiveSiReport parse failure, got: {err}"
+    );
+
+    // 2) Foreign schema (`hanzo-evo-sei-scored/v1`) MUST fail closed so 0.0..=1.0 fractions are never misparsed.
+    let foreign_schema_path = tmp.path().join("foreign_schema.json");
+    std::fs::write(
+        &foreign_schema_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": "hanzo-evo-sei-scored/v1",
+            "tracks": {
+                "Chemistry": 0.72,
+                "Mathematics": 0.81
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let foreign_err = format!(
+        "{:#}",
+        load_comparison_report(&foreign_schema_path, None).unwrap_err()
+    );
+    assert!(
+        foreign_err.contains("unsupported DomainScoreReport schema_version"),
+        "expected foreign schema rejection, got: {foreign_err}"
+    );
+
+    // 3) Unknown top-level fields on DomainScoreReport (e.g., foreign payload without schema_version) MUST fail closed.
+    let unknown_field_path = tmp.path().join("unknown_field.json");
+    std::fs::write(
+        &unknown_field_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "tracks": {"Chemistry": 0.72},
+            "unit": "fraction_0_to_1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let unknown_err = format!(
+        "{:#}",
+        load_comparison_report(&unknown_field_path, None).unwrap_err()
+    );
+    assert!(
+        unknown_err.contains("unknown field `unit`"),
+        "expected deny_unknown_fields rejection, got: {unknown_err}"
     );
 }

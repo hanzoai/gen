@@ -481,7 +481,15 @@ pub fn load_comparison_report(path: &Path, arm: Option<AblationArm>) -> Result<D
         .as_object()
         .with_context(|| format!("report {} must be a JSON object", path.display()))?;
 
-    let is_rsi_report = obj.contains_key("summaries") && obj.contains_key("seal");
+    // Route ANY RecursiveSI-shaped JSON strictly to RecursiveSiReport so stripping `"seal"`
+    // fails closed with a missing-seal error and NEVER falls back to DomainScoreReport.
+    let is_rsi_report = obj.contains_key("summaries")
+        || obj.contains_key("outcomes")
+        || obj.contains_key("seal")
+        || obj
+            .get("spec_version")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == RECURSIVE_SI_SPEC_VERSION);
     if is_rsi_report {
         let rsi_report: RecursiveSiReport = serde_json::from_value(val)
             .with_context(|| format!("parsing RecursiveSiReport {}", path.display()))?;
@@ -494,8 +502,12 @@ pub fn load_comparison_report(path: &Path, arm: Option<AblationArm>) -> Result<D
                 path.display()
             );
         }
-        serde_json::from_value(val)
-            .with_context(|| format!("parsing DomainScoreReport {}", path.display()))
+        let report: DomainScoreReport = serde_json::from_value(val)
+            .with_context(|| format!("parsing DomainScoreReport {}", path.display()))?;
+        report
+            .validate_schema()
+            .with_context(|| format!("validating DomainScoreReport schema {}", path.display()))?;
+        Ok(report)
     }
 }
 
