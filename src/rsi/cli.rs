@@ -726,9 +726,19 @@ fn extract_generic_records(values: Vec<Value>) -> Result<Vec<(Entry, Option<Stri
         let obj = val
             .as_object()
             .with_context(|| format!("record {}: expected JSON object", idx + 1))?;
-        let item_id = extract_required_string(obj, &["item_id", "id"], idx + 1)?;
-        let family_id =
-            extract_optional_string(obj, &["sei_family_id", "family_id", "family"], idx + 1)?;
+        let item_id = extract_optional_nonempty_string(obj, &["item_id", "id"], idx + 1)?
+            .with_context(|| {
+                format!(
+                    "record {}: missing non-empty string field (expected one of: item_id, id)",
+                    idx + 1
+                )
+            })?;
+        let family_id = extract_optional_nonempty_string(
+            obj,
+            &["sei_family_id", "family_id", "family"],
+            idx + 1,
+        )?
+        .unwrap_or_default();
         let stratum = extract_optional_nonempty_string(
             obj,
             &["sei_domain", "domain", "track", "category"],
@@ -785,45 +795,6 @@ fn extract_prompt_text(obj: &serde_json::Map<String, Value>, record_num: usize) 
     bail!(
         "record {record_num}: missing non-empty prompt (expected prompt, question, problem, or messages[].user content)"
     )
-}
-
-fn extract_required_string(
-    obj: &serde_json::Map<String, Value>,
-    keys: &[&str],
-    record_num: usize,
-) -> Result<String> {
-    for &key in keys {
-        if let Some(val) = obj.get(key) {
-            if let Some(s) = val.as_str() {
-                if !s.trim().is_empty() {
-                    return Ok(s.to_string());
-                }
-            } else if !val.is_null() {
-                bail!("record {record_num}: field `{key}` must be a string");
-            }
-        }
-    }
-    bail!(
-        "record {record_num}: missing non-empty string field (expected one of: {})",
-        keys.join(", ")
-    )
-}
-
-fn extract_optional_string(
-    obj: &serde_json::Map<String, Value>,
-    keys: &[&str],
-    record_num: usize,
-) -> Result<String> {
-    for &key in keys {
-        if let Some(val) = obj.get(key) {
-            if let Some(s) = val.as_str() {
-                return Ok(s.to_string());
-            } else if !val.is_null() {
-                bail!("record {record_num}: field `{key}` must be a string");
-            }
-        }
-    }
-    Ok(String::new())
 }
 
 fn extract_optional_nonempty_string(

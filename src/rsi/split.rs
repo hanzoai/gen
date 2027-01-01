@@ -207,6 +207,9 @@ pub enum Refused {
         first_stratum: String,
         second_stratum: String,
     },
+    MixedStratification {
+        item_id: String,
+    },
     ReportPerMilleOutOfBounds {
         report_per_mille: u32,
         min: u32,
@@ -236,6 +239,7 @@ impl Refused {
             Self::SharedDigest(_) => "shared_digest",
             Self::SharedNearDuplicate(_) => "shared_near_duplicate",
             Self::FamilyCrossesStrata { .. } => "family_crosses_strata",
+            Self::MixedStratification { .. } => "mixed_stratification",
             Self::ReportPerMilleOutOfBounds { .. } => "report_per_mille_out_of_bounds",
             Self::RealizedShareOutOfBounds { .. } => "realized_share_out_of_bounds",
         }
@@ -262,6 +266,10 @@ impl fmt::Display for Refused {
             } => write!(
                 f,
                 "split refused: family `{family}` appears in multiple strata (`{first_stratum}` and `{second_stratum}`)"
+            ),
+            Self::MixedStratification { item_id } => write!(
+                f,
+                "split refused: mixed stratified and unstratified items (item `{item_id}` has no stratum while other items specify strata)"
             ),
             Self::ReportPerMilleOutOfBounds {
                 report_per_mille,
@@ -301,20 +309,22 @@ pub fn ensure_disjoint(select: &[Entry], report: &[Entry]) -> Result<(), Refused
         return Err(Refused::EmptyReport);
     }
     if let Some(e) = select.iter().chain(report).find(|e| e.family.trim().is_empty()) {
-        return Err(Refused::MissingFamily(e.id.clone()));
+        return Err(Refused::MissingFamily(e.id.trim().to_string()));
     }
     for r in report {
-        if select.iter().any(|s| s.id == r.id) {
-            return Err(Refused::SharedId(r.id.clone()));
+        let r_id = r.id.trim();
+        let r_family = r.family.trim();
+        if select.iter().any(|s| s.id.trim() == r_id) {
+            return Err(Refused::SharedId(r_id.to_string()));
         }
-        if select.iter().any(|s| s.family == r.family) {
-            return Err(Refused::SharedFamily(r.id.clone()));
+        if select.iter().any(|s| s.family.trim() == r_family) {
+            return Err(Refused::SharedFamily(r_id.to_string()));
         }
         if select.iter().any(|s| s.digest == r.digest) {
-            return Err(Refused::SharedDigest(r.id.clone()));
+            return Err(Refused::SharedDigest(r_id.to_string()));
         }
         if select.iter().any(|s| s.near(r)) {
-            return Err(Refused::SharedNearDuplicate(r.id.clone()));
+            return Err(Refused::SharedNearDuplicate(r_id.to_string()));
         }
     }
     Ok(())
@@ -396,15 +406,25 @@ where
     let mut seen_ids = BTreeSet::new();
     let mut family_to_stratum: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut stratum_families: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut saw_stratified = false;
+    let mut first_unstratified_id: Option<String> = None;
     let mut staged: Vec<(T, Entry, Option<String>)> = Vec::with_capacity(total_items);
 
     for item in items {
-        let (entry, raw_stratum) = to_entry_and_stratum(&item);
-        if entry.id.trim().is_empty() {
+        let (mut entry, raw_stratum) = to_entry_and_stratum(&item);
+        let trimmed_id = entry.id.trim();
+        if trimmed_id.is_empty() {
             return Err(Refused::MissingId);
         }
-        if entry.family.trim().is_empty() {
+        if trimmed_id.len() != entry.id.len() {
+            entry.id = trimmed_id.to_string();
+        }
+        let trimmed_family = entry.family.trim();
+        if trimmed_family.is_empty() {
             return Err(Refused::MissingFamily(entry.id));
+        }
+        if trimmed_family.len() != entry.family.len() {
+            entry.family = trimmed_family.to_string();
         }
         if entry.has_empty_prompt() {
             return Err(Refused::EmptyPrompt(entry.id));
@@ -421,6 +441,12 @@ where
                 Some(trimmed.to_string())
             }
         });
+
+        if stratum.is_some() {
+            saw_stratified = true;
+        } else if first_unstratified_id.is_none() {
+            first_unstratified_id = Some(entry.id.clone());
+        }
 
         if let Some(prev) = family_to_stratum.get(&entry.family) {
             if prev != &stratum {
@@ -443,6 +469,12 @@ where
         }
 
         staged.push((item, entry, stratum));
+    }
+
+    if saw_stratified {
+        if let Some(item_id) = first_unstratified_id {
+            return Err(Refused::MixedStratification { item_id });
+        }
     }
 
     let mut family_assignment: BTreeMap<String, Split> = BTreeMap::new();
@@ -470,13 +502,6 @@ where
                     };
                     family_assignment.insert(fam, side);
                 }
-            }
-        }
-        for (fam, stratum) in &family_to_stratum {
-            if stratum.is_none() {
-                family_assignment
-                    .entry(fam.clone())
-                    .or_insert_with(|| assign_family(fam, seed, report_per_mille));
             }
         }
     } else {
@@ -562,6 +587,11 @@ where
         total_families
     );
     debug_assert!(public_select_families > 0 && private_report_families > 0);
+    debug_assert!(
+        strata.is_empty()
+            || (strata.values().map(|c| c.total_items).sum::<usize>() == total_items
+                && strata.values().map(|c| c.total_families).sum::<usize>() == total_families)
+    );
 
     Ok(SplitPartition {
         public_select,
@@ -579,7 +609,7 @@ where
 pub fn entries_sha256(entries: &[Entry]) -> String {
     let mut sorted: Vec<(&str, &str, &str)> = entries
         .iter()
-        .map(|e| (e.id.as_str(), e.family.as_str(), e.digest.as_str()))
+        .map(|e| (e.id.trim(), e.family.trim(), e.digest.as_str()))
         .collect();
     sorted.sort_unstable();
     let mut h = Sha256::new();
@@ -650,8 +680,10 @@ pub fn build_sealed_fingerprints(
         return Err(Refused::EmptySelect);
     }
 
-    let select_families: BTreeSet<&str> = select_entries.iter().map(|e| e.family.as_str()).collect();
-    let report_families: BTreeSet<&str> = report_entries.iter().map(|e| e.family.as_str()).collect();
+    let select_families: BTreeSet<&str> =
+        select_entries.iter().map(|e| e.family.trim()).collect();
+    let report_families: BTreeSet<&str> =
+        report_entries.iter().map(|e| e.family.trim()).collect();
     let public_select_families = select_families.len();
     let private_report_families = report_families.len();
     let total_families = select_families.union(&report_families).count();
@@ -682,7 +714,7 @@ pub fn build_sealed_fingerprints(
 
     for entry in report_entries {
         prompt_hashes.insert(entry.digest.clone());
-        item_id_hashes.insert(sha256_hex(entry.id.as_bytes()));
+        item_id_hashes.insert(sha256_hex(entry.id.trim().as_bytes()));
         for gram in &entry.grams {
             if gram.split(' ').filter(|w| !w.is_empty()).count() >= 3 {
                 trigram_hashes.insert(sha256_hex(gram.as_bytes()));

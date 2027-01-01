@@ -1668,3 +1668,200 @@ fn unstratified_and_single_stratum_splits_preserve_backwards_compatibility() {
         "unstratified manifest should omit empty strata field: {fp_raw}"
     );
 }
+
+#[test]
+fn stratified_split_refuses_mixed_stratification_and_normalizes_whitespace_keys() {
+    use super::cli::execute_split;
+    use super::split::{
+        ensure_disjoint, partition_items_stratified, Entry, Refused,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+    };
+
+    // 1) Mixed stratified + unstratified items across DIFFERENT families fails closed.
+    let mut mixed_items: Vec<(String, String, Option<String>, String)> = sei_v1_panel_items()
+        .into_iter()
+        .map(|(id, fam, dom, prompt)| (id, fam, Some(dom), prompt))
+        .collect();
+    // Make an entire separate family unstratified (None and whitespace-only both fail closed).
+    mixed_items.push((
+        "unstrat-01".to_string(),
+        "fam-unstrat".to_string(),
+        None,
+        "Compute Navier Stokes vorticity decay in cylindrical pipe flow".to_string(),
+    ));
+    let mixed_err = partition_items_stratified(
+        mixed_items.clone(),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), dom.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(mixed_err.code(), "mixed_stratification");
+    assert_eq!(
+        mixed_err,
+        Refused::MixedStratification {
+            item_id: "unstrat-01".to_string()
+        }
+    );
+
+    // Whitespace-only stratum on a separate family also fails closed as mixed stratification.
+    let mut ws_mixed_items = mixed_items;
+    ws_mixed_items.last_mut().unwrap().2 = Some("  \t ".to_string());
+    let ws_mixed_err = partition_items_stratified(
+        ws_mixed_items.clone(),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), dom.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(ws_mixed_err.code(), "mixed_stratification");
+    assert_eq!(
+        ws_mixed_err,
+        Refused::MixedStratification {
+            item_id: "unstrat-01".to_string()
+        }
+    );
+
+    // CLI execute_split on mixed stratified+unstratified JSONL refuses fail-closed and writes ZERO files.
+    let tmp = tempfile::tempdir().unwrap();
+    let mixed_in = tmp.path().join("mixed_strata.jsonl");
+    let out_pub = tmp.path().join("out/pub.jsonl");
+    let out_priv = tmp.path().join("out/priv.jsonl");
+    let out_fp = tmp.path().join("out/fp.json");
+    let mixed_lines: Vec<String> = ws_mixed_items
+        .iter()
+        .map(|(id, fam, dom, prompt)| {
+            let mut obj = serde_json::json!({
+                "item_id": id,
+                "family_id": fam,
+                "prompt": prompt
+            });
+            if let Some(d) = dom {
+                obj["sei_domain"] = serde_json::json!(d);
+            }
+            obj.to_string()
+        })
+        .collect();
+    std::fs::write(&mixed_in, format!("{}\n", mixed_lines.join("\n"))).unwrap();
+    let cli_mixed_err = format!(
+        "{:#}",
+        execute_split(&mixed_in, &out_pub, &out_priv, &out_fp, None, 20270101, 650).unwrap_err()
+    );
+    assert!(
+        cli_mixed_err.contains("mixed stratified and unstratified"),
+        "unexpected error: {cli_mixed_err}"
+    );
+    assert!(!out_pub.exists() && !out_priv.exists() && !out_fp.exists());
+
+    // 2) Whitespace-padded family_id ("fam-01" vs " fam-01 ") across strata fails closed with FamilyCrossesStrata.
+    let mut padded_fam_items = sei_v1_panel_items();
+    padded_fam_items[1].1 = format!("  {}  ", padded_fam_items[0].1);
+    padded_fam_items[1].2 = "biochemistry".to_string();
+    let padded_fam_err = partition_items_stratified(
+        padded_fam_items,
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), Some(dom.clone())),
+    )
+    .unwrap_err();
+    assert_eq!(padded_fam_err.code(), "family_crosses_strata");
+    assert_eq!(
+        padded_fam_err,
+        Refused::FamilyCrossesStrata {
+            family: "sei-astrophysics-fam-00".to_string(),
+            first_stratum: "astrophysics".to_string(),
+            second_stratum: "biochemistry".to_string(),
+        }
+    );
+
+    // 3) Whitespace-padded item_id ("id-1" vs " id-1 ") fails closed with DuplicateId.
+    let mut padded_id_items = sei_v1_panel_items();
+    padded_id_items[1].0 = format!(" {} ", padded_id_items[0].0);
+    let padded_id_err = partition_items_stratified(
+        padded_id_items,
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), Some(dom.clone())),
+    )
+    .unwrap_err();
+    assert_eq!(padded_id_err.code(), "duplicate_id");
+    assert_eq!(
+        padded_id_err,
+        Refused::DuplicateId("sei-astrophysics-00-0".to_string())
+    );
+
+    // 4) ensure_disjoint also catches whitespace-padded SharedId and SharedFamily.
+    let sel_pad = vec![Entry::new(
+        "id-1",
+        "fam-01",
+        "Compute the trace of a Hermitian matrix",
+    )];
+    let rep_pad_id = vec![Entry::new(
+        " id-1 ",
+        "fam-02",
+        "Measure dielectric breakdown threshold in sapphire",
+    )];
+    assert_eq!(
+        ensure_disjoint(&sel_pad, &rep_pad_id).unwrap_err(),
+        Refused::SharedId("id-1".to_string())
+    );
+    let rep_pad_fam = vec![Entry::new(
+        "id-2",
+        " fam-01 ",
+        "Measure dielectric breakdown threshold in sapphire",
+    )];
+    assert_eq!(
+        ensure_disjoint(&sel_pad, &rep_pad_fam).unwrap_err(),
+        Refused::SharedFamily("id-2".to_string())
+    );
+
+    // 5) In CLI JSONL extraction, whitespace-only `"sei_family_id": "  "` falls through to `"family_id"`,
+    //    and whitespace-only `"item_id": "  "` falls through to `"id"`, with trimmed keys.
+    let fallthrough_in = tmp.path().join("fallthrough.jsonl");
+    let ft_pub = tmp.path().join("out/ft_pub.jsonl");
+    let ft_priv = tmp.path().join("out/ft_priv.jsonl");
+    let ft_fp = tmp.path().join("out/ft_fp.json");
+    let ft_lines: Vec<String> = sei_v1_panel_items()
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, fam, dom, prompt))| {
+            if idx % 2 == 0 {
+                serde_json::json!({
+                    "item_id": "   ",
+                    "id": format!(" {id} "),
+                    "sei_family_id": "  ",
+                    "family_id": format!(" {fam} "),
+                    "sei_domain": dom,
+                    "prompt": prompt
+                })
+            } else {
+                serde_json::json!({
+                    "item_id": id,
+                    "sei_family_id": "",
+                    "family_id": "  \t ",
+                    "family": fam,
+                    "sei_domain": dom,
+                    "prompt": prompt
+                })
+            }
+            .to_string()
+        })
+        .collect();
+    std::fs::write(&fallthrough_in, format!("{}\n", ft_lines.join("\n"))).unwrap();
+
+    let ft_manifest = execute_split(
+        &fallthrough_in,
+        &ft_pub,
+        &ft_priv,
+        &ft_fp,
+        Some("fallthrough-sei"),
+        20270101,
+        650,
+    )
+    .unwrap();
+    assert_eq!(ft_manifest.total_items, 50);
+    assert_eq!(ft_manifest.total_families, 25);
+    assert_eq!(ft_manifest.public_select_families, 8);
+    assert_eq!(ft_manifest.private_report_families, 17);
+    assert_eq!(ft_manifest.strata.len(), 5);
+}
