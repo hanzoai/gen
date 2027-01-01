@@ -10,6 +10,10 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use super::engine::{ensure_live_arms, harness_sha256, EngineExecutor, LIVE_ARMS};
+use super::gate::{
+    compare_reports, DomainScoreReport, NonRegressionGate, NonRegressionVerdict,
+    DEFAULT_MAX_TRACK_LOSS_PP,
+};
 use crate::embedded::minimal::budget::{self, RunCaps};
 use crate::policy::InferencePolicy;
 use super::runner::{run_recursive_si, RecursiveSiReport, RsiRunConfig, RsiTask};
@@ -119,6 +123,27 @@ pub enum RsiSubcommand {
         /// Share of families assigned to the private sealed Report side, in thousandths (600..=700)
         #[arg(long, default_value_t = CANONICAL_PRIVATE_REPORT_PER_MILLE)]
         report_per_mille: u32,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare incumbent vs candidate RSI reports with fail-closed per-domain/per-track non-regression gates
+    Compare {
+        /// Path to the incumbent report JSON (RecursiveSiReport or DomainScoreReport)
+        #[arg(long)]
+        incumbent: PathBuf,
+        /// Path to the candidate report JSON (RecursiveSiReport or DomainScoreReport)
+        #[arg(long)]
+        candidate: PathBuf,
+        /// Maximum permitted regression on any single track/domain in percentage points (must be finite and >= 0.0)
+        #[arg(long, default_value_t = DEFAULT_MAX_TRACK_LOSS_PP, allow_hyphen_values = true)]
+        max_domain_loss: f64,
+        /// Optional ablation arm filter when comparing full RecursiveSiReport files
+        #[arg(long)]
+        arm: Option<String>,
+        /// Optional output path to write the NonRegressionVerdict JSON
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -373,7 +398,146 @@ pub async fn run(cli: RsiCli) -> Result<()> {
             }
             Ok(())
         }
+        RsiSubcommand::Compare {
+            incumbent,
+            candidate,
+            max_domain_loss,
+            arm,
+            out,
+            json: as_json,
+        } => {
+            let parsed_arm = arm.as_deref().map(AblationArm::from_str).transpose()?;
+            let verdict = execute_compare(
+                &incumbent,
+                &candidate,
+                max_domain_loss,
+                parsed_arm,
+                out.as_deref(),
+            )?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&verdict)?);
+            } else {
+                let status = if verdict.passed { "PASS" } else { "FAIL" };
+                println!(
+                    "non_regression_gate={} max_domain_loss_pp={} aggregate_delta_pp={} worst_track={} min_delta_pp={}",
+                    status,
+                    verdict
+                        .max_track_loss_pp
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "invalid".to_string()),
+                    verdict
+                        .aggregate_delta_pp
+                        .map(|v| format!("{v:+.2}"))
+                        .unwrap_or_else(|| "n/a".to_string()),
+                    verdict.worst_track.as_deref().unwrap_or("n/a"),
+                    verdict
+                        .min_delta_pp
+                        .map(|v| format!("{v:+.2}"))
+                        .unwrap_or_else(|| "n/a".to_string()),
+                );
+                for td in &verdict.track_deltas {
+                    println!(
+                        "  track={} incumbent={:.2}% candidate={:.2}% delta={:+.2}pp{}",
+                        td.track,
+                        td.incumbent_pct,
+                        td.candidate_pct,
+                        td.delta_pp,
+                        if td.regressed { " [REGRESSED]" } else { "" }
+                    );
+                }
+                if !verdict.missing_tracks.is_empty() {
+                    println!("  missing_tracks={}", verdict.missing_tracks.join(", "));
+                }
+                if let Some(ref items) = verdict.item_regressions {
+                    println!(
+                        "  paired_items={} regressed_items={} improved_items={}",
+                        items.total_paired_items,
+                        items.total_regressed_items,
+                        items.total_improved_items
+                    );
+                }
+                if let Some(ref detail) = verdict.refusal_detail {
+                    println!(
+                        "  refusal={} ({})",
+                        verdict.refusal_code.as_deref().unwrap_or("gate_failed"),
+                        detail
+                    );
+                }
+            }
+            verdict.require_passed()
+        }
     }
+}
+
+/// Load a comparison report from JSON, accepting either a cryptographically sealed
+/// [`RecursiveSiReport`] (verifying its `AntiTamperSeal` and `hanzo-vm` policy) or a
+/// lightweight [`DomainScoreReport`].
+pub fn load_comparison_report(path: &Path, arm: Option<AblationArm>) -> Result<DomainScoreReport> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading comparison report {}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing JSON report {}", path.display()))?;
+    let obj = val
+        .as_object()
+        .with_context(|| format!("report {} must be a JSON object", path.display()))?;
+
+    let is_rsi_report = obj.contains_key("summaries") && obj.contains_key("seal");
+    if is_rsi_report {
+        let rsi_report: RecursiveSiReport = serde_json::from_value(val)
+            .with_context(|| format!("parsing RecursiveSiReport {}", path.display()))?;
+        DomainScoreReport::from_recursive_si_report(&rsi_report, arm)
+            .with_context(|| format!("loading RecursiveSiReport {}", path.display()))
+    } else {
+        if arm.is_some() {
+            bail!(
+                "--arm filter is only valid for full RecursiveSiReport inputs, not DomainScoreReport ({})",
+                path.display()
+            );
+        }
+        serde_json::from_value(val)
+            .with_context(|| format!("parsing DomainScoreReport {}", path.display()))
+    }
+}
+
+/// Compare an incumbent report against a candidate report under a fail-closed per-track
+/// non-regression gate and optionally write the [`NonRegressionVerdict`] JSON atomically.
+pub fn execute_compare(
+    incumbent: &Path,
+    candidate: &Path,
+    max_domain_loss: f64,
+    arm: Option<AblationArm>,
+    out: Option<&Path>,
+) -> Result<NonRegressionVerdict> {
+    let gate = NonRegressionGate::new(max_domain_loss)?;
+
+    if let Some(out_path) = out {
+        let resolved_out = resolve_path_for_collision_check(out_path)?;
+        let resolved_inc = resolve_path_for_collision_check(incumbent)?;
+        let resolved_cand = resolve_path_for_collision_check(candidate)?;
+        if resolved_out == resolved_inc {
+            bail!(
+                "refusing compare: --out resolves to the same path as --incumbent ({})",
+                resolved_out.display()
+            );
+        }
+        if resolved_out == resolved_cand {
+            bail!(
+                "refusing compare: --out resolves to the same path as --candidate ({})",
+                resolved_out.display()
+            );
+        }
+    }
+
+    let inc_report = load_comparison_report(incumbent, arm)?;
+    let cand_report = load_comparison_report(candidate, arm)?;
+    let verdict = compare_reports(&inc_report, &cand_report, gate);
+
+    if let Some(out_path) = out {
+        let body = format!("{}\n", serde_json::to_string_pretty(&verdict)?);
+        write_files_atomically(&[(out_path, body.as_bytes())])?;
+    }
+
+    Ok(verdict)
 }
 
 /// Split an input dataset (JSON array of `RsiTask` or JSONL panel) into ~35% public `Select`,

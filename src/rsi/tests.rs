@@ -1865,3 +1865,730 @@ fn stratified_split_refuses_mixed_stratification_and_normalizes_whitespace_keys(
     assert_eq!(ft_manifest.private_report_families, 17);
     assert_eq!(ft_manifest.strata.len(), 5);
 }
+
+// ---------------------------------------------------------------------------
+// Fail-closed Per-Domain / Per-Track Non-Regression Gates
+// ---------------------------------------------------------------------------
+
+fn domain_report(
+    run_id: &str,
+    model_id: &str,
+    aggregate_pct: Option<f64>,
+    tracks: &[(&str, f64)],
+    items: Vec<ItemOutcomeRef>,
+) -> DomainScoreReport {
+    DomainScoreReport {
+        run_id: Some(run_id.to_string()),
+        model_id: Some(model_id.to_string()),
+        aggregate_pct,
+        tracks: tracks
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v))
+            .collect(),
+        items,
+    }
+}
+
+#[test]
+fn non_regression_gate_fails_closed_when_aggregate_rises_but_specialist_track_regresses() {
+    // Aggregate rises +4.0pp (70.0 -> 74.0), yet Engineering Design drops -6.5pp (> 2.0pp limit).
+    let incumbent = domain_report(
+        "inc-1",
+        "zen-incumbent",
+        Some(70.0),
+        &[
+            ("Chemistry", 70.0),
+            ("Engineering Design", 70.0),
+            ("Mathematics", 70.0),
+            ("Software Systems", 70.0),
+        ],
+        Vec::new(),
+    );
+    let candidate = domain_report(
+        "cand-1",
+        "zen-candidate",
+        Some(74.0),
+        &[
+            ("Chemistry", 78.5),          // +8.5pp
+            ("Engineering Design", 63.5), // -6.5pp (REGRESSED!)
+            ("Mathematics", 76.0),        // +6.0pp
+            ("Software Systems", 78.0),   // +8.0pp
+        ],
+        Vec::new(),
+    );
+
+    let verdict = compare_reports(&incumbent, &candidate, NonRegressionGate::default());
+    assert!(!verdict.passed, "aggregate gain must NEVER mask a specialist track regression");
+    assert_eq!(verdict.schema_version, NON_REGRESSION_GATE_SCHEMA);
+    assert_eq!(verdict.max_track_loss_pp, Some(DEFAULT_MAX_TRACK_LOSS_PP));
+    assert_eq!(verdict.refusal_reason, Some(GateRefusalReason::TrackRegression));
+    assert_eq!(verdict.refusal_code.as_deref(), Some("track_regression"));
+    assert!((verdict.aggregate_delta_pp.unwrap() - 4.0).abs() < 1e-9);
+    assert!((verdict.min_delta_pp.unwrap() - (-6.5)).abs() < 1e-9);
+    assert_eq!(verdict.worst_track.as_deref(), Some("Engineering Design"));
+
+    assert_eq!(verdict.regressed_tracks.len(), 1);
+    assert_eq!(verdict.regressed_tracks[0].track, "Engineering Design");
+    assert!((verdict.regressed_tracks[0].delta_pp - (-6.5)).abs() < 1e-9);
+    assert!(verdict.regressed_tracks[0].regressed);
+    assert_eq!(verdict.track_deltas.len(), 4);
+    assert!(verdict.require_passed().is_err());
+
+    let detail = verdict.refusal_detail.as_deref().unwrap();
+    assert!(detail.contains("Engineering Design"), "{detail}");
+    assert!(detail.contains("-6.50pp"), "{detail}");
+}
+
+#[test]
+fn non_regression_gate_passes_when_aggregate_up_and_all_tracks_within_tolerance() {
+    let incumbent = domain_report(
+        "inc-2",
+        "zen-incumbent",
+        None,
+        &[
+            ("Chemistry", 70.0),
+            ("Engineering Design", 70.0),
+            ("Mathematics", 70.0),
+            ("Software Systems", 70.0),
+        ],
+        Vec::new(),
+    );
+    // Engineering Design at exact -2.0pp boundary; all other tracks up -> aggregate +4.0pp.
+    let candidate = domain_report(
+        "cand-2",
+        "zen-candidate",
+        None,
+        &[
+            ("Chemistry", 76.0),          // +6.0pp
+            ("Engineering Design", 68.0), // -2.0pp (exact boundary: >= -2.0pp -> PASS)
+            ("Mathematics", 76.0),        // +6.0pp
+            ("Software Systems", 76.0),   // +6.0pp
+        ],
+        Vec::new(),
+    );
+
+    let verdict = compare_reports(&incumbent, &candidate, NonRegressionGate::default());
+    assert!(verdict.passed, "verdict should pass: {verdict:?}");
+    assert!(verdict.refusal_reason.is_none());
+    assert!(verdict.refusal_code.is_none());
+    assert!(verdict.refusal_detail.is_none());
+    assert!(verdict.regressed_tracks.is_empty());
+    assert!(verdict.missing_tracks.is_empty());
+    assert!((verdict.aggregate_delta_pp.unwrap() - 4.0).abs() < 1e-9);
+    assert!((verdict.min_delta_pp.unwrap() - (-2.0)).abs() < 1e-9);
+    assert_eq!(verdict.worst_track.as_deref(), Some("Engineering Design"));
+    assert!(verdict.require_passed().is_ok());
+
+    // Tightening threshold to 0.0pp fails closed on the same -2.0pp drop.
+    let strict = compare_reports(&incumbent, &candidate, NonRegressionGate::new(0.0).unwrap());
+    assert!(!strict.passed);
+    assert_eq!(strict.refusal_reason, Some(GateRefusalReason::TrackRegression));
+    assert_eq!(strict.regressed_tracks.len(), 1);
+    assert_eq!(strict.regressed_tracks[0].track, "Engineering Design");
+
+    // Stepping just past the 2.0pp boundary (-2.01pp) fails closed under default 2.0pp gate.
+    let mut slightly_worse = candidate;
+    slightly_worse
+        .tracks
+        .insert("Engineering Design".to_string(), 67.99);
+    let boundary_fail = compare_reports(&incumbent, &slightly_worse, NonRegressionGate::default());
+    assert!(!boundary_fail.passed);
+    assert_eq!(
+        boundary_fail.refusal_reason,
+        Some(GateRefusalReason::TrackRegression)
+    );
+}
+
+#[test]
+fn non_regression_gate_fails_closed_on_missing_candidate_track_and_allows_extra_tracks() {
+    let incumbent = domain_report(
+        "inc-3",
+        "zen-incumbent",
+        None,
+        &[
+            ("Chemistry", 70.0),
+            ("Engineering Design", 70.0),
+            ("Mathematics", 70.0),
+        ],
+        Vec::new(),
+    );
+    // Candidate omits Engineering Design while boosting the other two tracks.
+    let missing_cand = domain_report(
+        "cand-missing",
+        "zen-candidate",
+        None,
+        &[("Chemistry", 85.0), ("Mathematics", 85.0)],
+        Vec::new(),
+    );
+
+    let verdict = compare_reports(&incumbent, &missing_cand, NonRegressionGate::default());
+    assert!(!verdict.passed);
+    assert_eq!(
+        verdict.refusal_reason,
+        Some(GateRefusalReason::MissingCandidateTracks)
+    );
+    assert_eq!(
+        verdict.refusal_code.as_deref(),
+        Some("missing_candidate_tracks")
+    );
+    assert_eq!(verdict.missing_tracks, vec!["Engineering Design".to_string()]);
+    assert!(verdict.require_passed().is_err());
+
+    // Candidate keeping all incumbent tracks plus adding a new track passes and records extra track.
+    let extra_cand = domain_report(
+        "cand-extra",
+        "zen-candidate",
+        None,
+        &[
+            ("Chemistry", 72.0),
+            ("Engineering Design", 71.0),
+            ("Mathematics", 73.0),
+            ("Quantum Optics", 65.0),
+        ],
+        Vec::new(),
+    );
+    let extra_verdict = compare_reports(&incumbent, &extra_cand, NonRegressionGate::default());
+    assert!(extra_verdict.passed);
+    assert!(extra_verdict.missing_tracks.is_empty());
+    assert_eq!(
+        extra_verdict.extra_candidate_tracks,
+        vec!["Quantum Optics".to_string()]
+    );
+}
+
+#[test]
+fn non_regression_gate_fails_closed_on_invalid_thresholds_and_invalid_scores() {
+    let valid_inc = domain_report("inc-4", "m1", None, &[("RSI-Code", 70.0)], Vec::new());
+    let valid_cand = domain_report("cand-4", "m2", None, &[("RSI-Code", 75.0)], Vec::new());
+
+    // Invalid max_track_loss_pp values: NaN, negative, +inf, -inf -> all fail closed.
+    for bad in [f64::NAN, -1.0, -0.0001, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            NonRegressionGate::new(bad).is_err(),
+            "expected NonRegressionGate::new({bad}) to fail"
+        );
+        let v = compare_reports(
+            &valid_inc,
+            &valid_cand,
+            NonRegressionGate {
+                max_track_loss_pp: bad,
+            },
+        );
+        assert!(!v.passed, "expected fail-closed for max_track_loss_pp={bad}");
+        assert_eq!(v.refusal_reason, Some(GateRefusalReason::InvalidThreshold));
+        assert_eq!(v.refusal_code.as_deref(), Some("invalid_threshold"));
+        // Even for NaN threshold, serialized JSON must round-trip cleanly without NaN errors.
+        let serialized = serde_json::to_string(&v).unwrap();
+        let roundtrip: NonRegressionVerdict = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, v);
+    }
+
+    // Empty incumbent tracks -> fail closed.
+    let empty_inc = domain_report("inc-empty", "m1", None, &[], Vec::new());
+    let empty_v = compare_reports(&empty_inc, &valid_cand, NonRegressionGate::default());
+    assert!(!empty_v.passed);
+    assert_eq!(
+        empty_v.refusal_reason,
+        Some(GateRefusalReason::EmptyIncumbentTracks)
+    );
+
+    // Non-finite or out-of-range track/aggregate scores on either side -> fail closed.
+    for bad_score in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 100.1] {
+        let bad_inc = domain_report("inc-bad", "m1", None, &[("RSI-Code", bad_score)], Vec::new());
+        let v1 = compare_reports(&bad_inc, &valid_cand, NonRegressionGate::default());
+        assert!(!v1.passed);
+        assert_eq!(v1.refusal_reason, Some(GateRefusalReason::InvalidScore));
+
+        let bad_cand =
+            domain_report("cand-bad", "m2", None, &[("RSI-Code", bad_score)], Vec::new());
+        let v2 = compare_reports(&valid_inc, &bad_cand, NonRegressionGate::default());
+        assert!(!v2.passed);
+        assert_eq!(v2.refusal_reason, Some(GateRefusalReason::InvalidScore));
+
+        let bad_agg = domain_report(
+            "cand-bad-agg",
+            "m2",
+            Some(bad_score),
+            &[("RSI-Code", 75.0)],
+            Vec::new(),
+        );
+        let v3 = compare_reports(&valid_inc, &bad_agg, NonRegressionGate::default());
+        assert!(!v3.passed);
+        assert_eq!(v3.refusal_reason, Some(GateRefusalReason::InvalidScore));
+    }
+}
+
+#[test]
+fn paired_item_regression_extraction_returns_exact_ids_only_with_zero_prompt_text() {
+    // Deserialize directly from JSON containing sensitive raw private prompts to prove
+    // private prompt strings are stripped at the boundary and NEVER leak into verdicts.
+    let secret_prompt_a = "TOP_SECRET_SEALED_PROMPT_CANTILEVER_BEAM_STRESS_TENSOR_991";
+    let secret_prompt_b = "CONFIDENTIAL_PRIVATE_HOLD_OUT_REACTOR_CATALYST_PROMPT_442";
+    let inc_json = serde_json::json!({
+        "run_id": "inc-items",
+        "model_id": "zen-base",
+        "tracks": {
+            "Engineering Design": 80.0,
+            "Chemistry": 60.0
+        },
+        "items": [
+            {
+                "item_id": "eng-01",
+                "family_id": "fam-eng-beam",
+                "track": "Engineering Design",
+                "passed": true,
+                "prompt": secret_prompt_a
+            },
+            {
+                "item_id": "eng-02",
+                "family_id": "fam-eng-beam",
+                "track": "Engineering Design",
+                "passed": true,
+                "prompt": secret_prompt_a
+            },
+            {
+                "item_id": "eng-03",
+                "family_id": "fam-eng-truss",
+                "track": "Engineering Design",
+                "passed": true,
+                "prompt": "ANOTHER_PRIVATE_TRUSS_PROMPT_777"
+            },
+            {
+                "item_id": "eng-04",
+                "family_id": "fam-eng-fluid",
+                "track": "Engineering Design",
+                "passed": false,
+                "prompt": "PRIVATE_FLUID_PROMPT_888"
+            },
+            {
+                "item_id": "chem-01",
+                "family_id": "fam-chem-cat",
+                "track": "Chemistry",
+                "passed": false,
+                "prompt": secret_prompt_b
+            },
+            {
+                "item_id": "chem-02",
+                "family_id": "fam-chem-eq",
+                "track": "Chemistry",
+                "passed": true,
+                "prompt": secret_prompt_b
+            }
+        ]
+    });
+    let cand_json = serde_json::json!({
+        "run_id": "cand-items",
+        "model_id": "zen-cand",
+        "tracks": {
+            "Engineering Design": 50.0,
+            "Chemistry": 95.0
+        },
+        "items": [
+            {
+                "item_id": "eng-01",
+                "family_id": "fam-eng-beam",
+                "track": "Engineering Design",
+                "passed": false,
+                "prompt": secret_prompt_a
+            },
+            {
+                "item_id": "eng-02",
+                "family_id": "fam-eng-beam",
+                "track": "Engineering Design",
+                "passed": true,
+                "prompt": secret_prompt_a
+            },
+            {
+                "item_id": "eng-03",
+                "family_id": "fam-eng-truss",
+                "track": "Engineering Design",
+                "passed": false,
+                "prompt": "ANOTHER_PRIVATE_TRUSS_PROMPT_777"
+            },
+            {
+                "item_id": "eng-04",
+                "family_id": "fam-eng-fluid",
+                "track": "Engineering Design",
+                "passed": true,
+                "prompt": "PRIVATE_FLUID_PROMPT_888"
+            },
+            {
+                "item_id": "chem-01",
+                "family_id": "fam-chem-cat",
+                "track": "Chemistry",
+                "passed": true,
+                "prompt": secret_prompt_b
+            },
+            {
+                "item_id": "chem-02",
+                "family_id": "fam-chem-eq",
+                "track": "Chemistry",
+                "passed": true,
+                "prompt": secret_prompt_b
+            }
+        ]
+    });
+
+    let inc: DomainScoreReport = serde_json::from_value(inc_json).unwrap();
+    let cand: DomainScoreReport = serde_json::from_value(cand_json).unwrap();
+    let verdict = compare_reports(&inc, &cand, NonRegressionGate::default());
+
+    // Aggregate rose (+2.5pp: 70.0 -> 72.5), yet Engineering Design dropped -30.0pp -> FAIL-CLOSED.
+    assert!(!verdict.passed);
+    assert_eq!(verdict.refusal_reason, Some(GateRefusalReason::TrackRegression));
+    assert!((verdict.aggregate_delta_pp.unwrap() - 2.5).abs() < 1e-9);
+
+    let reg = verdict
+        .item_regressions
+        .as_ref()
+        .expect("paired item regressions must be extracted");
+    assert_eq!(reg.total_paired_items, 6);
+    assert_eq!(reg.total_regressed_items, 2);
+    assert_eq!(reg.total_improved_items, 2);
+    assert_eq!(reg.unpaired_incumbent_items, 0);
+    assert_eq!(reg.unpaired_candidate_items, 0);
+
+    let eng = &reg.by_track["Engineering Design"];
+    assert_eq!(eng.paired_items, 4);
+    assert_eq!(eng.regressed_count, 2);
+    assert_eq!(eng.improved_count, 1);
+    assert_eq!(eng.both_passed_count, 1);
+    assert_eq!(eng.both_failed_count, 0);
+    assert_eq!(
+        eng.regressed_items,
+        vec![
+            RegressedItem {
+                item_id: "eng-01".to_string(),
+                family_id: Some("fam-eng-beam".to_string()),
+            },
+            RegressedItem {
+                item_id: "eng-03".to_string(),
+                family_id: Some("fam-eng-truss".to_string()),
+            },
+        ]
+    );
+    assert_eq!(
+        eng.regressed_families,
+        vec!["fam-eng-beam".to_string(), "fam-eng-truss".to_string()]
+    );
+
+    let chem = &reg.by_track["Chemistry"];
+    assert_eq!(chem.regressed_count, 0);
+    assert_eq!(chem.improved_count, 1);
+    assert!(chem.regressed_items.is_empty());
+    assert!(chem.regressed_families.is_empty());
+
+    // Serialized verdict JSON must contain ZERO private prompt text.
+    let serialized = serde_json::to_string_pretty(&verdict).unwrap();
+    for forbidden in [
+        secret_prompt_a,
+        secret_prompt_b,
+        "CANTILEVER",
+        "CATALYST",
+        "ANOTHER_PRIVATE_TRUSS",
+        "PRIVATE_FLUID",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "verdict JSON leaked private prompt substring `{forbidden}`: {serialized}"
+        );
+    }
+
+    // Conflicting family_id across incumbent and candidate fails closed.
+    let bad_inc = vec![ItemOutcomeRef {
+        item_id: "x-1".into(),
+        family_id: Some("fam-a".into()),
+        track: "Chemistry".into(),
+        passed: true,
+    }];
+    let bad_cand = vec![ItemOutcomeRef {
+        item_id: "x-1".into(),
+        family_id: Some("fam-b".into()),
+        track: "Chemistry".into(),
+        passed: false,
+    }];
+    assert!(extract_item_regressions(&bad_inc, &bad_cand).is_err());
+
+    // Duplicate (track, item_id) within one side fails closed.
+    let dup = vec![
+        ItemOutcomeRef {
+            item_id: "x-1".into(),
+            family_id: Some("fam-a".into()),
+            track: "Chemistry".into(),
+            passed: true,
+        },
+        ItemOutcomeRef {
+            item_id: " x-1 ".into(),
+            family_id: Some("fam-a".into()),
+            track: "Chemistry".into(),
+            passed: false,
+        },
+    ];
+    assert!(extract_item_regressions(&dup, &bad_inc).is_err());
+}
+
+#[tokio::test]
+async fn cli_rsi_compare_end_to_end_domain_reports_and_sealed_rsi_reports() {
+    use super::cli::run_argv;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inc_path = tmp.path().join("incumbent.json");
+    let cand_pass_path = tmp.path().join("candidate_pass.json");
+    let cand_fail_path = tmp.path().join("candidate_fail.json");
+    let out_pass = tmp.path().join("out/verdict_pass.json");
+    let out_fail = tmp.path().join("out/verdict_fail.json");
+    let out_bad_thresh = tmp.path().join("out/verdict_bad_thresh.json");
+
+    let secret = "SEALED_HOLD_OUT_PROMPT_DO_NOT_LEAK_XYZ";
+    std::fs::write(
+        &inc_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": "inc-cli",
+            "model_id": "zen-7-base",
+            "tracks": {
+                "Engineering Design": 70.0,
+                "Mathematics": 70.0,
+                "Chemistry": 70.0
+            },
+            "items": [
+                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": true, "prompt": secret},
+                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": false, "prompt": secret}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &cand_pass_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": "cand-cli-pass",
+            "model_id": "zen-7-good",
+            "tracks": {
+                "Engineering Design": 68.5,
+                "Mathematics": 78.0,
+                "Chemistry": 75.5
+            },
+            "items": [
+                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": true, "prompt": secret},
+                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": true, "prompt": secret}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &cand_fail_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": "cand-cli-fail",
+            "model_id": "zen-7-regressed",
+            "tracks": {
+                "Engineering Design": 63.5,
+                "Mathematics": 82.0,
+                "Chemistry": 78.5
+            },
+            "items": [
+                {"item_id": "ed-1", "family_id": "f-ed-1", "track": "Engineering Design", "passed": false, "prompt": secret},
+                {"item_id": "ma-1", "family_id": "f-ma-1", "track": "Mathematics", "passed": true, "prompt": secret}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1) Passing comparison exits Ok(()) and writes passing verdict JSON.
+    run_argv(
+        &[
+            "compare".into(),
+            "--incumbent".into(),
+            inc_path.display().to_string(),
+            "--candidate".into(),
+            cand_pass_path.display().to_string(),
+            "--max-domain-loss".into(),
+            "2.0".into(),
+            "--out".into(),
+            out_pass.display().to_string(),
+            "--json".into(),
+        ],
+        tmp.path(),
+    )
+    .await
+    .unwrap();
+    let pass_verdict: NonRegressionVerdict =
+        serde_json::from_str(&std::fs::read_to_string(&out_pass).unwrap()).unwrap();
+    assert!(pass_verdict.passed);
+    assert!(pass_verdict.regressed_tracks.is_empty());
+
+    // 2) Specialist regression fails with Err (non-zero exit), writes failing verdict JSON, and leaks zero prompt text.
+    let fail_err = run_argv(
+        &[
+            "compare".into(),
+            "--incumbent".into(),
+            inc_path.display().to_string(),
+            "--candidate".into(),
+            cand_fail_path.display().to_string(),
+            "--max-domain-loss".into(),
+            "2.0".into(),
+            "--out".into(),
+            out_fail.display().to_string(),
+            "--json".into(),
+        ],
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        fail_err.to_string().contains("track_regression"),
+        "unexpected error: {fail_err}"
+    );
+    let fail_raw = std::fs::read_to_string(&out_fail).unwrap();
+    assert!(
+        !fail_raw.contains(secret),
+        "verdict artifact leaked prompt text: {fail_raw}"
+    );
+    let fail_verdict: NonRegressionVerdict = serde_json::from_str(&fail_raw).unwrap();
+    assert!(!fail_verdict.passed);
+    assert_eq!(fail_verdict.regressed_tracks.len(), 1);
+    assert_eq!(fail_verdict.regressed_tracks[0].track, "Engineering Design");
+    let item_reg = fail_verdict.item_regressions.unwrap();
+    assert_eq!(item_reg.total_regressed_items, 1);
+    assert_eq!(
+        item_reg.by_track["Engineering Design"].regressed_items,
+        vec![RegressedItem {
+            item_id: "ed-1".to_string(),
+            family_id: Some("f-ed-1".to_string()),
+        }]
+    );
+
+    // 3) Negative or NaN --max-domain-loss fails closed and writes NO output file.
+    for bad_arg in ["-1.0", "NaN"] {
+        let err = run_argv(
+            &[
+                "compare".into(),
+                "--incumbent".into(),
+                inc_path.display().to_string(),
+                "--candidate".into(),
+                cand_pass_path.display().to_string(),
+                "--max-domain-loss".into(),
+                bad_arg.into(),
+                "--out".into(),
+                out_bad_thresh.display().to_string(),
+            ],
+            tmp.path(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("max_track_loss_pp"),
+            "unexpected error for {bad_arg}: {err}"
+        );
+        assert!(!out_bad_thresh.exists());
+    }
+
+    // 4) --out colliding with --incumbent is refused fail-closed.
+    let collide_err = run_argv(
+        &[
+            "compare".into(),
+            "--incumbent".into(),
+            inc_path.display().to_string(),
+            "--candidate".into(),
+            cand_pass_path.display().to_string(),
+            "--out".into(),
+            inc_path.display().to_string(),
+        ],
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        collide_err.to_string().contains("same path"),
+        "unexpected error: {collide_err}"
+    );
+
+    // 5) Full cryptographically sealed RecursiveSiReport comparison via CLI (and tamper refusal).
+    let mut rsi_cfg = cfg("rsi-inc-sealed");
+    rsi_cfg.tracks = vec![RsiTrack::RsiCode, RsiTrack::RsiScience];
+    rsi_cfg.arms = vec![AblationArm::FrozenBaseline];
+    let tasks = tasks_for(&rsi_cfg.tracks, 20, 2);
+
+    // Incumbent: 16/20 (80%) on RSI-Code, 16/20 (80%) on RSI-Science.
+    let inc_exec = GenHarnessExecutor::new(|_c, t, arm| {
+        let idx: usize = t.item_id.rsplit('-').next().unwrap().parse().unwrap();
+        Ok(answered(t, arm, idx < 16))
+    });
+    let inc_rsi = run_recursive_si(&rsi_cfg, &tasks, &inc_exec).unwrap();
+
+    // Candidate: 20/20 (100%, +20pp) on RSI-Code, 14/20 (70%, -10pp) on RSI-Science -> agg +5pp, Science regressed!
+    let mut cand_rsi_cfg = rsi_cfg.clone();
+    cand_rsi_cfg.run_id = "rsi-cand-sealed".into();
+    let cand_exec = GenHarnessExecutor::new(|_c, t, arm| {
+        let idx: usize = t.item_id.rsplit('-').next().unwrap().parse().unwrap();
+        let pass = match t.track {
+            RsiTrack::RsiCode => true,
+            RsiTrack::RsiScience => idx < 14,
+            _ => false,
+        };
+        Ok(answered(t, arm, pass))
+    });
+    let mut cand_rsi = run_recursive_si(&cand_rsi_cfg, &tasks, &cand_exec).unwrap();
+
+    let rsi_inc_path = tmp.path().join("rsi_inc.json");
+    let rsi_cand_path = tmp.path().join("rsi_cand.json");
+    let rsi_out_path = tmp.path().join("out/rsi_verdict.json");
+    std::fs::write(&rsi_inc_path, serde_json::to_string_pretty(&inc_rsi).unwrap()).unwrap();
+    std::fs::write(&rsi_cand_path, serde_json::to_string_pretty(&cand_rsi).unwrap()).unwrap();
+
+    let rsi_fail = run_argv(
+        &[
+            "compare".into(),
+            "--incumbent".into(),
+            rsi_inc_path.display().to_string(),
+            "--candidate".into(),
+            rsi_cand_path.display().to_string(),
+            "--out".into(),
+            rsi_out_path.display().to_string(),
+            "--json".into(),
+        ],
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert!(rsi_fail.to_string().contains("track_regression"), "{rsi_fail}");
+    let rsi_verdict: NonRegressionVerdict =
+        serde_json::from_str(&std::fs::read_to_string(&rsi_out_path).unwrap()).unwrap();
+    assert!(!rsi_verdict.passed);
+    assert!((rsi_verdict.aggregate_delta_pp.unwrap() - 5.0).abs() < 1e-9);
+    assert_eq!(rsi_verdict.regressed_tracks.len(), 1);
+    assert_eq!(rsi_verdict.regressed_tracks[0].track, "RSI-Science");
+    assert!((rsi_verdict.regressed_tracks[0].delta_pp - (-10.0)).abs() < 1e-9);
+    let rsi_item_reg = rsi_verdict.item_regressions.unwrap();
+    assert_eq!(rsi_item_reg.by_track["RSI-Science"].regressed_count, 2);
+    assert_eq!(
+        rsi_item_reg.by_track["RSI-Science"]
+            .regressed_items
+            .iter()
+            .map(|r| r.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["RSI-Science-14", "RSI-Science-15"]
+    );
+
+    // Tampered RecursiveSiReport seal MUST be rejected fail-closed!
+    cand_rsi.outcomes[0].passed = !cand_rsi.outcomes[0].passed;
+    let tampered_path = tmp.path().join("rsi_tampered.json");
+    std::fs::write(&tampered_path, serde_json::to_string_pretty(&cand_rsi).unwrap()).unwrap();
+    let tamper_err = run_argv(
+        &[
+            "compare".into(),
+            "--incumbent".into(),
+            rsi_inc_path.display().to_string(),
+            "--candidate".into(),
+            tampered_path.display().to_string(),
+        ],
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{tamper_err:#}").contains("anti-tamper seal FAILED"),
+        "expected seal verification failure, got: {tamper_err:#}"
+    );
+}

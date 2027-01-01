@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod engine;
+pub mod gate;
 pub mod poui;
 pub mod publish;
 pub mod runner;
@@ -18,6 +19,12 @@ mod engine_tests;
 #[cfg(test)]
 mod tests;
 
+pub use gate::{
+    compare_reports, compare_rsi_reports, extract_item_regressions, DomainScoreReport,
+    GateRefusalReason, ItemOutcomeRef, ItemRegressionSummary, NonRegressionGate,
+    NonRegressionVerdict, RegressedItem, TrackDelta, TrackItemRegressions,
+    DEFAULT_MAX_TRACK_LOSS_PP, NON_REGRESSION_GATE_SCHEMA,
+};
 pub use runner::{
     analyze_outcomes, run_recursive_si, GenHarnessExecutor, RecursiveSiReport, RsiRunConfig, RsiTask, RsiTaskExecutor,
     TrackArmSummary,
