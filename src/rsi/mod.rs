@@ -27,8 +27,9 @@ pub use spec::{
     RECURSIVE_SI_SPEC_VERSION,
 };
 pub use split::{
-    assign_family, build_sealed_fingerprints, partition_items, SealedFingerprintManifest, Split,
-    SplitPartition, CANONICAL_PRIVATE_REPORT_PER_MILLE, MAX_PRIVATE_REPORT_PER_MILLE,
+    assign_family, build_sealed_fingerprints, partition_items, partition_items_stratified,
+    SealedFingerprintManifest, Split, SplitPartition, StratumSplitCounts,
+    CANONICAL_PRIVATE_REPORT_PER_MILLE, MAX_PRIVATE_REPORT_PER_MILLE,
     MAX_REALIZED_PRIVATE_SHARE_PCT, MIN_PRIVATE_REPORT_PER_MILLE, MIN_REALIZED_PRIVATE_SHARE_PCT,
     SEALED_FINGERPRINT_SCHEMA,
 };

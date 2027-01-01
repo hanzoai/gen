@@ -1222,3 +1222,449 @@ fn cli_split_rejects_path_collisions_and_writes_atomically() {
         .collect();
     assert!(leftover_tmps.is_empty(), "found leftover temp files: {leftover_tmps:?}");
 }
+
+fn sei_v1_panel_items() -> Vec<(String, String, String, String)> {
+    // 5 domains x (4, 6, 5, 6, 4) = 25 families, 2 twins each = 50 items.
+    let spec: [(&str, usize); 5] = [
+        ("astrophysics", 4),
+        ("biochemistry", 6),
+        ("condensed_matter", 5),
+        ("earth_sciences", 6),
+        ("quantum_chemistry", 4),
+    ];
+    let topics = [
+        "spectroscopy", "calorimetry", "interferometry", "diffraction", "chromatography",
+        "magnetometry", "rheology", "tribology", "photometry", "voltammetry",
+        "thermometry", "seismometry", "gravimetry", "ellipsometry", "polarimetry",
+        "fluorometry", "conductometry", "osmometry", "viscometry", "manometry",
+        "dilatometry", "nephelometry", "radiometry", "densitometry", "barometry",
+    ];
+    let mut items = Vec::new();
+    let mut fam_seq = 0usize;
+    for (domain, n_fams) in spec {
+        for f in 0..n_fams {
+            let fam_id = format!("sei-{domain}-fam-{f:02}");
+            let topic = topics[fam_seq];
+            for twin in 0..2usize {
+                let item_id = format!("sei-{domain}-{f:02}-{twin}");
+                let variant = if twin == 0 { "isothermal" } else { "adiabatic" };
+                let prompt = format!(
+                    "Evaluate {domain} {topic} observable under {variant} equilibrium for family {fam_seq} trial {twin}"
+                );
+                items.push((item_id, fam_id.clone(), domain.to_string(), prompt));
+            }
+            fam_seq += 1;
+        }
+    }
+    assert_eq!(fam_seq, 25);
+    assert_eq!(items.len(), 50);
+    items
+}
+
+#[test]
+fn stratified_sei_v1_panel_guarantees_balanced_domain_coverage_and_fingerprints() {
+    use std::collections::BTreeSet;
+    use super::cli::execute_split;
+    use super::split::{
+        partition_items_stratified, sha256_hex, Entry, SealedFingerprintManifest,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE, SEALED_FINGERPRINT_SCHEMA,
+    };
+
+    let items = sei_v1_panel_items();
+    let part = partition_items_stratified(
+        items.clone(),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), Some(dom.clone())),
+    )
+    .unwrap();
+
+    assert_eq!(part.total_families, 25);
+    assert_eq!(part.public_select.len() + part.private_report.len(), 50);
+    assert_eq!(part.strata.len(), 5);
+
+    // Every domain must have >= 1 public family AND >= 3 private families.
+    // Specifically for (4, 6, 5, 6, 4) at 650/1000:
+    //   n=4 -> 1 pub / 3 priv; n=6 -> 2 pub / 4 priv; n=5 -> 2 pub / 3 priv.
+    let expected_counts: [(&str, usize, usize); 5] = [
+        ("astrophysics", 1, 3),
+        ("biochemistry", 2, 4),
+        ("condensed_matter", 2, 3),
+        ("earth_sciences", 2, 4),
+        ("quantum_chemistry", 1, 3),
+    ];
+    for (dom, exp_pub, exp_priv) in expected_counts {
+        let counts = part.strata.get(dom).expect("domain missing from strata");
+        assert!(
+            counts.public_select_families >= 1,
+            "domain {dom} had 0 public families: {counts:?}"
+        );
+        assert!(
+            counts.private_report_families >= 3,
+            "domain {dom} had <3 private families: {counts:?}"
+        );
+        assert_eq!(counts.public_select_families, exp_pub, "domain {dom}");
+        assert_eq!(counts.private_report_families, exp_priv, "domain {dom}");
+        assert_eq!(counts.total_families, exp_pub + exp_priv, "domain {dom}");
+        assert_eq!(counts.public_select_items, exp_pub * 2, "domain {dom}");
+        assert_eq!(counts.private_report_items, exp_priv * 2, "domain {dom}");
+        assert_eq!(counts.total_items, (exp_pub + exp_priv) * 2, "domain {dom}");
+    }
+
+    // Zero cross-split family overlap.
+    let pub_fams: BTreeSet<&str> = part.select_entries.iter().map(|e| e.family.as_str()).collect();
+    let priv_fams: BTreeSet<&str> = part.report_entries.iter().map(|e| e.family.as_str()).collect();
+    assert!(pub_fams.is_disjoint(&priv_fams));
+    assert_eq!(pub_fams.len(), 8);
+    assert_eq!(priv_fams.len(), 17);
+
+    // Realized share strictly inside [60%, 70%] on both families and items (17/25 = 68.0%).
+    let fam_share_pct = (part.private_report_families as f64 * 100.0) / (part.total_families as f64);
+    let item_share_pct = (part.private_report.len() as f64 * 100.0) / 50.0;
+    assert!(
+        (60.0..=70.0).contains(&fam_share_pct),
+        "family share {fam_share_pct:.2}% outside [60%, 70%]"
+    );
+    assert!(
+        (60.0..=70.0).contains(&item_share_pct),
+        "item share {item_share_pct:.2}% outside [60%, 70%]"
+    );
+
+    // End-to-end JSONL via execute_split exercising sei_domain / domain / track / category fallback.
+    let tmp = tempfile::tempdir().unwrap();
+    let in_path = tmp.path().join("sei_v1.jsonl");
+    let out_pub = tmp.path().join("out/sei_pub.jsonl");
+    let out_priv = tmp.path().join("out/sei_priv.jsonl");
+    let out_fp = tmp.path().join("out/sei_fp.json");
+
+    let mut lines = Vec::with_capacity(items.len());
+    for (idx, (id, fam, dom, prompt)) in items.iter().enumerate() {
+        let obj = match idx % 4 {
+            0 => serde_json::json!({
+                "item_id": id,
+                "sei_family_id": fam,
+                "sei_domain": dom,
+                "prompt": prompt
+            }),
+            1 => serde_json::json!({
+                "item_id": id,
+                "family_id": fam,
+                "sei_domain": "   ",
+                "domain": dom,
+                "prompt": prompt
+            }),
+            2 => serde_json::json!({
+                "id": id,
+                "family": fam,
+                "track": dom,
+                "question": prompt
+            }),
+            _ => serde_json::json!({
+                "id": id,
+                "family": fam,
+                "category": dom,
+                "problem": prompt
+            }),
+        };
+        lines.push(obj.to_string());
+    }
+    std::fs::write(&in_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let manifest = execute_split(
+        &in_path,
+        &out_pub,
+        &out_priv,
+        &out_fp,
+        Some("sei-v1.0"),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+    )
+    .unwrap();
+
+    assert_eq!(manifest.schema_version, SEALED_FINGERPRINT_SCHEMA);
+    assert_eq!(manifest.total_items, 50);
+    assert_eq!(manifest.total_families, 25);
+    assert_eq!(manifest.public_select_families, 8);
+    assert_eq!(manifest.private_report_families, 17);
+    assert_eq!(manifest.strata, part.strata);
+
+    let pub_bytes = std::fs::read(&out_pub).unwrap();
+    let priv_bytes = std::fs::read(&out_priv).unwrap();
+    let fp_raw = std::fs::read_to_string(&out_fp).unwrap();
+    let fp_disk: SealedFingerprintManifest = serde_json::from_str(&fp_raw).unwrap();
+    assert_eq!(fp_disk, manifest);
+    assert_eq!(fp_disk.public_select_sha256, sha256_hex(&pub_bytes));
+    assert_eq!(fp_disk.private_report_sha256, sha256_hex(&priv_bytes));
+    assert!(fp_disk.private_prompt_sha256s.iter().all(|h| h.len() == 64));
+    assert!(fp_disk.private_trigram_sha256s.iter().all(|h| h.len() == 64));
+    assert!(fp_disk.private_item_ids_sha256.iter().all(|h| h.len() == 64));
+    // Zero plaintext private prompts, private item IDs, or private family IDs in manifest JSON.
+    for entry in &part.report_entries {
+        assert!(!fp_raw.contains(&entry.id), "private item id leaked: {}", entry.id);
+        assert!(!fp_raw.contains(&entry.family), "private family leaked: {}", entry.family);
+    }
+    for (_, _, _, prompt) in &part.private_report {
+        assert!(!fp_raw.contains(prompt.as_str()), "private prompt leaked");
+    }
+
+    // Also verify Vec<RsiTask> stratification across all 6 canonical RsiTrack values.
+    let rsi_in = tmp.path().join("rsi_6tracks.json");
+    let rsi_pub = tmp.path().join("out/rsi_6tracks_pub.json");
+    let rsi_priv = tmp.path().join("out/rsi_6tracks_priv.json");
+    let rsi_fp = tmp.path().join("out/rsi_6tracks_fp.json");
+    let mut rsi_tasks = Vec::new();
+    for (ti, &track) in RsiTrack::ALL.iter().enumerate() {
+        for f in 0..4usize {
+            rsi_tasks.push(task(
+                &format!("t-{ti}-{f}"),
+                &format!("tfam-{ti}-{f}"),
+                &format!(
+                    "Solve {} benchmark problem {} with deterministic verification step {}",
+                    track.as_str(),
+                    ["alpha", "beta", "gamma", "delta"][f],
+                    ["north", "south", "east", "west", "zenith", "nadir"][ti]
+                ),
+                track,
+                Split::Report,
+            ));
+        }
+    }
+    std::fs::write(&rsi_in, serde_json::to_string_pretty(&rsi_tasks).unwrap()).unwrap();
+    let rsi_manifest =
+        execute_split(&rsi_in, &rsi_pub, &rsi_priv, &rsi_fp, None, 20270101, 650).unwrap();
+    assert_eq!(rsi_manifest.strata.len(), 6);
+    for track in RsiTrack::ALL {
+        let counts = rsi_manifest
+            .strata
+            .get(track.as_str())
+            .expect("track missing from strata");
+        assert_eq!(counts.public_select_families, 1);
+        assert_eq!(counts.private_report_families, 3);
+    }
+}
+
+#[test]
+fn stratified_split_refuses_family_crossing_strata_fail_closed() {
+    use super::cli::execute_split;
+    use super::split::{partition_items_stratified, Entry, Refused, CANONICAL_PRIVATE_REPORT_PER_MILLE};
+
+    // 1) Direct refusal when one family_id appears in two different named strata.
+    let mut items = sei_v1_panel_items();
+    // Corrupt the second twin of family 0 so it claims a different domain.
+    items[1].2 = "biochemistry".to_string();
+    let err = partition_items_stratified(
+        items.clone(),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), Some(dom.clone())),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "family_crosses_strata");
+    assert_eq!(
+        err,
+        Refused::FamilyCrossesStrata {
+            family: "sei-astrophysics-fam-00".to_string(),
+            first_stratum: "astrophysics".to_string(),
+            second_stratum: "biochemistry".to_string(),
+        }
+    );
+
+    // 2) Direct refusal when one family_id mixes a named stratum and None.
+    let mixed = vec![
+        ("m1".to_string(), "fam-mixed".to_string(), Some("physics".to_string()), "Derive wave dispersion in vacuum".to_string()),
+        ("m2".to_string(), "fam-mixed".to_string(), None, "Derive group velocity in waveguide".to_string()),
+    ];
+    let mixed_err = partition_items_stratified(
+        mixed,
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), dom.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(mixed_err.code(), "family_crosses_strata");
+
+    // 3) CLI execute_split refuses cross-stratum family fail-closed and writes ZERO files.
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_in = tmp.path().join("cross_strata.jsonl");
+    let out_pub = tmp.path().join("out/pub.jsonl");
+    let out_priv = tmp.path().join("out/priv.jsonl");
+    let out_fp = tmp.path().join("out/fp.json");
+    let lines: Vec<String> = items
+        .iter()
+        .map(|(id, fam, dom, prompt)| {
+            serde_json::json!({
+                "item_id": id,
+                "family_id": fam,
+                "sei_domain": dom,
+                "prompt": prompt
+            })
+            .to_string()
+        })
+        .collect();
+    std::fs::write(&bad_in, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let cli_err = format!(
+        "{:#}",
+        execute_split(&bad_in, &out_pub, &out_priv, &out_fp, None, 20270101, 650).unwrap_err()
+    );
+    assert!(
+        cli_err.contains("appears in multiple strata"),
+        "unexpected error: {cli_err}"
+    );
+    assert!(!out_pub.exists() && !out_priv.exists() && !out_fp.exists());
+}
+
+#[test]
+fn stratified_split_is_deterministic_across_repeated_runs() {
+    use super::cli::execute_split;
+    use super::split::{partition_items_stratified, Entry, CANONICAL_PRIVATE_REPORT_PER_MILLE};
+
+    let items = sei_v1_panel_items();
+    let run1 = partition_items_stratified(
+        items.clone(),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), Some(dom.clone())),
+    )
+    .unwrap();
+    let run2 = partition_items_stratified(
+        items.clone(),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), Some(dom.clone())),
+    )
+    .unwrap();
+    assert_eq!(run1, run2);
+
+    // Different seed still satisfies per-domain balance and [60%, 70%] realized share.
+    let other_seed = partition_items_stratified(
+        items.clone(),
+        99999999,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, fam, dom, prompt)| (Entry::new(id, fam, prompt), Some(dom.clone())),
+    )
+    .unwrap();
+    assert_eq!(other_seed.strata, run1.strata);
+    assert_ne!(
+        other_seed.public_select, run1.public_select,
+        "different seeds should permute family assignments within strata"
+    );
+
+    // Byte-for-byte determinism through execute_split.
+    let tmp = tempfile::tempdir().unwrap();
+    let in_path = tmp.path().join("det.jsonl");
+    let lines: Vec<String> = items
+        .iter()
+        .map(|(id, fam, dom, prompt)| {
+            serde_json::json!({
+                "item_id": id,
+                "family_id": fam,
+                "sei_domain": dom,
+                "prompt": prompt
+            })
+            .to_string()
+        })
+        .collect();
+    std::fs::write(&in_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let (pub_a, priv_a, fp_a) = (
+        tmp.path().join("a/pub.jsonl"),
+        tmp.path().join("a/priv.jsonl"),
+        tmp.path().join("a/fp.json"),
+    );
+    let (pub_b, priv_b, fp_b) = (
+        tmp.path().join("b/pub.jsonl"),
+        tmp.path().join("b/priv.jsonl"),
+        tmp.path().join("b/fp.json"),
+    );
+    let m_a = execute_split(&in_path, &pub_a, &priv_a, &fp_a, Some("det"), 20270101, 650).unwrap();
+    let m_b = execute_split(&in_path, &pub_b, &priv_b, &fp_b, Some("det"), 20270101, 650).unwrap();
+    assert_eq!(m_a, m_b);
+    assert_eq!(std::fs::read(&pub_a).unwrap(), std::fs::read(&pub_b).unwrap());
+    assert_eq!(std::fs::read(&priv_a).unwrap(), std::fs::read(&priv_b).unwrap());
+    assert_eq!(std::fs::read(&fp_a).unwrap(), std::fs::read(&fp_b).unwrap());
+}
+
+#[test]
+fn unstratified_and_single_stratum_splits_preserve_backwards_compatibility() {
+    use super::cli::execute_split;
+    use super::split::{
+        assign_family, partition_items, partition_items_stratified, Entry, Split,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+    };
+
+    let topics = [
+        "argon", "basalt", "cobalt", "diorite", "erbium", "feldspar", "gallium", "hafnium",
+        "indium", "jasper", "krypton", "lithium", "mica", "neon", "osmium", "pyrite",
+        "quartz", "rhodium", "silica", "talc",
+    ];
+    let items: Vec<(String, String, String)> = topics
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            (
+                format!("u-{i:02}"),
+                format!("ufam-{i:02}"),
+                format!("Compute lattice constant for {w} crystal phase {i}"),
+            )
+        })
+        .collect();
+
+    // 1) No stratum: partition_items == partition_items_stratified(..., None) == assign_family.
+    let p_plain = partition_items(items.clone(), 20270101, CANONICAL_PRIVATE_REPORT_PER_MILLE, |(id, f, p)| {
+        Entry::new(id, f, p)
+    })
+    .unwrap();
+    let p_none = partition_items_stratified(
+        items.clone(),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, f, p)| (Entry::new(id, f, p), None),
+    )
+    .unwrap();
+    assert_eq!(p_plain, p_none);
+    assert!(p_plain.strata.is_empty());
+    for e in &p_plain.select_entries {
+        assert_eq!(assign_family(&e.family, 20270101, 650), Split::Select);
+    }
+    for e in &p_plain.report_entries {
+        assert_eq!(assign_family(&e.family, 20270101, 650), Split::Report);
+    }
+
+    // 2) Single non-empty stratum (< 2 strata) falls back to assign_family too.
+    let p_single = partition_items_stratified(
+        items.clone(),
+        20270101,
+        CANONICAL_PRIVATE_REPORT_PER_MILLE,
+        |(id, f, p)| (Entry::new(id, f, p), Some("only_domain".to_string())),
+    )
+    .unwrap();
+    assert_eq!(p_single.public_select, p_plain.public_select);
+    assert_eq!(p_single.private_report, p_plain.private_report);
+    assert_eq!(p_single.strata.len(), 1);
+    assert_eq!(
+        p_single.strata["only_domain"].private_report_families,
+        p_plain.private_report_families
+    );
+
+    // 3) Unstratified JSONL via execute_split omits "strata" key from serialized manifest JSON.
+    let tmp = tempfile::tempdir().unwrap();
+    let in_path = tmp.path().join("plain.jsonl");
+    let out_pub = tmp.path().join("out/pub.jsonl");
+    let out_priv = tmp.path().join("out/priv.jsonl");
+    let out_fp = tmp.path().join("out/fp.json");
+    let lines: Vec<String> = items
+        .iter()
+        .map(|(id, f, p)| {
+            serde_json::json!({"item_id": id, "family_id": f, "prompt": p}).to_string()
+        })
+        .collect();
+    std::fs::write(&in_path, format!("{}\n", lines.join("\n"))).unwrap();
+    let manifest = execute_split(&in_path, &out_pub, &out_priv, &out_fp, None, 20270101, 650).unwrap();
+    assert!(manifest.strata.is_empty());
+    let fp_raw = std::fs::read_to_string(&out_fp).unwrap();
+    assert!(
+        !fp_raw.contains("\"strata\""),
+        "unstratified manifest should omit empty strata field: {fp_raw}"
+    );
+}

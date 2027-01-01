@@ -15,7 +15,7 @@ use crate::policy::InferencePolicy;
 use super::runner::{run_recursive_si, RecursiveSiReport, RsiRunConfig, RsiTask};
 use super::spec::{AblationArm, RsiTrack, SandboxIsolationPolicy, RECURSIVE_SI_SPEC_VERSION};
 use super::split::{
-    build_sealed_fingerprints, partition_items, validate_report_per_mille, Entry,
+    build_sealed_fingerprints, partition_items_stratified, validate_report_per_mille, Entry,
     SealedFingerprintManifest, Split, CANONICAL_PRIVATE_REPORT_PER_MILLE,
 };
 
@@ -358,6 +358,18 @@ pub async fn run(cli: RsiCli) -> Result<()> {
                     manifest.total_families,
                     out_fingerprints.display()
                 );
+                for (stratum, counts) in &manifest.strata {
+                    println!(
+                        "  stratum={} items={}/{}/{} families={}/{}/{}",
+                        stratum,
+                        counts.public_select_items,
+                        counts.private_report_items,
+                        counts.total_items,
+                        counts.public_select_families,
+                        counts.private_report_families,
+                        counts.total_families,
+                    );
+                }
             }
             Ok(())
         }
@@ -588,8 +600,11 @@ fn split_json_array(
     report_per_mille: u32,
 ) -> Result<(String, String, SealedFingerprintManifest)> {
     if let Ok(tasks) = serde_json::from_str::<Vec<RsiTask>>(trimmed) {
-        let mut part = partition_items(tasks, seed, report_per_mille, |t| {
-            Entry::new(t.item_id.as_str(), t.family.as_str(), &t.prompt)
+        let mut part = partition_items_stratified(tasks, seed, report_per_mille, |t| {
+            (
+                Entry::new(t.item_id.as_str(), t.family.as_str(), &t.prompt),
+                Some(t.track.as_str().to_string()),
+            )
         })?;
         for t in &mut part.public_select {
             t.split = Split::Select;
@@ -601,7 +616,7 @@ fn split_json_array(
         }
         let public_text = format!("{}\n", serde_json::to_string_pretty(&part.public_select)?);
         let private_text = format!("{}\n", serde_json::to_string_pretty(&part.private_report)?);
-        let manifest = build_sealed_fingerprints(
+        let mut manifest = build_sealed_fingerprints(
             index_name,
             seed,
             report_per_mille,
@@ -610,17 +625,23 @@ fn split_json_array(
             Some(public_text.as_bytes()),
             Some(private_text.as_bytes()),
         )?;
+        manifest.strata = part.strata;
         return Ok((public_text, private_text, manifest));
     }
 
     let values: Vec<Value> = serde_json::from_str(trimmed)
         .context("parsing JSON array (neither Vec<RsiTask> nor generic JSON object array)")?;
     let records = extract_generic_records(values)?;
-    let mut part = partition_items(records, seed, report_per_mille, |(entry, _)| entry.clone())?;
+    let mut part = partition_items_stratified(
+        records,
+        seed,
+        report_per_mille,
+        |(entry, stratum, _)| (entry.clone(), stratum.clone()),
+    )?;
     let public_vals: Vec<Value> = part
         .public_select
         .drain(..)
-        .map(|(_, mut v)| {
+        .map(|(_, _, mut v)| {
             stamp_split_fields(&mut v, Split::Select, false);
             v
         })
@@ -628,14 +649,14 @@ fn split_json_array(
     let private_vals: Vec<Value> = part
         .private_report
         .drain(..)
-        .map(|(_, mut v)| {
+        .map(|(_, _, mut v)| {
             stamp_split_fields(&mut v, Split::Report, true);
             v
         })
         .collect();
     let public_text = format!("{}\n", serde_json::to_string_pretty(&public_vals)?);
     let private_text = format!("{}\n", serde_json::to_string_pretty(&private_vals)?);
-    let manifest = build_sealed_fingerprints(
+    let mut manifest = build_sealed_fingerprints(
         index_name,
         seed,
         report_per_mille,
@@ -644,6 +665,7 @@ fn split_json_array(
         Some(public_text.as_bytes()),
         Some(private_text.as_bytes()),
     )?;
+    manifest.strata = part.strata;
     Ok((public_text, private_text, manifest))
 }
 
@@ -664,23 +686,28 @@ fn split_jsonl(
         values.push(val);
     }
     let records = extract_generic_records(values)?;
-    let mut part = partition_items(records, seed, report_per_mille, |(entry, _)| entry.clone())?;
+    let mut part = partition_items_stratified(
+        records,
+        seed,
+        report_per_mille,
+        |(entry, stratum, _)| (entry.clone(), stratum.clone()),
+    )?;
 
     let mut public_text = String::new();
-    for (_, mut v) in part.public_select.drain(..) {
+    for (_, _, mut v) in part.public_select.drain(..) {
         stamp_split_fields(&mut v, Split::Select, false);
         public_text.push_str(&serde_json::to_string(&v)?);
         public_text.push('\n');
     }
 
     let mut private_text = String::new();
-    for (_, mut v) in part.private_report.drain(..) {
+    for (_, _, mut v) in part.private_report.drain(..) {
         stamp_split_fields(&mut v, Split::Report, true);
         private_text.push_str(&serde_json::to_string(&v)?);
         private_text.push('\n');
     }
 
-    let manifest = build_sealed_fingerprints(
+    let mut manifest = build_sealed_fingerprints(
         index_name,
         seed,
         report_per_mille,
@@ -689,10 +716,11 @@ fn split_jsonl(
         Some(public_text.as_bytes()),
         Some(private_text.as_bytes()),
     )?;
+    manifest.strata = part.strata;
     Ok((public_text, private_text, manifest))
 }
 
-fn extract_generic_records(values: Vec<Value>) -> Result<Vec<(Entry, Value)>> {
+fn extract_generic_records(values: Vec<Value>) -> Result<Vec<(Entry, Option<String>, Value)>> {
     let mut out = Vec::with_capacity(values.len());
     for (idx, val) in values.into_iter().enumerate() {
         let obj = val
@@ -701,9 +729,14 @@ fn extract_generic_records(values: Vec<Value>) -> Result<Vec<(Entry, Value)>> {
         let item_id = extract_required_string(obj, &["item_id", "id"], idx + 1)?;
         let family_id =
             extract_optional_string(obj, &["sei_family_id", "family_id", "family"], idx + 1)?;
+        let stratum = extract_optional_nonempty_string(
+            obj,
+            &["sei_domain", "domain", "track", "category"],
+            idx + 1,
+        )?;
         let prompt = extract_prompt_text(obj, idx + 1)?;
         let entry = Entry::new(item_id, family_id, &prompt);
-        out.push((entry, val));
+        out.push((entry, stratum, val));
     }
     Ok(out)
 }
@@ -791,6 +824,26 @@ fn extract_optional_string(
         }
     }
     Ok(String::new())
+}
+
+fn extract_optional_nonempty_string(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    record_num: usize,
+) -> Result<Option<String>> {
+    for &key in keys {
+        if let Some(val) = obj.get(key) {
+            if let Some(s) = val.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Ok(Some(trimmed.to_string()));
+                }
+            } else if !val.is_null() {
+                bail!("record {record_num}: field `{key}` must be a string");
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn stamp_split_fields(val: &mut Value, split: Split, sealed: bool) {

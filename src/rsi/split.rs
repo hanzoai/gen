@@ -9,7 +9,7 @@
 //!
 //! `spec/fixtures/split.json` is the contract the Python mirror also meets.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,16 @@ pub fn assign(item_id: &str, seed: u64, report_per_mille: u32) -> Split {
 /// family lands on the same side with zero intra-family leakage.
 pub fn assign_family(family_id: &str, seed: u64, report_per_mille: u32) -> Split {
     assign(family_id, seed, report_per_mille)
+}
+
+/// Deterministic uniform 256-bit sort key for ordering families within a stratum:
+/// `SHA-256(seed_le || 0x00 || family_id)`. Callers tie-break on `family_id`.
+fn family_sort_key(seed: u64, family_id: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(seed.to_le_bytes());
+    h.update([0u8]);
+    h.update(family_id.as_bytes());
+    h.finalize().into()
 }
 
 /// Lowercase 64-hex SHA-256 digest of `bytes`.
@@ -192,6 +202,11 @@ pub enum Refused {
     SharedFamily(String),
     SharedDigest(String),
     SharedNearDuplicate(String),
+    FamilyCrossesStrata {
+        family: String,
+        first_stratum: String,
+        second_stratum: String,
+    },
     ReportPerMilleOutOfBounds {
         report_per_mille: u32,
         min: u32,
@@ -220,6 +235,7 @@ impl Refused {
             Self::SharedFamily(_) => "shared_family",
             Self::SharedDigest(_) => "shared_digest",
             Self::SharedNearDuplicate(_) => "shared_near_duplicate",
+            Self::FamilyCrossesStrata { .. } => "family_crosses_strata",
             Self::ReportPerMilleOutOfBounds { .. } => "report_per_mille_out_of_bounds",
             Self::RealizedShareOutOfBounds { .. } => "realized_share_out_of_bounds",
         }
@@ -239,6 +255,14 @@ impl fmt::Display for Refused {
             Self::SharedId(id) => write!(f, "split refused: item `{id}` is on both the select and the report side"),
             Self::SharedDigest(id) => write!(f, "split refused: item `{id}` repeats a select-side prompt on the report side"),
             Self::SharedNearDuplicate(id) => write!(f, "split refused: item `{id}` is a near duplicate of a select-side prompt"),
+            Self::FamilyCrossesStrata {
+                family,
+                first_stratum,
+                second_stratum,
+            } => write!(
+                f,
+                "split refused: family `{family}` appears in multiple strata (`{first_stratum}` and `{second_stratum}`)"
+            ),
             Self::ReportPerMilleOutOfBounds {
                 report_per_mille,
                 min,
@@ -296,6 +320,17 @@ pub fn ensure_disjoint(select: &[Entry], report: &[Entry]) -> Result<(), Refused
     Ok(())
 }
 
+/// Per-stratum aggregate split counts (counts only — never raw prompts or IDs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StratumSplitCounts {
+    pub total_items: usize,
+    pub public_select_items: usize,
+    pub private_report_items: usize,
+    pub total_families: usize,
+    pub public_select_families: usize,
+    pub private_report_families: usize,
+}
+
 /// Result of family-clustered partitioning into public `Select` (~35%) and private sealed `Report` (~65%).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitPartition<T> {
@@ -306,6 +341,7 @@ pub struct SplitPartition<T> {
     pub total_families: usize,
     pub public_select_families: usize,
     pub private_report_families: usize,
+    pub strata: BTreeMap<String, StratumSplitCounts>,
 }
 
 /// Deterministically partition `items` by `family_id` into public `Select` and private
@@ -326,19 +362,44 @@ pub fn partition_items<T, F>(
 where
     F: FnMut(&T) -> Entry,
 {
+    partition_items_stratified(items, seed, report_per_mille, |item| (to_entry(item), None))
+}
+
+/// Deterministically partition `items` by `family_id` into public `Select` and private
+/// sealed `Report` sides, stratified by an optional domain/track/category label.
+///
+/// When at least two distinct non-empty strata are present, each stratum is partitioned
+/// independently in sorted stratum order:
+/// - Any `family_id` appearing in two different strata (or mixing stratified and
+///   unstratified items) is refused fail-closed with [`Refused::FamilyCrossesStrata`].
+/// - Within a stratum with `n >= 2` families, families are sorted deterministically by
+///   `(SHA-256(seed_le || "\0" || family_id), family_id)` and the first
+///   `k = round(n * report_per_mille / 1000).clamp(1, n - 1)` families go to
+///   [`Split::Report`], guaranteeing at least one family in both `public_select` and
+///   `private_report` for every multi-family stratum.
+/// - Within a stratum with `n == 1` family, assignment falls back to [`assign_family`].
+///
+/// When fewer than two distinct non-empty strata are present, assignment falls back to
+/// unstratified [`assign_family`] for backwards compatibility.
+pub fn partition_items_stratified<T, F>(
+    items: Vec<T>,
+    seed: u64,
+    report_per_mille: u32,
+    mut to_entry_and_stratum: F,
+) -> Result<SplitPartition<T>, Refused>
+where
+    F: FnMut(&T) -> (Entry, Option<String>),
+{
     validate_report_per_mille(report_per_mille)?;
 
     let total_items = items.len();
     let mut seen_ids = BTreeSet::new();
-    let mut public_select = Vec::new();
-    let mut private_report = Vec::new();
-    let mut select_entries = Vec::new();
-    let mut report_entries = Vec::new();
-    let mut select_families = BTreeSet::new();
-    let mut report_families = BTreeSet::new();
+    let mut family_to_stratum: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut stratum_families: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut staged: Vec<(T, Entry, Option<String>)> = Vec::with_capacity(total_items);
 
     for item in items {
-        let entry = to_entry(&item);
+        let (entry, raw_stratum) = to_entry_and_stratum(&item);
         if entry.id.trim().is_empty() {
             return Err(Refused::MissingId);
         }
@@ -351,14 +412,113 @@ where
         if !seen_ids.insert(entry.id.clone()) {
             return Err(Refused::DuplicateId(entry.id));
         }
-        match assign_family(&entry.family, seed, report_per_mille) {
+
+        let stratum = raw_stratum.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+
+        if let Some(prev) = family_to_stratum.get(&entry.family) {
+            if prev != &stratum {
+                return Err(Refused::FamilyCrossesStrata {
+                    family: entry.family,
+                    first_stratum: prev
+                        .clone()
+                        .unwrap_or_else(|| "<unstratified>".to_string()),
+                    second_stratum: stratum.unwrap_or_else(|| "<unstratified>".to_string()),
+                });
+            }
+        } else {
+            if let Some(ref s) = stratum {
+                stratum_families
+                    .entry(s.clone())
+                    .or_default()
+                    .insert(entry.family.clone());
+            }
+            family_to_stratum.insert(entry.family.clone(), stratum.clone());
+        }
+
+        staged.push((item, entry, stratum));
+    }
+
+    let mut family_assignment: BTreeMap<String, Split> = BTreeMap::new();
+    if stratum_families.len() >= 2 {
+        for fams in stratum_families.values() {
+            let mut fam_list: Vec<String> = fams.iter().cloned().collect();
+            let n = fam_list.len();
+            if n == 1 {
+                let fam = fam_list.pop().expect("single family");
+                let side = assign_family(&fam, seed, report_per_mille);
+                family_assignment.insert(fam, side);
+            } else {
+                fam_list.sort_by(|a, b| {
+                    family_sort_key(seed, a)
+                        .cmp(&family_sort_key(seed, b))
+                        .then_with(|| a.cmp(b))
+                });
+                let rounded = ((n as u128) * u128::from(report_per_mille) + 500) / 1000;
+                let k = (rounded as usize).clamp(1, n - 1);
+                for (idx, fam) in fam_list.into_iter().enumerate() {
+                    let side = if idx < k {
+                        Split::Report
+                    } else {
+                        Split::Select
+                    };
+                    family_assignment.insert(fam, side);
+                }
+            }
+        }
+        for (fam, stratum) in &family_to_stratum {
+            if stratum.is_none() {
+                family_assignment
+                    .entry(fam.clone())
+                    .or_insert_with(|| assign_family(fam, seed, report_per_mille));
+            }
+        }
+    } else {
+        for fam in family_to_stratum.keys() {
+            family_assignment.insert(fam.clone(), assign_family(fam, seed, report_per_mille));
+        }
+    }
+
+    let mut public_select = Vec::new();
+    let mut private_report = Vec::new();
+    let mut select_entries = Vec::new();
+    let mut report_entries = Vec::new();
+    let mut select_families = BTreeSet::new();
+    let mut report_families = BTreeSet::new();
+    let mut stratum_select_items: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stratum_report_items: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stratum_select_fams: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut stratum_report_fams: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (item, entry, stratum) in staged {
+        match family_assignment[&entry.family] {
             Split::Select => {
                 select_families.insert(entry.family.clone());
+                if let Some(ref s) = stratum {
+                    *stratum_select_items.entry(s.clone()).or_insert(0) += 1;
+                    stratum_select_fams
+                        .entry(s.clone())
+                        .or_default()
+                        .insert(entry.family.clone());
+                }
                 select_entries.push(entry);
                 public_select.push(item);
             }
             Split::Report => {
                 report_families.insert(entry.family.clone());
+                if let Some(ref s) = stratum {
+                    *stratum_report_items.entry(s.clone()).or_insert(0) += 1;
+                    stratum_report_fams
+                        .entry(s.clone())
+                        .or_default()
+                        .insert(entry.family.clone());
+                }
                 report_entries.push(entry);
                 private_report.push(item);
             }
@@ -377,8 +537,30 @@ where
     validate_realized_share("items", private_report.len(), total_items)?;
     validate_realized_share("families", private_report_families, total_families)?;
 
+    let mut strata = BTreeMap::new();
+    for stratum in stratum_families.keys() {
+        let pub_items = stratum_select_items.get(stratum).copied().unwrap_or(0);
+        let priv_items = stratum_report_items.get(stratum).copied().unwrap_or(0);
+        let pub_fams = stratum_select_fams.get(stratum).map_or(0, BTreeSet::len);
+        let priv_fams = stratum_report_fams.get(stratum).map_or(0, BTreeSet::len);
+        strata.insert(
+            stratum.clone(),
+            StratumSplitCounts {
+                total_items: pub_items + priv_items,
+                public_select_items: pub_items,
+                private_report_items: priv_items,
+                total_families: pub_fams + priv_fams,
+                public_select_families: pub_fams,
+                private_report_families: priv_fams,
+            },
+        );
+    }
+
     debug_assert_eq!(public_select.len() + private_report.len(), total_items);
-    debug_assert_eq!(public_select_families + private_report_families, total_families);
+    debug_assert_eq!(
+        public_select_families + private_report_families,
+        total_families
+    );
     debug_assert!(public_select_families > 0 && private_report_families > 0);
 
     Ok(SplitPartition {
@@ -389,6 +571,7 @@ where
         total_families,
         public_select_families,
         private_report_families,
+        strata,
     })
 }
 
@@ -432,6 +615,8 @@ pub struct SealedFingerprintManifest {
     pub private_prompt_sha256s: Vec<String>,
     pub private_trigram_sha256s: Vec<String>,
     pub private_item_ids_sha256: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub strata: BTreeMap<String, StratumSplitCounts>,
 }
 
 /// Build a one-way [`SealedFingerprintManifest`] from disjoint `Select` and `Report` entries.
@@ -522,5 +707,6 @@ pub fn build_sealed_fingerprints(
         private_prompt_sha256s: prompt_hashes.into_iter().collect(),
         private_trigram_sha256s: trigram_hashes.into_iter().collect(),
         private_item_ids_sha256: item_id_hashes.into_iter().collect(),
+        strata: BTreeMap::new(),
     })
 }
