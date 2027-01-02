@@ -5,10 +5,11 @@
 //! stores the session in its own credential store, and a later `hanzo` session
 //! launches THAT agent so it finds the login itself.
 //!
-//! Antigravity is the one exception in shape. Current `agy` builds sign in on
-//! the CLI's own first screen (Google OAuth) and have no `auth` subcommand.
-//! Older builds advertise `agy auth login`. [`agy_login_args`] picks from the
-//! help text so both work.
+//! Antigravity is the one exception in shape. Current `agy` builds advertise a
+//! top-level `login` subcommand (`agy login`, or `agy login --no-browser` over
+//! SSH); older builds advertise `agy auth login`; intermediate builds have
+//! neither and sign in on the CLI's own first screen (Google OAuth).
+//! [`agy_login_args`] picks from the help text so all three work.
 
 /// One coding agent that can be signed in to from `hanzo auth login`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +33,9 @@ pub struct NativeAgent {
 pub enum Login {
     /// Fixed argv, as in `claude auth login` or `codex login`.
     Args(&'static [&'static str]),
-    /// `agy`: `auth login` when the binary advertises it, otherwise launch `agy`
-    /// itself — its first screen is the Google sign-in.
+    /// `agy`: `login` (with `--no-browser` over SSH) when advertised, else
+    /// `auth login` when advertised, otherwise launch `agy` itself — its first
+    /// screen is the Google sign-in.
     Antigravity,
 }
 
@@ -96,19 +98,73 @@ pub fn find(name: &str) -> Option<&'static NativeAgent> {
         .find(|agent| agent.backend == name || agent.aliases.contains(&name.as_str()))
 }
 
-/// Argv for Antigravity given the text of `agy help`. A line whose first word
-/// is `auth` means this build still has `agy auth login`. Otherwise the sign-in
-/// is the CLI itself.
-pub fn agy_login_args(help: &str) -> &'static [&'static str] {
-    let advertises = help.lines().any(|line| {
-        let word = line.split_whitespace().next().unwrap_or("");
-        word == "auth"
-    });
-    if advertises {
+fn is_subcommands_header(line: &str) -> bool {
+    matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "available subcommands:" | "subcommands:" | "commands:"
+    )
+}
+
+fn advertises_subcommand(help: &str, name: &str) -> bool {
+    let mut in_section = false;
+    for line in help.lines() {
+        if !in_section {
+            if is_subcommands_header(line) {
+                in_section = true;
+            }
+            continue;
+        }
+        if line.trim().is_empty() || !line.starts_with(char::is_whitespace) {
+            in_section = is_subcommands_header(line);
+            continue;
+        }
+        if line.split_whitespace().next() == Some(name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_remote_ssh_from<F>(get: F) -> bool
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .iter()
+        .any(|k| get(k).is_some_and(|v| !v.is_empty()))
+}
+
+fn is_remote_ssh() -> bool {
+    is_remote_ssh_from(|k| std::env::var_os(k))
+}
+
+/// Pure selector for Antigravity sign-in argv given the text of `agy help` and
+/// whether the session is remote/headless (e.g. over SSH, where a local browser
+/// redirect cannot open).
+///
+/// - Top-level `login` advertised (`agy` >= 1.6.7): `&["login", "--no-browser"]`
+///   when `ssh_or_headless`, else `&["login"]`.
+/// - Legacy `auth` advertised: `&["auth", "login"]`.
+/// - Neither advertised: `&[]` (launch `agy` directly for first-screen OAuth).
+pub fn agy_login_args_for(help: &str, ssh_or_headless: bool) -> &'static [&'static str] {
+    if advertises_subcommand(help, "login") {
+        if ssh_or_headless {
+            &["login", "--no-browser"]
+        } else {
+            &["login"]
+        }
+    } else if advertises_subcommand(help, "auth") {
         &["auth", "login"]
     } else {
         &[]
     }
+}
+
+/// Argv for Antigravity given the text of `agy help`, automatically adding
+/// `--no-browser` when running inside an SSH session (`SSH_CONNECTION`,
+/// `SSH_TTY`, or `SSH_CLIENT` set and non-empty).
+pub fn agy_login_args(help: &str) -> &'static [&'static str] {
+    agy_login_args_for(help, is_remote_ssh())
 }
 
 /// The sentence printed before Antigravity is launched with no login subcommand,
@@ -163,7 +219,82 @@ mod tests {
     fn agy_uses_auth_login_only_when_the_binary_advertises_it() {
         let old = "Available subcommands:\n  auth           Sign in\n  help           Show help\n";
         assert_eq!(agy_login_args(old), &["auth", "login"]);
-        let current = "Available subcommands:\n  help            Show help for subcommands\n  models          List available models\n";
-        assert!(agy_login_args(current).is_empty());
+        let bare = "Available subcommands:\n  help            Show help for subcommands\n  models          List available models\n";
+        assert!(agy_login_args(bare).is_empty());
+    }
+
+    #[test]
+    fn agy_login_args_for_handles_login_local_ssh_auth_and_bare_tui() {
+        let current = concat!(
+            "Usage of agy:\n",
+            "  --model  Model for the current CLI session\n\n",
+            "Available subcommands:\n",
+            "  help            Show help for subcommands\n",
+            "  login           Sign in to your account\n",
+            "  logout          Sign out and clear saved credentials\n",
+        );
+        assert_eq!(agy_login_args_for(current, false), &["login"]);
+        assert_eq!(agy_login_args_for(current, true), &["login", "--no-browser"]);
+
+        let legacy = "Available subcommands:\n  auth           Sign in\n  help           Show help\n";
+        assert_eq!(agy_login_args_for(legacy, false), &["auth", "login"]);
+        assert_eq!(agy_login_args_for(legacy, true), &["auth", "login"]);
+
+        let bare = "Available subcommands:\n  help            Show help for subcommands\n  models          List available models\n";
+        assert!(agy_login_args_for(bare, false).is_empty());
+        assert!(agy_login_args_for(bare, true).is_empty());
+
+        let expected = if is_remote_ssh() {
+            &["login", "--no-browser"][..]
+        } else {
+            &["login"][..]
+        };
+        assert_eq!(agy_login_args(current), expected);
+    }
+
+    #[test]
+    fn agy_login_args_ignores_prose_and_wrapped_flags_outside_subcommands() {
+        let wrapped_and_prose = concat!(
+            "Usage of agy:\n",
+            "  --browser  Open a browser to\n",
+            "             login to your account automatically\n",
+            "  --oauth    Note that\n",
+            "             auth is handled on first launch\n\n",
+            "Available subcommands:\n",
+            "  help            Show help for subcommands\n",
+            "  models          List available models\n\n",
+            "Notes:\n",
+            "  login to your account inside the TUI.\n",
+            "  auth is remembered across sessions.\n",
+        );
+        assert!(agy_login_args_for(wrapped_and_prose, false).is_empty());
+        assert!(agy_login_args_for(wrapped_and_prose, true).is_empty());
+
+        let header_stopped = concat!(
+            "Subcommands:\n",
+            "  models          List available models\n",
+            "Examples:\n",
+            "  login           not a subcommand\n",
+            "  auth            not a subcommand\n",
+        );
+        assert!(agy_login_args_for(header_stopped, false).is_empty());
+        assert!(agy_login_args_for(header_stopped, true).is_empty());
+
+        let commands_header = "Commands:\n  login  Sign in\n";
+        assert_eq!(agy_login_args_for(commands_header, false), &["login"]);
+        assert_eq!(agy_login_args_for(commands_header, true), &["login", "--no-browser"]);
+    }
+
+    #[test]
+    fn remote_ssh_detection_checks_standard_ssh_env_vars() {
+        use std::ffi::OsString;
+        assert!(!is_remote_ssh_from(|_| None));
+        assert!(!is_remote_ssh_from(|_| Some(OsString::new())));
+        for var in ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"] {
+            assert!(
+                is_remote_ssh_from(|k| (k == var).then(|| OsString::from("1"))),
+                "{var} should be detected as SSH"
+            );
+        }
     }
 }

@@ -144,6 +144,35 @@ pub fn find(model: &str) -> Option<&'static CatalogModel> {
     NATIVE_MODELS.iter().find(|m| m.id == slug)
 }
 
+/// Returns true if `model` names a Hanzo gateway-only model (`enso*`, retired
+/// `enso-free`, `zen*`, `hanzo/*`, `hybrid/*`, catalog entries, or the
+/// synthetic `"default"` placeholder) that non-routable own-account backends
+/// (e.g. `agy`) can never serve.
+pub fn is_hanzo_gateway_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "default" || lower.starts_with("hanzo/") || lower.starts_with("hybrid/") {
+        return true;
+    }
+    if find(trimmed).is_some()
+        || crate::enso::is_enso_model(trimmed)
+        || crate::enso::is_hidden_enso_model(trimmed)
+    {
+        return true;
+    }
+    let slug = normalize_id(trimmed);
+    slug == "default"
+        || slug == "zen"
+        || slug.starts_with("zen-")
+        || slug.starts_with("zen_")
+        || slug
+            .strip_prefix("zen")
+            .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
 /// Default context window (tokens) for a model id.
 ///
 /// - Enso flagship tiers (`enso`, `enso-auto`, `enso-ultra`, `enso-max`, `enso-pro`): `1_000_000`
@@ -227,5 +256,49 @@ mod tests {
         let list = app_server_model_list();
         assert_eq!(list.len(), NATIVE_MODELS.len());
         assert!(list.iter().all(|v| v["model"].is_string() && v["supportedReasoningEfforts"].is_array()));
+    }
+
+    #[test]
+    fn hanzo_gateway_model_predicate_blocks_gateway_models_and_allows_third_party() {
+        for gateway_model in [
+            "enso",
+            "enso-auto",
+            "enso-ultra",
+            "enso-free",
+            "hanzo/enso-free",
+            "hanzo/zen7",
+            "hanzo/gemini-3-pro",
+            "hybrid/auto",
+            "zen5-coder",
+            "zen6",
+            "zen7",
+            "zen7-coder",
+            "zen7-cyber",
+            "zen7-mini",
+            "zen-coder",
+            "default",
+            "  DEFAULT ",
+        ] {
+            assert!(
+                is_hanzo_gateway_model(gateway_model),
+                "expected `{gateway_model}` to be classified as a Hanzo gateway model"
+            );
+        }
+        for own_account_model in [
+            "gemini-neon",
+            "gemini-3-pro",
+            "gemini-2.5-pro",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "gpt-5.4",
+            "zenith-1",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !is_hanzo_gateway_model(own_account_model),
+                "expected `{own_account_model}` NOT to be classified as a Hanzo gateway model"
+            );
+        }
     }
 }

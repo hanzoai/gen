@@ -629,6 +629,7 @@ pub async fn run_embedded_turn(
         trust_project: false,
         resume,
         effort,
+        model: kind.explicit_model(model_opt),
         passthrough,
         refresh: host.refresh(host::BRAND),
         root: req.root,

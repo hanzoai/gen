@@ -17,6 +17,7 @@ fn spec(mode: Mode) -> Spec {
         trust_project: false,
         resume: None,
         effort: None,
+        model: None,
         passthrough: vec![],
         refresh: Vec::new(),
         root: crate::root::scratch(),

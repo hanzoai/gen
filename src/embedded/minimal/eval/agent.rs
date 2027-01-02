@@ -84,6 +84,7 @@ pub(super) async fn run_task_agent(
             context_window: super::CONTEXT_WINDOW,
         }),
         effort,
+        model: None,
         approval: Approval::Auto,
         mcp: None,
         remote: None,

@@ -171,6 +171,21 @@ impl ReasoningEffort {
         }
     }
 
+    /// Wire value for Antigravity (`agy --effort <none|low|medium|high|xhigh|max>`).
+    /// `Auto` leaves depth to `agy`'s own default (`None`); `Minimal` maps to
+    /// `low` (the lightest non-zero level `agy` accepts).
+    pub const fn agy_wire(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Off => Some("none"),
+            Self::Minimal | Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+            Self::Max => Some("max"),
+        }
+    }
+
     /// Wire value sent to Hanzo Cloud (`/v1/agent/coding`) and `hanzod`.
     pub const fn cloud_wire(self) -> &'static str {
         self.as_str()
@@ -272,6 +287,15 @@ mod tests {
         assert_eq!(ReasoningEffort::Minimal.pi_wire(), Some("minimal"));
         assert_eq!(ReasoningEffort::XHigh.pi_wire(), Some("xhigh"));
         assert_eq!(ReasoningEffort::Max.pi_wire(), Some("max"));
+
+        assert_eq!(ReasoningEffort::Auto.agy_wire(), None);
+        assert_eq!(ReasoningEffort::Off.agy_wire(), Some("none"));
+        assert_eq!(ReasoningEffort::Minimal.agy_wire(), Some("low"));
+        assert_eq!(ReasoningEffort::Low.agy_wire(), Some("low"));
+        assert_eq!(ReasoningEffort::Medium.agy_wire(), Some("medium"));
+        assert_eq!(ReasoningEffort::High.agy_wire(), Some("high"));
+        assert_eq!(ReasoningEffort::XHigh.agy_wire(), Some("xhigh"));
+        assert_eq!(ReasoningEffort::Max.agy_wire(), Some("max"));
     }
 
     #[test]

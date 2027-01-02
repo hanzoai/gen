@@ -17,6 +17,7 @@ fn spec(mode: Mode, api: &str) -> Spec {
         trust_project: false,
         resume: None,
         effort: None,
+        model: None,
         passthrough: vec![],
         refresh: vec!["hanzo".into(), "auth".into(), "token".into()],
         root: crate::root::scratch(),

@@ -151,6 +151,7 @@ pub(crate) async fn run_routed_agent(
         trust_project: false,
         resume: None,
         effort: resolved_effort,
+        model: kind.explicit_model(model_opt),
         passthrough: Vec::new(),
         refresh: host.refresh(brand),
         root: root.clone(),

@@ -81,6 +81,18 @@ impl BackendKind {
     pub fn own_account_only(self) -> bool {
         matches!(self, BackendKind::Tool(a) if !a.routable)
     }
+
+    /// Filter an explicit per-invocation model override for [`Spec::model`].
+    /// Empty strings return `None`, and own-account-only backends (`agy`,
+    /// `cursor`, `gemini`, …) never receive Hanzo gateway models (`enso*`,
+    /// `zen*`, `hanzo/*`, `"default"`).
+    pub fn explicit_model(self, model: Option<&str>) -> Option<String> {
+        model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .filter(|m| !self.own_account_only() || !crate::catalog::is_hanzo_gateway_model(m))
+            .map(str::to_string)
+    }
 }
 
 /// The backend names offered in help text and in the "unknown backend" error.
@@ -345,6 +357,11 @@ pub struct Spec {
     /// Optional resolved reasoning effort level (`auto`, `off`/`none`,
     /// `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
     pub effort: Option<crate::reasoning::ReasoningEffort>,
+    /// Explicit per-invocation model override (`--model`), distinct from
+    /// gateway defaults resolved inside [`Routing::Gateway`]. `None` unless the
+    /// caller explicitly named a model — non-routable backends (e.g. `agy`)
+    /// must never receive Hanzo's gateway default (`enso-auto`).
+    pub model: Option<String>,
     /// How much of the agent's actions auto-approve (the resolved `autoApprove`
     /// decision). Orthogonal to routing — it governs the backend's permission mode,
     /// not where model calls go. Each backend maps it to its own flags.

@@ -702,6 +702,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         cwd: cwd.clone(),
         routing,
         effort,
+        model: kind.explicit_model(opts.model.as_deref()),
         approval,
         mcp,
         remote: equipped.and_then(|e| e.remote),

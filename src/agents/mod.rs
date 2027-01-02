@@ -250,6 +250,34 @@ impl<'a> Run<'a> {
         self.spec.effort
     }
 
+    /// Explicit per-invocation model override (`--model`), never a gateway default.
+    pub fn model(&self) -> Option<&'a str> {
+        self.spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// True if `passthrough` already sets a long flag (`--name`, `--name=...`,
+    /// or Go `flag`-style single-dash `-name`, `-name=...`) before any `--`
+    /// positional separator.
+    pub fn has_passthrough_flag(&self, name: &str) -> bool {
+        let double_prefix = format!("{name}=");
+        let single = name.strip_prefix("--").map(|bare| format!("-{bare}"));
+        let single_prefix = single.as_deref().map(|s| format!("{s}="));
+        self.spec
+            .passthrough
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| {
+                a == name
+                    || a.starts_with(&double_prefix)
+                    || single.as_deref().is_some_and(|s| a == s)
+                    || single_prefix.as_deref().is_some_and(|p| a.starts_with(p))
+            })
+    }
+
     /// A file of this run's, removed when the session ends.
     pub fn file(&mut self, doc: &Value) -> Result<PathBuf> {
         let mut f = tempfile::Builder::new().prefix("hanzo-agent-").suffix(".json").tempfile().context("creating a config file")?;
@@ -450,6 +478,7 @@ pub(crate) mod test {
             trust_project: false,
             resume: None,
             effort: None,
+            model: None,
             passthrough: vec![],
             refresh: vec!["hanzo".into(), "auth".into(), "token".into()],
             root: crate::root::scratch(),
