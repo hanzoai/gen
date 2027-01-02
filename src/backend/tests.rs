@@ -310,3 +310,46 @@ async fn ensure_mcp_installed_verifies_sha256_and_installs_atomically() {
     assert!(err.contains("SHA-256 mismatch"), "got: {err}");
     assert!(!dir2.path().join(".local/bin/hanzo-mcp").exists());
 }
+
+#[test]
+fn local_mcp_finds_executable_under_local_bin_and_hanzo_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path());
+    assert_eq!(local_mcp(&root), None);
+
+    let hanzo_bin = dir.path().join(".hanzo").join("bin");
+    std::fs::create_dir_all(&hanzo_bin).unwrap();
+    let hanzo_mcp = hanzo_bin.join(MCP_BIN);
+    std::fs::write(&hanzo_mcp, b"#!/bin/sh\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hanzo_mcp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            local_mcp(&root),
+            None,
+            "non-executable file must be ignored"
+        );
+        std::fs::set_permissions(&hanzo_mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(local_mcp(&root), Some(hanzo_mcp.clone()));
+
+    // `.local/bin/hanzo-mcp` takes precedence over `.hanzo/bin/hanzo-mcp`.
+    let local_bin = dir.path().join(".local").join("bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let local_path = local_bin.join(MCP_BIN);
+    std::fs::write(&local_path, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(local_mcp(&root), Some(local_path.clone()));
+
+    let attached = resolve_mcp_in(&root, dir.path(), None).expect("local mcp resolved");
+    if beside(std::env::current_exe().ok().as_deref(), MCP_BIN).is_none() {
+        assert_eq!(attached.direct_program(), local_path.to_str().unwrap());
+    }
+    assert!(find_local_mcp(&root).is_some());
+}

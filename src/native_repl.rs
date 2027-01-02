@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use colored::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use crate::backend::{Approval, BackendKind, McpAttach, Mode, Route, Routing};
 use crate::context::Snapshot;
@@ -14,7 +15,7 @@ use crate::embedded::minimal::{
     load_output_schema, new_session_id, run_native_minimal_turn, EventSink, MinimalPolicy,
     MinimalTurnParams, NativeTurnEvent, SessionStore,
 };
-use crate::app_server::{socket, AppServerConfig, Session, Tally};
+use crate::app_server::{socket, AppServerConfig, CloudLink, Session, SharedLearning, Tally};
 use crate::event::{Kind, Status};
 use crate::host::{Account, Host, Profile};
 use crate::learning::SessionLearning;
@@ -213,6 +214,7 @@ pub(crate) struct NativeRunContext<'a> {
     pub sandbox_mode: String,
     pub session_learning: Option<Arc<SessionLearning>>,
     pub learning_engine_hint: Option<&'a str>,
+    pub defer_learning: bool,
 }
 
 /// Parts of the interface that Gen has no engine for.
@@ -250,12 +252,6 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
         None,
     )?;
 
-    let snapshot = Snapshot::capture(
-        ctx.root,
-        ctx.cwd,
-        "native",
-        Some(env!("CARGO_PKG_VERSION").to_string()),
-    );
     let client = if ctx.do_link {
         if let Some(token) = ctx.bearer {
             Some(
@@ -270,6 +266,26 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
         None
     };
 
+    if let Some(dev) = dev {
+        return run_terminal(
+            ctx,
+            dev,
+            Start {
+                route: native_routing,
+                model: active_model,
+                output_schema,
+                client,
+            },
+        )
+        .await;
+    }
+
+    let snapshot = Snapshot::capture(
+        ctx.root,
+        ctx.cwd,
+        "native",
+        Some(env!("CARGO_PKG_VERSION").to_string()),
+    );
     let session_id = if let Some(c) = client.as_ref() {
         let title = session_title(ctx.opts);
         let (id, forked_from) = register_session(
@@ -291,11 +307,6 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
     } else {
         None
     };
-
-    if let Some(dev) = dev {
-        return run_terminal(ctx, dev, Start { route: native_routing, model: active_model, output_schema, snapshot, client, session_id })
-            .await;
-    }
 
     {
         let sink: EventSink = Arc::new(|ev| match ev {
@@ -425,9 +436,7 @@ struct Start {
     route: Route,
     model: String,
     output_schema: Option<serde_json::Value>,
-    snapshot: Snapshot,
     client: Option<SessionClient>,
-    session_id: Option<String>,
 }
 
 /// The thread a resumed session continues. The interface names threads by UUID, so an engine
@@ -447,7 +456,7 @@ fn thread_of(root: &Root, handle: &str) -> Result<String> {
 /// Serve this session on a private socket and run `dev`, the terminal interface, against it on
 /// the person's terminal.
 async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> Result<()> {
-    let Start { route, model, output_schema, snapshot, client, session_id } = start;
+    let Start { route, model, output_schema, client } = start;
     let resume = ctx.resume_handle.map(|h| thread_of(ctx.root, h)).transpose()?;
     let mut policy = MinimalPolicy {
         no_tools: ctx.opts.no_tools,
@@ -463,6 +472,102 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
         }
         _ => None,
     };
+
+    let should_probe_learning = ctx.defer_learning
+        && (ctx.opts.learn || ctx.cwd.join(crate::learning::PROJECT_TOML_REL).is_file());
+    let (shared_learning, learning_task) = if should_probe_learning {
+        let slot = SharedLearning::empty();
+        let bg_slot = slot.clone();
+        let bg_cwd = ctx.cwd.to_path_buf();
+        let cli_learn = ctx.opts.learn;
+        let local = ctx.profile.local;
+        let bg_api = ctx.api.to_string();
+        let bg_bearer = ctx.bearer.map(str::to_string);
+        let handle = tokio::spawn(async move {
+            let activated = tokio::task::spawn_blocking(move || {
+                SessionLearning::activate(&bg_cwd, cli_learn, None)
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(mut sl) = activated else {
+                return;
+            };
+            bg_slot.set(Arc::new(sl.clone()));
+            let hint = crate::learning::resolve_engine_url(None, sl.project.policy())
+                .or_else(|| local.then_some(bg_api));
+            let _ = sl.auto_restore_quiet(hint.as_deref(), bg_bearer).await;
+            bg_slot.set(Arc::new(sl));
+        });
+        (Some(slot), Some(handle))
+    } else {
+        (
+            ctx.session_learning.clone().map(SharedLearning::ready),
+            None,
+        )
+    };
+
+    let cloud_link = client.as_ref().map(|c| CloudLink::new(c.clone()));
+    let bg_snapshot: Arc<tokio::sync::OnceCell<Snapshot>> = Arc::new(tokio::sync::OnceCell::new());
+    let link_task = client.as_ref().map(|c| {
+        let bg_client = c.clone();
+        let bg_link = cloud_link.as_ref().expect("link created with client").clone();
+        let bg_snapshot_tx = bg_snapshot.clone();
+        let bg_root = ctx.root.clone();
+        let bg_cwd = ctx.cwd.to_path_buf();
+        let title = session_title(ctx.opts);
+        let resume_from = ctx.resume_from.map(str::to_string);
+        let bg_learning = shared_learning.clone();
+        tokio::spawn(async move {
+            let snapshot = match tokio::task::spawn_blocking(move || {
+                Snapshot::capture(
+                    &bg_root,
+                    &bg_cwd,
+                    "native",
+                    Some(env!("CARGO_PKG_VERSION").to_string()),
+                )
+            })
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("background context snapshot failed: {e}");
+                    return None;
+                }
+            };
+            let _ = bg_snapshot_tx.set(snapshot.clone());
+            match register_session(
+                &bg_client,
+                &snapshot,
+                &title,
+                resume_from.as_deref(),
+                crate::REGISTER_WITHIN,
+                crate::REGISTER_WAIT,
+            )
+            .await
+            {
+                Ok((id, forked_from)) => {
+                    bg_link.set(id.clone());
+                    let _ = bg_client
+                        .event(&id, Kind::Status, snapshot.context_payload(forked_from.as_deref()))
+                        .await;
+                    if let Some(st) = bg_learning
+                        .as_ref()
+                        .and_then(SharedLearning::get)
+                        .and_then(|sl| sl.status.clone())
+                    {
+                        let _ = bg_client.project_learning_event(&id, &st).await;
+                    }
+                    Some((id, snapshot))
+                }
+                Err(e) => {
+                    tracing::warn!("background cloud session registration failed: {e:#}");
+                    None
+                }
+            }
+        })
+    });
+
     let tally = Arc::new(Mutex::new(Tally::default()));
     let server = socket::listen(
         AppServerConfig {
@@ -477,8 +582,8 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
                 sandbox: ctx.sandbox_mode.clone(),
                 policy,
                 profile: ctx.harness_profile,
-                cloud: client.clone().zip(session_id.clone()),
-                learning: ctx.session_learning.clone(),
+                cloud: cloud_link.clone(),
+                learning: shared_learning.clone(),
                 tally: tally.clone(),
             }),
             ..Default::default()
@@ -530,8 +635,28 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
     let ran = command.status().await;
     drop(server);
 
+    if let Some(handle) = learning_task {
+        if !handle.is_finished() {
+            handle.abort();
+        }
+    }
+
+    let resolved = if let Some(handle) = link_task {
+        if handle.is_finished() {
+            handle.await.ok().flatten()
+        } else {
+            handle.abort();
+            cloud_link
+                .as_ref()
+                .and_then(|l| l.session_id().map(str::to_string))
+                .zip(bg_snapshot.get().cloned())
+        }
+    } else {
+        None
+    };
+
     let tally = tally.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    if let (Some(c), Some(id)) = (&client, &session_id) {
+    if let (Some(c), Some((id, snapshot))) = (&client, resolved) {
         let status = if tally.thread.is_some() { Status::Paused } else { Status::Done };
         let outcome = Outcome {
             backend_session: tally.thread.or(resume),
@@ -539,12 +664,35 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
             tool_calls: tally.tool_calls,
             ..Default::default()
         };
-        finalize(c, id, &outcome, status, &snapshot, ctx.api, ctx.who, None, ctx.root, None).await;
-        report_link(id);
+        if tokio::time::timeout(
+            Duration::from_secs(3),
+            finalize(
+                c,
+                &id,
+                &outcome,
+                status,
+                &snapshot,
+                ctx.api,
+                ctx.who,
+                None,
+                ctx.root,
+                None,
+            ),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("cloud session finalize timed out for {id}");
+        }
+        report_link(&id);
     }
-    if let Some(sl) = &ctx.session_learning {
+    if let Some(sl) = shared_learning.as_ref().and_then(SharedLearning::get) {
+        let hint = ctx.learning_engine_hint.map(str::to_string).or_else(|| {
+            crate::learning::resolve_engine_url(None, sl.project.policy())
+                .or_else(|| ctx.profile.local.then(|| ctx.api.to_string()))
+        });
         if let Some(note) = sl
-            .consolidate_on_session_exit(ctx.learning_engine_hint, ctx.bearer.map(String::from))
+            .consolidate_on_session_exit(hint.as_deref(), ctx.bearer.map(String::from))
             .await
         {
             eprintln!("{note}");

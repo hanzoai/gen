@@ -44,6 +44,76 @@ pub struct AppServerConfig {
     pub session: Option<Session>,
 }
 
+/// Async handle to a cloud session whose registration completes in the
+/// background without blocking interactive startup.
+#[derive(Clone)]
+pub struct CloudLink {
+    pub client: SessionClient,
+    id: Arc<tokio::sync::OnceCell<String>>,
+}
+
+impl CloudLink {
+    /// Create an unresolved link whose session id will be populated once
+    /// background registration completes.
+    pub fn new(client: SessionClient) -> Self {
+        Self {
+            client,
+            id: Arc::new(tokio::sync::OnceCell::new()),
+        }
+    }
+
+    /// Create an already-resolved link for callers that registered upfront.
+    pub fn resolved(client: SessionClient, id: String) -> Self {
+        let cell = tokio::sync::OnceCell::new();
+        let _ = cell.set(id);
+        Self {
+            client,
+            id: Arc::new(cell),
+        }
+    }
+
+    /// Return the cloud session id once registration has completed, or `None`
+    /// while registration is still pending or failed.
+    pub fn session_id(&self) -> Option<&str> {
+        self.id.get().map(String::as_str)
+    }
+
+    /// Store the registered cloud session id. Subsequent calls are no-ops.
+    pub fn set(&self, id: String) {
+        let _ = self.id.set(id);
+    }
+}
+
+/// Thread-safe handle to project-local learning state whose activation and
+/// engine restore may complete asynchronously after interactive startup.
+#[derive(Clone, Default)]
+pub struct SharedLearning {
+    inner: Arc<std::sync::RwLock<Option<Arc<SessionLearning>>>>,
+}
+
+impl SharedLearning {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn ready(learning: Arc<SessionLearning>) -> Self {
+        Self {
+            inner: Arc::new(std::sync::RwLock::new(Some(learning))),
+        }
+    }
+
+    pub fn get(&self) -> Option<Arc<SessionLearning>> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set(&self, learning: Arc<SessionLearning>) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(learning);
+    }
+}
+
 /// What an interactive session settled before it started serving: its route and model, its
 /// permissions and limits, and the cloud session and project memory every turn feeds.
 #[derive(Clone)]
@@ -55,8 +125,8 @@ pub struct Session {
     pub sandbox: String,
     pub policy: MinimalPolicy,
     pub profile: HarnessProfile,
-    pub cloud: Option<(SessionClient, String)>,
-    pub learning: Option<Arc<SessionLearning>>,
+    pub cloud: Option<CloudLink>,
+    pub learning: Option<SharedLearning>,
     pub tally: Arc<Mutex<Tally>>,
 }
 
@@ -405,5 +475,39 @@ async fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Repl
             Ok(json!({}))
         }
         other => Err((-32601, format!("method not found: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_link_unresolved_then_set_is_idempotent() {
+        let client = SessionClient::new("https://api.hanzo.ai", "test-token").unwrap();
+        let link = CloudLink::new(client);
+        let shared = link.clone();
+
+        assert_eq!(link.session_id(), None);
+        assert_eq!(shared.session_id(), None);
+
+        link.set("sess_first".to_string());
+        assert_eq!(link.session_id(), Some("sess_first"));
+        assert_eq!(shared.session_id(), Some("sess_first"));
+
+        // Second set is idempotent and preserves the first registered id.
+        link.set("sess_second".to_string());
+        assert_eq!(link.session_id(), Some("sess_first"));
+        assert_eq!(shared.session_id(), Some("sess_first"));
+    }
+
+    #[test]
+    fn cloud_link_resolved_starts_populated_and_is_idempotent() {
+        let client = SessionClient::new("https://api.hanzo.ai", "test-token").unwrap();
+        let link = CloudLink::resolved(client, "sess_ready".to_string());
+
+        assert_eq!(link.session_id(), Some("sess_ready"));
+        link.set("sess_other".to_string());
+        assert_eq!(link.session_id(), Some("sess_ready"));
     }
 }

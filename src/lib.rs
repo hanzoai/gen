@@ -387,9 +387,10 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         None => (cwd_or_friendly(std::env::current_dir())?, None, None),
     };
 
-    let mut session_learning = if opts.skip_project_memory
-        || matches!(std::env::var("HANZO_NO_LEARN").as_deref(), Ok("1" | "true"))
-    {
+    let learning_enabled = !opts.skip_project_memory
+        && !matches!(std::env::var("HANZO_NO_LEARN").as_deref(), Ok("1" | "true"));
+    let defer_learning = mode == Mode::Interactive && kind.is_native();
+    let mut session_learning = if !learning_enabled || defer_learning {
         None
     } else {
         learning::SessionLearning::activate(&cwd, opts.learn, opts.task.as_deref())
@@ -398,8 +399,19 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         learning::resolve_engine_url(None, sl.project.policy()).or_else(|| local.then(|| api.clone()))
     });
     if let Some(ref mut sl) = session_learning {
-        sl.auto_restore_on_startup(learning_engine_hint.as_deref(), bearer.clone())
-            .await;
+        if mode == Mode::Interactive {
+            let mut bg_sl = sl.clone();
+            let bg_hint = learning_engine_hint.clone();
+            let bg_bearer = bearer.clone();
+            tokio::spawn(async move {
+                let _ = bg_sl
+                    .auto_restore_quiet(bg_hint.as_deref(), bg_bearer)
+                    .await;
+            });
+        } else {
+            sl.auto_restore_on_startup(learning_engine_hint.as_deref(), bearer.clone())
+                .await;
+        }
     }
 
     // The native `~/.hanzo/settings.json` — the ONE home for the coding agent's
@@ -442,7 +454,21 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     // session exists.
     let ledger = ledger::path(&root, &format!("{}-{:08x}", chrono::Utc::now().format("%Y%m%dT%H%M%S"), rand::random::<u32>()));
     let mcp = if mcp_on {
-        let m = resolve_or_install_mcp(&root, &cwd, Some(&ledger)).await;
+        let m = if mode == Mode::Interactive {
+            // Pure-fs local lookup (<0.5ms, zero subprocess, zero network).
+            // Never block interactive TUI launch on a remote download; install
+            // quietly in the background for subsequent runs if missing.
+            let found = backend::resolve_mcp_in(&root, &cwd, Some(&ledger));
+            if found.is_none() {
+                let bg_root = root.clone();
+                tokio::spawn(async move {
+                    let _ = backend::ensure_mcp_installed_quiet(&bg_root).await;
+                });
+            }
+            found
+        } else {
+            resolve_or_install_mcp(&root, &cwd, Some(&ledger)).await
+        };
         if m.is_none() {
             crate::warn("hanzo-mcp not found — install it with `hanzo upgrade mcp` (or `curl -fsSL hanzo.sh/mcp | sh`); continuing without the Hanzo toolset.");
         }
@@ -519,7 +545,14 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
 
     // Provision missing standard-issue role definitions into this backend's
     // agents directory (write-once: never overwrites user-customized files).
-    roles::provision(&root, kind, &routing);
+    // Off the critical path in interactive mode so repeat boots do zero role I/O.
+    if mode == Mode::Interactive {
+        if let Some(target) = roles::dir(&root, kind, &routing) {
+            tokio::task::spawn_blocking(move || roles::provision_dir(&target));
+        }
+    } else {
+        roles::provision(&root, kind, &routing);
+    }
 
     // Native in-process Hanzo Gen is the DEFAULT backend (`BackendKind::Dev`):
     // both headless tasks and interactive terminal sessions execute directly
@@ -548,6 +581,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             sandbox_mode,
             session_learning: session_learning.map(Arc::new),
             learning_engine_hint: learning_engine_hint.as_deref(),
+            defer_learning: learning_enabled && defer_learning,
         })
         .await;
     }

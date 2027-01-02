@@ -567,9 +567,20 @@ pub fn resolve(kind: BackendKind) -> Box<dyn Backend> {
     }
 }
 
+/// Fast pure-filesystem lookup for an already-installed `hanzo-mcp` executable:
+/// beside this binary, in `<root>/.local/bin` or `<root>/.hanzo/bin`, or on
+/// absolute `PATH` entries. Zero subprocesses, zero network calls.
+pub fn find_local_mcp(root: &Root) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    beside(exe.as_deref(), MCP_BIN)
+        .or_else(|| local_mcp(root))
+        .or_else(|| crate::exe::find(MCP_BIN))
+}
+
 /// Resolve how to launch hanzo-mcp as a stdio server scoped to `cwd`: the native
-/// binary hanzo.sh installed beside this one, else `~/.local/bin/hanzo-mcp` under
-/// `root`, else the first on the search path. Returns `None` when there is none.
+/// binary hanzo.sh installed beside this one, else `~/.local/bin/hanzo-mcp` or
+/// `~/.hanzo/bin/hanzo-mcp` under `root`, else the first on the search path.
+/// Returns `None` when there is none.
 pub fn resolve_mcp_in(root: &Root, cwd: &Path, ledger: Option<&Path>) -> Option<McpAttach> {
     let exe = std::env::current_exe().ok();
     let program = beside(exe.as_deref(), MCP_BIN)
@@ -627,9 +638,32 @@ fn attach_mcp(program: PathBuf, exe: Option<PathBuf>, cwd: &Path, ledger: Option
     lazy(direct, exe, ledger)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn local_mcp(root: &Root) -> Option<PathBuf> {
-    let p = root.home().join(".local").join("bin").join(MCP_BIN);
-    p.is_file().then_some(p)
+    for rel in [".local/bin", ".hanzo/bin"] {
+        let p = root.home().join(rel).join(MCP_BIN);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// Default release download base for `hanzo-mcp`.
@@ -653,6 +687,18 @@ pub fn mcp_release_target(os: &str, arch: &str) -> Option<&'static str> {
 /// real user session when `HANZO_NO_AUTO_MCP != "1"` and `root` is writable.
 #[cfg(not(test))]
 pub async fn ensure_mcp_installed(root: &Root) -> Option<PathBuf> {
+    ensure_mcp_installed_inner(root, true).await
+}
+
+/// Quiet variant of [`ensure_mcp_installed`] for background interactive tasks:
+/// logs failures via `tracing::warn!` instead of writing to stderr over an active TUI.
+#[cfg(not(test))]
+pub async fn ensure_mcp_installed_quiet(root: &Root) -> Option<PathBuf> {
+    ensure_mcp_installed_inner(root, false).await
+}
+
+#[cfg(not(test))]
+async fn ensure_mcp_installed_inner(root: &Root, warn_stderr: bool) -> Option<PathBuf> {
     if matches!(
         std::env::var("HANZO_NO_AUTO_MCP").ok().as_deref(),
         Some("1" | "true")
@@ -670,7 +716,11 @@ pub async fn ensure_mcp_installed(root: &Root) -> Option<PathBuf> {
     match ensure_mcp_installed_from(root, &base, target).await {
         Ok(path) => Some(path),
         Err(e) => {
-            crate::warn(&format!("could not auto-install hanzo-mcp ({e})"));
+            if warn_stderr {
+                crate::warn(&format!("could not auto-install hanzo-mcp ({e})"));
+            } else {
+                tracing::warn!("could not auto-install hanzo-mcp ({e})");
+            }
             None
         }
     }
@@ -680,6 +730,12 @@ pub async fn ensure_mcp_installed(root: &Root) -> Option<PathBuf> {
 /// directly against a local loopback server.
 #[cfg(test)]
 pub async fn ensure_mcp_installed(_root: &Root) -> Option<PathBuf> {
+    None
+}
+
+/// Quiet test stub matching [`ensure_mcp_installed`].
+#[cfg(test)]
+pub async fn ensure_mcp_installed_quiet(_root: &Root) -> Option<PathBuf> {
     None
 }
 

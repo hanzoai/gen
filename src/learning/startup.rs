@@ -321,6 +321,40 @@ impl SessionLearning {
         }
     }
 
+    /// Quiet variant of [`Self::auto_restore_on_startup`] for background interactive
+    /// tasks: logs via `tracing` instead of writing directly to stderr over an active TUI.
+    pub async fn auto_restore_quiet(
+        &mut self,
+        engine_url_hint: Option<&str>,
+        admin_token: Option<String>,
+    ) -> Option<ReactivationResult> {
+        if self.project.policy().shadow_eval {
+            return None;
+        }
+        let engine_url = resolve_engine_url(engine_url_hint, self.project.policy())?;
+        match self
+            .reactivate_current_revision(Some(&engine_url), admin_token)
+            .await
+        {
+            Ok(res) => {
+                if res.reactivated {
+                    tracing::info!(
+                        rev = res.rev.as_deref().unwrap_or("unknown"),
+                        delta_sku = res.delta_sku.as_deref().unwrap_or("none"),
+                        "project learning: restored revision on engine"
+                    );
+                }
+                Some(res)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "project learning Engine auto-restore failed closed (serving baseline only): {e:#}"
+                );
+                None
+            }
+        }
+    }
+
     /// Automatic learn-as-you-go consolidation at the end of a `--learn` / local-private-AI
     /// session: when new verified facts or passing-test experiences were captured during the
     /// session, runs zero-double-load in-process `engine:neural_edit` compilation, evaluates

@@ -110,6 +110,7 @@ pub use weights::{
 };
 
 /// Active per-session learning handle prepared before launching a backend.
+#[derive(Clone)]
 pub struct SessionLearning {
     pub project: ProjectLearning,
     pub status: Option<LearningStatus>,

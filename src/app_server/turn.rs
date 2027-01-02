@@ -23,7 +23,9 @@ use crate::settings::Settings;
 
 use super::items::Watch;
 use super::thread::{self, Mark, Thread};
-use super::{failed, invalid, param, unix_secs, Active, Fault, Reply, ServerState, Steer};
+use super::{
+    failed, invalid, param, unix_secs, Active, Fault, Reply, ServerState, SharedLearning, Steer,
+};
 
 /// The longest a command the person typed may run when they set no limit.
 const TYPED_LIMIT: Duration = Duration::from_secs(60 * 60);
@@ -611,6 +613,12 @@ async fn run(watch: Arc<Watch>, job: Job, started: i64) {
         ..base
     };
 
+    let cloud = session
+        .and_then(|s| s.cloud.as_ref())
+        .and_then(|link| link.session_id().map(|id| (&link.client, id)));
+    let learning = session
+        .and_then(|s| s.learning.as_ref())
+        .and_then(SharedLearning::get);
     let result = match state.overrides.limits.apply(&mut policy) {
         Err(e) => Err(e),
         Ok(()) => {
@@ -625,9 +633,9 @@ async fn run(watch: Arc<Watch>, job: Job, started: i64) {
                 requested_profile: session.map_or(HarnessProfile::Adaptive, |s| s.profile),
                 resume_session_id: Some(&thread.id),
                 policy,
-                cloud: session.and_then(|s| s.cloud.as_ref()).map(|(c, id)| (c, id.as_str())),
+                cloud,
                 cancel: Some(stopped),
-                learning: session.and_then(|s| s.learning.as_deref()),
+                learning: learning.as_deref(),
             })
             .await
         }
