@@ -136,6 +136,56 @@ fn a_machine_always_names_itself() {
     assert!(!Snapshot::capture(&root, Path::new("/"), "claude", None).host.is_empty());
 }
 
+#[tokio::test]
+async fn snapshot_capture_async_matches_sync_for_non_repo_and_git_repo() {
+    let root = crate::root::scratch();
+    let plain = tempfile::tempdir().unwrap();
+    let sync_plain = Snapshot::capture(&root, plain.path(), "native", Some("1.0".into()));
+    let async_plain = Snapshot::capture_async(&root, plain.path(), "native", Some("1.0".into())).await;
+    assert_eq!(async_plain, sync_plain);
+    assert!(async_plain.repo.is_empty());
+
+    let Some(git) = crate::exe::find("git") else {
+        return;
+    };
+    let repo_dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let status = crate::exe::command(&git)
+            .arg("-C")
+            .arg(repo_dir.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@hanzo.ai"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["remote", "add", "origin", "https://user:secret@example.com/hanzoai/gen.git"]);
+    std::fs::write(repo_dir.path().join("README.md"), "hi\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let sync_repo = Snapshot::capture(&root, repo_dir.path(), "native", Some("1.0".into()));
+    let async_repo = Snapshot::capture_async(&root, repo_dir.path(), "native", Some("1.0".into())).await;
+    assert_eq!(async_repo, sync_repo);
+    assert!(async_repo.repo.root.is_some());
+    assert_eq!(async_repo.repo.branch.as_deref(), Some("main"));
+    assert!(
+        async_repo
+            .repo
+            .head
+            .as_deref()
+            .is_some_and(|h| h.len() >= 40 && h.chars().all(|c| c.is_ascii_hexdigit())),
+        "unexpected head: {:?}",
+        async_repo.repo.head
+    );
+    assert_ne!(async_repo.repo.head, async_repo.repo.branch);
+    assert_eq!(async_repo.repo.remote.as_deref(), Some("https://example.com/hanzoai/gen.git"));
+}
+
 // ---- machine capability plane ----
 
 fn sample_spec() -> Spec {

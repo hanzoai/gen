@@ -501,12 +501,13 @@ pub async fn run_embedded_turn(
             );
         }
         if let (Some(c), Some(sid)) = (&client, link_id.as_deref()) {
-            let snapshot = Snapshot::capture(
+            let snapshot = Snapshot::capture_async(
                 &req.root,
                 &req.cwd,
                 "native-minimal",
                 Some(env!("CARGO_PKG_VERSION").to_string()),
-            );
+            )
+            .await;
             let _ = c.event(sid, Kind::Status, snapshot.context_payload(None)).await;
         }
         let prompt = match req.a2ui_action {
@@ -561,7 +562,7 @@ pub async fn run_embedded_turn(
     let mut profile_events = vec![initial_profile_event.clone()];
 
     if let (Some(c), Some(sid)) = (&client, link_id.as_deref()) {
-        let snapshot = Snapshot::capture(&req.root, &req.cwd, backend.label(), backend.version(&req.root));
+        let snapshot = Snapshot::capture_async(&req.root, &req.cwd, backend.label(), backend.version(&req.root)).await;
         let _ = c.event(sid, Kind::Status, snapshot.context_payload(None)).await;
         let _ = c.harness_profile_event(sid, initial_phase, &profile_status).await;
     }

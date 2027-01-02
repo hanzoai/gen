@@ -107,8 +107,11 @@ pub use reasoning::ReasoningEffort;
 pub use root::Root;
 
 #[cfg(test)]
-pub(crate) use lifecycle::resolve_cloud_session;
-pub(crate) use lifecycle::{finalize, register_session, run_routed_agent};
+pub(crate) use lifecycle::{register_session, resolve_cloud_session};
+pub(crate) use lifecycle::{
+    finalize, resolve_link_policy, run_routed_agent, LinkPolicy,
+    IMPLICIT_INTERACTIVE_REGISTER_WITHIN,
+};
 pub(crate) use routing::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MODEL, DEFAULT_SMALL_FAST_MODEL};
 use backend::{
     effective_sandbox_mode, reject_minimal_for_external, resolve, resolve_or_install_mcp,
@@ -619,7 +622,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         None
     };
 
-    let snapshot = Snapshot::capture(&root, &cwd, backend.label(), backend.version(&root));
+    let snapshot = Snapshot::capture_async(&root, &cwd, backend.label(), backend.version(&root)).await;
 
     let client = if do_link {
         Some(
@@ -678,12 +681,27 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     };
 
     // Cloud session (linked only). Resolve reuses a non-terminal resumed session
-    // (same id) or forks a new one off a terminal / fresh session.
+    // (same id) or forks a new one off a terminal / fresh session. Headless runs
+    // fail closed; interactive TUI runs degrade gracefully after a bounded retry
+    // window so a cloud hiccup never locks out local dev.
+    let link_policy = resolve_link_policy(mode, do_link);
     let link = async {
         let Some(c) = client.as_ref() else { return Ok(None) };
         let title = session_title(&opts);
-        let (id, forked_from) =
-            register_session(c, &snapshot, &title, resume_from.as_deref(), REGISTER_WITHIN, REGISTER_WAIT).await?;
+        let Some((id, forked_from)) = lifecycle::register_for_policy(
+            c,
+            &snapshot,
+            &title,
+            resume_from.as_deref(),
+            link_policy,
+            REGISTER_WITHIN,
+            IMPLICIT_INTERACTIVE_REGISTER_WITHIN,
+            REGISTER_WAIT,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
         // The "where it runs" context snapshot (no secrets).
         let _ = c.event(&id, Kind::Status, snapshot.context_payload(forked_from.as_deref())).await;
         let phase = if opts.resume.is_some() {
