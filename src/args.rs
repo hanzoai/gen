@@ -108,8 +108,8 @@ pub struct Args {
     #[arg(long, default_value_t = crate::host::BRAND.to_string())]
     pub brand: String,
 
-    /// Claude theme to apply (Claude backend only), e.g. `dracula`. `--theme none`
-    /// skips theming.
+    /// Claude theme to apply (Claude backend only), e.g. `mono` (default dark),
+    /// `dracula`, or `alucard`. `--theme none` skips theming.
     #[arg(long)]
     pub theme: Option<String>,
 

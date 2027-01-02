@@ -7,7 +7,7 @@ use colored::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::backend::{Approval, BackendKind, Mode, Route, Routing};
+use crate::backend::{Approval, BackendKind, McpAttach, Mode, Route, Routing};
 use crate::context::Snapshot;
 use crate::contract::HarnessProfile;
 use crate::embedded::minimal::{
@@ -206,6 +206,7 @@ pub(crate) struct NativeRunContext<'a> {
     pub resume_from: Option<&'a str>,
     pub settings: &'a Settings,
     pub routing: Route,
+    pub mcp: Option<&'a McpAttach>,
     pub effort: Option<ReasoningEffort>,
     pub harness_profile: HarnessProfile,
     pub approval: Approval,
@@ -456,6 +457,12 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
         ..Default::default()
     };
     ctx.opts.limits.apply(&mut policy)?;
+    let gateway_env = match &route {
+        Route::Via(Routing::Gateway { api, token, org, .. }) => {
+            Some((api.clone(), token.clone(), org.clone()))
+        }
+        _ => None,
+    };
     let tally = Arc::new(Mutex::new(Tally::default()));
     let server = socket::listen(
         AppServerConfig {
@@ -483,8 +490,22 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
 
     let mut command = tokio::process::Command::from(crate::exe::command(dev));
     command.current_dir(ctx.cwd).args(["--remote", &server.address]);
+    if let Some((api, token, org)) = gateway_env {
+        crate::dev::apply_gateway_mcp_env(
+            &mut command,
+            &api,
+            &token,
+            org.as_deref(),
+            crate::dev::inherited_hanzo_api_key().as_deref(),
+        );
+    }
     if let Some(token) = &server.token {
         command.env(TOKEN_ENV, token).args(["--remote-auth-token-env", TOKEN_ENV]);
+    }
+    if !ctx.opts.no_tools {
+        if let Some(mcp) = ctx.mcp {
+            command.args(crate::dev::hanzo_mcp_args(mcp, true));
+        }
     }
     command.arg("-C").arg(ctx.cwd).args(["-m", &model]);
     command.args(["-a", if ctx.approval == Approval::Ask { "on-request" } else { "never" }]);

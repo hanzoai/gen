@@ -166,6 +166,11 @@ pub fn program(root: &Root, a: &Agent) -> Option<PathBuf> {
     find_program(root, a.programs)
 }
 
+/// Ensure Antigravity's global MCP config registers `hanzo-mcp` and caller org.
+pub(crate) fn ensure_agy_mcp_config(root: &Root, mcp_bin: &Path, org: Option<&str>) {
+    agy::ensure_mcp_config(root, mcp_bin, org);
+}
+
 /// The variable a routed agent's configuration names for the bearer, so the key is never written down.
 pub const KEY: &str = "HANZO_API_KEY";
 
@@ -254,6 +259,15 @@ impl<'a> Run<'a> {
     pub fn model(&self) -> Option<&'a str> {
         self.spec
             .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// The backend's own conversation/session id to resume, if set.
+    pub fn resume(&self) -> Option<&'a str> {
+        self.spec
+            .resume
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())

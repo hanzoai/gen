@@ -64,6 +64,7 @@ pub mod policy;
 pub mod private;
 pub mod proc;
 pub mod reasoning;
+pub mod roles;
 pub mod root;
 pub mod rsi;
 pub mod runner;
@@ -130,7 +131,7 @@ pub fn warn(msg: &str) {
 
 fn warn_to(w: &mut impl std::io::Write, msg: &str) {
     // Never panic on a closed stderr: a warning from the beat task must not end the beat.
-    let _ = writeln!(w, "{} {}", "warning:".yellow().bold(), msg);
+    let _ = writeln!(w, "{} {}", "warning:".white().bold(), msg);
 }
 
 /// Parsed `hanzo dev` invocation.
@@ -516,6 +517,10 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
 
     let sandbox_mode = effective_sandbox_mode(approval, None);
 
+    // Provision missing standard-issue role definitions into this backend's
+    // agents directory (write-once: never overwrites user-customized files).
+    roles::provision(&root, kind, &routing);
+
     // Native in-process Hanzo Gen is the DEFAULT backend (`BackendKind::Dev`):
     // both headless tasks and interactive terminal sessions execute directly
     // in-process with zero external `dev` or `codex` binary lookup.
@@ -536,6 +541,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
             resume_from: resume_from.as_deref(),
             settings: &settings,
             routing,
+            mcp: mcp.as_ref(),
             effort,
             harness_profile,
             approval,
@@ -564,6 +570,11 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     // same pure function, so they cannot disagree about where the home is.
     if kind == BackendKind::Claude {
         home::prepare(&root, &routing);
+    }
+    if matches!(kind, BackendKind::Tool(a) if a.name == "agy") {
+        if let Some(ref m) = mcp {
+            agents::ensure_agy_mcp_config(&root, std::path::Path::new(m.direct_program()), active_org);
+        }
     }
 
     // For a linked interactive Claude run, pre-set the session id so its
@@ -668,7 +679,8 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
     let _machine = links_target(do_link, bearer.is_some())
         .then(|| target::beat(host.clone(), &root, &opts.brand, &api, &snapshot.machine_id, &snapshot.host));
 
-    // Claude theme (Dracula dark / Alucard light, auto by the user's preference).
+    // Claude theme (Mono true-black dark / Alucard light, auto by the user's preference;
+    // Dracula remains selectable via `--theme dracula`).
     // Native — writes `<config home>/themes` + selects it; never patches Claude. The
     // guard restores the prior theme when this session ends (any exit path). `dev`
     // has no Claude themes. Held to end-of-run so plain `claude` keeps its theme.
@@ -686,7 +698,7 @@ pub async fn run(host: Arc<dyn Host>, mut opts: Options) -> Result<()> {
         session_id.as_deref(),
     );
     if let Some(line) = session_learning.as_ref().and_then(|sl| sl.banner_line()) {
-        println!("  {}", line.cyan());
+        println!("  {}", line.white());
     }
 
     let structured = (client.is_some() && session_id.is_some()) || session_learning.is_some();

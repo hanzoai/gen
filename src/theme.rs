@@ -17,8 +17,9 @@
 //! own theme.
 //!
 //! Auto light/dark: with the default `code.theme = "auto"`, we honor the user's
-//! light/dark preference — Alucard (light Dracula) when their theme is a light
-//! one, Dracula (dark) otherwise. Presets live in hanzoai/themes.
+//! light/dark preference — Alucard (light) when their theme is a light one,
+//! Mono (true-black borderless monochrome) otherwise. Dracula remains available
+//! explicitly via `--theme dracula`. Presets live in hanzoai/themes.
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +27,7 @@ use super::backend::Route;
 use super::home;
 use crate::root::Root;
 
+const MONO: &str = include_str!("../assets/themes/claude/mono.json");
 const DRACULA: &str = include_str!("../assets/themes/claude/dracula.json");
 const ALUCARD: &str = include_str!("../assets/themes/claude/alucard.json");
 
@@ -54,7 +56,7 @@ pub fn effective(flag: Option<&str>, persisted: &str) -> Option<String> {
 }
 
 /// Apply the effective theme for a Claude session and return a guard that restores
-/// the prior theme on drop. "auto" picks Alucard for a light prior theme, Dracula
+/// the prior theme on drop. "auto" picks Alucard for a light prior theme, Mono
 /// otherwise. `route` names the config home this session actually reads, so the
 /// theme lands where the session will look for it. Best-effort — never blocks or
 /// fails the session.
@@ -68,12 +70,13 @@ pub fn apply(root: &Root, route: &Route, flag: Option<&str>, persisted: &str) ->
         name = if prev.as_deref().map(is_light_ref).unwrap_or(false) {
             "alucard".into()
         } else {
-            "dracula".into()
+            "mono".into()
         };
     }
     // Drop the bundled preset's file so Claude can load it (user-supplied names
     // are assumed already present in the home's themes/).
     match name.as_str() {
+        "mono" => write_theme(&home, "mono", MONO),
         "dracula" => write_theme(&home, "dracula", DRACULA),
         "alucard" => write_theme(&home, "alucard", ALUCARD),
         _ => {}
@@ -160,22 +163,61 @@ mod tests {
         assert!(is_light_ref("light-daltonized"));
         assert!(is_light_ref("custom:alucard"));
         assert!(!is_light_ref("dark"));
+        assert!(!is_light_ref("custom:mono"));
         assert!(!is_light_ref("custom:dracula"));
     }
 
     #[test]
     fn theme_ref_bare_for_builtin_custom_otherwise() {
         assert_eq!(theme_ref("dark"), "dark");
+        assert_eq!(theme_ref("mono"), "custom:mono");
         assert_eq!(theme_ref("dracula"), "custom:dracula");
         assert_eq!(theme_ref("alucard"), "custom:alucard");
     }
 
     #[test]
     fn bundled_presets_are_valid() {
-        for body in [DRACULA, ALUCARD] {
+        for body in [MONO, DRACULA, ALUCARD] {
             let t: serde_json::Value = serde_json::from_str(body).unwrap();
             assert!(t.get("name").and_then(|v| v.as_str()).is_some());
             assert!(t.get("base").and_then(|v| v.as_str()).is_some());
         }
+        let mono: serde_json::Value = serde_json::from_str(MONO).unwrap();
+        assert_eq!(mono["overrides"]["background"], "#000000");
+        assert_eq!(mono["overrides"]["promptBorder"], "#000000");
+        assert_eq!(mono["overrides"]["promptBorderShimmer"], "#000000");
+    }
+
+    #[test]
+    fn auto_defaults_to_mono_for_dark_and_alucard_for_light_while_preserving_dracula() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path());
+        let route = Route::Inherit;
+        let home = home::of(&root, &route);
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Dark / unset default resolves to mono and writes mono.json.
+        {
+            let _guard = apply(&root, &route, None, "auto");
+            assert_eq!(current_theme(&home).as_deref(), Some("custom:mono"));
+            assert!(home.join("themes").join("mono.json").is_file());
+        }
+
+        // Light prior theme resolves to alucard and restores on drop.
+        set_theme_raw(&home, "light");
+        {
+            let _guard = apply(&root, &route, None, "auto");
+            assert_eq!(current_theme(&home).as_deref(), Some("custom:alucard"));
+            assert!(home.join("themes").join("alucard.json").is_file());
+        }
+        assert_eq!(current_theme(&home).as_deref(), Some("light"));
+
+        // Explicit --theme dracula remains selectable and restores on drop.
+        {
+            let _guard = apply(&root, &route, Some("dracula"), "auto");
+            assert_eq!(current_theme(&home).as_deref(), Some("custom:dracula"));
+            assert!(home.join("themes").join("dracula.json").is_file());
+        }
+        assert_eq!(current_theme(&home).as_deref(), Some("light"));
     }
 }

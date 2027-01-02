@@ -319,6 +319,21 @@ pub struct McpAttach {
     pub args: Vec<String>,
 }
 
+impl McpAttach {
+    /// Underlying `hanzo-mcp` executable path, unwrapping the lazy `__mcp`
+    /// proxy wrapper when present.
+    pub fn direct_program(&self) -> &str {
+        if self.args.first().map(String::as_str) == Some("__mcp") {
+            if let Some(pos) = self.args.iter().position(|a| a == "--") {
+                if let Some(prog) = self.args.get(pos + 1) {
+                    return prog.as_str();
+                }
+            }
+        }
+        self.program.as_str()
+    }
+}
+
 /// The caller's tools on the cloud, as ONE streamable-HTTP MCP server at
 /// `{api}/v1/mcp` ([`super::kit`]). The IAM bearer reaches the child only in its
 /// environment, as [`Remote::TOKEN`], which each backend's MCP configuration names

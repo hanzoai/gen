@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::backend::{Approval, Backend, Launch, Mode, Remote, Route, Routing, Spec};
+use super::backend::{Approval, Backend, Launch, McpAttach, Mode, Remote, Route, Routing, Spec};
 use crate::root::Root;
 use super::event::{cap, clamp, Mapped, Usage};
 
@@ -161,18 +161,7 @@ impl Backend for Agent {
         // (names only — no secret ever enters argv).
         if !spec.no_tools {
             if let Some(mcp) = &spec.mcp {
-            args.push("-c".into());
-            args.push(cfg_string("mcp_servers.hanzo.command", &mcp.program));
-            args.push("-c".into());
-            args.push(cfg_array("mcp_servers.hanzo.args", &mcp.args));
-            args.push("-c".into());
-            args.push(cfg_array("mcp_servers.hanzo.env_vars", &mcp_env_vars()));
-                if self.program == Agent::DEV.program {
-                    args.push("-c".into());
-                    args.push("mcp_servers.hanzo.required=true".into());
-                    args.push("-c".into());
-                    args.push(cfg_string("mcp_servers.hanzo.startup_readiness", "connection"));
-                }
+                args.extend(hanzo_mcp_args(mcp, self.program == Agent::DEV.program));
             }
         }
         // The caller's cloud tools: a streamable-HTTP server whose bearer the agent
@@ -595,6 +584,27 @@ const MCP_ENV_VARS: [&str; 6] = [
 
 fn mcp_env_vars() -> Vec<String> {
     MCP_ENV_VARS.into_iter().map(String::from).collect()
+}
+
+/// Additive `-c mcp_servers.hanzo.*` overrides for `dev` and `codex`,
+/// whitelisting the Hanzo gateway/org auth environment variables without
+/// leaking secrets into argv.
+pub(crate) fn hanzo_mcp_args(mcp: &McpAttach, required: bool) -> Vec<String> {
+    let mut args = vec![
+        "-c".into(),
+        cfg_string("mcp_servers.hanzo.command", &mcp.program),
+        "-c".into(),
+        cfg_array("mcp_servers.hanzo.args", &mcp.args),
+        "-c".into(),
+        cfg_array("mcp_servers.hanzo.env_vars", &mcp_env_vars()),
+    ];
+    if required {
+        args.push("-c".into());
+        args.push("mcp_servers.hanzo.required=true".into());
+        args.push("-c".into());
+        args.push(cfg_string("mcp_servers.hanzo.startup_readiness", "connection"));
+    }
+    args
 }
 
 pub(crate) fn apply_gateway_mcp_env(

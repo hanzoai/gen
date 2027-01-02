@@ -21,7 +21,7 @@ fn banner_header(backend: &str, cwd: &Path, resume: bool, colored: bool) -> Stri
         (true, true) => format!(
             "{} · {} · {} · {}",
             "hanzo gen".bold(),
-            backend.cyan(),
+            backend.white().bold(),
             cwd.display().to_string().dimmed(),
             verb.dimmed(),
         ),
@@ -42,8 +42,16 @@ pub(crate) fn banner(
     let _ = api; // the route line carries its own host
     println!("{}", banner_header(backend, cwd, opts.resume.is_some(), true));
     let (route_line, stream_line) = status_lines(opts, routing, signed_in, session);
-    let route_line = if routing.is_some() { route_line.green() } else { route_line.dimmed() };
-    let stream_line = if session.is_some() { stream_line.green() } else { stream_line.dimmed() };
+    let route_line = if routing.is_some() {
+        route_line.white()
+    } else {
+        route_line.dimmed()
+    };
+    let stream_line = if session.is_some() {
+        stream_line.white()
+    } else {
+        stream_line.dimmed()
+    };
     println!("  {route_line}");
     println!("  {stream_line}");
 }
@@ -100,7 +108,7 @@ pub(crate) fn report_link(id: &str) {
     // the top level (a bare-`hanzo` code flag — see `main::Cli`), so the whole line is
     // a valid invocation with no label prefix to accidentally copy. Bare id (no `sess_`).
     let short = id.strip_prefix("sess_").unwrap_or(id);
-    println!("{}", format!("hanzo --resume {short}").magenta());
+    println!("{}", format!("hanzo --resume {short}").white().bold());
 }
 
 pub(crate) fn render_event(kind: Kind, payload: &Value) {

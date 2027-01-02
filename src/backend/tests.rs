@@ -9,7 +9,10 @@ fn the_toolset_is_attached_through_the_lazy_proxy() {
     let kept = lazy(direct.clone(), Some("/opt/hanzo".into()), Some(Path::new("/l.jsonl")));
     assert_eq!(kept.args, ["__mcp", "--ledger", "/l.jsonl", "--", "hanzo-mcp", "--project-dir", "/p"]);
     // No path to this binary: the server is attached as it is.
-    assert_eq!(lazy(direct, None, None).program, "hanzo-mcp");
+    assert_eq!(lazy(direct.clone(), None, None).program, "hanzo-mcp");
+    assert_eq!(got.direct_program(), "hanzo-mcp");
+    assert_eq!(kept.direct_program(), "hanzo-mcp");
+    assert_eq!(direct.direct_program(), "hanzo-mcp");
 }
 
 #[test]
