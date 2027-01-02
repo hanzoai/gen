@@ -77,6 +77,29 @@ impl Snapshot {
         }
     }
 
+    /// Async counterpart to [`Self::capture`]: runs the blocking hostname and
+    /// git subprocess probes on Tokio's blocking thread pool so async startup
+    /// paths never stall executor worker threads.
+    pub async fn capture_async(
+        root: &Root,
+        cwd: &Path,
+        backend: &str,
+        backend_version: Option<String>,
+    ) -> Snapshot {
+        let root_owned = root.clone();
+        let cwd_owned = cwd.to_path_buf();
+        let backend_owned = backend.to_string();
+        let version_owned = backend_version.clone();
+        match tokio::task::spawn_blocking(move || {
+            Snapshot::capture(&root_owned, &cwd_owned, &backend_owned, version_owned)
+        })
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(_) => Snapshot::capture(root, cwd, backend, backend_version),
+        }
+    }
+
     /// The `status`-kind event payload: the snapshot tagged as the session's
     /// context record (optionally noting the session it was resumed from).
     pub fn context_payload(&self, resumed_from: Option<&str>) -> Value {
@@ -335,13 +358,21 @@ fn named(s: &str) -> Option<String> {
 }
 
 /// Best-effort git context for `cwd`. A non-repo yields an empty [`Repo`].
+///
+/// Resolves `git` once and batches `rev-parse` queries so non-repos pay a
+/// single subprocess and repos pay at most three (`is-inside-work-tree +
+/// show-toplevel`, `remote get-url origin`, and `HEAD + --abbrev-ref HEAD`)
+/// instead of five sequential spawns.
 fn git_repo(cwd: &Path) -> Repo {
+    let Some(git_bin) = crate::exe::find("git") else {
+        return Repo::default();
+    };
     let git = |args: &[&str]| -> Option<String> {
         // `git -C <cwd>` reads config from a possibly-untrusted working tree.
         // Neutralize the system/global gitconfig (a planted `core.fsmonitor`,
         // pager, alias or `include.path` there could otherwise run a command)
         // and never let git block on a credential/terminal prompt.
-        let out = crate::exe::command(crate::exe::find("git")?)
+        let out = crate::exe::command(&git_bin)
             .arg("-C")
             .arg(cwd)
             .args(args)
@@ -356,16 +387,30 @@ fn git_repo(cwd: &Path) -> Repo {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!s.is_empty()).then_some(s)
     };
-    // Not a repo -> nothing to record.
-    if git(&["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+    // Single probe verifies work-tree membership and extracts repo root together.
+    let Some(probe) = git(&["rev-parse", "--is-inside-work-tree", "--show-toplevel"]) else {
+        return Repo::default();
+    };
+    let mut lines = probe.lines();
+    if lines.next().map(str::trim) != Some("true") {
         return Repo::default();
     }
-    Repo {
-        root: git(&["rev-parse", "--show-toplevel"]),
-        remote: git(&["remote", "get-url", "origin"]).map(|u| scrub_remote(&u)),
-        branch: git(&["rev-parse", "--abbrev-ref", "HEAD"]),
-        head: git(&["rev-parse", "HEAD"]),
-    }
+    let root = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let remote = git(&["remote", "get-url", "origin"]).map(|u| scrub_remote(&u));
+    let (branch, head) = match git(&["rev-parse", "HEAD", "--abbrev-ref", "HEAD"]) {
+        Some(out) => {
+            let mut it = out.lines().map(str::trim);
+            let head = it.next().filter(|s| !s.is_empty()).map(str::to_string);
+            let branch = it.next().filter(|s| !s.is_empty()).map(str::to_string);
+            (branch, head)
+        }
+        None => (None, None),
+    };
+    Repo { root, remote, branch, head }
 }
 
 /// Strip any embedded credentials (`https://user:token@host/…`) from a remote

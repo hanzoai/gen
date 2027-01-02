@@ -83,6 +83,73 @@ fn link_gate_no_link_wins_then_link_then_persisted() {
     assert!(!effective_link(false, false, false)); // persisted opt-out
 }
 
+#[test]
+fn link_policy_distinguishes_offline_strict_and_implicit_interactive() {
+    assert_eq!(resolve_link_policy(Mode::Interactive, false), LinkPolicy::Off);
+    assert_eq!(resolve_link_policy(Mode::Headless, false), LinkPolicy::Off);
+    assert_eq!(
+        resolve_link_policy(Mode::Interactive, true),
+        LinkPolicy::ImplicitInteractive
+    );
+    assert_eq!(resolve_link_policy(Mode::Headless, true), LinkPolicy::Strict);
+}
+
+#[tokio::test]
+async fn register_for_policy_off_strict_and_implicit_interactive() {
+    let down = MockCloud::start_status(503).await;
+    let client = SessionClient::new(&down.base_url(), "T").unwrap();
+    let snap = snapshot("claude");
+    let fast = Duration::from_millis(20);
+    let window = Duration::from_millis(120);
+
+    // Off: zero network calls.
+    let off = lifecycle::register_for_policy(
+        &client,
+        &snap,
+        "t",
+        None,
+        LinkPolicy::Off,
+        window,
+        window,
+        fast,
+    )
+    .await
+    .unwrap();
+    assert!(off.is_none());
+    assert!(down.requests().is_empty(), "LinkPolicy::Off must not hit cloud");
+
+    // Strict: fails closed when cloud stays down.
+    let err = lifecycle::register_for_policy(
+        &client,
+        &snap,
+        "t",
+        None,
+        LinkPolicy::Strict,
+        window,
+        window,
+        fast,
+    )
+    .await
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("did not register") && msg.contains("--no-link"), "{msg}");
+
+    // ImplicitInteractive: degrades gracefully to None without aborting launch.
+    let degraded = lifecycle::register_for_policy(
+        &client,
+        &snap,
+        "t",
+        None,
+        LinkPolicy::ImplicitInteractive,
+        window,
+        window,
+        fast,
+    )
+    .await
+    .unwrap();
+    assert!(degraded.is_none());
+}
+
 /// The run-target register uses the SAME structural auth gate as the session
 /// link: an unauthenticated run (no bearer) never builds a cloud request, and
 /// `--no-link` suppresses it even when signed in.

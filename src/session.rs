@@ -63,6 +63,8 @@ pub(crate) fn said(err: &anyhow::Error) -> String {
 #[derive(Clone)]
 pub struct SessionClient {
     wire: Http,
+    register_wire: Http,
+    register_timeout: Duration,
     zap: Option<ZapClient>,
     api: String, // base origin, no trailing slash (e.g. https://api.hanzo.ai or zap://127.0.0.1:3690)
     token: Arc<RwLock<String>>,
@@ -98,15 +100,39 @@ impl Info {
 /// Fallback reason attached if a caller moves a session to `error` without saying why.
 const DEFAULT_ERROR_REASON: &str = "session ended in error without a reported reason";
 
+/// TCP/TLS connect timeout for cloud session requests.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default per-request timeout for steady-state session API calls.
+pub(crate) const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded per-attempt timeout for session registration / resume checks so a
+/// single stalled edge connection cannot consume the entire `REGISTER_WITHIN`
+/// window without retrying on a fresh connection.
+pub(crate) const REGISTER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(7);
+
+fn build_register_wire(timeout: Duration) -> Result<Http> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(timeout.min(CONNECT_TIMEOUT))
+        .timeout(timeout)
+        .pool_max_idle_per_host(0)
+        .build()
+        .context("building session register http client")?;
+    Ok(Http::new(client))
+}
+
 impl SessionClient {
     pub fn new(api: &str, token: &str) -> Result<Self> {
-        let zap = ZapAddr::parse_if_zap(api)?.map(|addr| ZapClient::new(addr).with_timeout(Duration::from_secs(30)));
+        let zap = ZapAddr::parse_if_zap(api)?
+            .map(|addr| ZapClient::new(addr).with_timeout(CLIENT_TIMEOUT));
         let wire = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(CLIENT_TIMEOUT)
             .build()
             .context("building session http client")?;
+        let register_wire = build_register_wire(REGISTER_ATTEMPT_TIMEOUT)?;
         Ok(Self {
             wire: Http::new(wire),
+            register_wire,
+            register_timeout: REGISTER_ATTEMPT_TIMEOUT,
             zap,
             api: api.trim_end_matches('/').to_string(),
             token: Arc::new(RwLock::new(token.to_string())),
@@ -114,6 +140,16 @@ impl SessionClient {
             org: None,
             lost: Arc::default(),
         })
+    }
+
+    /// Override the per-attempt timeout used by [`Self::register`] and
+    /// [`Self::get`] during startup session registration/resume checks.
+    pub fn with_register_timeout(mut self, timeout: Duration) -> Self {
+        self.register_timeout = timeout;
+        if let Ok(wire) = build_register_wire(timeout) {
+            self.register_wire = wire;
+        }
+        self
     }
 
     /// Attach a [`Host`] and brand so long-lived background pollers (such as
@@ -225,7 +261,15 @@ impl SessionClient {
             "agent": agent, "title": title, "host": host, "cwd": cwd,
             "status": Status::Running.as_str(),
         });
-        let v = self.send(Method::POST, "/v1/agents/sessions", Some(&body)).await?;
+        let v = self
+            .send_on(
+                &self.register_wire,
+                Some(self.register_timeout),
+                Method::POST,
+                "/v1/agents/sessions",
+                Some(&body),
+            )
+            .await?;
         let id = v
             .get("id")
             .and_then(Value::as_str)
@@ -361,7 +405,15 @@ impl SessionClient {
 
     /// Fetch a session's current server-side status (for resume decisions).
     pub async fn get(&self, id: &str) -> Result<Info> {
-        let v = self.send(Method::GET, &format!("/v1/agents/sessions/{id}"), None).await?;
+        let v = self
+            .send_on(
+                &self.register_wire,
+                Some(self.register_timeout),
+                Method::GET,
+                &format!("/v1/agents/sessions/{id}"),
+                None,
+            )
+            .await?;
         serde_json::from_value(v).context("parsing session info")
     }
 
@@ -386,6 +438,17 @@ impl SessionClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value> {
+        self.send_on(&self.wire, None, method, path, body).await
+    }
+
+    async fn send_on(
+        &self,
+        wire: &Http,
+        attempt_timeout: Option<Duration>,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
         let token = self.current_token();
         if let Some(zap) = &self.zap {
             let mut headers = vec![
@@ -404,7 +467,19 @@ impl SessionClient {
                 headers,
                 body: raw_body,
             };
-            let resp = zap.request(&req).await?;
+            let resp = match attempt_timeout {
+                Some(limit) => tokio::time::timeout(limit, zap.request(&req))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "ZAP {}: {} timed out after {}ms",
+                            req.method,
+                            req.target,
+                            limit.as_millis()
+                        )
+                    })??,
+                None => zap.request(&req).await?,
+            };
             if !(200..300).contains(&resp.status) {
                 return Err(ZapStatusError {
                     status: resp.status,
@@ -420,14 +495,32 @@ impl SessionClient {
                 .context("decoding JSON body from ZAP response");
         }
         let mut request =
-            Request::new(method, format!("{}{}", self.api, path)).token(&token);
+            Request::new(method.clone(), format!("{}{}", self.api, path)).token(&token);
         if let Some(org) = &self.org {
             request = request.org(org);
         }
         if let Some(body) = body {
             request = request.body(body.clone());
         }
-        Ok(self.wire.send(request).await?.ok()?)
+        // `hanzo_client::Http` retries idempotent GET requests and HTTP 429
+        // (`Retry-After`, up to 60s) internally even on POST without `requestId`.
+        // Enforce a hard upper bound of `attempt_timeout` on every bounded
+        // registration/resume call so neither GET retries nor 429 holds can
+        // bypass the per-attempt budget.
+        let reply = match attempt_timeout {
+            Some(limit) => tokio::time::timeout(limit, wire.send(request))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "{} {} timed out after {}ms",
+                        method.as_str(),
+                        path,
+                        limit.as_millis()
+                    )
+                })??,
+            None => wire.send(request).await?,
+        };
+        Ok(reply.ok()?)
     }
 }
 
@@ -803,5 +896,72 @@ mod tests {
         let client = SessionClient::new(&mock.base_url(), "T").unwrap();
         let err = client.register("claude", "t", "evo", "/w").await.unwrap_err();
         assert!(said(&err).contains("403"), "got: {}", said(&err));
+    }
+
+    /// A post-TLS 0-byte stall on attempt 1 must time out within the bounded
+    /// per-attempt register timeout so `register_session` retries on a fresh
+    /// connection and succeeds well under the 30s outer deadline.
+    #[tokio::test]
+    async fn register_session_retries_hung_connection_and_succeeds_on_second_attempt() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(CONNECT_TIMEOUT <= REGISTER_ATTEMPT_TIMEOUT);
+        assert!(REGISTER_ATTEMPT_TIMEOUT < crate::REGISTER_WITHIN);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let srv_attempts = attempts.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = srv_attempts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    if n == 0 {
+                        // Simulate a post-TLS 0-byte edge stall.
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        return;
+                    }
+                    let body = r#"{"id":"sess_retry_ok","status":"running"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let client = SessionClient::new(&format!("http://127.0.0.1:{port}"), "TOK")
+            .unwrap()
+            .with_register_timeout(Duration::from_millis(150));
+        let started = std::time::Instant::now();
+        let (id, forked) = crate::lifecycle::register_session(
+            &client,
+            &crate::tests::snapshot("native"),
+            "t",
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(30),
+        )
+        .await
+        .expect("second attempt should succeed after first attempt stalls");
+        assert_eq!(id, "sess_retry_ok");
+        assert!(forked.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "retry took too long: {:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }

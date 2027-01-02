@@ -82,7 +82,7 @@ pub(crate) async fn run_routed_agent(
     }
 
     let agent_version = backend.version(root);
-    let snapshot = Snapshot::capture(root, cwd, backend.label(), agent_version.clone());
+    let snapshot = Snapshot::capture_async(root, cwd, backend.label(), agent_version.clone()).await;
     let client = match bearer.as_deref() {
         Some(token) => Some(
             SessionClient::new(&api, token)?
@@ -242,6 +242,70 @@ pub(crate) async fn run_routed_agent(
     Ok(Some(telemetry))
 }
 
+/// How cloud session linking behaves for a run:
+/// - `Off`: `--no-link`, `code.link = false`, or unauthenticated — zero cloud calls.
+/// - `Strict`: non-interactive/headless linked runs — fail closed if cloud does not register.
+/// - `ImplicitInteractive`: interactive TUI sessions — never block local dev for 30s on a
+///   transient cloud hiccup (including when launchers pass `opts.link = true` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkPolicy {
+    Off,
+    Strict,
+    ImplicitInteractive,
+}
+
+/// Bounded registration window for interactive linking on external backends
+/// (allows a 7s stalled attempt + backoff + fast retry without locking out
+/// local dev for 30s).
+pub(crate) const IMPLICIT_INTERACTIVE_REGISTER_WITHIN: Duration = Duration::from_secs(12);
+
+pub(crate) fn resolve_link_policy(mode: Mode, do_link: bool) -> LinkPolicy {
+    if !do_link {
+        LinkPolicy::Off
+    } else if mode == Mode::Interactive {
+        LinkPolicy::ImplicitInteractive
+    } else {
+        LinkPolicy::Strict
+    }
+}
+
+/// Register a cloud session according to [`LinkPolicy`]:
+/// - `Off`: returns `Ok(None)` without touching the network.
+/// - `Strict`: retries up to `strict_within` and fails closed on timeout.
+/// - `ImplicitInteractive`: retries up to `implicit_within`, warning concisely
+///   (pointing to `--no-link`) and degrading to `Ok(None)` if cloud is unreachable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn register_for_policy(
+    client: &SessionClient,
+    snapshot: &Snapshot,
+    title: &str,
+    resume_from: Option<&str>,
+    policy: LinkPolicy,
+    strict_within: Duration,
+    implicit_within: Duration,
+    first_wait: Duration,
+) -> Result<Option<(String, Option<String>)>> {
+    match policy {
+        LinkPolicy::Off => Ok(None),
+        LinkPolicy::Strict => {
+            register_session(client, snapshot, title, resume_from, strict_within, first_wait)
+                .await
+                .map(Some)
+        }
+        LinkPolicy::ImplicitInteractive => {
+            match register_session(client, snapshot, title, resume_from, implicit_within, first_wait).await {
+                Ok(reg) => Ok(Some(reg)),
+                Err(e) => {
+                    crate::warn(&format!(
+                        "cloud session link unavailable ({e:#}); continuing locally — pass --no-link to skip cloud linking"
+                    ));
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
 /// `resolve_cloud_session`, retried with doubling waits until `within` has passed: a
 /// linked run starts only with its session, so a cloud that is briefly not ready delays
 /// the run and one that stays away fails it, saying why and how to run without a link.
@@ -267,8 +331,13 @@ pub(crate) async fn register_session(
     })
     .await;
     tried.map_err(|_| {
+        let detail = if last.is_empty() {
+            "request timed out"
+        } else {
+            last.as_str()
+        };
         anyhow!(
-            "the cloud did not register the session in {}s ({last}); try again, or pass --no-link to work without a session",
+            "the cloud did not register the session in {}s ({detail}); try again, or pass --no-link to work without a session",
             within.as_secs()
         )
     })

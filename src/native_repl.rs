@@ -223,14 +223,124 @@ const UNANSWERED: [&str; 4] = ["apps", "goals", "guardian_approval", "plugins"];
 /// Where the loopback socket's token is named for `dev`, on Windows.
 const TOKEN_ENV: &str = "HANZO_APP_SERVER_TOKEN";
 
+/// Maximum time allowed for the fast local `dev --help` / `--version` pre-flight probes.
+const DEV_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Inspect `dev --help` output for `--remote` support.
+///
+/// Returns `Some(true)` when `--remote` is advertised, `Some(false)` when the
+/// output is recognized CLI help text that omits `--remote`, and `None` when
+/// the output is not recognizable help text (e.g. a minimal test stub).
+pub(crate) fn dev_help_supports_remote(help: &str) -> Option<bool> {
+    if help
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '(' | ')' | '='))
+        .any(|tok| tok == "--remote")
+    {
+        return Some(true);
+    }
+    let lower = help.to_ascii_lowercase();
+    let looks_like_help = lower.contains("usage:")
+        || lower.contains("options:")
+        || lower.contains("flags:")
+        || lower.contains("arguments:");
+    looks_like_help.then_some(false)
+}
+
+fn format_dev_incompatible_error(dev: &Path, version: Option<&str>) -> anyhow::Error {
+    let path = dev.display();
+    match version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(ver) => anyhow!(
+            "the installed `dev` at {path} ({ver}) does not support `--remote` \
+             (required by this version of `hanzo`) — run `hanzo upgrade dev` to update it"
+        ),
+        None => anyhow!(
+            "the installed `dev` at {path} does not support `--remote` \
+             (required by this version of `hanzo`) — run `hanzo upgrade dev` to update it"
+        ),
+    }
+}
+
+fn format_dev_arg_mismatch_error(dev: &Path, version: Option<&str>) -> anyhow::Error {
+    let path = dev.display();
+    match version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(ver) => anyhow!(
+            "the installed `dev` at {path} ({ver}) rejected the arguments it was started with \
+             (exit 2) — run `hanzo upgrade dev` to update it"
+        ),
+        None => anyhow!(
+            "the installed `dev` at {path} rejected the arguments it was started with \
+             (exit 2) — run `hanzo upgrade dev` to update it"
+        ),
+    }
+}
+
+async fn probe_dev_version(dev: &Path) -> Option<String> {
+    let dev_path = dev.to_string_lossy().into_owned();
+    tokio::task::spawn_blocking(move || crate::exe::version(&dev_path, DEV_PROBE_TIMEOUT))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Fast local pre-flight check verifying the installed `dev` binary supports
+/// `--remote` before registering a cloud session or binding the app server.
+///
+/// Returns `Ok(true)` when `dev --help` explicitly confirmed `--remote` support,
+/// `Ok(false)` when the probe could not determine support (e.g. non-help stub or
+/// probe timeout), and `Err(...)` when recognizable CLI help omits `--remote`.
+pub(crate) async fn check_dev_remote_compat(dev: &Path) -> Result<bool> {
+    let mut cmd = crate::exe::tokio_command(dev);
+    cmd.arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(parent) = dev.parent() {
+        cmd.current_dir(parent);
+    }
+    let output = match tokio::time::timeout(DEV_PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        _ => return Ok(false),
+    };
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        combined.push('\n');
+        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    match dev_help_supports_remote(&combined) {
+        Some(true) => Ok(true),
+        Some(false) => {
+            let ver = probe_dev_version(dev).await;
+            Err(format_dev_incompatible_error(dev, ver.as_deref()))
+        }
+        None => Ok(false),
+    }
+}
+
 /// Run the default native in-process Hanzo Gen session (headless OR in the terminal interface).
 pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> {
-    // Found before anything is registered: a session with no interface to run it never starts.
+    run_native_session_with_timing(ctx, crate::REGISTER_WITHIN, crate::REGISTER_WAIT).await
+}
+
+pub(crate) async fn run_native_session_with_timing(
+    ctx: NativeRunContext<'_>,
+    register_within: Duration,
+    register_wait: Duration,
+) -> Result<()> {
+    // Found and checked before anything is registered: a session with no compatible
+    // interface never wastes time registering a cloud session.
     let dev = match ctx.mode {
         Mode::Headless => None,
-        _ => Some(crate::exe::beside(ctx.root, "dev").ok_or_else(|| {
-            anyhow!("the terminal interface `dev` is not installed — `hanzo upgrade dev` installs it")
-        })?),
+        _ => {
+            let path = crate::exe::beside(ctx.root, "dev").ok_or_else(|| {
+                anyhow!("the terminal interface `dev` is not installed — `hanzo upgrade dev` installs it")
+            })?;
+            let remote_confirmed = check_dev_remote_compat(&path).await?;
+            Some((path, remote_confirmed))
+        }
     };
     let output_schema = match ctx.opts.output_schema.as_deref() {
         Some(path) => Some(load_output_schema(path)?),
@@ -266,26 +376,30 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
         None
     };
 
-    if let Some(dev) = dev {
-        return run_terminal(
+    if let Some((dev, remote_confirmed)) = dev {
+        return run_terminal_with_timing(
             ctx,
             dev,
+            remote_confirmed,
             Start {
                 route: native_routing,
                 model: active_model,
                 output_schema,
                 client,
             },
+            register_within,
+            register_wait,
         )
         .await;
     }
 
-    let snapshot = Snapshot::capture(
+    let snapshot = Snapshot::capture_async(
         ctx.root,
         ctx.cwd,
         "native",
         Some(env!("CARGO_PKG_VERSION").to_string()),
-    );
+    )
+    .await;
     let session_id = if let Some(c) = client.as_ref() {
         let title = session_title(ctx.opts);
         let (id, forked_from) = register_session(
@@ -293,8 +407,8 @@ pub(crate) async fn run_native_session(ctx: NativeRunContext<'_>) -> Result<()> 
             &snapshot,
             &title,
             ctx.resume_from,
-            crate::REGISTER_WITHIN,
-            crate::REGISTER_WAIT,
+            register_within,
+            register_wait,
         )
         .await?;
         let _ = c
@@ -455,7 +569,14 @@ fn thread_of(root: &Root, handle: &str) -> Result<String> {
 
 /// Serve this session on a private socket and run `dev`, the terminal interface, against it on
 /// the person's terminal.
-async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> Result<()> {
+async fn run_terminal_with_timing(
+    ctx: NativeRunContext<'_>,
+    dev: PathBuf,
+    remote_confirmed: bool,
+    start: Start,
+    register_within: Duration,
+    register_wait: Duration,
+) -> Result<()> {
     let Start { route, model, output_schema, client } = start;
     let resume = ctx.resume_handle.map(|h| thread_of(ctx.root, h)).transpose()?;
     let mut policy = MinimalPolicy {
@@ -507,66 +628,69 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
         )
     };
 
-    let cloud_link = client.as_ref().map(|c| CloudLink::new(c.clone()));
+    // Interactive TUI sessions always link asynchronously off the boot path so
+    // transient cloud stalls never lock out local dev (even when a launcher sets
+    // `opts.link = true` by default). Headless runs remain fail-closed above.
+    let link_policy = crate::resolve_link_policy(ctx.mode, ctx.do_link);
     let bg_snapshot: Arc<tokio::sync::OnceCell<Snapshot>> = Arc::new(tokio::sync::OnceCell::new());
-    let link_task = client.as_ref().map(|c| {
-        let bg_client = c.clone();
-        let bg_link = cloud_link.as_ref().expect("link created with client").clone();
-        let bg_snapshot_tx = bg_snapshot.clone();
-        let bg_root = ctx.root.clone();
-        let bg_cwd = ctx.cwd.to_path_buf();
-        let title = session_title(ctx.opts);
-        let resume_from = ctx.resume_from.map(str::to_string);
-        let bg_learning = shared_learning.clone();
-        tokio::spawn(async move {
-            let snapshot = match tokio::task::spawn_blocking(move || {
-                Snapshot::capture(
+    let bg_link_err: Arc<tokio::sync::OnceCell<String>> = Arc::new(tokio::sync::OnceCell::new());
+    let (cloud_link, link_task) = match (&client, link_policy) {
+        (Some(c), crate::LinkPolicy::ImplicitInteractive) => {
+            let link = CloudLink::new(c.clone());
+            let bg_client = c.clone();
+            let bg_link = link.clone();
+            let bg_snapshot_tx = bg_snapshot.clone();
+            let bg_err_tx = bg_link_err.clone();
+            let bg_root = ctx.root.clone();
+            let bg_cwd = ctx.cwd.to_path_buf();
+            let title = session_title(ctx.opts);
+            let resume_from = ctx.resume_from.map(str::to_string);
+            let bg_learning = shared_learning.clone();
+            let handle = tokio::spawn(async move {
+                let snapshot = Snapshot::capture_async(
                     &bg_root,
                     &bg_cwd,
                     "native",
                     Some(env!("CARGO_PKG_VERSION").to_string()),
                 )
-            })
-            .await
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("background context snapshot failed: {e}");
-                    return None;
-                }
-            };
-            let _ = bg_snapshot_tx.set(snapshot.clone());
-            match register_session(
-                &bg_client,
-                &snapshot,
-                &title,
-                resume_from.as_deref(),
-                crate::REGISTER_WITHIN,
-                crate::REGISTER_WAIT,
-            )
-            .await
-            {
-                Ok((id, forked_from)) => {
-                    bg_link.set(id.clone());
-                    let _ = bg_client
-                        .event(&id, Kind::Status, snapshot.context_payload(forked_from.as_deref()))
-                        .await;
-                    if let Some(st) = bg_learning
-                        .as_ref()
-                        .and_then(SharedLearning::get)
-                        .and_then(|sl| sl.status.clone())
-                    {
-                        let _ = bg_client.project_learning_event(&id, &st).await;
+                .await;
+                let _ = bg_snapshot_tx.set(snapshot.clone());
+                match register_session(
+                    &bg_client,
+                    &snapshot,
+                    &title,
+                    resume_from.as_deref(),
+                    register_within,
+                    register_wait,
+                )
+                .await
+                {
+                    Ok((id, forked_from)) => {
+                        bg_link.set(id.clone());
+                        let _ = bg_client
+                            .event(&id, Kind::Status, snapshot.context_payload(forked_from.as_deref()))
+                            .await;
+                        if let Some(st) = bg_learning
+                            .as_ref()
+                            .and_then(SharedLearning::get)
+                            .and_then(|sl| sl.status.clone())
+                        {
+                            let _ = bg_client.project_learning_event(&id, &st).await;
+                        }
+                        Some((id, snapshot))
                     }
-                    Some((id, snapshot))
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        tracing::warn!("background cloud session registration failed: {msg}");
+                        let _ = bg_err_tx.set(msg);
+                        None
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!("background cloud session registration failed: {e:#}");
-                    None
-                }
-            }
-        })
-    });
+            });
+            (Some(link), Some(handle))
+        }
+        _ => (None, None),
+    };
 
     let tally = Arc::new(Mutex::new(Tally::default()));
     let server = socket::listen(
@@ -593,7 +717,7 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
     )
     .await?;
 
-    let mut command = tokio::process::Command::from(crate::exe::command(dev));
+    let mut command = tokio::process::Command::from(crate::exe::command(&dev));
     command.current_dir(ctx.cwd).args(["--remote", &server.address]);
     if let Some((api, token, org)) = gateway_env {
         crate::dev::apply_gateway_mcp_env(
@@ -654,6 +778,13 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
     } else {
         None
     };
+    if resolved.is_none() {
+        if let Some(err) = bg_link_err.get() {
+            crate::warn(&format!(
+                "cloud session link unavailable ({err}); continued locally — pass --no-link to skip cloud linking"
+            ));
+        }
+    }
 
     let tally = tally.lock().unwrap_or_else(PoisonError::into_inner).clone();
     if let (Some(c), Some((id, snapshot))) = (&client, resolved) {
@@ -701,8 +832,19 @@ async fn run_terminal(ctx: NativeRunContext<'_>, dev: PathBuf, start: Start) -> 
     let status = ran.map_err(|e| anyhow!("running `dev`: {e}"))?;
     match status.code() {
         Some(0) => Ok(()),
-        // An older `dev` refuses the arguments it was started with.
-        Some(2) => bail!("the installed `dev` does not match this version — `hanzo upgrade dev` updates it"),
+        // An older or mismatched `dev` refuses the arguments it was started with.
+        Some(2) => {
+            let ver = probe_dev_version(&dev).await;
+            if remote_confirmed {
+                Err(format_dev_arg_mismatch_error(&dev, ver.as_deref()))
+            } else {
+                Err(format_dev_incompatible_error(&dev, ver.as_deref()))
+            }
+        }
         _ => bail!("`dev` ended with {status}"),
     }
 }
+
+#[cfg(test)]
+#[path = "native_repl_tests.rs"]
+mod tests;
