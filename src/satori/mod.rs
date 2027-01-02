@@ -43,8 +43,12 @@ pub mod world_sim;
 pub mod zen8_runtime;
 
 pub use bench::{
-    run_lexicon_bench, run_residual_bench, IteratedTransferArmResult, LexiconBenchReport,
-    ResidualArmMetrics, ResidualBenchReport,
+    compression_ceiling_probe, cross_instance_swap_probe, encoder_perturbation_probe,
+    run_lexicon_bench, run_residual_bench, run_residual_coupling_probe,
+    CompressionCeilingProbeResult, CouplingProbeVerdict, CrossInstanceSwapProbeResult,
+    EncoderPerturbationProbeResult, IteratedTransferArmResult, LexiconBenchReport,
+    ResidualArmMetrics, ResidualBenchReport, ResidualCouplingProbeReceipt,
+    DEFAULT_PERTURBATION_DELTA_NORMS, RESIDUAL_COUPLING_PROBE_SCHEMA,
 };
 pub use category::{
     apply_horn_hypothesis, check_cga_null_vector_witt, compute_betti_numbers,

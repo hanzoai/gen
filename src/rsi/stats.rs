@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use super::spec::AblationArm;
@@ -352,4 +353,271 @@ pub fn compute_weight_vs_system_attribution(
         system_share,
         interaction_share,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Exact paired sign-flip permutation test & Holm-Bonferroni step-down adjuster
+// ---------------------------------------------------------------------------
+
+/// Minimum paired seeds for exploratory screening (`p_min = 2 / 2^5 = 0.0625 > 0.05`).
+pub const MIN_EXPLORATORY_SEEDS: usize = 5;
+
+/// Minimum paired seeds for confirmatory RSI factorial studies (`p_min = 2 / 2^12 = 0.00048828125`).
+pub const MIN_CONFIRMATORY_SEEDS: usize = 12;
+
+/// Maximum simultaneous Holm-Bonferroni comparisons supported at `n = 12` and `alpha = 0.05`
+/// (`64 * 2 / 4096 = 0.03125 < 0.05`).
+pub const MAX_HOLM_COMPARISONS_AT_N12: usize = 64;
+
+/// Maximum `n` for full exact `2^n` Gray-code enumeration (`2^20 = 1,048,576` sign assignments).
+const EXACT_SIGN_FLIP_MAX_N: usize = 20;
+
+/// Deterministic Monte Carlo permutation budget when `n > EXACT_SIGN_FLIP_MAX_N`.
+const MC_SIGN_FLIP_PERMUTATIONS: u64 = 100_000;
+
+/// Minimum achievable exact two-sided sign-flip permutation p-value for `n` paired seeds:
+/// `p_min(n) = 2 / 2^n = 2^{-(n-1)}`.
+pub fn min_two_sided_sign_flip_p(n: usize) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    if n == 1 {
+        return 1.0;
+    }
+    if n > 1022 {
+        return 0.0;
+    }
+    (-((n - 1) as f64)).exp2().min(1.0)
+}
+
+/// Output of an exact (for `n <= 20`) or deterministic Monte Carlo (for `n > 20`)
+/// two-sided paired sign-flip permutation test.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignFlipPermutationResult {
+    pub n_pairs: usize,
+    pub mean_diff: f64,
+    pub exact: bool,
+    pub permutations_evaluated: u64,
+    pub extreme_count: u64,
+    pub p_value: f64,
+    pub min_achievable_p: f64,
+}
+
+/// Exact two-sided paired sign-flip permutation test over paired seed differences `d_i = cand_i - base_i`.
+///
+/// For `n <= 20`, enumerates all `2^n` sign assignments `s in {-1, +1}^n` using Gray-code
+/// updates in `O(2^n)` time with IEEE-754 tie tolerance (`1e-12 * max(1, |T_obs|)`).
+/// Fails closed on empty or non-finite inputs.
+pub fn exact_paired_sign_flip_permutation(diffs: &[f64]) -> Result<SignFlipPermutationResult> {
+    let n = diffs.len();
+    if n == 0 {
+        bail!("paired sign-flip permutation test requires at least 1 paired difference");
+    }
+    if diffs.iter().any(|d| !d.is_finite()) {
+        bail!("paired sign-flip permutation test received non-finite difference");
+    }
+
+    let obs_sum: f64 = diffs.iter().sum();
+    let mean_diff = obs_sum / (n as f64);
+    let abs_obs = obs_sum.abs();
+    let eps = 1e-12 * abs_obs.max(1.0);
+    let threshold = abs_obs - eps;
+    let min_p = min_two_sided_sign_flip_p(n);
+
+    if n <= EXACT_SIGN_FLIP_MAX_N {
+        let total: u64 = 1u64 << n;
+        let mut extreme: u64 = 0;
+
+        // Enumerate all 2^n sign vectors via Gray code so each step flips exactly one sign.
+        // Start at mask = 0 -> all signs = +1, sum = obs_sum.
+        let mut running_sum = obs_sum;
+        let mut prev_gray: u64 = 0;
+        let mut signs = vec![1.0_f64; n];
+
+        if running_sum.abs() >= threshold {
+            extreme += 1;
+        }
+        for step in 1..total {
+            let gray = step ^ (step >> 1);
+            let changed_bit = (gray ^ prev_gray).trailing_zeros() as usize;
+            prev_gray = gray;
+            // Flip sign at `changed_bit` (+1 -> -1 subtracts 2*d; -1 -> +1 adds 2*d).
+            let new_sign = -signs[changed_bit];
+            signs[changed_bit] = new_sign;
+            running_sum += 2.0 * new_sign * diffs[changed_bit];
+            if running_sum.abs() >= threshold {
+                extreme += 1;
+            }
+        }
+
+        let p_value = ((extreme as f64) / (total as f64)).clamp(0.0, 1.0);
+        return Ok(SignFlipPermutationResult {
+            n_pairs: n,
+            mean_diff,
+            exact: true,
+            permutations_evaluated: total,
+            extreme_count: extreme,
+            p_value,
+            min_achievable_p: min_p,
+        });
+    }
+
+    // Deterministic SplitMix64 Monte Carlo sign-flip permutation for n > 20.
+    let mut state: u64 = 0x5A70_21E8_9B4C_13D7 ^ (n as u64);
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let mut extreme: u64 = 0;
+    for _ in 0..MC_SIGN_FLIP_PERMUTATIONS {
+        let mut sum = 0.0_f64;
+        let mut bits: u64 = 0;
+        for (i, &d) in diffs.iter().enumerate() {
+            if i % 64 == 0 {
+                bits = next_u64();
+            }
+            if ((bits >> (i % 64)) & 1) == 1 {
+                sum += d;
+            } else {
+                sum -= d;
+            }
+        }
+        if sum.abs() >= threshold {
+            extreme += 1;
+        }
+    }
+    let p_value = ((extreme + 1) as f64 / (MC_SIGN_FLIP_PERMUTATIONS + 1) as f64).clamp(0.0, 1.0);
+    Ok(SignFlipPermutationResult {
+        n_pairs: n,
+        mean_diff,
+        exact: false,
+        permutations_evaluated: MC_SIGN_FLIP_PERMUTATIONS,
+        extreme_count: extreme,
+        p_value,
+        min_achievable_p: min_p,
+    })
+}
+
+/// Convenience wrapper computing [`exact_paired_sign_flip_permutation`] from paired
+/// `(baseline[i], candidate[i])` seed scores (`diff_i = candidate[i] - baseline[i]`).
+pub fn paired_sign_flip_from_scores(
+    baseline: &[f64],
+    candidate: &[f64],
+) -> Result<SignFlipPermutationResult> {
+    if baseline.len() != candidate.len() {
+        bail!(
+            "paired sign-flip test requires equal seed counts (baseline={}, candidate={})",
+            baseline.len(),
+            candidate.len()
+        );
+    }
+    let diffs: Vec<f64> = baseline
+        .iter()
+        .zip(candidate.iter())
+        .map(|(&b, &c)| c - b)
+        .collect();
+    exact_paired_sign_flip_permutation(&diffs)
+}
+
+/// Holm-Bonferroni step-down family-wise error rate (FWER) adjusted p-values.
+///
+/// Sorts raw p-values ascending `p_(0) <= p_(1) <= ... <= p_(m-1)`, enforces monotonic
+/// step-down adjustment `p_adj_(k) = min(1.0, max(p_adj_(k-1), (m - k) * p_(k)))`,
+/// and returns adjusted p-values in the original input order.
+/// Fails closed if any raw p-value is non-finite or outside `[0.0, 1.0]`.
+pub fn holm_bonferroni_adjust(raw_p_values: &[f64]) -> Result<Vec<f64>> {
+    let m = raw_p_values.len();
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    for (idx, &p) in raw_p_values.iter().enumerate() {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            bail!("invalid raw p-value at index {idx}: {p} (must be finite in [0.0, 1.0])");
+        }
+    }
+
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| {
+        raw_p_values[a]
+            .total_cmp(&raw_p_values[b])
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut adjusted = vec![0.0_f64; m];
+    let mut running_max = 0.0_f64;
+    for (rank, &orig_idx) in order.iter().enumerate() {
+        let factor = (m - rank) as f64;
+        let scaled = (raw_p_values[orig_idx] * factor).min(1.0);
+        running_max = running_max.max(scaled);
+        adjusted[orig_idx] = running_max;
+    }
+    Ok(adjusted)
+}
+
+#[cfg(test)]
+mod sign_flip_and_holm_tests {
+    use super::*;
+
+    #[test]
+    fn exact_sign_flip_math_n5_and_n12() {
+        // n = 5 strictly positive paired differences -> p_min = 2 / 32 = 0.0625 (cannot clear alpha = 0.05!)
+        let d5 = [1.2, 0.8, 1.5, 0.9, 1.1];
+        let r5 = exact_paired_sign_flip_permutation(&d5).unwrap();
+        assert!(r5.exact);
+        assert_eq!(r5.n_pairs, 5);
+        assert_eq!(r5.permutations_evaluated, 32);
+        assert_eq!(r5.extreme_count, 2);
+        assert!((r5.p_value - 0.0625).abs() < 1e-15);
+        assert!((r5.min_achievable_p - 0.0625).abs() < 1e-15);
+        assert!(r5.p_value > 0.05);
+
+        // n = 12 strictly positive paired differences -> p_min = 2 / 4096 = 0.00048828125!
+        let d12 = [1.0, 1.1, 0.9, 1.2, 1.05, 0.95, 1.3, 0.85, 1.15, 1.02, 0.98, 1.07];
+        let r12 = exact_paired_sign_flip_permutation(&d12).unwrap();
+        assert!(r12.exact);
+        assert_eq!(r12.n_pairs, 12);
+        assert_eq!(r12.permutations_evaluated, 4096);
+        assert_eq!(r12.extreme_count, 2);
+        let expected_p12 = 2.0 / 4096.0;
+        assert!((r12.p_value - expected_p12).abs() < 1e-15);
+        assert!((r12.min_achievable_p - 0.00048828125).abs() < 1e-15);
+        assert!(r12.p_value <= 0.00048828125);
+    }
+
+    #[test]
+    fn exact_sign_flip_zero_diff_is_p_one() {
+        let zeros = [0.0; 12];
+        let r = exact_paired_sign_flip_permutation(&zeros).unwrap();
+        assert_eq!(r.extreme_count, 4096);
+        assert!((r.p_value - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn holm_bonferroni_step_down_and_64_comparisons_at_n12() {
+        // Classic 4-comparison textbook example:
+        // raw: [0.01, 0.04, 0.03, 0.005]
+        // sorted: 0.005 (x4=0.02), 0.01 (x3=0.03), 0.03 (x2=0.06), 0.04 (x1=0.04 -> max(0.06, 0.04)=0.06)
+        let adj = holm_bonferroni_adjust(&[0.01, 0.04, 0.03, 0.005]).unwrap();
+        assert!((adj[3] - 0.02).abs() < 1e-15);
+        assert!((adj[0] - 0.03).abs() < 1e-15);
+        assert!((adj[2] - 0.06).abs() < 1e-15);
+        assert!((adj[1] - 0.06).abs() < 1e-15);
+
+        // At n = 12, p_min = 2 / 4096 = 0.00048828125 supports Holm-Bonferroni across 64 comparisons!
+        let p_n12 = min_two_sided_sign_flip_p(12);
+        let raw_64 = vec![p_n12; 64];
+        let adj_64 = holm_bonferroni_adjust(&raw_64).unwrap();
+        assert!((adj_64[0] - 64.0 * p_n12).abs() < 1e-15);
+        assert!((adj_64[0] - 0.03125).abs() < 1e-15);
+        assert!(adj_64[0] < 0.05);
+
+        // Invalid p-values fail closed.
+        assert!(holm_bonferroni_adjust(&[f64::NAN]).is_err());
+        assert!(holm_bonferroni_adjust(&[-0.01]).is_err());
+        assert!(holm_bonferroni_adjust(&[1.01]).is_err());
+    }
 }

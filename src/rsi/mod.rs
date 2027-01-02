@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod engine;
+pub mod factorial;
 pub mod gate;
 pub mod poui;
 pub mod publish;
@@ -40,8 +41,16 @@ pub use split::{
     MAX_REALIZED_PRIVATE_SHARE_PCT, MIN_PRIVATE_REPORT_PER_MILLE, MIN_REALIZED_PRIVATE_SHARE_PCT,
     SEALED_FINGERPRINT_SCHEMA,
 };
+pub use factorial::{
+    evaluate_factorial_comparisons, EnsoSweScore, FactorialArm, FactorialComparisonResult,
+    FactorialPowerAssessment, Hip0311Track, KaiDecisionScore, RsiFactorialConfig, ScoreFamily,
+    SeparatedFactorialBenchReport, SeparatedTrackPanel, StudyMode, ZenRsiLcbScore,
+    RSI_FACTORIAL_REPORT_SCHEMA,
+};
 pub use stats::{
-    compare, compute_efficiency, compute_weight_vs_system_attribution, paired_mcnemar,
-    wilson_ci_95, EfficiencyMetrics, McNemarResult, Pair, Refusal, WeightVsSystemAttribution,
-    WilsonCi95, MIN_PAIRED_ITEMS,
+    compare, compute_efficiency, compute_weight_vs_system_attribution,
+    exact_paired_sign_flip_permutation, holm_bonferroni_adjust, min_two_sided_sign_flip_p,
+    paired_mcnemar, paired_sign_flip_from_scores, wilson_ci_95, EfficiencyMetrics, McNemarResult,
+    Pair, Refusal, SignFlipPermutationResult, WeightVsSystemAttribution, WilsonCi95,
+    MAX_HOLM_COMPARISONS_AT_N12, MIN_CONFIRMATORY_SEEDS, MIN_EXPLORATORY_SEEDS, MIN_PAIRED_ITEMS,
 };
