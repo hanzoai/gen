@@ -6,6 +6,7 @@
 pub mod cli;
 pub mod engine;
 pub mod factorial;
+pub mod factorial_runner;
 pub mod gate;
 pub mod poui;
 pub mod publish;
@@ -13,6 +14,7 @@ pub mod runner;
 pub mod spec;
 pub mod split;
 pub mod stats;
+pub mod witness_arms;
 pub mod zap_wire;
 
 #[cfg(test)]
@@ -46,6 +48,18 @@ pub use factorial::{
     FactorialPowerAssessment, Hip0311Track, KaiDecisionScore, RsiFactorialConfig, ScoreFamily,
     SeparatedFactorialBenchReport, SeparatedTrackPanel, StudyMode, ZenRsiLcbScore,
     RSI_FACTORIAL_REPORT_SCHEMA,
+};
+pub use factorial_runner::{
+    ArmEvaluator, ArmFiveDimensionSummary, ComputeBudget, RsiFactorialReceipt, RsiFactorialRunner,
+    ScoreFamilyComparisons, SeedArmObservation, RSI_FACTORIAL_RECEIPT_SCHEMA,
+};
+pub use witness_arms::{
+    decode_exact_with_witness, derive_mldsa65_verifying_key_hex, encode_exact_with_witness,
+    sign_mldsa65_envelope, verify_mldsa65_envelope, ApproximationGuarantee, CandidateTransition,
+    EncodedProjection, ExactFiberWitness, MlDsa65Envelope, QuantizedBoundWitness, RootKernelPin,
+    TransitionAuditRecord, TypedTenGateCertificate, WitnessedStateStore, CANONICAL_LEAN_VERSION,
+    CANONICAL_VERIFIER_POLICY_VERSION, CANONICAL_Z3_VERSION, MLDSA65_CANDIDATE_DOMAIN,
+    MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_RSI_RECEIPT_DOMAIN, MLDSA65_SIGNATURE_BYTES,
 };
 pub use stats::{
     compare, compute_efficiency, compute_weight_vs_system_attribution,

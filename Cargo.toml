@@ -29,6 +29,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 colored = "2.1"
 flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+ml-dsa = "0.1"
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls", "rustls-tls-native-roots", "http2", "charset"] }
