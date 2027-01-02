@@ -523,7 +523,10 @@ pub(super) async fn send_http_attempts(
                             abandoned.extend(abandoned_stream(code, &resp_headers, &text));
                             let why = match &judged.reply {
                                 Ok((status, body)) if !(200..300).contains(status) => {
-                                    format!(" with status {status}: {}", crate::stream::cut(body.trim(), 200))
+                                    format!(
+                                        " with status {status}: {}",
+                                        super::summarize_http_error(*status, body)
+                                    )
                                 }
                                 Ok(_) => ": the reply was not complete".to_string(),
                                 Err(e) => format!(": {e:#}"),

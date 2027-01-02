@@ -593,7 +593,7 @@ pub(crate) async fn run_with_project_memory(
             }
             let err_msg = format!(
                 "native minimal model request failed with status {status_code}: {}",
-                crate::stream::cut(resp_text.trim(), 400)
+                summarize_http_error(status_code, &resp_text)
             );
             protocol::emit(sink, NativeTurnEvent::Error { message: err_msg.clone() });
             bail!("{err_msg}");
@@ -860,5 +860,127 @@ pub(crate) async fn run_with_project_memory(
             )
             .await;
         }
+    }
+}
+
+fn http_status_reason(status_code: u16) -> String {
+    match status_code {
+        502 => "502 Bad Gateway".to_string(),
+        503 => "503 Service Unavailable".to_string(),
+        504 => "504 Gateway Timeout".to_string(),
+        _ => format!("HTTP {status_code}"),
+    }
+}
+
+fn looks_like_html(lower: &str) -> bool {
+    lower.contains("<!doctype")
+        || lower.contains("<html")
+        || lower.contains("<head>")
+        || lower.contains("<head ")
+}
+
+fn extract_html_title(html: &str, lower: &str) -> Option<String> {
+    let mut rest = 0;
+    while let Some(rel) = lower[rest..].find("<title") {
+        let after = rest + rel + "<title".len();
+        let Some(&next) = lower.as_bytes().get(after) else {
+            return None;
+        };
+        if next == b'>' || next.is_ascii_whitespace() {
+            let open_end = lower[after..].find('>')? + after + 1;
+            let close_start = lower[open_end..].find("</title")? + open_end;
+            let collapsed = html[open_end..close_start]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            return (!collapsed.is_empty() && !collapsed.contains('<'))
+                .then(|| crate::stream::cut(&collapsed, 120));
+        }
+        rest = after;
+    }
+    None
+}
+
+fn summarize_html_error(status_code: u16, body: &str, lower: &str) -> String {
+    extract_html_title(body, lower).unwrap_or_else(|| http_status_reason(status_code))
+}
+
+fn extract_json_error_message(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    val.pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("message").and_then(Value::as_str))
+        .or_else(|| val.get("error").and_then(Value::as_str))
+        .or_else(|| val.get("detail").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Summarize an HTTP error response body for display without emitting raw HTML or JSON envelopes.
+pub fn summarize_http_error(status_code: u16, body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return http_status_reason(status_code);
+    }
+    if let Some(msg) = extract_json_error_message(trimmed) {
+        let msg_lower = msg.to_ascii_lowercase();
+        if looks_like_html(&msg_lower) {
+            return summarize_html_error(status_code, &msg, &msg_lower);
+        }
+        return crate::stream::cut(&msg, 240);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if looks_like_html(&lower) {
+        return summarize_html_error(status_code, trimmed, &lower);
+    }
+    crate::stream::cut(trimmed, 240)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize_http_error;
+
+    #[test]
+    fn summarize_http_error_handles_html_json_and_plain_text() {
+        let cf = "<!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> \
+            <head>\n<title>\n  hanzo.ai | 502:   Bad gateway\n</title></head><body>502</body></html>";
+        let cf_summary = summarize_http_error(502, cf);
+        assert_eq!(cf_summary, "hanzo.ai | 502: Bad gateway");
+        assert!(!cf_summary.contains('<'));
+
+        for (code, html, want) in [
+            (502, "<html><body>502</body></html>", "502 Bad Gateway"),
+            (
+                503,
+                "<!doctype html><title> </title>",
+                "503 Service Unavailable",
+            ),
+            (504, "<head></head><body>504</body>", "504 Gateway Timeout"),
+            (520, "<html><body>520</body></html>", "HTTP 520"),
+        ] {
+            assert_eq!(summarize_http_error(code, html), want);
+        }
+
+        let long_title = format!("<html><title>{}</title></html>", "a".repeat(200));
+        assert_eq!(summarize_http_error(502, &long_title).len(), 120);
+
+        let zen_err = r#"{"error":{"code":503,"message":"this model is temporarily unavailable","type":"zen_error"}}"#;
+        assert_eq!(
+            summarize_http_error(503, zen_err),
+            "this model is temporarily unavailable"
+        );
+        assert_eq!(
+            summarize_http_error(429, r#"{"message":"rate limit exceeded"}"#),
+            "rate limit exceeded"
+        );
+        assert_eq!(
+            summarize_http_error(500, "  upstream connection reset  "),
+            "upstream connection reset"
+        );
+        assert_eq!(summarize_http_error(500, &"x".repeat(300)).len(), 240);
     }
 }
