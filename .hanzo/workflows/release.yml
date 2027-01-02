@@ -1,4 +1,4 @@
-# Release — a tag `vX.Y.Z` ships `gen` at that version.
+# Release — a tag `vX.Y.Z` ships `gen` and `hanzo-bench` at that version.
 #
 # The version is assigned by hand, never computed here: a person sets it in
 # Cargo.toml's [package], commits, and pushes the tag `v<that version>`. This
@@ -6,10 +6,12 @@
 # no version anywhere.
 #
 # What it ships is what hanzo.sh installs: per platform, `gen-<os>-<arch>.tar.gz`
-# holding one file named `gen` (`gen.exe` on Windows), and its `.sha256` beside
-# it. hanzoai/cli's install.sh picks the highest stable tag whose release carries
-# this machine's archive and checksum, so nothing is visible to it until
-# `publish` has verified all ten assets and published the release.
+# holding one file named `gen` (`gen.exe` on Windows), `hanzo-bench-<os>-<arch>.tar.gz`
+# holding one file named `hanzo-bench` (`hanzo-bench.exe` on Windows), and their
+# `.sha256` files beside them. hanzoai/cli's install.sh picks the highest stable
+# tag whose release carries this machine's archive and checksum, so nothing is
+# visible to it until `publish` has verified all twenty assets and published the
+# release.
 #
 # LEAST PRIVILEGE, per job. Nothing holds a token by default (`permissions: {}`).
 # `version` and the five `build` jobs read the repository and nothing else: they
@@ -17,7 +19,7 @@
 # release could ship whatever one of those injected. Builds hand their archives
 # on as artifacts. `smoke` runs what was built, so it holds nothing at all.
 # `publish` alone writes, and it executes nothing it was handed: it checks every
-# archive against the digest its build reported, attests all ten (build
+# archive against the digest its build reported, attests all ten archives (build
 # provenance, `gh attestation verify gen-linux-amd64.tar.gz -R hanzoai/gen`), and
 # only then opens, fills and publishes the release. No checkout keeps its
 # credential.
@@ -107,6 +109,11 @@ jobs:
       darwin-amd64: ${{ steps.pack.outputs.darwin-amd64 }}
       darwin-arm64: ${{ steps.pack.outputs.darwin-arm64 }}
       windows-amd64: ${{ steps.pack.outputs.windows-amd64 }}
+      hanzo-bench-linux-amd64: ${{ steps.pack.outputs.hanzo-bench-linux-amd64 }}
+      hanzo-bench-linux-arm64: ${{ steps.pack.outputs.hanzo-bench-linux-arm64 }}
+      hanzo-bench-darwin-amd64: ${{ steps.pack.outputs.hanzo-bench-darwin-amd64 }}
+      hanzo-bench-darwin-arm64: ${{ steps.pack.outputs.hanzo-bench-darwin-arm64 }}
+      hanzo-bench-windows-amd64: ${{ steps.pack.outputs.hanzo-bench-windows-amd64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -254,22 +261,27 @@ jobs:
         run: |
           set -euo pipefail
           case "${{ matrix.target.rust }}" in
-            *apple-darwin|*linux-musl) cargo zigbuild --release --locked --target ${{ matrix.target.rust }} --bin gen ;;
-            *windows-msvc)             cargo xwin build --release --locked --target ${{ matrix.target.rust }} --bin gen ;;
+            *apple-darwin|*linux-musl) cargo zigbuild --release --locked --target ${{ matrix.target.rust }} --bin gen --bin hanzo-bench ;;
+            *windows-msvc)             cargo xwin build --release --locked --target ${{ matrix.target.rust }} --bin gen --bin hanzo-bench ;;
           esac
       - name: Package
-        # One archive per platform, named and shaped as hanzo.sh installs it:
-        # gen-<os>-<arch>.tar.gz unpacks to a single `gen` (`gen.exe`).
+        # Two archives per platform, named and shaped as hanzo.sh installs them:
+        #   gen-<os>-<arch>.tar.gz unpacks to a single `gen` (`gen.exe`)
+        #   hanzo-bench-<os>-<arch>.tar.gz unpacks to a single `hanzo-bench` (`hanzo-bench.exe`)
         id: pack
         run: |
           set -euo pipefail
           t=${{ matrix.target.rust }}; short=${{ matrix.target.id }}
-          bin=gen; [ "$short" = windows-amd64 ] && bin=gen.exe
-          test -f "target/$t/release/$bin"
+          ext=""; [ "$short" = windows-amd64 ] && ext=".exe"
           mkdir -p dist
-          tar -C "target/$t/release" -czf "dist/gen-$short.tar.gz" "$bin"
-          (cd dist && sha256sum "gen-$short.tar.gz" > "gen-$short.tar.gz.sha256")
+          for name in gen hanzo-bench; do
+            bin="${name}${ext}"
+            test -f "target/$t/release/$bin"
+            tar -C "target/$t/release" -czf "dist/$name-$short.tar.gz" "$bin"
+            (cd dist && sha256sum "$name-$short.tar.gz" > "$name-$short.tar.gz.sha256")
+          done
           echo "$short=$(cut -d' ' -f1 "dist/gen-$short.tar.gz.sha256")" >> "$GITHUB_OUTPUT"
+          echo "hanzo-bench-$short=$(cut -d' ' -f1 "dist/hanzo-bench-$short.tar.gz.sha256")" >> "$GITHUB_OUTPUT"
           ls -la dist
       - name: Hand the archive on
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -291,15 +303,22 @@ jobs:
       DIGESTS: ${{ toJSON(needs.build.outputs) }}
     steps:
       - { name: gen-linux-amd64, uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093, with: { name: gen-linux-amd64, path: dist/linux-amd64 } } # v4.3.0
-      - name: The shipped binary says its version
+      - name: The shipped binaries say their version
         run: |
           set -euo pipefail
           want=$(printf '%s' "$DIGESTS" | jq -r '."linux-amd64" // empty')
           [ "$(sha256sum dist/linux-amd64/gen-linux-amd64.tar.gz | cut -d' ' -f1)" = "$want" ] || { echo "::error::gen-linux-amd64.tar.gz is not the archive its build made"; exit 1; }
-          x=$(mktemp -d); tar -xzf dist/linux-amd64/gen-linux-amd64.tar.gz -C "$x"
-          "$x/gen" --version | grep -qF "$V" || { echo "::error::the shipped binary does not say $V"; "$x/gen" --version; exit 1; }
+          want_bench=$(printf '%s' "$DIGESTS" | jq -r '."hanzo-bench-linux-amd64" // empty')
+          [ "$(sha256sum dist/linux-amd64/hanzo-bench-linux-amd64.tar.gz | cut -d' ' -f1)" = "$want_bench" ] || { echo "::error::hanzo-bench-linux-amd64.tar.gz is not the archive its build made"; exit 1; }
+          x=$(mktemp -d)
+          tar -xzf dist/linux-amd64/gen-linux-amd64.tar.gz -C "$x"
+          tar -xzf dist/linux-amd64/hanzo-bench-linux-amd64.tar.gz -C "$x"
+          "$x/gen" --version | grep -qF "$V" || { echo "::error::the shipped gen binary does not say $V"; "$x/gen" --version; exit 1; }
           "$x/gen" --help >/dev/null
-          echo "smoked: $("$x/gen" --version)"
+          "$x/hanzo-bench" --version | grep -qF "hanzo-bench $V" || { echo "::error::the shipped hanzo-bench binary does not say hanzo-bench $V"; "$x/hanzo-bench" --version; exit 1; }
+          "$x/hanzo-bench" --help >/dev/null
+          "$x/hanzo-bench" bench --help >/dev/null
+          echo "smoked: $("$x/gen" --version) | $("$x/hanzo-bench" --version)"
 
   publish:
     needs: [version, build, smoke]
@@ -324,20 +343,23 @@ jobs:
         run: |
           set -euo pipefail
           for t in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do
-            have=$(ls -A "dist/$t" | sort | tr '\n' ' ')
-            [ "$have" = "gen-$t.tar.gz gen-$t.tar.gz.sha256 " ] || { echo "::error::artifact gen-$t holds: $have"; exit 1; }
-            want=$(printf '%s' "$DIGESTS" | jq -r --arg t "$t" '.[$t] // empty')
-            printf '%s' "$want" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::the $t build reported no digest"; exit 1; }
-            got=$(sha256sum "dist/$t/gen-$t.tar.gz" | cut -d' ' -f1)
-            [ "$got" = "$want" ] || { echo "::error::gen-$t.tar.gz is $got, but its build made $want"; exit 1; }
-            [ "$(cut -d' ' -f1 "dist/$t/gen-$t.tar.gz.sha256")" = "$want" ] || { echo "::error::gen-$t.tar.gz.sha256 does not name the archive its build made"; exit 1; }
+            have=$(ls -A "dist/$t" | LC_ALL=C sort | tr '\n' ' ')
+            [ "$have" = "gen-$t.tar.gz gen-$t.tar.gz.sha256 hanzo-bench-$t.tar.gz hanzo-bench-$t.tar.gz.sha256 " ] || { echo "::error::artifact gen-$t holds: $have"; exit 1; }
+            for name in gen hanzo-bench; do
+              key="$t"; [ "$name" = hanzo-bench ] && key="hanzo-bench-$t"
+              want=$(printf '%s' "$DIGESTS" | jq -r --arg k "$key" '.[$k] // empty')
+              printf '%s' "$want" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::the $t build reported no digest for $name"; exit 1; }
+              got=$(sha256sum "dist/$t/$name-$t.tar.gz" | cut -d' ' -f1)
+              [ "$got" = "$want" ] || { echo "::error::$name-$t.tar.gz is $got, but its build made $want"; exit 1; }
+              [ "$(cut -d' ' -f1 "dist/$t/$name-$t.tar.gz.sha256")" = "$want" ] || { echo "::error::$name-$t.tar.gz.sha256 does not name the archive its build made"; exit 1; }
+            done
           done
-          echo "10 files, each the archive its build reported"
+          echo "20 files, each the archive its build reported"
       - name: Attest what was built
         if: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL != '' }}
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-path: 'dist/*/gen-*.tar.gz'
+          subject-path: 'dist/*/*.tar.gz'
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
@@ -366,7 +388,7 @@ jobs:
             [ "$code" = 201 ] || { echo "::error::upload $n failed ($code)"; cat "$up"; exit 1; }
           done
           n=$(curl -s "${auth[@]}" "https://api.github.com/repos/$REPO/releases/$rel/assets?per_page=100" | jq length)
-          [ "$n" -eq 10 ] || { echo "::error::the draft holds $n assets, want 10"; exit 1; }
+          [ "$n" -eq 20 ] || { echo "::error::the draft holds $n assets, want 20"; exit 1; }
           curl -s -X PATCH "${auth[@]}" "https://api.github.com/repos/$REPO/releases/$rel" \
             -d '{"draft":false}' | jq -r '"published: " + .html_url'
       - name: Mirror release to Factory-native hanzo.sh/releases (S3)
@@ -387,12 +409,14 @@ jobs:
           stage="$(mktemp -d)"
           trap 'rm -rf "$stage"' EXIT
           for t in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do
-            cp "dist/$t/gen-${t}.tar.gz" "dist/$t/gen-${t}.tar.gz.sha256" "$stage/"
-            (cd "$stage" && sha256sum -c "gen-${t}.tar.gz.sha256")
+            for name in gen hanzo-bench; do
+              cp "dist/$t/${name}-${t}.tar.gz" "dist/$t/${name}-${t}.tar.gz.sha256" "$stage/"
+              (cd "$stage" && sha256sum -c "${name}-${t}.tar.gz.sha256")
+            done
           done
-          (cd "$stage" && LC_ALL=C sha256sum gen-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+          (cd "$stage" && LC_ALL=C sha256sum gen-*.tar.gz hanzo-bench-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
           prefix="s3://${S3_BUCKET}/hanzo/sh/releases/${REPO}"
-          for f in "$stage"/gen-*.tar.gz "$stage"/gen-*.tar.gz.sha256 "$stage/SHA256SUMS"; do
+          for f in "$stage"/gen-*.tar.gz "$stage"/gen-*.tar.gz.sha256 "$stage"/hanzo-bench-*.tar.gz "$stage"/hanzo-bench-*.tar.gz.sha256 "$stage/SHA256SUMS"; do
             aws --endpoint-url "$S3_ENDPOINT" s3 cp "$f" "$prefix/$TAG/$(basename "$f")" --only-show-errors
           done
           new_ver="$(printf '%s' "$TAG" | sed -E 's/^(rust-)?v//')"

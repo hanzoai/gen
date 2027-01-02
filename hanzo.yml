@@ -14,6 +14,9 @@ test:
       cargo build --locked
       ./target/debug/gen --version
       ./target/debug/gen --help >/dev/null
+      ./target/debug/hanzo-bench --version
+      ./target/debug/hanzo-bench --help >/dev/null
+      ./target/debug/hanzo-bench bench --help >/dev/null
 
   - name: clippy
     run: |

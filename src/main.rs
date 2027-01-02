@@ -1,4 +1,5 @@
-//! `gen` — start a coding session from the terminal, as `hanzo dev` does.
+//! `gen` / `hanzo-bench` — start a coding session from the terminal, as `hanzo dev` does,
+//! or run native Rust benchmarks via `hanzo-bench bench <subcmd>`.
 
 use std::sync::Arc;
 

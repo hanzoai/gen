@@ -12,6 +12,10 @@ name = "gen"
 path = "src/main.rs"
 
 [[bin]]
+name = "hanzo-bench"
+path = "src/bin/hanzo_bench.rs"
+
+[[bin]]
 name = "hanzo-evo"
 path = "src/bin/hanzo_evo.rs"
 

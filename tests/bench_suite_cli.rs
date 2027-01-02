@@ -8,6 +8,52 @@ fn gen_bin() -> &'static str {
     env!("CARGO_BIN_EXE_gen")
 }
 
+fn hanzo_bench_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_hanzo-bench")
+}
+
+#[test]
+fn hanzo_bench_binary_help_version_and_bench_compat() {
+    let ver = Command::new(hanzo_bench_bin())
+        .arg("--version")
+        .output()
+        .expect("run hanzo-bench --version");
+    assert!(ver.status.success(), "{}", String::from_utf8_lossy(&ver.stderr));
+    let ver_txt = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver_txt.starts_with("hanzo-bench "), "{ver_txt}");
+
+    let top_help = Command::new(hanzo_bench_bin())
+        .arg("--help")
+        .output()
+        .expect("run hanzo-bench --help");
+    assert!(top_help.status.success(), "{}", String::from_utf8_lossy(&top_help.stderr));
+    let top_txt = String::from_utf8_lossy(&top_help.stdout);
+    assert!(top_txt.contains("hanzo-bench"), "{top_txt}");
+    assert!(top_txt.contains("hanzo-bench bench ..."), "{top_txt}");
+
+    let bench_help = Command::new(hanzo_bench_bin())
+        .args(["bench", "--help"])
+        .output()
+        .expect("run hanzo-bench bench --help");
+    assert!(bench_help.status.success(), "{}", String::from_utf8_lossy(&bench_help.stderr));
+    let bench_txt = String::from_utf8_lossy(&bench_help.stdout);
+    assert!(bench_txt.contains("Usage: hanzo-bench bench"), "{bench_txt}");
+    assert!(bench_txt.contains("code"), "{bench_txt}");
+    assert!(bench_txt.contains("stats"), "{bench_txt}");
+
+    let gen_mc = Command::new(gen_bin())
+        .args(["bench", "stats", "--new-only", "15", "--old-only", "2"])
+        .output()
+        .expect("run gen bench stats");
+    let hb_mc = Command::new(hanzo_bench_bin())
+        .args(["bench", "stats", "--new-only", "15", "--old-only", "2"])
+        .output()
+        .expect("run hanzo-bench bench stats");
+    assert!(gen_mc.status.success());
+    assert!(hb_mc.status.success(), "{}", String::from_utf8_lossy(&hb_mc.stderr));
+    assert_eq!(gen_mc.stdout, hb_mc.stdout);
+}
+
 #[test]
 fn bench_cli_help_lists_all_four_subcommands() {
     let out = Command::new(gen_bin())

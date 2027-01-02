@@ -119,8 +119,13 @@ pub enum BenchSubcommand {
 
 /// Entrypoint invoked by `gen bench ...`.
 pub async fn run_argv(argv: &[String], root: Option<Root>) -> Result<()> {
+    run_argv_as("gen bench", argv, root).await
+}
+
+/// Entrypoint invoked by `gen bench ...` or `hanzo-bench bench ...` with an explicit command name.
+pub async fn run_argv_as(program: &str, argv: &[String], root: Option<Root>) -> Result<()> {
     let mut full = Vec::with_capacity(argv.len() + 1);
-    full.push("gen bench".to_string());
+    full.push(program.to_string());
     full.extend_from_slice(argv);
 
     let cli = match BenchCli::try_parse_from(full) {

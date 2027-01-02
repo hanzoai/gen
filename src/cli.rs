@@ -36,6 +36,48 @@ struct Cli {
     args: crate::Args,
 }
 
+const HANZO_BENCH_SHORT_ABOUT: &str =
+    "Hanzo Bench — native Rust benchmark runner, reward scorer, scientific statistics, and cryptographic receipt sync";
+
+const HANZO_BENCH_LONG_ABOUT: &str = "\
+Hanzo Bench — native Rust benchmark runner, parallel GRPO/RLVR reward scorer,
+scientific statistics, and cryptographic receipt sync
+
+Canonical benchmark CLI (preserves full `gen` subcommand compatibility):
+
+  hanzo-bench bench ...              native benchmark runner (code, lcr, qa, omniscience, ifbench, tb, reward, export-rlvr, stats, sync)
+  hanzo-bench bench --help           show all benchmark subcommands and flags
+  hanzo-bench solve ...              native K-way parallel coding solver
+  hanzo-bench doc-solve ...          native zero-truncation doc/table/exact-math solver
+  hanzo-bench rsi ...                RSI evaluation and non-regression gate CLI
+  hanzo-bench zoo <cmd>              query the Zoo Intelligence Network (/v1/zoo/*)
+
+Sign in with `hanzo auth login`.";
+
+fn is_hanzo_bench_bin(argv0: Option<&str>) -> bool {
+    let Some(raw) = argv0 else {
+        return false;
+    };
+    let name = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name);
+    stem == "hanzo-bench"
+}
+
+fn build_cli_command(is_hanzo_bench: bool) -> clap::Command {
+    let cmd = Cli::command();
+    if is_hanzo_bench {
+        cmd.name("hanzo-bench")
+            .bin_name("hanzo-bench")
+            .about(HANZO_BENCH_SHORT_ABOUT)
+            .long_about(HANZO_BENCH_LONG_ABOUT)
+    } else {
+        cmd
+    }
+}
+
 /// Runs one command line, `argv[0]` being the program's name. `host` is asked for only by the
 /// commands that start a session.
 pub async fn run(
@@ -43,6 +85,7 @@ pub async fn run(
     root: Option<Root>,
     host: impl Future<Output = Arc<dyn Host>>,
 ) -> Result<()> {
+    let is_hanzo_bench = is_hanzo_bench_bin(argv.first().map(String::as_str));
     let args = argv.get(2..).unwrap_or_default();
     match argv.get(1).map(String::as_str).unwrap_or_default() {
         // The lazy MCP proxy a coding agent is handed in place of hanzo-mcp: it runs
@@ -63,13 +106,54 @@ pub async fn run(
         "zoo" => return crate::zoo::cli::run_argv(args).await,
         "solve" => return crate::solve::run_argv(args).await,
         "doc-solve" => return crate::doc_solve::run_argv(args).await,
-        "bench" => return crate::bench_suite::run_argv(args, root).await,
+        "bench" => {
+            let prog = if is_hanzo_bench {
+                "hanzo-bench bench"
+            } else {
+                "gen bench"
+            };
+            return crate::bench_suite::run_argv_as(prog, args, root).await;
+        }
         "exec" => return crate::exec::run_argv(args, Root::given(root)?, host.await).await,
         "app-server" => return crate::app_server::run_argv(args, Root::given(root)?, host.await).await,
         _ => {}
     }
-    let argv = crate::args::expand(&Cli::command(), argv);
-    let cli = Cli::from_arg_matches(&Cli::command().get_matches_from(argv))?;
-    let opts = cli.args.dev("gen")?.into_options(Root::given(root)?)?;
+    let prog = if is_hanzo_bench { "hanzo-bench" } else { "gen" };
+    let cmd = build_cli_command(is_hanzo_bench);
+    let argv = crate::args::expand(&cmd, argv);
+    let cli = Cli::from_arg_matches(&cmd.get_matches_from(argv))?;
+    let opts = cli.args.dev(prog)?.into_options(Root::given(root)?)?;
     crate::run(host.await, opts).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_hanzo_bench_argv0_variants() {
+        assert!(is_hanzo_bench_bin(Some("hanzo-bench")));
+        assert!(is_hanzo_bench_bin(Some("/usr/local/bin/hanzo-bench")));
+        assert!(is_hanzo_bench_bin(Some("C:\\bin\\hanzo-bench.exe")));
+        assert!(is_hanzo_bench_bin(Some("hanzo-bench.EXE")));
+        assert!(!is_hanzo_bench_bin(Some("gen")));
+        assert!(!is_hanzo_bench_bin(Some("/usr/local/bin/gen")));
+        assert!(!is_hanzo_bench_bin(Some("gen-bench")));
+        assert!(!is_hanzo_bench_bin(None));
+    }
+
+    #[test]
+    fn hanzo_bench_help_and_version_render_cleanly() {
+        let mut cmd = build_cli_command(true);
+        let help = cmd.render_long_help().to_string();
+        assert!(help.contains("Hanzo Bench"), "{help}");
+        assert!(help.contains("hanzo-bench bench ..."), "{help}");
+        assert!(help.contains("Usage: hanzo-bench"), "{help}");
+        assert_eq!(cmd.get_name(), "hanzo-bench");
+
+        let mut gen_cmd = build_cli_command(false);
+        let gen_help = gen_cmd.render_long_help().to_string();
+        assert!(gen_help.contains("Hanzo Gen"), "{gen_help}");
+        assert_eq!(gen_cmd.get_name(), "gen");
+    }
 }
